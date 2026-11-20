@@ -1,0 +1,85 @@
+# Decision log
+
+Overseer (`sr` CLI).
+
+Append-only. A later entry supersedes an earlier one by naming it; entries are never edited
+except to add a `Superseded by` line.
+
+## D-1: Rust for the CLI and UI
+
+- **Date:** 2026-11-20
+- **Decision:** `sr` is written in Rust: clap, rusqlite (bundled), serde, askama, tiny_http.
+- **Why:** User preference. Go was the alternative; the language is not where the risk is.
+  askama auto-escapes HTML, which matters because the UI renders agent-written text.
+
+## D-2: `sr` owns the work; Orca owns the workers
+
+- **Date:** 2026-11-20
+- **Decision:** The SQLite DB is the source of truth for tasks, kinds, dependencies, waits,
+  plans and decisions. Orca is the source of truth for worker lifecycle and messages (`ask`,
+  `reply`, `worker_done`, escalations, retries). `sr` ingests `orca orchestration inbox
+  --json` and `worker-list --json` idempotently, keyed by Orca message and dispatch ids, on
+  every command. `sr` never calls `orca orchestration check`.
+- **Why:** Workers already follow CLAUDE.md, which routes questions and completion through
+  Orca. Making them also call `sr` for the same events would put correctness in the hands of
+  an LLM remembering two commands. Orca's own task DAG and gates are not used for the graph.
+- **Consequence:** Orca Tasks and Runs still exist underneath: one Run per coordinator
+  workspace (always passed as `--run`), one `attempt` row per dispatch, retries via
+  `--retry-of`.
+
+## D-3: `waiting` is one derived status with reasons
+
+- **Date:** 2026-11-20
+- **Decision:** Status is derived, never stored. A task is `waiting` while it has any open
+  `wait` row; each wait has a kind (`dependency`, `user_input`, `external`) and several can be
+  open at once. The UI shows the kinds as chips and separates "needs you" from "blocked". Full
+  status set: `todo`, `waiting`, `in_progress`, `needs_attention`, `failed`, `done`,
+  `canceled`.
+- **Why:** User was unsure between one status with a reason and separate statuses. A task can
+  wait on CI and on the user at the same time; separate status fields could disagree.
+
+## D-4: What "done" means depends on the kind
+
+- **Date:** 2026-11-20
+- **Decision:** `build` is done when its PR merges (checked with `gh`). `debug` and `misc` are
+  done when the worker proposes it and, where needed, the user confirms. On done, the worktree
+  is removed and terminals released, but only if the work has landed and the tree is clean.
+- **Why:** User's definition.
+
+## D-5: Topology: coordinator workspace, task worktrees in `.claude/worktrees`
+
+- **Date:** 2026-11-20
+- **Decision:** One Orca workspace per coordinator, with the coordinator as its only chat.
+  Each task gets a git worktree at `<repo>/.claude/worktrees/<task>`, created by `sr` with
+  `git worktree add`, then attached in Orca with `orca worktree set --parent-worktree
+  <coordinator workspace> --display-name <task title>`. Workers for the task start in it with
+  `worker-start --worktree path:<task worktree>`. `sr init` sets the repo's
+  `externalWorktreeVisibility` to `show` so task worktrees appear.
+- **Why:** User prefers `.claude/worktrees` and wants the workspace as the organizing unit.
+  The spike showed the shape works: Orca resolves the path and nests it under the parent.
+- **Trade-off accepted:** Showing non-Orca worktrees also surfaces any other `.claude/worktrees`
+  in the repo, including ad-hoc ones. Orca's guidance is to let `worker-start` create
+  checkouts; going around it means repo setup hooks do not run for task worktrees. User: "run
+  with it and see how it goes, we can always tweak later."
+- **Revisit if:** the sidebar gets cluttered, or a repo needs setup hooks.
+
+## D-6: `sr` makes new worktrees trusted for every Claude account
+
+- **Date:** 2026-11-20
+- **Decision:** Before starting a worker, `sr` marks the task worktree trusted in each
+  per-account Claude config (`~/.claude-personal/.claude.json`, `~/.claude-work/.claude.json`),
+  configured at `sr init`.
+- **Why:** The spike found every worker blocked at Claude's trust prompt
+  (`agent-trust-workspace`). Orca pre-trusts new worktrees in `~/.claude.json`, but workers run
+  with `CLAUDE_CONFIG_DIR` set to a per-account dir, whose `.claude.json` has no such entries.
+  Trust does not inherit from a trusted parent directory (`~/Devel` is trusted; a worktree under
+  it was still blocked).
+- **Open:** Running Claude sessions rewrite `.claude.json`, so a read-modify-write can lose the
+  entry or clobber theirs. The implementation needs an atomic replace and a re-read check.
+
+## D-7: Name: Overseer, CLI `sr`
+
+- **Date:** 2026-11-20
+- **Decision:** The project is Overseer; the CLI binary is `sr`. Replaces the working name
+  `coord`.
+- **Why:** User's choice.

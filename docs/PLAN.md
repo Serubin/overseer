@@ -1,0 +1,92 @@
+# Overseer plan
+
+Overseer coordinates Claude workers on top of Orca. One coordinator runs per Orca workspace and
+manages many tasks: it surfaces questions, deconflicts work, and keeps worktrees current with
+`main`. A deterministic Rust CLI, `sr`, owns the state in SQLite; the coordinator LLM only
+drives `sr`. A small local web UI shows swimlanes, who is on what, and who needs the user,
+grouped by repo or workspace.
+
+Decisions behind this plan are in [decisions.md](decisions.md).
+
+## Topology
+
+```
+Repo
+└─ Coordinator workspace          the coordinator is the only chat here
+   ├─ T-1  .claude/worktrees/t-1   child of the coordinator workspace in Orca
+   │   ├─ worker: build
+   │   └─ worker: debug
+   └─ T-2  .claude/worktrees/t-2
+       └─ worker: misc
+```
+
+- `sr task start` runs `git worktree add` from `origin/<base>`, marks the path trusted in each
+  per-account Claude config, attaches it with `orca worktree set --parent-worktree
+  <coordinator> --display-name <title>`, then `orca orchestration worker-start --worktree
+  path:<worktree> --run <run> --spec-file <spec>`.
+- A task keeps its worktree for life; several workers can run in it, one after another or at
+  once.
+
+## Source of truth
+
+- **Orca:** worker lifecycle and messages (`ask`, `reply`, `send`, `worker_done`, escalations,
+  retries).
+- **`sr`:** tasks, kinds, dependencies, waits, plans, decisions, notes.
+- Every `sr` command first ingests `orca orchestration inbox --json` and `worker-list --json`,
+  idempotently, keyed by Orca message and dispatch ids. `sr` never calls `check`.
+- Workers follow CLAUDE.md unchanged and write only notes and decisions through `sr`. They
+  find their task from `SR_TASK=T-n` in the spec.
+
+## Data model
+
+SQLite, WAL, `busy_timeout`, global at `~/.local/share/overseer/sr.db`.
+
+| Table | Contents |
+|---|---|
+| `repo` | id, path, remote, default base |
+| `workspace` | Orca id (`<repo-id>::<path>`), repo, path, branch, Orca run id |
+| `task` | `T-n`, workspace, `parent_id` (cross-repo, unused), title, kind, brief, worktree, branch, PR url |
+| `attempt` | task, Orca dispatch id, Orca task id, `retry_of`, outcome |
+| `task_event` | append-only lifecycle log with actor |
+| `wait` | opened/closed by events; kind `dependency`, `user_input`, `external` |
+| `question` | structured: stake, options with consequences, recommendation, cost of waiting, technical |
+| `decision` | phase 3; tree per task, append-only, supersedes rather than edits |
+| `edge` | phase 2; task blocks task |
+| `plan` | phase 3; execution plan, verification plan, approval, verification result |
+
+Event tables are append-only, enforced by triggers. Status is derived: `done`/`canceled` from
+events; `needs_attention` on escalation or a tripped retry breaker; `failed` on a reported
+failure; `waiting` while any wait is open; `in_progress` while a worker runs; else `todo`.
+
+## Security
+
+- UI: 127.0.0.1 only, read-only, `Host` allowlist (DNS rebinding), per-launch token, strict
+  CSP, no CORS, askama auto-escaping.
+- Specs: the brief goes in a delimited untrusted-data block; constraints (no posting,
+  `/commit`, edit scope) live only in the fixed template; passed to Orca as a file.
+- Git: nothing destructive runs automatically. Rebase only clean, idle worktrees; remove a
+  worktree only once its work has landed and the tree is clean.
+- Trust writes to `.claude.json` use an atomic replace and a re-read check, and only for
+  worktrees of a repo whose root the user already trusts.
+
+## Phases
+
+0. **Spike.** Done; see decisions D-5 and D-6. A worker in a trusted `.claude/worktrees` task
+   worktree started, asked, got the reply and sent `worker_done` with `outcome=succeeded`.
+   `inbox --json` is a non-consuming read; each message carries a stable `id`, `type`
+   (`question`, `worker_done`), and a payload with Orca `taskId` and `dispatchId`.
+   `worker-list --json` gives per-dispatch `state`, `liveness` and `attention`, so failed
+   starts and retries map onto `attempt` rows. `worker-start` without `--json` prints one
+   `key=value` line; with `--json` it emits several JSON documents, so parse it as a stream.
+1. **MVP: coordinate and start tasks.** `sr init`, `sr task add|list|show|start`, Orca ingest,
+   `sr answer`, `sr note`, coordinator skill, worker spec template, read-only UI.
+2. **Workgraph.** Blocking edges with cycle detection, automatic dependency waits,
+   `sr ready`, `sr graph`, UI DAG, overlap warnings from each task's touched paths.
+3. **Kinds, decisions, done.** Build tasks need an approved execution and verification plan
+   before start and are done on merge. Debug and misc are done on proposal plus optional user
+   confirmation. `sr decision add`, `sr decisions T-n`.
+4. **Freshness and cleanup.** `sr sync` reports behind/ahead for every active worktree and
+   non-main coordinator workspace, rebases only idle clean conflict-free worktrees, otherwise
+   messages the worker or asks the user. Runs on coordinator wake and on an Orca automation.
+   Cleanup on done.
+5. **Cross-repo, later.** `parent_id` and per-task workspace are already in the schema.
