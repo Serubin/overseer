@@ -142,20 +142,28 @@ enum TaskCmd {
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
     },
-    /// Mark a task done.
+    /// Mark a task done, release its settled workers, and remove its worktree, branch and trust
+    /// if the work has landed on the base and the worktree is clean.
     Done {
         task: String,
         #[arg(long)]
         reason: Option<String>,
+        /// Keep the worktree, branch and trust; still release settled worker terminals.
+        #[arg(long)]
+        keep_worktree: bool,
         /// Required to act on a task in another workspace: that workspace's path or Orca id.
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
     },
-    /// Cancel a task.
+    /// Cancel a task, release its settled workers, and remove its worktree, branch and trust
+    /// if the work has landed on the base and the worktree is clean.
     Cancel {
         task: String,
         #[arg(long)]
         reason: Option<String>,
+        /// Keep the worktree, branch and trust; still release settled worker terminals.
+        #[arg(long)]
+        keep_worktree: bool,
         /// Required to act on a task in another workspace: that workspace's path or Orca id.
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
@@ -225,23 +233,27 @@ fn run(cli: Cli) -> Result<()> {
             TaskCmd::Done {
                 task,
                 reason,
+                keep_worktree,
                 confirm_workspace,
             } => app::task_finish(
                 &mut ctx,
                 &task,
                 "done",
                 reason.as_deref(),
+                keep_worktree,
                 confirm_workspace.as_deref(),
             ),
             TaskCmd::Cancel {
                 task,
                 reason,
+                keep_worktree,
                 confirm_workspace,
             } => app::task_finish(
                 &mut ctx,
                 &task,
                 "canceled",
                 reason.as_deref(),
+                keep_worktree,
                 confirm_workspace.as_deref(),
             ),
         },
