@@ -1,0 +1,39 @@
+:root {
+  --bg: #f6f7f9; --fg: #1d2330; --muted: #677084; --card: #ffffff; --line: #dde1e8;
+  --needs: #b42318; --needs-bg: #fde8e7; --calm: #1f7a4d; --calm-bg: #e3f4ea; --chip: #eef0f4;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14171c; --fg: #e6e9ef; --muted: #9aa3b5; --card: #1d2128; --line: #2c323c;
+    --needs: #ff8a80; --needs-bg: #3a1d1b; --calm: #7fd4a4; --calm-bg: #17301f; --chip: #2a2f38;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; padding: 16px; background: var(--bg); color: var(--fg);
+  font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 16px; }
+h1 { font-size: 20px; margin: 0; }
+h2 { font-size: 16px; margin: 16px 0 8px; overflow-wrap: anywhere; }
+h3 { font-size: 13px; margin: 0 0 8px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+nav, .stamp, .where, .worker, .count { color: var(--muted); }
+.stamp { margin-left: auto; font-size: 12px; }
+a { color: inherit; }
+.badge { padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+.badge.needs { background: var(--needs-bg); color: var(--needs); }
+.badge.calm { background: var(--calm-bg); color: var(--calm); }
+.lanes { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+.lane { background: transparent; border-top: 3px solid var(--line); padding-top: 8px; min-width: 0; }
+.lane-needs_attention, .lane-waiting { border-top-color: var(--needs); }
+.lane-in_progress { border-top-color: var(--calm); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+  margin-bottom: 8px; overflow-wrap: anywhere; }
+.card-head { display: flex; gap: 6px; align-items: center; font-size: 12px; }
+.id { font-weight: 700; }
+.kind { color: var(--muted); }
+.title { margin: 4px 0; }
+.chips { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0; }
+.chip { background: var(--chip); border-radius: 4px; padding: 0 6px; font-size: 12px; }
+.chip-user_input { background: var(--needs-bg); color: var(--needs); }
+.worker, .where { font-size: 12px; }
+.idle { font-style: italic; }
+.empty { color: var(--muted); }

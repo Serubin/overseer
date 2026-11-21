@@ -1,0 +1,229 @@
+//! SQLite store: connection setup and embedded migrations.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use rusqlite::Connection;
+
+/// Ordered migrations; index + 1 is the `user_version` after applying it.
+const MIGRATIONS: &[&str] = &[include_str!("migrations/0001_init.sql")];
+
+/// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
+pub fn default_path() -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os("SR_DB") {
+        return Ok(PathBuf::from(p));
+    }
+    let home = std::env::var_os("HOME").context("HOME is not set; set SR_DB")?;
+    Ok(PathBuf::from(home).join(".local/share/overseer/sr.db"))
+}
+
+/// Opens (creating if needed) the DB at `path` and applies pending migrations.
+pub fn open(path: &Path) -> Result<Connection> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        create_private_dir(dir)?;
+    }
+    let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    configure(&conn)?;
+    migrate(&conn)?;
+    Ok(conn)
+}
+
+/// In-memory DB with the full schema, for tests.
+pub fn open_memory() -> Result<Connection> {
+    let conn = Connection::open_in_memory()?;
+    configure(&conn)?;
+    migrate(&conn)?;
+    Ok(conn)
+}
+
+fn configure(conn: &Connection) -> Result<()> {
+    conn.busy_timeout(Duration::from_secs(10))?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    Ok(())
+}
+
+fn migrate(conn: &Connection) -> Result<()> {
+    let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let current = usize::try_from(current).context("negative user_version")?;
+    if current > MIGRATIONS.len() {
+        anyhow::bail!(
+            "database schema version {current} is newer than this sr ({}); upgrade sr",
+            MIGRATIONS.len()
+        );
+    }
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(current) {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(sql)
+            .with_context(|| format!("applying migration {}", i + 1))?;
+        tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+/// Creates `dir` (and parents) with owner-only permissions on new directories.
+pub fn create_private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("creating {}", dir.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed(conn: &Connection) -> i64 {
+        conn.execute(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO task(workspace_id, title, kind) VALUES (1, 't', 'misc')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO task_event(task_id, kind, actor) VALUES (1, 'note', 'test')",
+            [],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn migrations_are_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("sub/sr.db");
+        open(&p).unwrap();
+        let conn = open(&p).unwrap();
+        let v: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v as usize, MIGRATIONS.len());
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+    }
+
+    #[test]
+    fn task_event_is_append_only() {
+        let conn = open_memory().unwrap();
+        let id = seed(&conn);
+        let upd = conn.execute("UPDATE task_event SET body = 'x' WHERE id = ?1", [id]);
+        assert!(upd.unwrap_err().to_string().contains("append-only"));
+        let del = conn.execute("DELETE FROM task_event WHERE id = ?1", [id]);
+        assert!(del.unwrap_err().to_string().contains("append-only"));
+    }
+
+    #[test]
+    fn orca_message_tables_are_append_only() {
+        let conn = open_memory().unwrap();
+        conn.execute(
+            "INSERT INTO orca_message(id, type, raw) VALUES ('m1', 'status', '{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orca_message_applied(message_id) VALUES ('m1')",
+            [],
+        )
+        .unwrap();
+        for sql in [
+            "UPDATE orca_message SET body = 'x'",
+            "DELETE FROM orca_message",
+            "UPDATE orca_message_applied SET applied_at = 'x'",
+            "DELETE FROM orca_message_applied",
+        ] {
+            let err = conn.execute(sql, []).unwrap_err().to_string();
+            assert!(err.contains("append-only"), "{sql}: {err}");
+        }
+    }
+
+    #[test]
+    fn wait_closes_once_and_never_reopens() {
+        let conn = open_memory().unwrap();
+        let ev = seed(&conn);
+        conn.execute(
+            "INSERT INTO wait(task_id, kind, opened_event_id) VALUES (1, 'external', ?1)",
+            [ev],
+        )
+        .unwrap();
+        assert!(
+            conn.execute("UPDATE wait SET kind = 'dependency'", [])
+                .is_err()
+        );
+        assert!(conn.execute("DELETE FROM wait", []).is_err());
+        conn.execute(
+            "UPDATE wait SET closed_at = 'now', closed_event_id = ?1",
+            [ev],
+        )
+        .unwrap();
+        assert!(
+            conn.execute("UPDATE wait SET closed_at = NULL", [])
+                .is_err()
+        );
+        assert!(
+            conn.execute("UPDATE wait SET closed_at = 'later'", [])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn question_answer_is_write_once() {
+        let conn = open_memory().unwrap();
+        seed(&conn);
+        conn.execute(
+            "INSERT INTO question(task_id, kind, text) VALUES (1, 'question', 'q?')",
+            [],
+        )
+        .unwrap();
+        assert!(conn.execute("UPDATE question SET text = 'z'", []).is_err());
+        conn.execute(
+            "UPDATE question SET answer = 'a', answered_at = 'now', answered_by = 'me'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute("UPDATE question SET answer = 'b'", [])
+                .is_err()
+        );
+        assert!(conn.execute("DELETE FROM question", []).is_err());
+    }
+
+    #[test]
+    fn attempt_identity_and_outcome_are_fixed() {
+        let conn = open_memory().unwrap();
+        seed(&conn);
+        conn.execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id) VALUES (1, 'ctx_1')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute("UPDATE attempt SET orca_dispatch_id = 'ctx_2'", [])
+                .is_err()
+        );
+        conn.execute("UPDATE attempt SET orca_state = 'ready'", [])
+            .unwrap();
+        conn.execute("UPDATE attempt SET outcome = 'failed'", [])
+            .unwrap();
+        assert!(
+            conn.execute("UPDATE attempt SET outcome = 'succeeded'", [])
+                .is_err()
+        );
+        assert!(conn.execute("DELETE FROM attempt", []).is_err());
+    }
+}
