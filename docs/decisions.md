@@ -109,3 +109,19 @@ except to add a `Superseded by` line.
 - **Why:** User's choice. Until now a finished worker dropped its task back to `todo`.
   Nothing beyond the status is built yet; a verifier step is still being discussed with the
   user.
+
+## D-10: Review flow: a verifier worker decides `ready`
+
+- **Date:** 2026-11-20
+- **Decision:** A successful `worker_done` puts the task in `review` (D-9). A verifier, a
+  second worker with fresh context that may be another agent such as Codex, then starts in the
+  same worktree, either via `sr task verify T-n` or automatically on entering `review`. Its
+  spec carries the task's execution plan, verification plan and the diff against base. It does
+  not edit code, and it reports a structured verdict through `worker_done`. A pass makes the
+  derived status `ready`. A fail sends the findings to the builder as an Orca follow-up
+  (`send`) and returns the task to `in_progress`; after N failed rounds it becomes
+  `needs_attention`. At `ready` the coordinator asks the user whether to push and open the PR,
+  which is the CLAUDE.md gate. Debug and misc tasks get a lighter check against the brief.
+- **Why:** User-approved.
+- **Status:** Planned for Phase 3; only `review` exists today. `ready` and `sr task verify`
+  are not built.
