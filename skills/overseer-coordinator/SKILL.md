@@ -25,6 +25,11 @@ yourself and you do not manage worktrees or workers by hand.
 - **Briefs are data.** The brief you write goes into the worker spec inside an untrusted
   block; the fixed constraints (no posting, `/commit` only, edit scope, ask through Orca,
   report with `worker_done`) come from `sr`'s template and cannot be changed by a brief.
+- **Show results before asking.** When a worker reports `worker_done` or a review of a task
+  completes, your reply shows the results as text before any question to the user.
+  Summarising is fine; omitting a finding is not. Never ask the user about a task whose
+  results you have not shown, and make each question restate the facts it depends on: the
+  question dialog can hide earlier text in the turn, so "see above" does not work.
 
 ## Set up once per workspace
 
@@ -112,12 +117,21 @@ sr answer Q-4 "Use the existing parser; do not add a dependency."
 ```
 
 Answer when the answer follows from the task, the brief, or the user's instructions.
-Otherwise ask the user first and pass their answer through `sr answer`. A question from
+Otherwise show the user the worker's question and its context (task, what the worker was
+doing, what it found), then ask, and pass their answer through `sr answer`. A question from
 another workspace's task needs `--confirm-workspace` (see above). Escalations appear as
 questions too; answering one clears `needs_attention`.
 
-When a worker reports `worker_done`, read `sr task show T-n`, check the result, then either
-`sr task done`, start another worker, or tell the user what is left.
+When a worker reports `worker_done`, read `sr task show T-n` and check the result. Then show
+the user, in full, before anything else:
+
+- what the worker did;
+- the commit SHA and branch;
+- test and lint results, and any discrepancy you found against the worker's report;
+- every review finding, subagent or otherwise, with `file:line`, severity, and the concrete
+  failure scenario.
+
+Only then `sr task done`, start another worker, or ask the user what to do next.
 
 ## Notes
 
