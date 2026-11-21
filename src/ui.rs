@@ -1,6 +1,8 @@
 //! Read-only local status page (PLAN.md "Security": 127.0.0.1, Host allowlist, token, CSP).
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
@@ -17,6 +19,8 @@ const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-
 const CSS: &str = include_str!("../templates/app.css");
 const JS: &str = include_str!("../templates/app.js");
 const REFRESH_SECS: u64 = 5;
+/// Fixed so the page's origin, and the `localStorage` keyed to it, survive restarts.
+pub const DEFAULT_PORT: u16 = 7575;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupBy {
@@ -184,14 +188,47 @@ fn respond(body: Vec<u8>, code: u16, content_type: &str) -> Response<std::io::Cu
         .with_header(header("Cross-Origin-Resource-Policy", "same-origin"))
 }
 
-pub fn serve(ctx: &mut Ctx, port: u16) -> Result<()> {
-    let server =
-        Server::http(("127.0.0.1", port)).map_err(|e| anyhow!("binding 127.0.0.1:{port}: {e}"))?;
-    let port = server
-        .server_addr()
-        .to_ip()
-        .ok_or_else(|| anyhow!("server is not on an IP socket"))?
-        .port();
+/// Binds 127.0.0.1. `Some(n)` means exactly `n` (0 is random); `None` tries `default` and
+/// falls back to a random port when it is in use, returning a warning to print.
+pub fn bind(port: Option<u16>, default: u16) -> Result<(TcpListener, Option<String>)> {
+    let listen = |p: u16| TcpListener::bind(("127.0.0.1", p));
+    match port {
+        Some(p) => listen(p)
+            .map(|l| (l, None))
+            .map_err(|e| anyhow!("binding 127.0.0.1:{p}: {e}")),
+        None => {
+            let fallback = || -> Result<(TcpListener, Option<String>)> {
+                let l = listen(0).map_err(|e| anyhow!("binding 127.0.0.1:0: {e}"))?;
+                let warning = format!(
+                    "sr ui: warning: default port {default} is in use, so this run uses a random \
+                     port.\nThe page's per-browser state (seen closed tasks, the Show closed toggle) \
+                     is kept per port and will not carry over.\nPass --port <n> to pick a free \
+                     port, and use the same one each time."
+                );
+                Ok((l, Some(warning)))
+            };
+            // SO_REUSEADDR lets this bind succeed beside another tool's wildcard listener on macOS.
+            let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, default));
+            if TcpStream::connect_timeout(&loopback, Duration::from_millis(250)).is_ok() {
+                return fallback();
+            }
+            match listen(default) {
+                Ok(l) => Ok((l, None)),
+                Err(e) if e.kind() == ErrorKind::AddrInUse => fallback(),
+                Err(e) => Err(anyhow!("binding 127.0.0.1:{default}: {e}")),
+            }
+        }
+    }
+}
+
+pub fn serve(ctx: &mut Ctx, port: Option<u16>) -> Result<()> {
+    let (listener, warning) = bind(port, DEFAULT_PORT)?;
+    if let Some(w) = warning {
+        eprintln!("{w}");
+    }
+    let port = listener.local_addr()?.port();
+    let server = Server::from_listener(listener, None)
+        .map_err(|e| anyhow!("serving 127.0.0.1:{port}: {e}"))?;
     let token = random_hex(32)?;
     println!("sr ui: http://127.0.0.1:{port}/?t={token}");
     println!("(read-only; Ctrl-C to stop)");
@@ -249,6 +286,73 @@ mod tests {
     use crate::view::WorkerRow;
 
     const TOK: &str = "abc123";
+
+    fn free_port() -> u16 {
+        TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    #[test]
+    fn default_port_is_used_when_free() {
+        let p = free_port();
+        let (l, warning) = bind(None, p).unwrap();
+        assert_eq!(l.local_addr().unwrap().port(), p);
+        assert_eq!(warning, None);
+    }
+
+    #[test]
+    fn taken_default_port_falls_back_with_a_warning() {
+        let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let p = held.local_addr().unwrap().port();
+        let (l, warning) = bind(None, p).unwrap();
+        let got = l.local_addr().unwrap();
+        assert!(got.ip().is_loopback());
+        assert_ne!(got.port(), p);
+        let w = warning.expect("fallback must warn");
+        assert!(
+            w.contains(&p.to_string()) && w.contains("will not carry over"),
+            "{w}"
+        );
+        assert!(w.contains("--port"), "{w}");
+    }
+
+    #[test]
+    fn default_port_held_by_a_wildcard_listener_falls_back() {
+        let held = TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let p = held.local_addr().unwrap().port();
+        let (l, warning) = bind(None, p).unwrap();
+        assert_ne!(l.local_addr().unwrap().port(), p);
+        assert!(warning.is_some());
+    }
+
+    #[test]
+    fn explicit_port_that_is_taken_fails() {
+        let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let p = held.local_addr().unwrap().port();
+        let err = bind(Some(p), free_port()).unwrap_err().to_string();
+        assert!(err.contains(&format!("127.0.0.1:{p}")), "{err}");
+    }
+
+    #[test]
+    fn explicit_port_zero_is_random_and_ignores_the_default() {
+        let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let p = held.local_addr().unwrap().port();
+        let (l, warning) = bind(Some(0), p).unwrap();
+        assert_ne!(l.local_addr().unwrap().port(), p);
+        assert_eq!(warning, None);
+    }
+
+    #[test]
+    fn host_allowlist_accepts_the_default_port() {
+        let h = format!("127.0.0.1:{DEFAULT_PORT}");
+        assert_eq!(
+            authorize(&Method::Get, Some(&h), "/?t=abc123", DEFAULT_PORT, TOK),
+            Ok(Route::Page(GroupBy::Repo))
+        );
+    }
 
     fn get(host: Option<&str>, url: &str) -> Result<Route, Reject> {
         authorize(&Method::Get, host, url, 8080, TOK)
