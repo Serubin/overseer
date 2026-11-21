@@ -158,13 +158,59 @@ worktree, where the task comes from `SR_TASK` or the path.
 ```sh
 sr task done T-1 --reason "merged #42"
 sr task cancel T-1 --reason "superseded by T-3"
+sr task cleanup T-1          # retry cleanup on a done or canceled task
 ```
+
+Both close the task first, then clean up after it (D-12). Cleanup never stops the task from
+closing. The steps run in order:
+
+1. **Terminals:** release every worker attempt not already released. If a worker may still
+   be running, or Orca's worker list cannot be read, nothing else runs.
+2. **Worktree:** `git worktree remove` without `--force`.
+3. **Branch:** delete `sr/t-<n>` once its worktree is gone.
+4. **Trust:** drop the worktree's trust entries from each recorded `.claude.json`.
+
+Only work that has landed is removed. "Landed" is a content test against `origin/<base>`
+(fetched first) or the local `<base>`, so rebase and squash merges count; content that only a
+merge commit carries, or that the base reverted, does not. The worktree and branch are kept
+when:
+
+- the tip has not landed;
+- the tree has uncommitted or untracked paths, or a rebase, merge, cherry-pick, revert or
+  bisect in progress;
+- it holds ignored files other than build output (`target/`, `node_modules/`, `.DS_Store`
+  and the like): an ignored `.env` or notes file keeps it;
+- a nested or bare git repo sits under an ignored path (a `build/_deps/<dep>` checkout, say);
+- any worker may still be running, including one that sent `worker_done` while its terminal
+  is still live;
+- Orca's worker list cannot be read;
+- fetching `origin/<base>` fails.
+
+The branch is also kept while another worktree has it checked out or is rebasing it.
+`--keep-worktree` (on done, cancel and cleanup) skips steps 2 to 4 and still releases
+terminals.
+
+Each step is recorded on the task as a `cleanup_<step>` event whose body starts `taken`,
+`skipped` or `failed` and says why anything was kept; `sr task show` lists them. Once you
+have dealt with the reason, rerun `sr task cleanup T-1`. It runs the same steps and refuses a
+task that is still open.
+
+A worker Orca no longer reports blocks cleanup, because Orca forgetting a dispatch does not
+prove the worker ended. Check that it has (close a leftover terminal with the `orca terminal
+close --terminal <handle>` the event names), then rerun with `--worker-ended`. The flag
+overrides only two cases: a terminal Orca answers as `terminal_handle_stale`, and an attempt
+with no recorded terminal. A terminal Orca still finds open, or any other Orca error, keeps
+blocking. Each override is recorded as a `worker_ended_confirmed` event; pass the flag only
+once you know the worker is gone.
+
+The landed test trusts the repo's object store. Someone who can write the repo's `.git` (a
+worker can) can forge "landed"; that is out of scope (D-12).
 
 ### Tasks in other workspaces
 
 Task and question ids are global: every workspace shares one `T-n` and `Q-n` sequence. So a
-mistyped id cannot reach into another repo, `sr task start|done|cancel`, `sr answer` and
-`sr note` refuse a task (or a question's task) whose workspace is not the current one (D-11).
+mistyped id cannot reach into another repo, `sr task start|done|cancel|cleanup`, `sr answer`
+and `sr note` refuse a task (or a question's task) whose workspace is not the current one (D-11).
 The current workspace is `SR_WORKSPACE` if set, else the workspace or task worktree enclosing
 the current directory.
 
