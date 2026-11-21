@@ -924,6 +924,39 @@ fn confirmed_cross_workspace_actions_run_and_are_recorded() {
 }
 
 #[test]
+fn cleanup_of_another_workspaces_task_needs_confirmation() {
+    let (env, other) = two_workspaces();
+    let other_s = other.to_str().unwrap();
+    env.sr(&["task", "cancel", "T-2", "--confirm-workspace", other_s]);
+    let cleanups = || events_of(&env, "T-2", "cleanup_terminals").len();
+    assert_eq!(cleanups(), 1);
+
+    let err = env.sr_err(&["task", "cleanup", "T-2"]);
+    assert!(err.contains("refusing `task cleanup`"), "{err}");
+    assert!(
+        err.contains(&format!("--confirm-workspace {other_s}")),
+        "{err}"
+    );
+    let repo_s = env.repo.to_str().unwrap();
+    let err = env.sr_err(&["task", "cleanup", "T-2", "--confirm-workspace", repo_s]);
+    assert!(err.contains("check the task id"), "{err}");
+    assert_eq!(cleanups(), 1);
+    assert_eq!(events_of(&env, "T-2", "cross_workspace").len(), 1);
+
+    env.sr(&["task", "cleanup", "T-2", "--confirm-workspace", other_s]);
+    assert_eq!(cleanups(), 2);
+    let cross = events_of(&env, "T-2", "cross_workspace");
+    assert_eq!(
+        cross.last().unwrap(),
+        &format!(
+            "task cleanup from workspace {} [repo1::{}]",
+            env.repo.display(),
+            env.repo.display()
+        )
+    );
+}
+
+#[test]
 fn show_works_across_workspaces_and_names_the_workspace() {
     let (env, other) = two_workspaces();
     let out = env.sr(&["task", "show", "T-2"]);
@@ -1317,6 +1350,32 @@ fn unreadable_orca_skips_all_cleanup() {
 }
 
 #[test]
+fn ignored_files_in_tracked_build_dirs_keep_the_worktree() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    fs::create_dir_all(wt.join("build")).unwrap();
+    fs::create_dir_all(wt.join("src/dist")).unwrap();
+    fs::write(wt.join("build/deploy.sh"), "echo\n").unwrap();
+    fs::write(wt.join("src/dist/keep.txt"), "keep\n").unwrap();
+    fs::write(wt.join(".gitignore"), "*.local\n").unwrap();
+    git(&wt, &["add", "."]);
+    git(&wt, &["commit", "-q", "-m", "tracked build dirs"]);
+    git(&env.repo, &["cherry-pick", "main..sr/t-1"]);
+    fs::write(wt.join("build/creds.local"), "SECRET=1\n").unwrap();
+    fs::write(wt.join("src/dist/notes.local"), "notes\n").unwrap();
+
+    env.sr(&["task", "done", "T-1"]);
+    assert!(wt.join("build/creds.local").exists());
+    assert!(wt.join("src/dist/notes.local").exists());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let w = step(&env, "worktree");
+    for p in ["build/creds.local", "src/dist/notes.local"] {
+        assert!(w.contains(p), "{p}: {w}");
+    }
+    assert!(w.starts_with("skipped: kept"), "{w}");
+}
+
+#[test]
 fn reported_worker_with_a_live_terminal_skips_cleanup() {
     let env = setup(false);
     let wt = settled_task(&env);
@@ -1330,6 +1389,23 @@ fn reported_worker_with_a_live_terminal_skips_cleanup() {
     env.sr(&["task", "done", "T-1"]);
     assert!(!env.log().contains("worker-release"));
     assert!(wt.is_dir());
+    assert!(step(&env, "terminals").contains("still running"));
+}
+
+#[test]
+fn reported_worker_with_unknown_liveness_skips_cleanup() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    env.set_inbox(json!([{"id": "msg_d", "run_id": "run_fake", "type": "worker_done",
+        "from_handle": "term_x", "to_handle": "run:run_fake", "subject": "ok", "body": "done",
+        "created_at": "2026-11-20T11:00:00Z",
+        "payload": json!({"taskId": "task_fake1", "dispatchId": "ctx_fake1", "outcome": "succeeded"}).to_string()}]));
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1", "state": "ready"}]));
+    env.sr(&["task", "done", "T-1"]);
+    assert!(!env.log().contains("worker-release"));
+    assert!(wt.is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
     assert!(step(&env, "terminals").contains("still running"));
 }
 
@@ -1371,6 +1447,69 @@ fn branch_being_rebased_in_another_worktree_is_kept() {
     assert!(branch_exists(&env, "sr/t-1"));
     let b = step(&env, "branch");
     assert!(b.contains("a rebase of it is in progress in"), "{b}");
+    assert!(b.contains(other.to_str().unwrap()), "{b}");
+}
+
+#[test]
+fn branch_in_another_worktrees_update_refs_rebase_is_kept() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["commit", "-q", "--allow-empty", "-m", "other"]);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    git(&env.repo, &["worktree", "remove", wt.to_str().unwrap()]);
+    let other = env.root.join("other");
+    git(
+        &env.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "top",
+            other.to_str().unwrap(),
+            "sr/t-1",
+        ],
+    );
+    fs::write(other.join("top.txt"), "top\n").unwrap();
+    git(&other, &["add", "top.txt"]);
+    git(&other, &["commit", "-q", "-m", "top"]);
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&other)
+        .args([
+            "rebase",
+            "-q",
+            "-i",
+            "--reapply-cherry-picks",
+            "--update-refs",
+            "main",
+        ])
+        .env(
+            "GIT_SEQUENCE_EDITOR",
+            r#"f() { printf 'break\n' | cat - "$1" > "$1.n" && mv "$1.n" "$1"; }; f"#,
+        )
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let gitdir = git(&other, &["rev-parse", "--absolute-git-dir"]);
+    let refs = fs::read_to_string(Path::new(gitdir.trim()).join("rebase-merge/update-refs"));
+    assert!(refs.unwrap().contains("refs/heads/sr/t-1"));
+
+    env.sr(&["task", "done", "T-1"]);
+    assert!(branch_exists(&env, "sr/t-1"));
+    let b = step(&env, "branch");
+    assert!(
+        b.contains("a rebase --update-refs of it is in progress in"),
+        "{b}"
+    );
     assert!(b.contains(other.to_str().unwrap()), "{b}");
 }
 

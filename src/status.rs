@@ -81,13 +81,10 @@ impl AttemptFacts {
         self.outcome.is_none() && !ended_state && self.liveness.as_deref() != Some("exited")
     }
 
-    /// Whether the worker's terminal may still be live: a reported outcome or ended state
-    /// does not count until Orca says the process exited.
+    /// Whether the worker's terminal may still be live: only Orca reporting the process
+    /// `exited` rules it out, whatever outcome or state was recorded.
     pub fn may_be_live(&self) -> bool {
-        match self.liveness.as_deref() {
-            Some(l) => l != "exited",
-            None => self.is_running(),
-        }
+        self.liveness.as_deref() != Some("exited")
     }
 
     /// An ended attempt that did not report success counts as failed.
@@ -369,10 +366,7 @@ mod tests {
         a.liveness = Some("exited".into());
         assert!(!a.may_be_live());
         a.liveness = None;
-        assert!(
-            !a.may_be_live(),
-            "an ended attempt Orca never saw has no terminal"
-        );
+        assert!(a.may_be_live(), "unknown liveness counts as live");
         assert!(running().may_be_live());
     }
 

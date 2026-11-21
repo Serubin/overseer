@@ -237,11 +237,13 @@ enum Released {
 
 /// Releases every settled attempt's terminal that sr has not released yet.
 fn release_terminals(conn: &Connection, orca: &Orca, id: i64) -> Result<Released> {
-    let attempts: Vec<(i64, String, AttemptFacts, bool)> = conn
+    let attempts: Vec<(i64, String, AttemptFacts, bool, bool)> = conn
         .prepare(
             "SELECT a.id, a.orca_dispatch_id, a.outcome, a.orca_state, a.liveness,
                     EXISTS(SELECT 1 FROM task_event e
-                           WHERE e.attempt_id = a.id AND e.kind = 'worker_released')
+                           WHERE e.attempt_id = a.id AND e.kind = 'worker_released'),
+                    EXISTS(SELECT 1 FROM task_event e
+                           WHERE e.attempt_id = a.id AND e.kind = 'attempt_failed')
              FROM attempt a WHERE a.task_id = ?1 ORDER BY a.id",
         )?
         .query_map(params![id], |r| {
@@ -250,19 +252,21 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64) -> Result<Released
                 r.get(1)?,
                 AttemptFacts::from_columns(r, 2)?,
                 r.get(5)?,
+                r.get(6)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
+    // A start Orca reported failed never ran the task, so its leftover terminal is releasable.
     let running: Vec<String> = attempts
         .iter()
-        .filter(|a| a.2.may_be_live())
+        .filter(|a| !a.4 && a.2.may_be_live())
         .map(|a| a.1.clone())
         .collect();
     if !running.is_empty() {
         return Ok(Released::Running(running));
     }
     let (mut released, mut failed) = (Vec::new(), Vec::new());
-    for (aid, dispatch, _, already) in attempts {
+    for (aid, dispatch, _, already, _) in attempts {
         if already {
             continue;
         }
@@ -326,18 +330,29 @@ pub fn unlanded(repo: &Path, base: &str, tip: &str) -> Result<Option<String>> {
     if is_ancestor {
         return Ok(None);
     }
-    let (clean, out) = git::run_status(
-        repo,
-        &["merge-tree", "--write-tree", "--no-messages", base, tip],
-    )?;
-    let merged_tree = out.lines().next().unwrap_or_default();
-    let base_tree = git::run(repo, &["rev-parse", &format!("{base}^{{tree}}")])?;
-    if clean && merged_tree == base_tree {
-        return Ok(None);
-    }
     let short = base
         .trim_start_matches("refs/remotes/")
         .trim_start_matches("refs/heads/");
+    let version = git::run(repo, &["--version"])?;
+    if !supports_isolated_merge(&version) {
+        return Ok(Some(format!(
+            "{version} is older than 2.40, so a merge into {short} cannot be judged without the \
+             repo's merge drivers"
+        )));
+    }
+    let base_sha = git::run(
+        repo,
+        &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+    )?;
+    let tip_sha = git::run(
+        repo,
+        &["rev-parse", "--verify", &format!("{tip}^{{commit}}")],
+    )?;
+    let merged = isolated_merge_tree(repo, &base_sha, &tip_sha)?;
+    let base_tree = git::run(repo, &["rev-parse", &format!("{base_sha}^{{tree}}")])?;
+    if merged.as_deref() == Some(base_tree.as_str()) {
+        return Ok(None);
+    }
     let pending = git::run(repo, &["cherry", base, tip])?
         .lines()
         .filter(|l| l.starts_with('+'))
@@ -347,6 +362,88 @@ pub fn unlanded(repo: &Path, base: &str, tip: &str) -> Result<Option<String>> {
     } else {
         format!("changes in a merge commit, or reverted on {short}, are not on {short}")
     }))
+}
+
+/// Whether `git --version` output is at least 2.40, the first with `--attr-source`.
+fn supports_isolated_merge(version: &str) -> bool {
+    let mut nums = version
+        .trim_start_matches("git version ")
+        .split(['.', ' '])
+        .map(|n| n.parse::<u32>().ok());
+    match (nums.next().flatten(), nums.next().flatten()) {
+        (Some(major), Some(minor)) => (major, minor) >= (2, 40),
+        _ => false,
+    }
+}
+
+/// The tree of a clean merge of `tip` into `base`, or `None` on conflict, judged by content
+/// alone: it runs in a scratch repo borrowing `repo`'s objects, so no config, merge driver or
+/// attribute (`.gitattributes`, `info/attributes`, global or system) of `repo` applies.
+fn isolated_merge_tree(repo: &Path, base: &str, tip: &str) -> Result<Option<String>> {
+    let objects = git::run(
+        repo,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ],
+    )?;
+    let format = git::run(repo, &["rev-parse", "--show-object-format"])?;
+    let scratch = tempfile::tempdir().context("creating a scratch repo for the merge")?;
+    let dir = scratch.path();
+    let git_in = |args: &[&str]| -> Result<(bool, String)> {
+        let out = clean_git_env(std::process::Command::new("git"))
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "core.attributesFile=/dev/null"])
+            .args(args)
+            .output()
+            .with_context(|| format!("running git {}", args.join(" ")))?;
+        let conflicted = args.contains(&"merge-tree") && out.status.code() == Some(1);
+        if !out.status.success() && !conflicted {
+            bail!(
+                "git {} failed in the scratch repo: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok((
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+        ))
+    };
+    git_in(&[
+        "init",
+        "--quiet",
+        "--bare",
+        &format!("--object-format={format}"),
+    ])?;
+    std::fs::write(dir.join("objects/info/alternates"), format!("{objects}\n"))
+        .context("writing the scratch repo's alternates")?;
+    let (_, empty) = git_in(&["hash-object", "-w", "-t", "tree", "/dev/null"])?;
+    let (clean, out) = git_in(&[
+        &format!("--attr-source={empty}"),
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        base,
+        tip,
+    ])?;
+    Ok(clean.then(|| out.lines().next().unwrap_or_default().to_owned()))
+}
+
+/// Strips every environment variable that could point git at another repo or inject config.
+fn clean_git_env(mut cmd: std::process::Command) -> std::process::Command {
+    for (k, _) in std::env::vars_os() {
+        if k.to_str().is_some_and(|k| k.starts_with("GIT_")) {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1");
+    cmd
 }
 
 /// Directory names whose ignored contents count as rebuildable build output.
@@ -369,16 +466,19 @@ const BUILD_OUTPUT: [&str; 15] = [
 ];
 const IGNORED_JUNK: [&str; 1] = [".DS_Store"];
 
-/// Whether an ignored path from `git status` (directories end in `/`) is build output.
+/// Whether an ignored path from `git status` is build output: a wholly ignored directory
+/// (listed with a trailing `/`) with an allowlisted name, or a junk file.
 fn is_build_output(path: &str) -> bool {
-    let is_dir = path.ends_with('/');
-    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
-    let (dirs, file) = if is_dir {
-        (&parts[..], None)
+    let name = path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    if path.ends_with('/') {
+        BUILD_OUTPUT.contains(&name)
     } else {
-        (&parts[..parts.len() - 1], parts.last().copied())
-    };
-    dirs.iter().any(|d| BUILD_OUTPUT.contains(d)) || file.is_some_and(|f| IGNORED_JUNK.contains(&f))
+        IGNORED_JUNK.contains(&name)
+    }
 }
 
 fn list_some(paths: &[String]) -> String {
@@ -403,8 +503,10 @@ fn remove_worktree(repo: &Path, worktree: &str, base: &str) -> Result<Result<Str
             wt,
             &["rev-parse", "--path-format=absolute", "--git-path", marker],
         )?;
-        if Path::new(&p).exists() {
-            return Ok(Err(format!("a git operation is in progress ({marker})")));
+        match Path::new(&p).try_exists() {
+            Ok(false) => {}
+            Ok(true) => return Ok(Err(format!("a git operation is in progress ({marker})"))),
+            Err(e) => return Ok(Err(format!("could not check for {marker}: {e}"))),
         }
     }
     let head = git::run(wt, &["rev-parse", "--verify", "HEAD^{commit}"])?;
@@ -439,7 +541,8 @@ fn remove_worktree(repo: &Path, worktree: &str, base: &str) -> Result<Result<Str
     Ok(Ok(detail))
 }
 
-/// Why `full` is in use by a rebase or bisect in any worktree, which shows it as detached.
+/// Why `full` is in use by a rebase or bisect in any worktree, which shows it as detached,
+/// or why that could not be ruled out.
 fn branch_in_progress(repo: &Path, full: &str) -> Result<Option<String>> {
     let common = git::run(
         repo,
@@ -447,33 +550,74 @@ fn branch_in_progress(repo: &Path, full: &str) -> Result<Option<String>> {
     )?;
     let common = Path::new(&common);
     let mut gitdirs = vec![(common.to_owned(), repo.display().to_string())];
-    if let Ok(entries) = std::fs::read_dir(common.join("worktrees")) {
-        for e in entries {
-            let d = e?.path();
-            let label = std::fs::read_to_string(d.join("gitdir"))
-                .ok()
-                .and_then(|g| {
-                    Path::new(g.trim())
-                        .parent()
-                        .map(|p| p.display().to_string())
-                })
-                .unwrap_or_else(|| d.display().to_string());
-            gitdirs.push((d, label));
+    let linked = common.join("worktrees");
+    match std::fs::read_dir(&linked) {
+        Ok(entries) => {
+            for e in entries {
+                let d = match e {
+                    Ok(e) => e.path(),
+                    Err(e) => return Ok(Some(unreadable(&linked, &e))),
+                };
+                let label = std::fs::read_to_string(d.join("gitdir"))
+                    .ok()
+                    .and_then(|g| {
+                        Path::new(g.trim())
+                            .parent()
+                            .map(|p| p.display().to_string())
+                    })
+                    .unwrap_or_else(|| d.display().to_string());
+                gitdirs.push((d, label));
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Ok(Some(unreadable(&linked, &e))),
     }
     let short = full.trim_start_matches("refs/heads/");
+    let update_ref = format!("update-ref {full}");
+    let checks = [
+        ("rebase-merge/head-name", false, full, "a rebase"),
+        ("rebase-apply/head-name", false, full, "a rebase"),
+        (
+            "rebase-merge/update-refs",
+            true,
+            full,
+            "a rebase --update-refs",
+        ),
+        (
+            "rebase-merge/git-rebase-todo",
+            true,
+            &update_ref,
+            "a rebase --update-refs",
+        ),
+        ("BISECT_START", false, short, "a bisect"),
+    ];
     for (d, label) in gitdirs {
-        for (file, want, what) in [
-            ("rebase-merge/head-name", full, "a rebase"),
-            ("rebase-apply/head-name", full, "a rebase"),
-            ("BISECT_START", short, "a bisect"),
-        ] {
-            if std::fs::read_to_string(d.join(file)).is_ok_and(|s| s.trim() == want) {
-                return Ok(Some(format!("{what} of it is in progress in {label}")));
+        for (file, any_line, want, what) in checks {
+            let path = d.join(file);
+            match std::fs::read_to_string(&path) {
+                Ok(s) => {
+                    let hit = if any_line {
+                        s.lines().any(|l| l.trim() == want)
+                    } else {
+                        s.trim() == want
+                    };
+                    if hit {
+                        return Ok(Some(format!("{what} of it is in progress in {label}")));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Ok(Some(unreadable(&path, &e))),
             }
         }
     }
     Ok(None)
+}
+
+fn unreadable(path: &Path, e: &std::io::Error) -> String {
+    format!(
+        "could not read {} ({e}), so a rebase or bisect of it cannot be ruled out",
+        path.display()
+    )
 }
 
 /// Deletes a landed branch that no worktree has checked out or is rebasing.
@@ -587,12 +731,124 @@ mod tests {
         assert!(!git::ref_exists(repo, "refs/heads/sr/t-1"));
     }
 
+    /// `main` and `sr/t-1` both edit `lock` from "a\nb\n": main to `on_main`, the branch to
+    /// `on_branch`. Returns the repo with `main` checked out.
+    fn diverged_lock(on_main: &str, on_branch: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_in(repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("lock"), "a\nb\n").unwrap();
+        git_in(repo, &["add", "lock"]);
+        git_in(repo, &["commit", "-q", "-m", "one"]);
+        git_in(repo, &["branch", "sr/t-1"]);
+        std::fs::write(repo.join("lock"), on_main).unwrap();
+        git_in(repo, &["commit", "-q", "-am", "main"]);
+        git_in(repo, &["checkout", "-q", "sr/t-1"]);
+        std::fs::write(repo.join("lock"), on_branch).unwrap();
+        git_in(repo, &["commit", "-q", "-am", "branch"]);
+        git_in(repo, &["checkout", "-q", "main"]);
+        dir
+    }
+
+    #[test]
+    fn repo_merge_drivers_do_not_decide_landed() {
+        let dir = diverged_lock("a\nc\n", "a\nd\n");
+        let repo = dir.path();
+        git_in(repo, &["config", "merge.ours.driver", "true"]);
+        std::fs::write(repo.join(".gitattributes"), "lock merge=ours\n").unwrap();
+        git_in(repo, &["add", ".gitattributes"]);
+        git_in(repo, &["commit", "-q", "-m", "attrs"]);
+        let (ok, _) = git::run_status(
+            repo,
+            &[
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                "main",
+                "sr/t-1",
+            ],
+        )
+        .unwrap();
+        assert!(
+            ok,
+            "the ours driver hides the branch's change from a plain merge-tree"
+        );
+        let got = unlanded(repo, "refs/heads/main", "sr/t-1").unwrap();
+        assert!(got.is_some(), "{got:?}");
+    }
+
+    #[test]
+    fn info_attributes_do_not_decide_landed() {
+        let dir = diverged_lock("a\nc\n", "a\n");
+        let repo = dir.path();
+        std::fs::write(repo.join(".git/info/attributes"), "lock merge=union\n").unwrap();
+        let got = unlanded(repo, "refs/heads/main", "sr/t-1").unwrap();
+        assert!(got.is_some(), "{got:?}");
+    }
+
+    #[test]
+    fn squashed_branch_is_landed() {
+        let dir = diverged_lock("a\nc\n", "a\nc\n");
+        assert_eq!(
+            unlanded(dir.path(), "refs/heads/main", "sr/t-1").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn isolated_merge_needs_git_2_40() {
+        for v in [
+            "git version 2.40.0",
+            "git version 2.56.1",
+            "git version 3.0.0",
+        ] {
+            assert!(supports_isolated_merge(v), "{v}");
+        }
+        for v in [
+            "git version 2.39.5 (Apple Git-154)",
+            "git version 1.99.9",
+            "nonsense",
+        ] {
+            assert!(!supports_isolated_merge(v), "{v}");
+        }
+    }
+
+    #[test]
+    fn unreadable_rebase_state_keeps_the_branch() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_in(repo, &["init", "-q", "-b", "main"]);
+        git_in(repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let full = "refs/heads/sr/t-1";
+        assert_eq!(branch_in_progress(repo, full).unwrap(), None);
+
+        std::fs::create_dir_all(repo.join(".git/rebase-merge/head-name")).unwrap();
+        let got = branch_in_progress(repo, full).unwrap().unwrap();
+        assert!(
+            got.contains("could not read") && got.contains("head-name"),
+            "{got}"
+        );
+        std::fs::remove_dir_all(repo.join(".git/rebase-merge")).unwrap();
+
+        let linked = repo.join(".git/worktrees");
+        std::fs::create_dir(&linked).unwrap();
+        std::fs::set_permissions(&linked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let got = branch_in_progress(repo, full);
+        std::fs::set_permissions(&linked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let got = got.unwrap().unwrap();
+        assert!(
+            got.contains("could not read") && got.contains("worktrees"),
+            "{got}"
+        );
+    }
+
     #[test]
     fn build_output_allowlist() {
         for p in [
             "target/",
             "sub/node_modules/",
-            "build/x.log",
+            "src/build/",
             ".DS_Store",
             "a/.DS_Store",
         ] {
@@ -604,6 +860,11 @@ mod tests {
             "target",
             "notes/",
             "target.txt",
+            "build/x.log",
+            "build/creds.local",
+            "src/dist/notes.local",
+            "dist/sub/",
+            "node_modules/x/cache/",
         ] {
             assert!(!is_build_output(p), "{p}");
         }

@@ -668,14 +668,29 @@ pub fn task_finish(
 }
 
 /// Reruns cleanup for a closed task, e.g. after a skip; same steps and events as close.
-pub fn task_cleanup(ctx: &mut Ctx, task: &str, keep_worktree: bool) -> Result<()> {
+pub fn task_cleanup(
+    ctx: &mut Ctx,
+    task: &str,
+    keep_worktree: bool,
+    confirm: Option<&str>,
+) -> Result<()> {
     let fresh = ctx.try_ingest();
     let id = store::parse_task_id(task)?;
     require_task(&ctx.conn, id)?;
+    let cross = check_workspace(
+        &ctx.conn,
+        id,
+        &CrossWorkspace {
+            action: "task cleanup",
+            confirm,
+            implicit: false,
+        },
+    )?;
     let st = status::task_status(&ctx.conn, id)?;
     if !matches!(st, Status::Done | Status::Canceled) {
         bail!("T-{id} is {st}; close it with `sr task done` or `sr task cancel`");
     }
+    record_cross(&ctx.conn, id, "coordinator", cross)?;
     cleanup::run(
         &ctx.conn,
         &ctx.orca,

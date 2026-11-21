@@ -83,10 +83,12 @@ Several workers may run in one task worktree.
 task's settled worker terminals, and remove the worktree, delete `sr/t-<n>` and drop the
 worktree's trust entries only when the tree is clean and its work has landed on the base
 (rebase and squash merges count; content only in a merge commit, or reverted on the base,
-does not). A worker whose terminal is still live, even after `worker_done`, stops all cleanup;
-so does an Orca worker list sr could not read. The worktree is also kept when it holds ignored
-files other than build output (`.env`, local config, notes), and the worktree and branch are
-kept when fetching the base fails. `--keep-worktree` keeps the worktree, branch and trust but
+does not). A worker whose terminal is still live, even after `worker_done`, or whose liveness
+Orca has not reported, stops all cleanup; so does an Orca worker list sr could not read. The
+worktree is also kept when it holds ignored files other than wholly ignored build directories
+(an ignored `.env` or notes file, even inside a tracked `build/`), and the worktree and branch
+are kept when fetching the base fails. The branch is kept while any worktree is rebasing it,
+including as an `--update-refs` target, or when that cannot be checked. `--keep-worktree` keeps the worktree, branch and trust but
 still releases terminals. Each step appears in `sr task show` as a `cleanup_*` event with the
 reason anything was kept; once you have dealt with the reason, rerun it with
 `sr task cleanup T-3`.
@@ -94,8 +96,8 @@ reason anything was kept; once you have dealt with the reason, rerun it with
 ## Tasks in other workspaces
 
 Task and question ids are global: every workspace shares one `T-n` and `Q-n` sequence. To
-stop a mistyped id from reaching into another repo, `sr task start|done|cancel`, `sr answer`
-and `sr note` refuse a task (or a question's task) whose workspace is not the current one.
+stop a mistyped id from reaching into another repo, `sr task start|done|cancel|cleanup`,
+`sr answer` and `sr note` refuse a task (or a question's task) whose workspace is not the current one.
 The error names the task, its title, its workspace and yours. The current workspace is
 `SR_WORKSPACE` if set, else the workspace or task worktree enclosing the current directory.
 

@@ -150,25 +150,30 @@ except to add a `Superseded by` line.
   records each step as a `cleanup_<step>` event whose body starts `taken`, `skipped` or
   `failed`. Cleanup never stops the task from closing. `sr task cleanup T-n` reruns the same
   steps, with the same events, for a task that is already done or canceled, so anything
-  skipped at close can be retried; it refuses an open task. Every step is idempotent.
+  skipped at close can be retried; it refuses an open task, and a task in another workspace
+  unless `--confirm-workspace` names it (D-11). Every step is idempotent.
   1. `terminals`: releases (`worker-release`) every attempt not already released. If any
      attempt's terminal may still be live, or Orca's worker list could not be read, nothing
-     else runs. A worker that reported `worker_done` (or whose Orca state ended) counts as live
-     until Orca reports its liveness `exited`; an attempt Orca never saw falls back to the
-     derived running state.
+     else runs. Only Orca reporting a worker's liveness `exited` rules it out: a worker that
+     reported `worker_done`, or whose Orca state ended, or whose liveness is unknown, counts
+     as live. A start Orca reported failed never ran the task and does not block.
   2. `worktree`: `git worktree remove` without `--force`, only when the tree has no
      uncommitted or untracked paths, no rebase, merge, cherry-pick, revert or bisect in
      progress, its `HEAD` has landed on the base, and it holds no ignored files outside build
-     output. Ignored paths are allowed only when a directory in their path is one of
-     `target`, `node_modules`, `dist`, `build`, `.venv`, `venv`, `__pycache__`,
-     `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.next`, `.turbo`, `.gradle`, `.tox`,
-     `coverage`, or the file is `.DS_Store`. Anything else ignored (`.env`, local config,
-     notes) keeps the worktree, and the event and output list it. Build output that removal
-     deletes is named in the event.
+     output. An ignored path is build output only when `git status --ignored` lists it as a
+     wholly ignored directory (`.../build/`) named one of `target`, `node_modules`, `dist`,
+     `build`, `.venv`, `venv`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`,
+     `.next`, `.turbo`, `.gradle`, `.tox`, `coverage`, or is a `.DS_Store` file. An ignored
+     file inside a directory that holds tracked files never is, whatever the directory's
+     name. Anything else ignored (`.env`, local config, notes) keeps the worktree, and the
+     event and output list it. Build output that removal deletes is named in the event. A
+     marker that cannot be checked keeps the worktree.
   3. `branch`: deletes `sr/t-<n>` only once its worktree is gone, no other worktree has it
      checked out, no worktree is rebasing it or bisecting from it (those show as detached, so
      each worktree's `rebase-merge/head-name`, `rebase-apply/head-name` and `BISECT_START`
-     are read), and it has landed by the same test. The delete is `git update-ref -d <ref>
+     are read, and `rebase-merge/update-refs` and `git-rebase-todo` for a `rebase
+     --update-refs` that will rewrite it), and it has landed by the same test. A state file
+     or the `worktrees/` directory that exists but cannot be read keeps the branch. The delete is `git update-ref -d <ref>
      <tested sha>`; a branch that moved after the check is kept and the event says so.
   4. `trust`: once the worktree is gone, removes `hasTrustDialogAccepted` for its path from
      each recorded `.claude.json`, and the entry if nothing else is left in it. Every key that
@@ -180,7 +185,11 @@ except to add a `Superseded by` line.
 
   "Landed" is a content test against `origin/<base>` or, without a remote, the local
   `<base>`: the tip is an ancestor of base, or `git merge-tree --write-tree` of the tip into
-  base merges cleanly and yields base's own tree. That covers rebase and squash merges, and
+  base merges cleanly and yields base's own tree. The merge runs in a scratch bare repo that
+  borrows the repo's objects through `alternates`, with no global or system config,
+  `core.attributesFile=/dev/null` and `--attr-source` set to the empty tree, so no merge
+  driver or `merge`/`text` attribute of the repo can resolve a conflict toward base; git older
+  than 2.40 lacks `--attr-source`, and the work then counts as not landed. That covers rebase and squash merges, and
   it sees content that only a merge commit carries (an evil merge or a conflict resolution)
   and work that landed and was then reverted, both of which `git cherry` misses; `git cherry`
   only counts unlanded commits for the message. With a remote, `origin/<base>` is fetched
@@ -198,8 +207,8 @@ except to add a `Superseded by` line.
 - **Trade-off accepted:** Trust is removed by path, from every recorded config, without a
   record of which config `sr task start` changed; the path is one `sr` created and refuses to
   reuse. A tip that is an ancestor of base counts as landed even if base later reverted it,
-  since the commits stay in base's history. The allowlist is by directory name, so an ignored
-  file a user keeps under, say, `build/` is deleted. Updating `.claude.json` (D-6) re-checks
+  since the commits stay in base's history. The allowlist is by directory name, so a wholly
+  ignored `build/` is deleted with whatever a user keeps in it. Updating `.claude.json` (D-6) re-checks
   the file's identity and bytes immediately before the rename and re-reads it after, rerunning
   the edit on any change, but a Claude write that lands between that last check and the
   rename is still overwritten without notice; closing that needs an exchange-rename
