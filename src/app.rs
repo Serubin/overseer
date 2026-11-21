@@ -236,27 +236,168 @@ fn show_toplevel(orca: &Orca, sel: &str) -> Result<Value> {
 
 pub fn resolve_workspace(conn: &Connection, explicit: Option<&str>) -> Result<i64> {
     if let Some(w) = explicit {
-        return conn
-            .query_row(
-                "SELECT id FROM workspace WHERE orca_id = ?1 OR path = ?1",
-                params![w],
-                |r| r.get(0),
-            )
-            .optional()?
+        return lookup_workspace(conn, w)?
             .with_context(|| format!("no workspace {w}; run `sr init` there"));
     }
+    let top = cwd_top()?;
+    workspace_at(conn, &top)?
+        .with_context(|| format!("{top} is not an sr workspace; run `sr init` or pass --workspace"))
+}
+
+/// Finds a workspace by Orca id or path, tolerating a trailing slash or a relative path.
+fn lookup_workspace(conn: &Connection, sel: &str) -> Result<Option<i64>> {
+    let mut candidates = vec![sel.to_owned()];
+    let trimmed = sel.trim_end_matches('/');
+    if !trimmed.is_empty() && trimmed != sel {
+        candidates.push(trimmed.to_owned());
+    }
+    if let Ok(p) = std::fs::canonicalize(sel) {
+        candidates.push(p.to_string_lossy().into_owned());
+    }
+    for c in candidates {
+        let id = conn
+            .query_row(
+                "SELECT id FROM workspace WHERE orca_id = ?1 OR path = ?1",
+                params![c],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if id.is_some() {
+            return Ok(id);
+        }
+    }
+    Ok(None)
+}
+
+fn cwd_top() -> Result<String> {
     let here = cwd()?;
-    let top = git::toplevel(&here).unwrap_or_else(|| here.to_string_lossy().into_owned());
-    let found: Option<i64> = conn
+    Ok(git::toplevel(&here).unwrap_or_else(|| here.to_string_lossy().into_owned()))
+}
+
+/// The workspace registered at `top`, or owning the task worktree at `top`.
+fn workspace_at(conn: &Connection, top: &str) -> Result<Option<i64>> {
+    Ok(conn
         .query_row(
             "SELECT id FROM workspace WHERE path = ?1
              UNION ALL SELECT workspace_id FROM task WHERE worktree = ?1 LIMIT 1",
             params![top],
             |r| r.get(0),
         )
-        .optional()?;
-    found
-        .with_context(|| format!("{top} is not an sr workspace; run `sr init` or pass --workspace"))
+        .optional()?)
+}
+
+struct WorkspaceRef {
+    id: i64,
+    path: String,
+    orca_id: String,
+}
+
+impl std::fmt::Display for WorkspaceRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} [{}]", self.path, self.orca_id)
+    }
+}
+
+fn workspace_ref(conn: &Connection, id: i64) -> Result<WorkspaceRef> {
+    Ok(conn.query_row(
+        "SELECT id, path, orca_id FROM workspace WHERE id = ?1",
+        params![id],
+        |r| {
+            Ok(WorkspaceRef {
+                id: r.get(0)?,
+                path: r.get(1)?,
+                orca_id: r.get(2)?,
+            })
+        },
+    )?)
+}
+
+/// The acting workspace: `$SR_WORKSPACE`, else the one enclosing the current directory.
+/// `Ok(None)` outside every registered workspace; an unknown `$SR_WORKSPACE` is an error.
+fn current_workspace(conn: &Connection) -> Result<Option<WorkspaceRef>> {
+    let id = match std::env::var("SR_WORKSPACE") {
+        Ok(w) if !w.is_empty() => Some(
+            lookup_workspace(conn, &w)?
+                .with_context(|| format!("SR_WORKSPACE={w} is not an sr workspace"))?,
+        ),
+        _ => workspace_at(conn, &cwd_top()?)?,
+    };
+    id.map(|id| workspace_ref(conn, id)).transpose()
+}
+
+fn task_title_and_workspace(conn: &Connection, task_id: i64) -> Result<(String, WorkspaceRef)> {
+    let (title, ws_id): (String, i64) = conn.query_row(
+        "SELECT title, workspace_id FROM task WHERE id = ?1",
+        params![task_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((title, workspace_ref(conn, ws_id)?))
+}
+
+/// A state-changing command's permission to act on a task in another workspace.
+pub struct CrossWorkspace<'a> {
+    /// What the caller is doing, e.g. `task start`; goes into the error and the event.
+    pub action: &'a str,
+    /// `--confirm-workspace`: must name the task's workspace by path or Orca id.
+    pub confirm: Option<&'a str>,
+    /// The id came from `$SR_TASK` or the enclosing worktree rather than the command line.
+    pub implicit: bool,
+}
+
+/// Refuses to act on a task outside the current workspace unless `confirm` names its
+/// workspace. Returns the `cross_workspace` event body when the action does cross.
+fn check_workspace(conn: &Connection, task_id: i64, x: &CrossWorkspace) -> Result<Option<String>> {
+    let (title, target) = task_title_and_workspace(conn, task_id)?;
+    if let Some(sel) = x.confirm {
+        let named = lookup_workspace(conn, sel)?
+            .with_context(|| format!("--confirm-workspace {sel}: no such sr workspace"))?;
+        if named != target.id {
+            let named = workspace_ref(conn, named)?;
+            bail!(
+                "--confirm-workspace names {named}, but T-{task_id} ({title:?}) is in workspace {target}; \
+                 check the task id"
+            );
+        }
+    }
+    let current = current_workspace(conn)?;
+    let here = match &current {
+        Some(c) if c.id == target.id => return Ok(None),
+        None if x.implicit => return Ok(None),
+        Some(c) => format!("the current workspace {c}"),
+        None => format!(
+            "the current directory {}, which is in no sr workspace",
+            cwd_top()?
+        ),
+    };
+    if x.confirm.is_none() {
+        bail!(
+            "refusing `{}`: T-{task_id} ({title:?}) belongs to workspace {target}, not {here}. \
+             If you meant that task, rerun with --confirm-workspace {}",
+            x.action,
+            target.path
+        );
+    }
+    let from = match &current {
+        Some(c) => format!("from workspace {c}"),
+        None => format!("from outside any workspace (cwd {})", cwd_top()?),
+    };
+    Ok(Some(format!("{} {from}", x.action)))
+}
+
+fn record_cross(conn: &Connection, task_id: i64, actor: &str, body: Option<String>) -> Result<()> {
+    if let Some(b) = body {
+        eprintln!("sr: acting on T-{task_id} in another workspace: {b}");
+        store::add_event(
+            conn,
+            task_id,
+            None,
+            "cross_workspace",
+            actor,
+            Some(&b),
+            None,
+        )?;
+    }
+    Ok(())
 }
 
 /// Task for a worker-side command: explicit id, else `$SR_TASK`, else the enclosing task worktree.
@@ -404,13 +545,32 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             })?;
     let questions = view::questions(&ctx.conn, Some(id), false)?;
     let events = view::events(&ctx.conn, id, 30)?;
+    let (_, target) = task_title_and_workspace(&ctx.conn, id)?;
+    let current = current_workspace(&ctx.conn).unwrap_or_else(|e| {
+        eprintln!("sr: warning: {e:#}");
+        None
+    });
+    let elsewhere = current.as_ref().is_none_or(|c| c.id != target.id);
     if json {
-        let v = serde_json::json!({"task": row, "brief": brief, "questions": questions, "events": events});
+        let v = serde_json::json!({
+            "task": row, "brief": brief, "questions": questions, "events": events,
+            "workspace": {"path": target.path, "orca_id": target.orca_id},
+            "current_workspace": current.as_ref().map(|c| &c.path),
+            "other_workspace": elsewhere,
+        });
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
+    if elsewhere {
+        let here = current.map_or_else(|| "no sr workspace".to_owned(), |c| c.to_string());
+        println!("!! {} is in workspace {target}; you are in {here}", row.id);
+        println!(
+            "!! changing it from here needs --confirm-workspace {}\n",
+            target.path
+        );
+    }
     println!("{}  {}  [{}] {}", row.id, row.status, row.kind, row.title);
-    println!("workspace  {}", row.workspace);
+    println!("workspace  {target}");
     if let Some(w) = &row.worktree {
         println!("worktree   {w} ({})", row.branch.as_deref().unwrap_or("-"));
     }
@@ -453,14 +613,35 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn task_finish(ctx: &mut Ctx, task: &str, kind: &str, reason: Option<&str>) -> Result<()> {
+pub fn task_finish(
+    ctx: &mut Ctx,
+    task: &str,
+    kind: &str,
+    reason: Option<&str>,
+    confirm: Option<&str>,
+) -> Result<()> {
     ctx.ingest();
     let id = store::parse_task_id(task)?;
     require_task(&ctx.conn, id)?;
+    let action = if kind == "done" {
+        "task done"
+    } else {
+        "task cancel"
+    };
+    let cross = check_workspace(
+        &ctx.conn,
+        id,
+        &CrossWorkspace {
+            action,
+            confirm,
+            implicit: false,
+        },
+    )?;
     let st = status::task_status(&ctx.conn, id)?;
     if matches!(st, Status::Done | Status::Canceled) {
         bail!("T-{id} is already {st}");
     }
+    record_cross(&ctx.conn, id, "coordinator", cross)?;
     store::add_event(&ctx.conn, id, None, kind, "coordinator", reason, None)?;
     println!("T-{id} {kind}");
     Ok(())
@@ -472,6 +653,7 @@ pub struct StartArgs {
     pub agent: String,
     pub base: Option<String>,
     pub fresh: bool,
+    pub confirm_workspace: Option<String>,
 }
 
 struct StartRow {
@@ -492,10 +674,20 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
     ctx.ingest();
     let id = store::parse_task_id(task)?;
     require_task(&ctx.conn, id)?;
+    let cross = check_workspace(
+        &ctx.conn,
+        id,
+        &CrossWorkspace {
+            action: "task start",
+            confirm: args.confirm_workspace.as_deref(),
+            implicit: false,
+        },
+    )?;
     let st = status::task_status(&ctx.conn, id)?;
     if matches!(st, Status::Done | Status::Canceled) {
         bail!("T-{id} is {st}");
     }
+    record_cross(&ctx.conn, id, "coordinator", cross)?;
     let mut stage = "load";
     let res = start_steps(ctx, id, &args, &mut stage);
     if let Err(e) = &res {
@@ -882,28 +1074,39 @@ fn write_spec(data_dir: &Path, task_ref: &str, spec: &str) -> Result<PathBuf> {
 
 // ---- answer / note ------------------------------------------------------------------------
 
-pub fn answer(ctx: &mut Ctx, question: &str, text: &str) -> Result<()> {
+pub fn answer(ctx: &mut Ctx, question: &str, text: &str, confirm: Option<&str>) -> Result<()> {
     ctx.ingest();
     let qid = store::parse_question_id(question)?;
-    let row: Option<(String, Option<String>, Option<String>)> = ctx
+    let row: Option<(i64, String, Option<String>, Option<String>)> = ctx
         .conn
         .query_row(
-            "SELECT q.orca_message_id, q.answer, w.orca_run_id FROM question q
+            "SELECT q.task_id, q.orca_message_id, q.answer, w.orca_run_id FROM question q
              JOIN task t ON t.id = q.task_id JOIN workspace w ON w.id = t.workspace_id
              WHERE q.id = ?1",
             params![qid],
             |r| {
                 Ok((
-                    r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                    r.get(1)?,
+                    r.get(0)?,
+                    r.get::<_, Option<String>>(1)?.unwrap_or_default(),
                     r.get(2)?,
+                    r.get(3)?,
                 ))
             },
         )
         .optional()?;
-    let Some((msg_id, existing, run)) = row else {
+    let Some((task_id, msg_id, existing, run)) = row else {
         bail!("no such question Q-{qid}")
     };
+    let action = format!("answer Q-{qid}");
+    let cross = check_workspace(
+        &ctx.conn,
+        task_id,
+        &CrossWorkspace {
+            action: &action,
+            confirm,
+            implicit: false,
+        },
+    )?;
     if let Some(a) = existing {
         bail!("Q-{qid} is already answered: {a}");
     }
@@ -925,20 +1128,31 @@ pub fn answer(ctx: &mut Ctx, question: &str, text: &str) -> Result<()> {
     if let Some(r) = run.as_deref() {
         cmd.extend(["--run", r]);
     }
+    record_cross(&ctx.conn, task_id, "coordinator", cross)?;
     ctx.orca.run(&cmd)?;
     store::record_answer(&ctx.conn, qid, text, "coordinator")?;
     println!("Q-{qid} answered");
     Ok(())
 }
 
-pub fn note(ctx: &mut Ctx, task: Option<&str>, text: &str) -> Result<()> {
+pub fn note(ctx: &mut Ctx, task: Option<&str>, text: &str, confirm: Option<&str>) -> Result<()> {
     ctx.ingest();
     if text.trim().is_empty() {
         bail!("note is empty");
     }
     let (id, from_worker) = resolve_task(&ctx.conn, task)?;
     require_task(&ctx.conn, id)?;
+    let cross = check_workspace(
+        &ctx.conn,
+        id,
+        &CrossWorkspace {
+            action: "note",
+            confirm,
+            implicit: from_worker,
+        },
+    )?;
     let actor = if from_worker { "worker" } else { "coordinator" };
+    record_cross(&ctx.conn, id, actor, cross)?;
     store::add_event(&ctx.conn, id, None, "note", actor, Some(text), None)?;
     println!("noted on T-{id}");
     Ok(())

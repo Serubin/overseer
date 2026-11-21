@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 const FAKE_ORCA: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_DIR/orca.log"
+repo="${FAKE_REPO:-repo1}"
 fail_left() {
   f="$FAKE_DIR/fail_$1"
   [ -f "$f" ] || return 1
@@ -20,9 +21,9 @@ case "$1 $2" in
   "worktree show"|"worktree set")
     if [ -f "$FAKE_DIR/err_$2" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
     if fail_left "$2"; then echo '{"ok":false,"error":{"code":"selector_not_found","message":"worktree not found"}}'; exit 1; fi
-    printf '{"ok":true,"result":{"worktree":{"id":"repo1::%s","repoId":"repo1","path":"%s","branch":"refs/heads/main"}}}\n' "$FAKE_WS" "$FAKE_WS" ;;
+    printf '{"ok":true,"result":{"worktree":{"id":"%s::%s","repoId":"%s","path":"%s","branch":"refs/heads/main"}}}\n' "$repo" "$FAKE_WS" "$repo" "$FAKE_WS" ;;
   "worktree current")
-    printf '{"ok":true,"result":{"worktree":{"id":"repo1::%s","repoId":"repo1","path":"%s","branch":"refs/heads/main"}}}\n' "$FAKE_WS" "$FAKE_WS" ;;
+    printf '{"ok":true,"result":{"worktree":{"id":"%s::%s","repoId":"%s","path":"%s","branch":"refs/heads/main"}}}\n' "$repo" "$FAKE_WS" "$repo" "$FAKE_WS" ;;
   "repo set"|"orchestration reply"|"orchestration worker-release")
     echo '{"ok":true,"result":{}}' ;;
   "orchestration run-create")
@@ -756,4 +757,228 @@ fn init_workspace_flag_bypasses_toplevel_resolution() {
     assert_eq!(log.matches("worktree show").count(), 1, "{log}");
     assert!(log.contains(&format!("worktree show --worktree path:{repo} --json")));
     assert!(!log.contains(&format!("path:{}", wt.display())), "{log}");
+}
+
+fn ok(out: &Output) -> String {
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn refused(out: &Output) -> String {
+    assert!(!out.status.success(), "unexpectedly succeeded");
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// T-1 in `repo`, T-2 in a second registered workspace `other`, each with a started worker and
+/// an open question on T-2 (Q-1).
+fn two_workspaces() -> (Env, PathBuf) {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "Home task"]);
+    env.sr(&["task", "start", "T-1"]);
+
+    let other = env.root.join("other");
+    fs::create_dir(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "main"]);
+    fs::write(other.join("README"), "other\n").unwrap();
+    git(&other, &["add", "README"]);
+    git(&other, &["commit", "-q", "-m", "init"]);
+    write_cfg(&env.cfg_trusted, Some(other.to_str().unwrap()));
+    let ws = [("FAKE_WS", other.to_str().unwrap()), ("FAKE_REPO", "repo2")];
+    let cfg = env.cfg_trusted.to_str().unwrap();
+    ok(&env.sr_in(&other, &["init", "--claude-config", cfg], &ws));
+    assert_eq!(
+        ok(&env.sr_in(&other, &["task", "add", "Other repo task"], &ws)).trim(),
+        "T-2"
+    );
+    ok(&env.sr_in(&other, &["task", "start", "T-2"], &ws));
+
+    env.set_inbox(
+        json!([{"id": "msg_q2", "run_id": "run_fake", "type": "question",
+        "from_handle": "dispatch:ctx_fake2", "to_handle": "run:run_fake", "subject": "Question",
+        "body": "Which parser?", "thread_id": "msg_q2", "created_at": "2026-11-20T10:00:00Z",
+        "payload": json!({"taskId": "task_fake2", "dispatchId": "ctx_fake2",
+                          "question": "Which parser?", "options": []}).to_string()}]),
+    );
+    assert_eq!(env.task("T-2")["questions"][0]["id"], "Q-1");
+    (env, other)
+}
+
+#[test]
+fn same_workspace_actions_need_no_confirmation() {
+    let (env, _other) = two_workspaces();
+    env.sr(&["note", "T-1", "plain note"]);
+    env.sr(&["task", "done", "T-1"]);
+    assert!(events_of(&env, "T-1", "cross_workspace").is_empty());
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(!shown.contains("!!"), "{shown}");
+    assert_eq!(env.task("T-1")["other_workspace"], false);
+}
+
+#[test]
+fn cross_workspace_actions_are_refused_without_confirmation() {
+    let (env, other) = two_workspaces();
+    let other_s = other.to_str().unwrap();
+    let repo_s = env.repo.to_str().unwrap();
+    let starts = env.log().matches("worker-start").count();
+    let before = env.task("T-2")["events"].as_array().unwrap().len();
+
+    for args in [
+        &["task", "start", "T-2", "--fresh"][..],
+        &["task", "done", "T-2"],
+        &["task", "cancel", "T-2"],
+        &["note", "T-2", "meant T-1"],
+        &["answer", "Q-1", "the old one"],
+    ] {
+        let err = env.sr_err(args);
+        for want in [
+            "refusing",
+            "T-2",
+            "\"Other repo task\"",
+            other_s,
+            &format!("not the current workspace {repo_s}"),
+            &format!("--confirm-workspace {other_s}"),
+        ] {
+            assert!(err.contains(want), "sr {args:?}: missing {want}: {err}");
+        }
+    }
+    assert_eq!(env.log().matches("worker-start").count(), starts);
+    assert!(!env.log().contains("reply --id msg_q2"));
+    let t = env.task("T-2");
+    assert_eq!(
+        t["events"].as_array().unwrap().len(),
+        before,
+        "nothing recorded"
+    );
+    assert_eq!(t["questions"][0]["answer"], Value::Null);
+    assert_ne!(t["task"]["status"], "done");
+
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    let err = refused(&env.sr_in(&wt, &["note", "T-2", "from T-1's worktree"], &[]));
+    assert!(err.contains("refusing `note`"), "{err}");
+}
+
+#[test]
+fn mistyped_id_cannot_pass_by_confirming_the_wrong_workspace() {
+    let (env, _other) = two_workspaces();
+    let repo_s = env.repo.to_str().unwrap();
+    let err = env.sr_err(&["task", "done", "T-2", "--confirm-workspace", repo_s]);
+    assert!(err.contains("check the task id"), "{err}");
+    let err = env.sr_err(&["task", "done", "T-1", "--confirm-workspace", "/nowhere"]);
+    assert!(err.contains("no such sr workspace"), "{err}");
+    assert!(events_of(&env, "T-2", "cross_workspace").is_empty());
+    assert_ne!(env.task("T-2")["task"]["status"], "done");
+}
+
+#[test]
+fn confirmed_cross_workspace_actions_run_and_are_recorded() {
+    let (env, other) = two_workspaces();
+    let other_s = other.to_str().unwrap();
+    let from = format!("from workspace {}", env.repo.display());
+
+    env.sr(&[
+        "answer",
+        "Q-1",
+        "the old one",
+        "--confirm-workspace",
+        other_s,
+    ]);
+    assert!(env.log().contains("reply --id msg_q2 --body the old one"));
+    env.sr(&[
+        "note",
+        "T-2",
+        "cross note",
+        "--confirm-workspace",
+        &format!("{other_s}/"),
+    ]);
+    let by_id = format!("repo2::{other_s}");
+    env.sr(&[
+        "task",
+        "start",
+        "T-2",
+        "--fresh",
+        "--confirm-workspace",
+        &by_id,
+    ]);
+    env.sr(&["task", "done", "T-2", "--confirm-workspace", other_s]);
+
+    let cross = events_of(&env, "T-2", "cross_workspace");
+    assert_eq!(cross.len(), 4, "{cross:?}");
+    for (ev, action) in cross
+        .iter()
+        .zip(["answer Q-1", "note", "task start", "task done"])
+    {
+        assert_eq!(
+            ev,
+            &format!("{action} {from} [repo1::{}]", env.repo.display())
+        );
+    }
+    assert_eq!(env.task("T-2")["task"]["status"], "done");
+    assert!(events_of(&env, "T-1", "cross_workspace").is_empty());
+}
+
+#[test]
+fn show_works_across_workspaces_and_names_the_workspace() {
+    let (env, other) = two_workspaces();
+    let out = env.sr(&["task", "show", "T-2"]);
+    let first = out.lines().next().unwrap();
+    assert!(
+        first.starts_with(&format!("!! T-2 is in workspace {}", other.display())),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("--confirm-workspace {}", other.display())),
+        "{out}"
+    );
+    let v = env.task("T-2");
+    assert_eq!(v["other_workspace"], true);
+    assert_eq!(v["workspace"]["path"], other.to_str().unwrap());
+    assert_eq!(v["current_workspace"], env.repo.to_str().unwrap());
+
+    let here = ok(&env.sr_in(&other, &["task", "show", "T-2"], &[]));
+    assert!(!here.contains("!!"), "{here}");
+}
+
+#[test]
+fn outside_any_workspace_typed_ids_need_confirmation() {
+    let (env, other) = two_workspaces();
+    let err = refused(&env.sr_in(&env.root, &["note", "T-1", "x"], &[]));
+    assert!(err.contains("which is in no sr workspace"), "{err}");
+
+    let repo_s = env.repo.to_str().unwrap();
+    ok(&env.sr_in(
+        &env.root,
+        &["note", "T-1", "x", "--confirm-workspace", repo_s],
+        &[],
+    ));
+    let cross = events_of(&env, "T-1", "cross_workspace");
+    assert_eq!(
+        cross,
+        [format!(
+            "note from outside any workspace (cwd {})",
+            env.root.display()
+        )]
+    );
+
+    let other_s = other.to_str().unwrap();
+    ok(&env.sr_in(
+        &env.root,
+        &["note", "T-2", "y"],
+        &[("SR_WORKSPACE", other_s)],
+    ));
+    assert!(events_of(&env, "T-2", "cross_workspace").is_empty());
+    let err = refused(&env.sr_in(
+        &env.root,
+        &["note", "T-2", "y"],
+        &[("SR_WORKSPACE", "/nope")],
+    ));
+    assert!(
+        err.contains("SR_WORKSPACE=/nope is not an sr workspace"),
+        "{err}"
+    );
 }
