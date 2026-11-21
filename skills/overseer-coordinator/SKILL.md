@@ -69,6 +69,25 @@ Orca, and starts the worker. Starting again after a failed attempt, including a 
 retries the same Orca task with `--retry-of`; pass `--fresh` to start a new Orca task from the current brief instead.
 Several workers may run in one task worktree.
 
+## Tasks in other workspaces
+
+Task and question ids are global: every workspace shares one `T-n` and `Q-n` sequence. To
+stop a mistyped id from reaching into another repo, `sr task start|done|cancel`, `sr answer`
+and `sr note` refuse a task (or a question's task) whose workspace is not the current one.
+The error names the task, its title, its workspace and yours. The current workspace is
+`SR_WORKSPACE` if set, else the workspace or task worktree enclosing the current directory.
+
+- If the id was a typo, fix it. Do not reach for the flag to get past the error.
+- If you really mean that task, rerun with `--confirm-workspace <path or Orca id>` naming
+  **the task's** workspace. A value naming any other workspace is refused, so the flag only
+  works when you know where the task lives. Each confirmed action is recorded on the task as
+  a `cross_workspace` event naming the workspace you acted from.
+- Outside every registered workspace, a typed id always needs `--confirm-workspace`. A
+  worker's own task from `SR_TASK` or its worktree needs nothing.
+- `sr task show` works for any task. When the task is elsewhere it starts with a `!!` line
+  naming its workspace; `--json` carries `workspace`, `current_workspace` and
+  `other_workspace`.
+
 ## Status
 
 Status is derived, never set by hand:
@@ -93,7 +112,8 @@ sr answer Q-4 "Use the existing parser; do not add a dependency."
 ```
 
 Answer when the answer follows from the task, the brief, or the user's instructions.
-Otherwise ask the user first and pass their answer through `sr answer`. Escalations appear as
+Otherwise ask the user first and pass their answer through `sr answer`. A question from
+another workspace's task needs `--confirm-workspace` (see above). Escalations appear as
 questions too; answering one clears `needs_attention`.
 
 When a worker reports `worker_done`, read `sr task show T-n`, check the result, then either
@@ -115,3 +135,5 @@ it for them or share it elsewhere.
 - `SR_DB` overrides the database path (default `~/.local/share/overseer/sr.db`).
 - `SR_ORCA` overrides the `orca` binary.
 - `SR_WORKSPACE` picks a workspace by path or Orca id when the current directory is not one.
+  It is also the current workspace for the cross-workspace check; an unknown value is an
+  error.

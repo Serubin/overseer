@@ -125,3 +125,20 @@ except to add a `Superseded by` line.
 - **Why:** User-approved.
 - **Status:** Planned for Phase 3; only `review` exists today. `ready` and `sr task verify`
   are not built.
+
+## D-11: Acting on another workspace's task needs `--confirm-workspace`
+
+- **Date:** 2026-11-20
+- **Decision:** `sr task start|done|cancel`, `sr answer` and `sr note` resolve the current
+  workspace (`SR_WORKSPACE`, else the workspace or task worktree enclosing the cwd) and refuse
+  a task in a different workspace. `--confirm-workspace <path|orca-id>` allows it only when it
+  names the task's own workspace, and the action is recorded as a `cross_workspace` event
+  naming the acting workspace. Outside every workspace, typed ids need the flag; an implicit
+  worker task (`SR_TASK` or the enclosing worktree) does not. `sr task show` is never refused
+  and flags a task from elsewhere.
+- **Why:** Ids are global across workspaces, and `sr task start T-5` from the coordinator
+  workspace started another repo's task. Requiring the target workspace by name means a
+  mistyped id fails unless the caller also names the workspace that id happens to live in.
+- **Trade-off accepted:** The refusal prints the flag with the task's workspace filled in, so
+  a careless caller can still paste it; the check makes the crossing deliberate and recorded,
+  not impossible.

@@ -49,6 +49,9 @@ enum Cmd {
         /// Question id, Q-n.
         question: String,
         text: String,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
     },
     /// List open questions.
     Questions {
@@ -63,6 +66,9 @@ enum Cmd {
         /// `[T-n] <text>`
         #[arg(num_args = 1..=2, required = true, value_name = "ARGS")]
         args: Vec<String>,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
     },
     /// Serve the read-only status page on 127.0.0.1.
     Ui {
@@ -132,18 +138,27 @@ enum TaskCmd {
         /// Start a new Orca task even if the last attempt failed (no --retry-of).
         #[arg(long)]
         fresh: bool,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
     },
     /// Mark a task done.
     Done {
         task: String,
         #[arg(long)]
         reason: Option<String>,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
     },
     /// Cancel a task.
     Cancel {
         task: String,
         #[arg(long)]
         reason: Option<String>,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
     },
 }
 
@@ -196,19 +211,52 @@ fn run(cli: Cli) -> Result<()> {
                 agent,
                 base,
                 fresh,
-            } => app::task_start(&mut ctx, &task, StartArgs { agent, base, fresh }),
-            TaskCmd::Done { task, reason } => {
-                app::task_finish(&mut ctx, &task, "done", reason.as_deref())
-            }
-            TaskCmd::Cancel { task, reason } => {
-                app::task_finish(&mut ctx, &task, "canceled", reason.as_deref())
-            }
+                confirm_workspace,
+            } => app::task_start(
+                &mut ctx,
+                &task,
+                StartArgs {
+                    agent,
+                    base,
+                    fresh,
+                    confirm_workspace,
+                },
+            ),
+            TaskCmd::Done {
+                task,
+                reason,
+                confirm_workspace,
+            } => app::task_finish(
+                &mut ctx,
+                &task,
+                "done",
+                reason.as_deref(),
+                confirm_workspace.as_deref(),
+            ),
+            TaskCmd::Cancel {
+                task,
+                reason,
+                confirm_workspace,
+            } => app::task_finish(
+                &mut ctx,
+                &task,
+                "canceled",
+                reason.as_deref(),
+                confirm_workspace.as_deref(),
+            ),
         },
-        Cmd::Answer { question, text } => app::answer(&mut ctx, &question, &text),
+        Cmd::Answer {
+            question,
+            text,
+            confirm_workspace,
+        } => app::answer(&mut ctx, &question, &text, confirm_workspace.as_deref()),
         Cmd::Questions { all, json } => app::questions(&mut ctx, all, json),
-        Cmd::Note { args } => match args.as_slice() {
-            [text] => app::note(&mut ctx, None, text),
-            [task, text] => app::note(&mut ctx, Some(task), text),
+        Cmd::Note {
+            args,
+            confirm_workspace,
+        } => match args.as_slice() {
+            [text] => app::note(&mut ctx, None, text, confirm_workspace.as_deref()),
+            [task, text] => app::note(&mut ctx, Some(task), text, confirm_workspace.as_deref()),
             _ => unreachable!("clap enforces 1..=2 args"),
         },
         Cmd::Ui { port } => sr::ui::serve(&mut ctx, port),
