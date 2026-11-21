@@ -234,6 +234,12 @@ sr ui                        # --port <n>; default 0 picks a free port
 It serves a read-only page on `127.0.0.1` and prints a URL with a one-time token. Ctrl-C
 stops it.
 
+A done or canceled task shows once, then hides after the page has displayed it in a
+visible tab. **Show closed (N)** brings the hidden ones back. A task that closes again
+counts as newly closed. The browser keeps this state in `localStorage`, which is per
+origin, so it lasts across reloads but resets when `sr ui` starts on a different port.
+Pass a fixed `--port` to keep it across restarts.
+
 ## Environment
 
 | Variable | Effect |

@@ -22,6 +22,8 @@ pub struct TaskRow {
     pub needs_you: usize,
     pub running_workers: usize,
     pub last_worker: Option<WorkerRow>,
+    /// Id of the `done`/`canceled` event that closed the task; `None` while it is open.
+    pub closed_event_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -62,11 +64,15 @@ pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow
                 .filter(|k| *k == "user_input")
                 .count();
             let running_workers = facts.attempts.iter().filter(|a| a.is_running()).count();
+            let status = status::derive(&facts);
+            let closed_event_id = facts
+                .terminal_event_id
+                .filter(|_| matches!(status, Status::Done | Status::Canceled));
             Ok(TaskRow {
                 id: format!("T-{id}"),
                 title,
                 kind,
-                status: status::derive(&facts),
+                status,
                 repo,
                 workspace,
                 worktree,
@@ -75,6 +81,7 @@ pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow
                 waits: facts.open_wait_kinds,
                 running_workers,
                 last_worker: last_worker(conn, id)?,
+                closed_event_id,
             })
         })
         .collect()

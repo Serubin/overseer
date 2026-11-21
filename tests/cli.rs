@@ -399,8 +399,14 @@ fn full_task_lifecycle_against_fake_orca() {
         "ctx_fake2"
     );
 
+    assert!(env.task("T-1")["task"]["closed_event_id"].is_null());
     env.sr(&["task", "done", "T-1", "--reason", "merged"]);
     assert_eq!(env.task("T-1")["task"]["status"], "done");
+    assert!(
+        env.task("T-1")["task"]["closed_event_id"]
+            .as_i64()
+            .is_some()
+    );
     assert!(env.sr_err(&["task", "start", "T-1"]).contains("is done"));
 
     let list = env.sr(&["task", "list"]);
