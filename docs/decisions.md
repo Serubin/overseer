@@ -153,21 +153,39 @@ except to add a `Superseded by` line.
   skipped at close can be retried; it refuses an open task, and a task in another workspace
   unless `--confirm-workspace` names it (D-11). Every step is idempotent.
   1. `terminals`: releases (`worker-release`) every attempt not already released. If any
-     attempt's terminal may still be live, or Orca's worker list could not be read, nothing
-     else runs. Only Orca reporting a worker's liveness `exited` rules it out: a worker that
-     reported `worker_done`, or whose Orca state ended, or whose liveness is unknown, counts
-     as live. A start Orca reported failed never ran the task and does not block.
+     attempt's worker may still be running, or Orca's worker list could not be read, nothing
+     else runs. Orca reporting a worker's liveness `exited` rules it out, and so does a start
+     Orca reported failed, which never ran the task. A worker that reported `worker_done`,
+     whose Orca state ended, or whose liveness is unknown counts as running. So does a worker
+     Orca no longer reports (`worker-show` answers `dispatch_not_found`): Orca forgets
+     dispatches, and its `terminal show` answers `terminal_handle_stale` for any handle this
+     Orca server did not issue, garbage included, so neither proves the worker ended. Such a
+     worker stays blocking until the user reruns with `--worker-ended` (on done, cancel and
+     cleanup), which covers both a stale terminal handle and an attempt with no recorded
+     terminal (those started before migration 0003). Even then a terminal `terminal show`
+     still finds open keeps blocking. The blocked event names `--worker-ended` and, when sr
+     has a handle, `orca terminal close --terminal <handle>`. Each attempt the override
+     releases gets a `worker_ended_confirmed` event with actor `coordinator`, saying the
+     coordinator confirmed it, and a `worker_released` event, so it is not asked again.
   2. `worktree`: `git worktree remove` without `--force`, only when the tree has no
      uncommitted or untracked paths, no rebase, merge, cherry-pick, revert or bisect in
-     progress, its `HEAD` has landed on the base, and it holds no ignored files outside build
-     output. An ignored path is build output only when `git status --ignored` lists it as a
-     wholly ignored directory (`.../build/`) named one of `target`, `node_modules`, `dist`,
-     `build`, `.venv`, `venv`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`,
-     `.next`, `.turbo`, `.gradle`, `.tox`, `coverage`, or is a `.DS_Store` file. An ignored
-     file inside a directory that holds tracked files never is, whatever the directory's
-     name. Anything else ignored (`.env`, local config, notes) keeps the worktree, and the
-     event and output list it. Build output that removal deletes is named in the event. A
-     marker that cannot be checked keeps the worktree.
+     progress, its `HEAD` has landed on the base, no nested git repo sits under an ignored
+     path, and it holds no ignored files outside build output. Every entry `git status
+     --porcelain --ignored=matching` lists is scanned on disk, without following symlinks,
+     for a `.git` directory, file or link anywhere beneath it; each one found is a nested repo
+     (a CMake `build/_deps/<dep>` checkout, say) that may hold unpushed commits, and removal
+     would delete it, so the worktree is kept and the event names the repos. A directory that
+     cannot be read during the scan keeps the worktree too. An ignored entry is build output
+     when it is a `.DS_Store` file, or when it is or lies under a directory named one of
+     `target`, `node_modules`, `dist`, `build`, `.venv`, `venv`, `__pycache__`,
+     `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.next`, `.turbo`, `.gradle`, `.tox`,
+     `coverage` that an ignore rule matches as a directory itself (`git check-ignore
+     <dir>/`) and that holds no tracked file. A directory whose files merely match a rule like
+     `*.local` is not build output, and neither is an ignored file inside a directory that
+     holds tracked files, whatever the directory's name. Anything else ignored (`.env`, local
+     config, notes) keeps the worktree, and the event and output list it. Build output that
+     removal deletes is named in the event. A marker that cannot be checked keeps the
+     worktree.
   3. `branch`: deletes `sr/t-<n>` only once its worktree is gone, no other worktree has it
      checked out, no worktree is rebasing it or bisecting from it (those show as detached, so
      each worktree's `rebase-merge/head-name`, `rebase-apply/head-name` and `BISECT_START`
@@ -185,17 +203,27 @@ except to add a `Superseded by` line.
 
   "Landed" is a content test against `origin/<base>` or, without a remote, the local
   `<base>`: the tip is an ancestor of base, or `git merge-tree --write-tree` of the tip into
-  base merges cleanly and yields base's own tree. The merge runs in a scratch bare repo that
-  borrows the repo's objects through `alternates`, with no global or system config,
-  `core.attributesFile=/dev/null` and `--attr-source` set to the empty tree, so no merge
-  driver or `merge`/`text` attribute of the repo can resolve a conflict toward base; git older
-  than 2.40 lacks `--attr-source`, and the work then counts as not landed. That covers rebase and squash merges, and
-  it sees content that only a merge commit carries (an evil merge or a conflict resolution)
-  and work that landed and was then reverted, both of which `git cherry` misses; `git cherry`
-  only counts unlanded commits for the message. With a remote, `origin/<base>` is fetched
-  first; if the fetch fails, the worktree and branch steps are skipped with the fetch error,
-  since a stale remote ref cannot show what landed. `--keep-worktree` (on done, cancel and
-  cleanup) skips steps 2 to 4 and still releases terminals.
+  base merges cleanly and yields base's own tree. Both commit ids are resolved in the repo
+  with `--no-replace-objects`; every check after that (object type, ancestry, the merge,
+  base's tree and the `git cherry` count) runs in a scratch bare repo that borrows the repo's
+  objects through `alternates`, with no refs, replace refs, grafts, shallow file,
+  commit-graph, global or system config of the repo, `core.attributesFile=/dev/null` and
+  `--attr-source` set to the empty tree, so no merge driver or `merge`/`text` attribute of the
+  repo can resolve a conflict toward base. Git older than 2.40 lacks `--attr-source`, and
+  work that is not an ancestor then counts as not landed. That covers rebase and squash
+  merges, and it sees content that only a merge commit carries (an evil merge or a conflict
+  resolution) and work that landed and was then reverted, both of which `git cherry` misses;
+  `git cherry` only counts unlanded commits for the message. With a remote, `origin/<base>`
+  is fetched first; if the fetch fails, the worktree and branch steps are skipped with the
+  fetch error, since a stale remote ref cannot show what landed. `--keep-worktree` (on done,
+  cancel and cleanup) skips steps 2 to 4 and still releases terminals.
+
+  Threat-model limit: the scratch repo trusts the repo's objects as stored. Someone who can
+  write the repo's `.git` (a worker in a task worktree can) can still forge "landed", for
+  instance by overwriting a loose object of the base commit so base appears to contain the
+  tip's changes. That is the same attacker grafts and replace refs assumed, with more effort,
+  and is out of scope: the landed test guards against honest mistakes and repo configuration
+  steering a merge, not against a worker set on destroying its own work.
 - **Why:** D-4 asks for cleanup only when the work has landed and the tree is clean. Squash
   and rebase merges rewrite SHAs, so a SHA test would keep landed work forever, and `git branch
   -d` refuses squash-merged branches; the compare-and-swap delete is gated on sr's own content
@@ -207,8 +235,10 @@ except to add a `Superseded by` line.
 - **Trade-off accepted:** Trust is removed by path, from every recorded config, without a
   record of which config `sr task start` changed; the path is one `sr` created and refuses to
   reuse. A tip that is an ancestor of base counts as landed even if base later reverted it,
-  since the commits stay in base's history. The allowlist is by directory name, so a wholly
-  ignored `build/` is deleted with whatever a user keeps in it. Updating `.claude.json` (D-6) re-checks
+  since the commits stay in base's history. The allowlist is by directory name, so an ignored,
+  untracked `build/` is deleted with whatever a user keeps in it, nested repos aside. A
+  `--worker-ended` the user gives wrongly lets cleanup delete a landed worktree under a worker
+  that is still running; it is recorded so that can be traced. Updating `.claude.json` (D-6) re-checks
   the file's identity and bytes immediately before the rename and re-reads it after, rerunning
   the edit on any change, but a Claude write that lands between that last check and the
   rename is still overwritten without notice; closing that needs an exchange-rename
