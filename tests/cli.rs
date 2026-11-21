@@ -9,10 +9,20 @@ use serde_json::{Value, json};
 
 const FAKE_ORCA: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_DIR/orca.log"
+fail_left() {
+  f="$FAKE_DIR/fail_$1"
+  [ -f "$f" ] || return 1
+  n=$(cat "$f")
+  [ "$n" -gt 0 ] || return 1
+  echo $((n - 1)) > "$f"
+}
 case "$1 $2" in
-  "worktree current"|"worktree show")
+  "worktree show"|"worktree set")
+    if fail_left "$2"; then echo '{"ok":false,"error":{"code":"not_found","message":"worktree not found"}}'; exit 1; fi
     printf '{"ok":true,"result":{"worktree":{"id":"repo1::%s","repoId":"repo1","path":"%s","branch":"refs/heads/main"}}}\n' "$FAKE_WS" "$FAKE_WS" ;;
-  "repo set"|"worktree set"|"orchestration reply"|"orchestration worker-release")
+  "worktree current")
+    printf '{"ok":true,"result":{"worktree":{"id":"repo1::%s","repoId":"repo1","path":"%s","branch":"refs/heads/main"}}}\n' "$FAKE_WS" "$FAKE_WS" ;;
+  "repo set"|"orchestration reply"|"orchestration worker-release")
     echo '{"ok":true,"result":{}}' ;;
   "orchestration run-create")
     echo '{"ok":true,"result":{"run":{"id":"run_fake","objective":"x"}}}' ;;
@@ -144,6 +154,7 @@ impl Env {
             .env("HOME", self.root.join("home"))
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("SR_ORCA_WAIT_MS", "3000")
             .env_remove("SR_TASK")
             .env_remove("SR_WORKSPACE");
         for (k, v) in extra_env {
@@ -450,6 +461,9 @@ fn failed_start_is_recorded_released_and_retried() {
             .contains("orchestration worker-release --dispatch ctx_6d267b89331f --json")
     );
 
+    let failed = events_of(&env, "T-1", "start_failed");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0].starts_with("worker_start: "), "{failed:?}");
     let t = env.task("T-1");
     assert_eq!(t["task"]["status"], "failed");
     assert_eq!(t["task"]["last_worker"]["dispatch_id"], "ctx_6d267b89331f");
@@ -500,4 +514,85 @@ fn init_trusts_root_everywhere_and_reports_workspace() {
         env.log()
             .contains(&format!("worktree show --worktree path:{repo} --json"))
     );
+}
+
+fn events_of(env: &Env, task: &str, kind: &str) -> Vec<String> {
+    env.task(task)["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == kind)
+        .map(|e| e["body"].as_str().unwrap_or("").to_owned())
+        .collect()
+}
+
+#[test]
+fn start_waits_for_orca_to_discover_the_worktree() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "Slow discovery"]);
+    fs::write(env.root.join("fail_show"), "2").unwrap();
+    fs::write(env.root.join("fail_set"), "1").unwrap();
+    env.sr(&["task", "start", "T-1"]);
+    let log = env.log();
+    assert_eq!(
+        log.matches("worktree show --worktree path:").count(),
+        3,
+        "{log}"
+    );
+    assert_eq!(
+        log.matches("worktree set --worktree path:").count(),
+        2,
+        "{log}"
+    );
+    assert_eq!(log.matches("worker-start").count(), 1);
+    assert!(events_of(&env, "T-1", "start_failed").is_empty());
+}
+
+#[test]
+fn undiscovered_worktree_fails_clearly_and_records_the_stage() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "Never discovered"]);
+    fs::write(env.root.join("fail_show"), "1000").unwrap();
+    let out = env.sr_in(
+        &env.repo,
+        &["task", "start", "T-1"],
+        &[("SR_ORCA_WAIT_MS", "400")],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("Orca did not pick up the worktree"), "{err}");
+    assert!(
+        err.contains("worktree not found"),
+        "stdout error is surfaced: {err}"
+    );
+    assert!(!env.log().contains("worktree set"));
+    assert!(!env.log().contains("worker-start"));
+    let failed = events_of(&env, "T-1", "start_failed");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(
+        failed[0].starts_with("orca_discover_worktree: "),
+        "{failed:?}"
+    );
+
+    fs::write(env.root.join("fail_show"), "0").unwrap();
+    env.sr(&["task", "start", "T-1"]);
+    assert_eq!(
+        env.log().matches("worker-start").count(),
+        1,
+        "rerun recovers"
+    );
+}
+
+#[test]
+fn every_failed_start_step_records_an_event() {
+    let env = setup(false);
+    env.sr(&["init", "--claude-config", env.cfg_trusted.to_str().unwrap()]);
+    env.sr(&["task", "add", "Trust revoked"]);
+    write_cfg(&env.cfg_trusted, None);
+    env.sr_err(&["task", "start", "T-1"]);
+    let failed = events_of(&env, "T-1", "start_failed");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0].starts_with("trust: "), "{failed:?}");
 }
