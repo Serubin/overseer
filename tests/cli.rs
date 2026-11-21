@@ -1895,3 +1895,20 @@ fn rerun_hint_names_the_workspace_of_another_workspaces_task() {
         "{t:?}"
     );
 }
+
+#[test]
+fn ui_explicit_port_that_is_taken_fails() {
+    let env = setup(false);
+    env.init();
+    let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let p = held.local_addr().unwrap().port().to_string();
+    let err = env.sr_err(&["ui", "--port", &p]);
+    assert!(err.contains(&format!("binding 127.0.0.1:{p}")), "{err}");
+}
+
+#[test]
+fn ui_help_names_the_default_port() {
+    let env = setup(false);
+    let help = env.sr(&["ui", "--help"]);
+    assert!(help.contains(&sr::ui::DEFAULT_PORT.to_string()), "{help}");
+}

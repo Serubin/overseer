@@ -228,7 +228,7 @@ the current directory.
 ### Status page
 
 ```sh
-sr ui                        # --port <n>; default 0 picks a free port
+sr ui                        # --port <n>; default 7575, --port 0 picks a random one
 ```
 
 It serves a read-only page on `127.0.0.1` and prints a URL with a one-time token. Ctrl-C
@@ -237,8 +237,10 @@ stops it.
 A done or canceled task shows once, then hides after the page has displayed it in a
 visible tab. **Show closed (N)** brings the hidden ones back. A task that closes again
 counts as newly closed. The browser keeps this state in `localStorage`, which is per
-origin, so it lasts across reloads but resets when `sr ui` starts on a different port.
-Pass a fixed `--port` to keep it across restarts.
+origin, so it lasts across reloads and restarts as long as `sr ui` keeps the same port.
+`sr ui` listens on 7575 by default. If 7575 is in use it falls back to a random port and
+warns that this state will not carry over; pass `--port <n>` to pick another fixed port. An
+explicit `--port` fails if that port is taken.
 
 ## Environment
 

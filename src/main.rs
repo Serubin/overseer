@@ -72,9 +72,10 @@ enum Cmd {
     },
     /// Serve the read-only status page on 127.0.0.1.
     Ui {
-        /// Port; 0 picks a free one.
-        #[arg(long, default_value_t = 0)]
-        port: u16,
+        /// Port to bind; 0 picks a random one. Without it, sr ui uses 7575, or a random port
+        /// with a warning when 7575 is in use. The page's browser-side state is kept per port.
+        #[arg(long)]
+        port: Option<u16>,
     },
 }
 
