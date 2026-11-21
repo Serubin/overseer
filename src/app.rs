@@ -216,15 +216,19 @@ fn toplevel_selector() -> Result<String> {
 
 fn show_toplevel(orca: &Orca, sel: &str) -> Result<Value> {
     let budget = orca::wait_budget();
-    orca::retry_until(budget, || {
+    orca::retry_until(budget, orca::is_selector_not_found, || {
         orca.json(["worktree", "show", "--worktree", sel, "--json"])
     })
-    .with_context(|| {
-        format!(
-            "Orca has no worktree at {} after {}s; pass --workspace <selector> to choose one",
-            sel.trim_start_matches("path:"),
-            budget.as_secs_f32()
-        )
+    .map_err(|e| {
+        if orca::is_selector_not_found(&e) {
+            e.context(format!(
+                "Orca has no worktree at {} after {}s; pass --workspace <selector> to choose one",
+                sel.trim_start_matches("path:"),
+                budget.as_secs_f32()
+            ))
+        } else {
+            e.context(format!("resolving {sel} in Orca"))
+        }
     })
 }
 
@@ -557,21 +561,25 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
     *stage = "orca_discover_worktree";
     let selector = format!("path:{worktree}");
     let budget = orca::wait_budget();
-    orca::retry_until(budget, || {
+    orca::retry_until(budget, orca::is_selector_not_found, || {
         ctx.orca
             .json(["worktree", "show", "--worktree", selector.as_str(), "--json"])
     })
-    .with_context(|| {
-        format!(
-            "Orca did not pick up the worktree {worktree} within {}s; rerun `sr task start {task_ref}`",
-            budget.as_secs()
-        )
+    .map_err(|e| {
+        if orca::is_selector_not_found(&e) {
+            e.context(format!(
+                "Orca did not pick up the worktree {worktree} within {}s; rerun `sr task start {task_ref}`",
+                budget.as_secs()
+            ))
+        } else {
+            e.context(format!("looking up {worktree} in Orca"))
+        }
     })?;
 
     *stage = "orca_worktree_set";
     let display = format!("{task_ref}: {}", t.title);
     let parent = format!("path:{}", t.ws_path);
-    orca::retry_until(budget, || {
+    orca::retry_until(budget, orca::is_selector_not_found, || {
         ctx.orca.run([
             "worktree",
             "set",
