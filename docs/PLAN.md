@@ -86,6 +86,19 @@ the latest attempt succeeded (D-9); else `todo`.
 3. **Kinds, decisions, done.** Build tasks need an approved execution and verification plan
    before start and are done on merge. Debug and misc are done on proposal plus optional user
    confirmation. `sr decision add`, `sr decisions T-n`.
+   Review flow (D-10):
+   - A successful `worker_done` puts the task in `review` (D-9).
+   - A verifier starts in the same worktree, via `sr task verify T-n` or automatically on
+     entering `review`. It is a second worker with fresh context and may be another agent,
+     such as Codex. Its spec carries the task's execution plan, verification plan and the diff
+     against base. It does not edit code, and it reports a structured verdict through
+     `worker_done`.
+   - Pass: derived status `ready`. Fail: the findings go to the builder as an Orca follow-up
+     (`send`) and the task returns to `in_progress`. After N failed rounds it becomes
+     `needs_attention`.
+   - At `ready`, the coordinator asks the user whether to push and open the PR (the CLAUDE.md
+     gate).
+   - Debug and misc tasks get a lighter check against the brief.
 4. **Freshness and cleanup.** `sr sync` reports behind/ahead for every active worktree and
    non-main coordinator workspace, rebases only idle clean conflict-free worktrees, otherwise
    messages the worker or asks the user. Runs on coordinator wake and on an Orca automation.
