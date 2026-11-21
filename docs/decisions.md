@@ -148,30 +148,60 @@ except to add a `Superseded by` line.
 - **Date:** 2026-11-20
 - **Decision:** After recording the `done` or `canceled` event, `sr` cleans up in order and
   records each step as a `cleanup_<step>` event whose body starts `taken`, `skipped` or
-  `failed`. Cleanup never stops the task from closing.
-  1. `terminals`: releases (`worker-release`) every settled attempt not already released. If
-     any attempt is still running, or Orca's worker list could not be read, nothing else runs.
+  `failed`. Cleanup never stops the task from closing. `sr task cleanup T-n` reruns the same
+  steps, with the same events, for a task that is already done or canceled, so anything
+  skipped at close can be retried; it refuses an open task. Every step is idempotent.
+  1. `terminals`: releases (`worker-release`) every attempt not already released. If any
+     attempt's terminal may still be live, or Orca's worker list could not be read, nothing
+     else runs. A worker that reported `worker_done` (or whose Orca state ended) counts as live
+     until Orca reports its liveness `exited`; an attempt Orca never saw falls back to the
+     derived running state.
   2. `worktree`: `git worktree remove` without `--force`, only when the tree has no
      uncommitted or untracked paths, no rebase, merge, cherry-pick, revert or bisect in
-     progress, and its `HEAD` has landed on the base. Ignored files it deletes are named in
-     the event.
+     progress, its `HEAD` has landed on the base, and it holds no ignored files outside build
+     output. Ignored paths are allowed only when a directory in their path is one of
+     `target`, `node_modules`, `dist`, `build`, `.venv`, `venv`, `__pycache__`,
+     `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.next`, `.turbo`, `.gradle`, `.tox`,
+     `coverage`, or the file is `.DS_Store`. Anything else ignored (`.env`, local config,
+     notes) keeps the worktree, and the event and output list it. Build output that removal
+     deletes is named in the event.
   3. `branch`: deletes `sr/t-<n>` only once its worktree is gone, no other worktree has it
-     checked out, and it has landed by the same test. The delete is `git update-ref -d <ref>
-     <tested sha>`, so a branch that moved after the check is kept.
+     checked out, no worktree is rebasing it or bisecting from it (those show as detached, so
+     each worktree's `rebase-merge/head-name`, `rebase-apply/head-name` and `BISECT_START`
+     are read), and it has landed by the same test. The delete is `git update-ref -d <ref>
+     <tested sha>`; a branch that moved after the check is kept and the event says so.
   4. `trust`: once the worktree is gone, removes `hasTrustDialogAccepted` for its path from
-     each recorded `.claude.json`, and the path's entry if nothing else is left in it. The repo
-     root and every other entry are untouched; the write is D-6's atomic replace, and the
-     file is not rewritten when there is nothing to remove.
+     each recorded `.claude.json`, and the entry if nothing else is left in it. Every key that
+     names the same path counts: keys are resolved through symlinks as far as the path still
+     exists, so a symlinked spelling or a trailing `/` is removed too; keys with `..` never
+     match. It refuses a path that is or contains the repo root under any spelling. Every
+     other entry is untouched; the write is D-6's atomic replace, and the file is not
+     rewritten when there is nothing to remove.
 
-  "Landed" compares content against `origin/<base>` (fetched first) or the local `<base>`
-  without a remote: the tip is an ancestor of base, or `git cherry` finds every patch on
-  base (rebase), or `git merge-tree --write-tree` of the tip into base yields base's own tree
-  (squash). `--keep-worktree` skips steps 2 to 4 and still releases terminals.
+  "Landed" is a content test against `origin/<base>` or, without a remote, the local
+  `<base>`: the tip is an ancestor of base, or `git merge-tree --write-tree` of the tip into
+  base merges cleanly and yields base's own tree. That covers rebase and squash merges, and
+  it sees content that only a merge commit carries (an evil merge or a conflict resolution)
+  and work that landed and was then reverted, both of which `git cherry` misses; `git cherry`
+  only counts unlanded commits for the message. With a remote, `origin/<base>` is fetched
+  first; if the fetch fails, the worktree and branch steps are skipped with the fetch error,
+  since a stale remote ref cannot show what landed. `--keep-worktree` (on done, cancel and
+  cleanup) skips steps 2 to 4 and still releases terminals.
 - **Why:** D-4 asks for cleanup only when the work has landed and the tree is clean. Squash
   and rebase merges rewrite SHAs, so a SHA test would keep landed work forever, and `git branch
   -d` refuses squash-merged branches; the compare-and-swap delete is gated on sr's own content
-  test instead of `-D`. Trust for a path that no longer holds a worktree only widens what a
-  later checkout at that path would be trusted to run.
+  test instead of `-D`. Patch-id matching is not a landed test because it ignores merge
+  commits and reverts, which lost work in review. Ignored files are deleted by `git worktree
+  remove`, and they are where secrets and local config live, so only known build output may
+  go. Trust for a path that no longer holds a worktree only widens what a later checkout at
+  that path would be trusted to run.
 - **Trade-off accepted:** Trust is removed by path, from every recorded config, without a
   record of which config `sr task start` changed; the path is one `sr` created and refuses to
-  reuse. Cleanup that was skipped is not retried by a later command.
+  reuse. A tip that is an ancestor of base counts as landed even if base later reverted it,
+  since the commits stay in base's history. The allowlist is by directory name, so an ignored
+  file a user keeps under, say, `build/` is deleted. Updating `.claude.json` (D-6) re-checks
+  the file's identity and bytes immediately before the rename and re-reads it after, rerunning
+  the edit on any change, but a Claude write that lands between that last check and the
+  rename is still overwritten without notice; closing that needs an exchange-rename
+  (`renamex_np(RENAME_SWAP)`, `renameat2(RENAME_EXCHANGE)`), which needs platform FFI sr does
+  not have. The window is one syscall, and Claude rewrites its own state on its next save.
