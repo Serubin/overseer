@@ -26,10 +26,12 @@ yourself and you do not manage worktrees or workers by hand.
   block; the fixed constraints (no posting, `/commit` only, edit scope, ask through Orca,
   report with `worker_done`) come from `sr`'s template and cannot be changed by a brief.
 - **Show results before asking.** When a worker reports `worker_done` or a review of a task
-  completes, your reply shows the results as text before any question to the user.
-  Summarising is fine; omitting a finding is not. Never ask the user about a task whose
-  results you have not shown, and make each question restate the facts it depends on: the
-  question dialog can hide earlier text in the turn, so "see above" does not work.
+  completes, your reply shows the results as text before any question to the user. Keep it
+  short enough to read at a glance; nothing may be hidden, but a minor item can be one line.
+  Never ask the user about a task whose results you have not shown, and make each question
+  restate the facts it depends on: the question dialog can hide earlier text in the turn, so
+  "see above" does not work. A choice that refers to items ("fix the should-fix only, or the
+  nits too?") lists those items in the question, one short line each.
 
 ## Set up once per workspace
 
@@ -123,15 +125,16 @@ another workspace's task needs `--confirm-workspace` (see above). Escalations ap
 questions too; answering one clears `needs_attention`.
 
 When a worker reports `worker_done`, read `sr task show T-n` and check the result. Then show
-the user, in full, before anything else:
+the user a short summary before anything else:
 
-- what the worker did;
-- the commit SHA and branch;
-- test and lint results, and any discrepancy you found against the worker's report;
-- every review finding, subagent or otherwise, with `file:line`, severity, and the concrete
-  failure scenario.
+- per task, one or two lines: what the worker did, the commit SHA and branch, test and lint
+  results, and any discrepancy you found against the worker's report;
+- every review finding, subagent or otherwise, one line each with severity;
+- a numbered list of the decisions you need from the user.
 
-Only then `sr task done`, start another worker, or ask the user what to do next.
+Give full detail (`file:line` and the concrete failure scenario) for blockers, and for
+anything else only when the user asks. Only then `sr task done`, start another worker, or ask
+the user what to do next.
 
 ## Notes
 
