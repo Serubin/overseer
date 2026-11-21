@@ -81,12 +81,15 @@ sr init
 ```
 
 It prints the workspace, repo, base branch, Orca run and one `trust` line per Claude config.
-The workspace comes from `orca worktree current`; if that is not the coordinator workspace,
+The workspace comes from `orca worktree show --worktree path:<git toplevel of the current
+directory>`. While Orca reports no worktree at that path, `sr init` retries for up to
+`SR_ORCA_WAIT_MS`, so a just-created worktree has time to appear; any other Orca error fails at
+once. If the workspace it prints is not the coordinator workspace, or Orca never finds one,
 rerun with `--workspace path:/abs/path`. Other options:
 
 | Flag | Default |
 |---|---|
-| `--workspace <selector>` | the current Orca worktree |
+| `--workspace <selector>` | `path:<git toplevel>` |
 | `--claude-config <path>` (repeatable) | every `~/.claude-*/.claude.json` |
 | `--base <branch>` | origin's `HEAD`, else `main` or `master` |
 | `--objective <text>` | `Overseer coordinator for <workspace path>` |
@@ -112,12 +115,16 @@ sr task start T-1
 
 The first start creates the worktree `<repo>/.claude/worktrees/t-1` on branch `sr/t-1` from
 `origin/<base>` (or local `<base>` when there is no remote), trusts it, attaches it under the
-coordinator workspace in Orca, and starts the worker. Options:
+coordinator workspace in Orca, and starts the worker. It waits up to `SR_ORCA_WAIT_MS` for
+Orca to discover the new worktree, retrying only while Orca reports it not found; any other
+Orca error fails at once. Options:
 
 - `--agent <agent>`: the Orca agent to start (default `claude`).
 - `--base <branch>`: base for a new worktree (default: the repo's base from `sr init`).
 - `--fresh`: after a failed attempt, start a new Orca task instead of retrying the last one
   with `--retry-of`.
+- `--confirm-workspace <path|orca-id>`: act on a task from another workspace (see
+  [Tasks in other workspaces](#tasks-in-other-workspaces)).
 
 After starting workers, end the coordinator's turn. Orca wakes it when a worker asks or
 finishes; do not poll.
@@ -153,6 +160,24 @@ sr task done T-1 --reason "merged #42"
 sr task cancel T-1 --reason "superseded by T-3"
 ```
 
+### Tasks in other workspaces
+
+Task and question ids are global: every workspace shares one `T-n` and `Q-n` sequence. So a
+mistyped id cannot reach into another repo, `sr task start|done|cancel`, `sr answer` and
+`sr note` refuse a task (or a question's task) whose workspace is not the current one (D-11).
+The current workspace is `SR_WORKSPACE` if set, else the workspace or task worktree enclosing
+the current directory.
+
+- If the id was a typo, fix it.
+- If you mean that task, rerun with `--confirm-workspace <path|orca-id>` naming the task's
+  own workspace; a value naming any other workspace is refused. The action is recorded on the
+  task as a `cross_workspace` event naming the workspace you acted from.
+- Outside every registered workspace, a typed id always needs the flag. A worker's own task,
+  from `SR_TASK` or its worktree, needs nothing.
+- `sr task show` works for any task. For a task elsewhere it starts with `!!` lines naming its
+  workspace and the flag to use; `--json` carries `workspace`, `current_workspace` and
+  `other_workspace`.
+
 ### Status page
 
 ```sh
@@ -167,6 +192,6 @@ stops it.
 | Variable | Effect |
 |---|---|
 | `SR_DB` | database path; `--db` overrides it. Default `~/.local/share/overseer/sr.db` |
-| `SR_WORKSPACE` | workspace path or Orca id for `sr task add` and `sr task list` |
+| `SR_WORKSPACE` | workspace path or Orca id for `sr task add` and `sr task list`; also the current workspace for the cross-workspace check (an unknown value is an error) |
 | `SR_ORCA` | the `orca` binary to run |
-| `SR_ORCA_WAIT_MS` | how long `sr task start` waits for Orca to see a new worktree, in ms (default 15000) |
+| `SR_ORCA_WAIT_MS` | how long `sr init` and `sr task start` wait for Orca to see a worktree, in ms (default 15000) |
