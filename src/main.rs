@@ -53,13 +53,19 @@ enum Cmd {
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
     },
-    /// List open questions.
+    /// List open questions in the current workspace.
     Questions {
         /// Include answered questions.
         #[arg(long)]
         all: bool,
+        /// Questions from every workspace, each labelled with its workspace path.
+        #[arg(long)]
+        all_workspaces: bool,
         #[arg(long)]
         json: bool,
+        /// Workspace path or Orca id.
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
     },
     /// Append a note to a task. Inside a task worktree the task comes from SR_TASK or the path.
     Note {
@@ -298,7 +304,12 @@ fn run(cli: Cli) -> Result<()> {
             text,
             confirm_workspace,
         } => app::answer(&mut ctx, &question, &text, confirm_workspace.as_deref()),
-        Cmd::Questions { all, json } => app::questions(&mut ctx, all, json),
+        Cmd::Questions {
+            all,
+            all_workspaces,
+            json,
+            workspace,
+        } => app::questions(&mut ctx, workspace.as_deref(), all_workspaces, all, json),
         Cmd::Note {
             args,
             confirm_workspace,

@@ -552,7 +552,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             .query_row("SELECT brief FROM task WHERE id = ?1", params![id], |r| {
                 r.get(0)
             })?;
-    let questions = view::questions(&ctx.conn, Some(id), false)?;
+    let questions = view::questions(&ctx.conn, Some(id), None, false)?;
     let events = view::events(&ctx.conn, id, 30)?;
     let (_, target) = task_title_and_workspace(&ctx.conn, id)?;
     let current = current_workspace(&ctx.conn).unwrap_or_else(|e| {
@@ -1230,22 +1230,39 @@ pub fn note(ctx: &mut Ctx, task: Option<&str>, text: &str, confirm: Option<&str>
     Ok(())
 }
 
-pub fn questions(ctx: &mut Ctx, all: bool, json: bool) -> Result<()> {
+/// Lists questions in the workspace `sr task list` would show, or in every workspace.
+pub fn questions(
+    ctx: &mut Ctx,
+    workspace: Option<&str>,
+    all_workspaces: bool,
+    all: bool,
+    json: bool,
+) -> Result<()> {
     ctx.ingest();
-    let qs = view::questions(&ctx.conn, None, !all)?;
+    let ws = if all_workspaces {
+        None
+    } else {
+        Some(resolve_workspace(&ctx.conn, workspace)?)
+    };
+    let qs = view::questions(&ctx.conn, None, ws, !all)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&qs)?);
         return Ok(());
     }
     if qs.is_empty() {
-        println!("no open questions");
+        println!("no {}questions", if all { "" } else { "open " });
     }
     for q in qs {
         let opts = q
             .options
             .map(|o| format!("  options: {o}"))
             .unwrap_or_default();
-        println!("{} {} ({}) {}{}", q.id, q.task, q.kind, q.text, opts);
+        let place = if all_workspaces {
+            format!(" [{}]", q.workspace)
+        } else {
+            String::new()
+        };
+        println!("{} {}{place} ({}) {}{}", q.id, q.task, q.kind, q.text, opts);
     }
     Ok(())
 }
