@@ -174,6 +174,9 @@ enum TaskCmd {
         /// Keep the worktree, branch and trust; still release settled worker terminals.
         #[arg(long)]
         keep_worktree: bool,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
     },
 }
 
@@ -266,7 +269,8 @@ fn run(cli: Cli) -> Result<()> {
             TaskCmd::Cleanup {
                 task,
                 keep_worktree,
-            } => app::task_cleanup(&mut ctx, &task, keep_worktree),
+                confirm_workspace,
+            } => app::task_cleanup(&mut ctx, &task, keep_worktree, confirm_workspace.as_deref()),
         },
         Cmd::Answer {
             question,
