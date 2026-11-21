@@ -124,11 +124,16 @@ pub enum Untrusted {
     NotPresent,
 }
 
-/// Removes the trust flag `trust_worktree` set for `worktree`, and its entry if nothing else
-/// is left in it. Never touches `repo_root` or any other entry; same atomic write as trust.
+/// Removes the trust flag `trust_worktree` set for `worktree`, under any spelling of the path
+/// (symlinks, trailing `/`), and each such entry if nothing else is left in it. Never touches
+/// `repo_root` or an ancestor of it; same atomic write as trust.
 pub fn untrust_worktree(config: &Path, repo_root: &str, worktree: &str) -> Result<Untrusted> {
-    if Path::new(worktree) == Path::new(repo_root) {
-        bail!("refusing to untrust the repo root {repo_root}");
+    let target = resolve(Path::new(worktree))
+        .with_context(|| format!("{worktree} is not an absolute path"))?;
+    let root = resolve(Path::new(repo_root))
+        .with_context(|| format!("{repo_root} is not an absolute path"))?;
+    if root.starts_with(&target) {
+        bail!("refusing to untrust {worktree}: it is or contains the repo root {repo_root}");
     }
     rewrite(
         config,
@@ -136,25 +141,64 @@ pub fn untrust_worktree(config: &Path, repo_root: &str, worktree: &str) -> Resul
             let Some(projects) = doc.get_mut(PROJECTS).and_then(Value::as_object_mut) else {
                 return Ok(Edit::Keep(Untrusted::NotPresent));
             };
-            let Some(entry) = projects.get_mut(worktree).and_then(Value::as_object_mut) else {
-                return Ok(Edit::Keep(Untrusted::NotPresent));
-            };
-            if entry.shift_remove(TRUST_KEY).is_none() {
-                return Ok(Edit::Keep(Untrusted::NotPresent));
+            let mut removed = false;
+            for key in spellings_of(projects, &target) {
+                let Some(entry) = projects.get_mut(&key).and_then(Value::as_object_mut) else {
+                    continue;
+                };
+                if entry.shift_remove(TRUST_KEY).is_some() {
+                    removed = true;
+                    if entry.is_empty() {
+                        projects.shift_remove(&key);
+                    }
+                }
             }
-            if entry.is_empty() {
-                projects.shift_remove(worktree);
-            }
-            Ok(Edit::Write(Untrusted::Removed))
+            Ok(if removed {
+                Edit::Write(Untrusted::Removed)
+            } else {
+                Edit::Keep(Untrusted::NotPresent)
+            })
         },
         |doc| {
             doc.get(PROJECTS)
                 .and_then(Value::as_object)
-                .and_then(|p| p.get(worktree))
-                .and_then(|e| e.get(TRUST_KEY))
-                .is_none()
+                .is_none_or(|p| {
+                    spellings_of(p, &target)
+                        .iter()
+                        .all(|k| p.get(k).and_then(|e| e.get(TRUST_KEY)).is_none())
+                })
         },
     )
+}
+
+/// Keys of `projects` that name `target` (already `resolve`d).
+fn spellings_of(projects: &Map<String, Value>, target: &Path) -> Vec<String> {
+    projects
+        .keys()
+        .filter(|k| {
+            let p = Path::new(k.as_str());
+            p.file_name() == target.file_name() && resolve(p).as_deref() == Some(target)
+        })
+        .cloned()
+        .collect()
+}
+
+/// `path` with symlinks resolved as far as it exists, for paths that may already be gone.
+/// `None` for relative paths and paths with `..`, which never match.
+fn resolve(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
+    let mut rest = Vec::new();
+    let mut cur = path.to_owned();
+    loop {
+        if let Ok(real) = fs::canonicalize(&cur) {
+            return Some(rest.iter().rev().fold(real, |acc, c| acc.join(c)));
+        }
+        rest.push(cur.file_name()?.to_owned());
+        cur = cur.parent()?.to_owned();
+    }
 }
 
 enum Edit<R> {
@@ -164,8 +208,9 @@ enum Edit<R> {
 
 /// Applies `edit` to `config` and replaces it atomically, then re-reads it and checks `confirm`.
 ///
-/// Claude sessions rewrite the file concurrently, so the rename is guarded by a
-/// compare-before-rename and retried on interference.
+/// Claude sessions rewrite the file concurrently, so the rename is guarded by a compare of the
+/// file's identity and bytes just before it, and the file is re-read after it; any change
+/// reruns the edit. A write landing within the rename itself can still be lost (D-12).
 fn rewrite<R>(
     config: &Path,
     mut edit: impl FnMut(&mut Map<String, Value>) -> Result<Edit<R>>,
@@ -174,16 +219,18 @@ fn rewrite<R>(
     let target =
         fs::canonicalize(config).with_context(|| format!("resolving {}", config.display()))?;
     let dir = target.parent().context("config has no parent directory")?;
+    let mut written: Option<R> = None;
     for _ in 0..MAX_TRIES {
+        let meta = fs::metadata(&target)?;
         let before = fs::read(&target).with_context(|| format!("reading {}", target.display()))?;
-        let mode = fs::metadata(&target)?.permissions().mode() & 0o7777;
+        let mode = meta.permissions().mode() & 0o7777;
         let mut doc: Value = serde_json::from_slice(&before)
             .with_context(|| format!("parsing {}", target.display()))?;
         let obj = doc
             .as_object_mut()
             .context("Claude config is not a JSON object")?;
         let result = match edit(obj)? {
-            Edit::Keep(r) => return Ok(r),
+            Edit::Keep(r) => return Ok(written.unwrap_or(r)),
             Edit::Write(r) => r,
         };
 
@@ -199,7 +246,7 @@ fn rewrite<R>(
             .set_permissions(fs::Permissions::from_mode(mode))?;
         tmp.as_file().sync_all()?;
 
-        if fs::read(&target)? != before {
+        if !same_file(&meta, &fs::metadata(&target)?) || fs::read(&target)? != before {
             continue;
         }
         tmp.persist(&target)
@@ -208,15 +255,29 @@ fn rewrite<R>(
             let _ = d.sync_all();
         }
 
-        let after: Value = serde_json::from_slice(&fs::read(&target)?)?;
-        if after.as_object().is_some_and(&confirm) {
+        let after = fs::read(&target)?;
+        if after == body {
             return Ok(result);
         }
+        let parsed: Value = serde_json::from_slice(&after)?;
+        if !parsed.as_object().is_some_and(&confirm) {
+            continue;
+        }
+        written = Some(result);
+    }
+    if let Some(r) = written {
+        return Ok(r);
     }
     bail!(
         "could not confirm the change to {} after {MAX_TRIES} tries (file kept changing)",
         config.display()
     )
+}
+
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino(), a.len(), a.mtime(), a.mtime_nsec())
+        == (b.dev(), b.ino(), b.len(), b.mtime(), b.mtime_nsec())
 }
 
 #[cfg(test)]
@@ -404,6 +465,47 @@ mod tests {
         );
         let before = fs::read(&cfg).unwrap();
         assert!(untrust_worktree(&cfg, "/r", "/r/").is_err());
+        assert_eq!(fs::read(&cfg).unwrap(), before);
+    }
+
+    #[test]
+    fn untrust_matches_other_spellings_of_a_removed_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(real.join("r/.claude/worktrees")).unwrap();
+        std::os::unix::fs::symlink(&real, real.join("link")).unwrap();
+        let root = real.join("r");
+        let wt = root.join(".claude/worktrees/t-1");
+        let via_link = real.join("link/r/.claude/worktrees/t-1");
+        let s = |p: &Path| p.to_str().unwrap().to_owned();
+        let cfg = write_cfg(
+            &real,
+            &serde_json::json!({"projects": {
+                s(&root): {"hasTrustDialogAccepted": true},
+                s(&wt): {"hasTrustDialogAccepted": true},
+                format!("{}/", s(&wt)): {"hasTrustDialogAccepted": true},
+                s(&via_link): {"hasTrustDialogAccepted": true, "history": [1]},
+                s(&real.join("link/r/.claude/worktrees/t-10")): {"hasTrustDialogAccepted": true}
+            }}),
+        );
+        assert_eq!(
+            untrust_worktree(&cfg, &s(&root), &s(&wt)).unwrap(),
+            Untrusted::Removed
+        );
+        let v: Value = serde_json::from_slice(&fs::read(&cfg).unwrap()).unwrap();
+        let p = v["projects"].as_object().unwrap();
+        assert!(!p.contains_key(&s(&wt)));
+        assert!(!p.contains_key(&format!("{}/", s(&wt))));
+        assert_eq!(p[&s(&via_link)], serde_json::json!({"history": [1]}));
+        assert_eq!(p[&s(&root)]["hasTrustDialogAccepted"], true);
+        assert_eq!(
+            p[&s(&real.join("link/r/.claude/worktrees/t-10"))]["hasTrustDialogAccepted"],
+            true
+        );
+
+        let before = fs::read(&cfg).unwrap();
+        assert!(untrust_worktree(&cfg, &s(&root), &s(&real.join("link/r"))).is_err());
+        assert!(untrust_worktree(&cfg, &s(&root), &s(&real.join("link"))).is_err());
         assert_eq!(fs::read(&cfg).unwrap(), before);
     }
 }

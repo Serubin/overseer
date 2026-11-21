@@ -31,6 +31,7 @@ case "$1 $2" in
   "orchestration inbox")
     if [ -f "$FAKE_DIR/inbox.json" ]; then cat "$FAKE_DIR/inbox.json"; else echo '{"ok":true,"result":{"messages":[]}}'; fi ;;
   "orchestration worker-list")
+    if [ -f "$FAKE_DIR/fail_workers" ]; then echo '{"ok":false,"error":{"code":"unavailable","message":"orca is down"}}'; exit 1; fi
     if [ -f "$FAKE_DIR/workers.json" ]; then cat "$FAKE_DIR/workers.json"; else echo '{"ok":true,"result":{"workers":[]}}'; fi ;;
   "orchestration worker-start")
     if [ -f "$FAKE_DIR/fail_start" ]; then
@@ -1175,4 +1176,276 @@ fn already_released_terminals_are_not_released_again() {
     assert_eq!(env.log().matches("worker-release").count(), 1);
     assert!(step(&env, "terminals").starts_with("skipped: no unreleased"));
     assert!(!env.repo.join(".claude/worktrees/t-1").exists());
+}
+
+fn steps(env: &Env, name: &str) -> Vec<String> {
+    events_of(env, "T-1", &format!("cleanup_{name}"))
+}
+
+#[test]
+fn partly_landed_branch_is_kept() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    fs::write(wt.join("second.txt"), "two\n").unwrap();
+    git(&wt, &["add", "second.txt"]);
+    git(&wt, &["commit", "-q", "-m", "second"]);
+    env.sr(&["task", "done", "T-1"]);
+    assert!(wt.is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let w = step(&env, "worktree");
+    assert!(
+        w.contains("1 commit(s) whose changes are not on main"),
+        "{w}"
+    );
+}
+
+#[test]
+fn content_only_in_a_merge_commit_is_not_landed() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&wt, &["checkout", "-q", "-b", "side", "HEAD~1"]);
+    fs::write(wt.join("side.txt"), "s\n").unwrap();
+    git(&wt, &["add", "side.txt"]);
+    git(&wt, &["commit", "-q", "-m", "side"]);
+    git(&wt, &["checkout", "-q", "sr/t-1"]);
+    git(&wt, &["merge", "-q", "--no-ff", "--no-commit", "side"]);
+    fs::write(wt.join("e.txt"), "evil\n").unwrap();
+    git(&wt, &["add", "e.txt"]);
+    git(&wt, &["commit", "-q", "-m", "merge side"]);
+    git(&env.repo, &["cherry-pick", "sr/t-1~1"]);
+    git(&env.repo, &["cherry-pick", "side"]);
+    assert_eq!(
+        git(&env.repo, &["cherry", "main", "sr/t-1"])
+            .matches('+')
+            .count(),
+        0
+    );
+
+    env.sr(&["task", "done", "T-1"]);
+    assert!(wt.join("e.txt").exists());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let w = step(&env, "worktree");
+    assert!(
+        w.contains("changes in a merge commit, or reverted on main"),
+        "{w}"
+    );
+}
+
+#[test]
+fn landed_then_reverted_on_base_is_not_landed() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    fs::write(env.repo.join("other.txt"), "x\n").unwrap();
+    git(&env.repo, &["add", "other.txt"]);
+    git(&env.repo, &["commit", "-q", "-m", "other"]);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    git(&env.repo, &["revert", "--no-edit", "HEAD"]);
+    assert!(
+        !Command::new("git")
+            .arg("-C")
+            .arg(&env.repo)
+            .args(["merge-base", "--is-ancestor", "sr/t-1", "main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    env.sr(&["task", "done", "T-1"]);
+    assert!(wt.is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
+    assert!(step(&env, "worktree").starts_with("skipped: kept"));
+}
+
+#[test]
+fn ignored_files_keep_the_worktree_but_build_output_does_not() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    fs::write(wt.join(".gitignore"), ".env\ntarget/\n").unwrap();
+    git(&wt, &["add", ".gitignore"]);
+    git(&wt, &["commit", "-q", "-m", "ignore"]);
+    git(&env.repo, &["cherry-pick", "main..sr/t-1"]);
+    fs::create_dir(wt.join("target")).unwrap();
+    fs::write(wt.join("target/out.o"), "x").unwrap();
+    fs::write(wt.join(".env"), "SECRET=1\n").unwrap();
+
+    let out = env.sr(&["task", "done", "T-1"]);
+    assert!(wt.join(".env").exists());
+    let w = step(&env, "worktree");
+    assert!(
+        w.contains("ignored files that are not build output: .env"),
+        "{w}"
+    );
+    assert!(!w.contains("target"), "{w}");
+    assert!(out.contains(".env"), "{out}");
+    assert!(branch_exists(&env, "sr/t-1"));
+
+    fs::remove_file(wt.join(".env")).unwrap();
+    env.sr(&["task", "cleanup", "T-1"]);
+    assert!(!wt.exists());
+    let w = steps(&env, "worktree").pop().unwrap();
+    assert!(w.contains("build output deleted: target/"), "{w}");
+    assert!(!branch_exists(&env, "sr/t-1"));
+}
+
+#[test]
+fn modified_tracked_file_keeps_the_worktree() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    fs::write(wt.join("README"), "changed\n").unwrap();
+    env.sr(&["task", "done", "T-1"]);
+    assert_eq!(fs::read_to_string(wt.join("README")).unwrap(), "changed\n");
+    assert!(step(&env, "worktree").contains("1 uncommitted or untracked"));
+    assert!(branch_exists(&env, "sr/t-1"));
+}
+
+#[test]
+fn unreadable_orca_skips_all_cleanup() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    fs::write(env.root.join("fail_workers"), "").unwrap();
+    let out = env.sr_in(&env.repo, &["task", "done", "T-1"], &[]);
+    assert!(out.status.success());
+    fs::remove_file(env.root.join("fail_workers")).unwrap();
+    assert!(!env.log().contains("worker-release"));
+    assert!(wt.is_dir());
+    assert!(step(&env, "terminals").contains("could not read Orca"));
+    for s in ["worktree", "branch", "trust"] {
+        assert_eq!(step(&env, s), "skipped: Orca state unknown", "{s}");
+    }
+}
+
+#[test]
+fn reported_worker_with_a_live_terminal_skips_cleanup() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    env.set_inbox(json!([{"id": "msg_d", "run_id": "run_fake", "type": "worker_done",
+        "from_handle": "term_x", "to_handle": "run:run_fake", "subject": "ok", "body": "done",
+        "created_at": "2026-11-20T11:00:00Z",
+        "payload": json!({"taskId": "task_fake1", "dispatchId": "ctx_fake1", "outcome": "succeeded"}).to_string()}]));
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "succeeded", "liveness": "live"}]));
+    env.sr(&["task", "done", "T-1"]);
+    assert!(!env.log().contains("worker-release"));
+    assert!(wt.is_dir());
+    assert!(step(&env, "terminals").contains("still running"));
+}
+
+#[test]
+fn branch_being_rebased_in_another_worktree_is_kept() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    git(&env.repo, &["worktree", "remove", wt.to_str().unwrap()]);
+    let other = env.root.join("other");
+    git(
+        &env.repo,
+        &["worktree", "add", "-q", other.to_str().unwrap(), "sr/t-1"],
+    );
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&other)
+        .args([
+            "rebase",
+            "-q",
+            "--force-rebase",
+            "--exec",
+            "false",
+            "HEAD~1",
+        ])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "the exec stops the rebase");
+    assert!(
+        git(&env.repo, &["worktree", "list", "--porcelain"]).contains("detached"),
+        "the rebasing worktree shows as detached"
+    );
+
+    env.sr(&["task", "done", "T-1"]);
+    assert!(branch_exists(&env, "sr/t-1"));
+    let b = step(&env, "branch");
+    assert!(b.contains("a rebase of it is in progress in"), "{b}");
+    assert!(b.contains(other.to_str().unwrap()), "{b}");
+}
+
+#[test]
+fn failed_fetch_keeps_the_worktree_and_branch() {
+    let env = setup(true);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    git(&env.repo, &["push", "-q", "origin", "main"]);
+    let origin = env.root.join("origin.git");
+    let moved = env.root.join("gone.git");
+    fs::rename(&origin, &moved).unwrap();
+    env.sr(&["task", "done", "T-1"]);
+    fs::rename(&moved, &origin).unwrap();
+    assert!(wt.is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let w = step(&env, "worktree");
+    assert!(w.contains("could not fetch origin/main"), "{w}");
+    assert!(step(&env, "branch").contains("could not fetch origin/main"));
+    assert_eq!(step(&env, "trust"), "skipped: the worktree remains");
+
+    env.sr(&["task", "cleanup", "T-1"]);
+    assert!(!wt.exists(), "{:?}", steps(&env, "worktree"));
+    assert!(!branch_exists(&env, "sr/t-1"));
+}
+
+#[test]
+fn task_without_a_worktree_skips_cleanup() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "Never started"]);
+    env.sr(&["task", "cancel", "T-1"]);
+    assert!(step(&env, "terminals").starts_with("skipped: no unreleased"));
+    for s in ["worktree", "branch", "trust"] {
+        assert_eq!(
+            step(&env, s),
+            "skipped: the task never had a worktree",
+            "{s}"
+        );
+    }
+    env.sr(&["task", "cleanup", "T-1"]);
+    assert_eq!(steps(&env, "worktree").len(), 2);
+}
+
+#[test]
+fn closed_task_cleanup_is_retried_once_the_worker_exits() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    assert!(
+        env.sr_err(&["task", "cleanup", "T-1"])
+            .contains("close it with")
+    );
+    assert!(steps(&env, "worktree").is_empty());
+
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "ready", "liveness": "live"}]));
+    env.sr(&["task", "done", "T-1"]);
+    assert!(wt.is_dir());
+
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "stopped", "liveness": "exited"}]));
+    let out = env.sr(&["task", "cleanup", "T-1"]);
+    assert!(out.contains("cleanup  worktree"), "{out}");
+    assert!(!wt.exists());
+    assert!(!branch_exists(&env, "sr/t-1"));
+    assert_untrusted(&env, &wt);
+    for s in ["terminals", "worktree", "branch", "trust"] {
+        let all = steps(&env, s);
+        assert_eq!(all.len(), 2, "{s}: {all:?}");
+        assert!(all[0].starts_with("skipped"), "{s}: {all:?}");
+        assert!(all[1].starts_with("taken"), "{s}: {all:?}");
+    }
+    env.sr(&["task", "cleanup", "T-1"]);
+    assert_eq!(env.log().matches("worker-release").count(), 1);
+    assert!(steps(&env, "worktree")[2].contains("already gone"));
+    assert_eq!(env.task("T-1")["task"]["status"], "done");
 }

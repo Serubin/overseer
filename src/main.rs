@@ -168,6 +168,13 @@ enum TaskCmd {
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
     },
+    /// Retry cleanup for a done or canceled task, by the same rules as done and cancel.
+    Cleanup {
+        task: String,
+        /// Keep the worktree, branch and trust; still release settled worker terminals.
+        #[arg(long)]
+        keep_worktree: bool,
+    },
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -256,6 +263,10 @@ fn run(cli: Cli) -> Result<()> {
                 keep_worktree,
                 confirm_workspace.as_deref(),
             ),
+            TaskCmd::Cleanup {
+                task,
+                keep_worktree,
+            } => app::task_cleanup(&mut ctx, &task, keep_worktree),
         },
         Cmd::Answer {
             question,

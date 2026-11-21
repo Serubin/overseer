@@ -667,6 +667,27 @@ pub fn task_finish(
     Ok(())
 }
 
+/// Reruns cleanup for a closed task, e.g. after a skip; same steps and events as close.
+pub fn task_cleanup(ctx: &mut Ctx, task: &str, keep_worktree: bool) -> Result<()> {
+    let fresh = ctx.try_ingest();
+    let id = store::parse_task_id(task)?;
+    require_task(&ctx.conn, id)?;
+    let st = status::task_status(&ctx.conn, id)?;
+    if !matches!(st, Status::Done | Status::Canceled) {
+        bail!("T-{id} is {st}; close it with `sr task done` or `sr task cancel`");
+    }
+    cleanup::run(
+        &ctx.conn,
+        &ctx.orca,
+        id,
+        &cleanup::Options {
+            keep_worktree,
+            orca_state_fresh: fresh,
+        },
+    );
+    Ok(())
+}
+
 // ---- task start ---------------------------------------------------------------------------
 
 pub struct StartArgs {
