@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::orca::{self, Orca};
 use crate::status::{self, Status};
-use crate::{db, git, ingest, spec, store, trust, view};
+use crate::{cleanup, db, git, ingest, spec, store, trust, view};
 
 pub struct Ctx {
     pub conn: Connection,
@@ -29,8 +29,17 @@ impl Ctx {
 
     /// Ingest failures are reported but do not block reading local state.
     pub fn ingest(&mut self) {
-        if let Err(e) = ingest::ingest(&mut self.conn, &self.orca) {
-            eprintln!("sr: warning: Orca ingest failed, state may be stale: {e:#}");
+        self.try_ingest();
+    }
+
+    /// Like `ingest`, returning whether Orca's state was read.
+    pub fn try_ingest(&mut self) -> bool {
+        match ingest::ingest(&mut self.conn, &self.orca) {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!("sr: warning: Orca ingest failed, state may be stale: {e:#}");
+                false
+            }
         }
     }
 
@@ -613,14 +622,16 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Closes a task, then cleans up after it (`cleanup::run`); cleanup never blocks the close.
 pub fn task_finish(
     ctx: &mut Ctx,
     task: &str,
     kind: &str,
     reason: Option<&str>,
+    keep_worktree: bool,
     confirm: Option<&str>,
 ) -> Result<()> {
-    ctx.ingest();
+    let fresh = ctx.try_ingest();
     let id = store::parse_task_id(task)?;
     require_task(&ctx.conn, id)?;
     let action = if kind == "done" {
@@ -644,6 +655,15 @@ pub fn task_finish(
     record_cross(&ctx.conn, id, "coordinator", cross)?;
     store::add_event(&ctx.conn, id, None, kind, "coordinator", reason, None)?;
     println!("T-{id} {kind}");
+    cleanup::run(
+        &ctx.conn,
+        &ctx.orca,
+        id,
+        &cleanup::Options {
+            keep_worktree,
+            orca_state_fresh: fresh,
+        },
+    );
     Ok(())
 }
 

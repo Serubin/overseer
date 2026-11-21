@@ -65,7 +65,7 @@ sr task list            # this workspace; --all for every workspace; --json for 
 sr task show T-3        # brief, questions, worker state, recent events; --json available
 sr task start T-3       # worktree + trust + Orca worker; --agent, --base, --fresh
 sr task done T-3 --reason "merged #42"
-sr task cancel T-3 --reason "superseded by T-5"
+sr task cancel T-3 --reason "superseded by T-5"   # both take --keep-worktree
 ```
 
 Write a brief a worker can finish without you: the goal, what done looks like, files or
@@ -77,6 +77,14 @@ enforced.
 Orca, and starts the worker. Starting again after a failed attempt, including a start that failed before the worker ran,
 retries the same Orca task with `--retry-of`; pass `--fresh` to start a new Orca task from the current brief instead.
 Several workers may run in one task worktree.
+
+`sr task done` and `sr task cancel` close the task, then clean up (D-12): they release the
+task's settled worker terminals, and remove the worktree, delete `sr/t-<n>` and drop the
+worktree's trust entries only when the tree is clean and its work has landed on the base
+(rebase and squash merges count). A worker that is still running stops all cleanup; stop it
+first if you want the worktree gone. `--keep-worktree` keeps the worktree, branch and trust
+but still releases terminals. Each step appears in `sr task show` as a `cleanup_*` event with
+the reason anything was kept; cleanup is not retried, so clean up a kept worktree by hand.
 
 ## Tasks in other workspaces
 

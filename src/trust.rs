@@ -1,4 +1,4 @@
-//! Marks a task worktree trusted in a per-account Claude config (D-6).
+//! Marks task worktrees trusted, and untrusted on cleanup, in per-account Claude configs (D-6).
 
 use std::fs;
 use std::io::Write;
@@ -65,8 +65,7 @@ fn is_trusted(projects: &Map<String, Value>, path: &str) -> bool {
 
 /// Adds `worktree` to `config`'s trusted projects, only if `repo_root` is already trusted there.
 ///
-/// Claude sessions rewrite the file concurrently, so the write is a same-directory atomic
-/// rename guarded by a compare-before-rename and a re-read; it retries on interference.
+/// The write is a same-directory atomic rename guarded against concurrent rewrites (`rewrite`).
 /// Returns `RootUntrusted` (downcastable) when the root is not trusted.
 pub fn trust_worktree(config: &Path, repo_root: &str, worktree: &str) -> Result<Trusted> {
     mark_trusted(config, worktree, Some(repo_root))
@@ -78,7 +77,100 @@ pub fn trust_root(config: &Path, repo_root: &str) -> Result<Trusted> {
 }
 
 fn mark_trusted(config: &Path, path: &str, require_root: Option<&str>) -> Result<Trusted> {
-    let worktree = path;
+    rewrite(
+        config,
+        |doc| {
+            let projects = doc
+                .get(PROJECTS)
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(root) = require_root
+                && !is_trusted(&projects, root)
+            {
+                return Err(RootUntrusted {
+                    config: config.to_owned(),
+                    root: root.to_owned(),
+                }
+                .into());
+            }
+            if is_trusted(&projects, path) {
+                return Ok(Edit::Keep(Trusted::AlreadyTrusted));
+            }
+            let entry = doc
+                .entry(PROJECTS)
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .context("projects is not an object")?
+                .entry(path.to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            entry
+                .as_object_mut()
+                .context("existing project entry is not an object")?
+                .insert(TRUST_KEY.into(), Value::Bool(true));
+            Ok(Edit::Write(Trusted::Added))
+        },
+        |doc| {
+            doc.get(PROJECTS)
+                .and_then(Value::as_object)
+                .is_some_and(|p| is_trusted(p, path))
+        },
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Untrusted {
+    Removed,
+    NotPresent,
+}
+
+/// Removes the trust flag `trust_worktree` set for `worktree`, and its entry if nothing else
+/// is left in it. Never touches `repo_root` or any other entry; same atomic write as trust.
+pub fn untrust_worktree(config: &Path, repo_root: &str, worktree: &str) -> Result<Untrusted> {
+    if Path::new(worktree) == Path::new(repo_root) {
+        bail!("refusing to untrust the repo root {repo_root}");
+    }
+    rewrite(
+        config,
+        |doc| {
+            let Some(projects) = doc.get_mut(PROJECTS).and_then(Value::as_object_mut) else {
+                return Ok(Edit::Keep(Untrusted::NotPresent));
+            };
+            let Some(entry) = projects.get_mut(worktree).and_then(Value::as_object_mut) else {
+                return Ok(Edit::Keep(Untrusted::NotPresent));
+            };
+            if entry.shift_remove(TRUST_KEY).is_none() {
+                return Ok(Edit::Keep(Untrusted::NotPresent));
+            }
+            if entry.is_empty() {
+                projects.shift_remove(worktree);
+            }
+            Ok(Edit::Write(Untrusted::Removed))
+        },
+        |doc| {
+            doc.get(PROJECTS)
+                .and_then(Value::as_object)
+                .and_then(|p| p.get(worktree))
+                .and_then(|e| e.get(TRUST_KEY))
+                .is_none()
+        },
+    )
+}
+
+enum Edit<R> {
+    Keep(R),
+    Write(R),
+}
+
+/// Applies `edit` to `config` and replaces it atomically, then re-reads it and checks `confirm`.
+///
+/// Claude sessions rewrite the file concurrently, so the rename is guarded by a
+/// compare-before-rename and retried on interference.
+fn rewrite<R>(
+    config: &Path,
+    mut edit: impl FnMut(&mut Map<String, Value>) -> Result<Edit<R>>,
+    confirm: impl Fn(&Map<String, Value>) -> bool,
+) -> Result<R> {
     let target =
         fs::canonicalize(config).with_context(|| format!("resolving {}", config.display()))?;
     let dir = target.parent().context("config has no parent directory")?;
@@ -87,44 +179,21 @@ fn mark_trusted(config: &Path, path: &str, require_root: Option<&str>) -> Result
         let mode = fs::metadata(&target)?.permissions().mode() & 0o7777;
         let mut doc: Value = serde_json::from_slice(&before)
             .with_context(|| format!("parsing {}", target.display()))?;
-        let root_obj = doc
+        let obj = doc
             .as_object_mut()
             .context("Claude config is not a JSON object")?;
-        let projects = root_obj
-            .get(PROJECTS)
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        if let Some(root) = require_root
-            && !is_trusted(&projects, root)
-        {
-            return Err(RootUntrusted {
-                config: config.to_owned(),
-                root: root.to_owned(),
-            }
-            .into());
-        }
-        if is_trusted(&projects, worktree) {
-            return Ok(Trusted::AlreadyTrusted);
-        }
-        let projects = root_obj
-            .entry(PROJECTS)
-            .or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut()
-            .context("projects is not an object")?;
-        let entry = projects
-            .entry(worktree.to_owned())
-            .or_insert_with(|| Value::Object(Map::new()));
-        entry
-            .as_object_mut()
-            .context("existing project entry is not an object")?
-            .insert(TRUST_KEY.into(), Value::Bool(true));
+        let result = match edit(obj)? {
+            Edit::Keep(r) => return Ok(r),
+            Edit::Write(r) => r,
+        };
 
         let mut tmp = tempfile::Builder::new()
             .prefix(".claude.json.sr-")
             .tempfile_in(dir)?;
         let mut body = serde_json::to_vec_pretty(&doc)?;
-        body.push(b'\n');
+        if before.last() == Some(&b'\n') {
+            body.push(b'\n');
+        }
         tmp.write_all(&body)?;
         tmp.as_file()
             .set_permissions(fs::Permissions::from_mode(mode))?;
@@ -140,16 +209,12 @@ fn mark_trusted(config: &Path, path: &str, require_root: Option<&str>) -> Result
         }
 
         let after: Value = serde_json::from_slice(&fs::read(&target)?)?;
-        let ok = after
-            .get(PROJECTS)
-            .and_then(Value::as_object)
-            .is_some_and(|p| is_trusted(p, worktree));
-        if ok {
-            return Ok(Trusted::Added);
+        if after.as_object().is_some_and(&confirm) {
+            return Ok(result);
         }
     }
     bail!(
-        "could not confirm trust for {worktree} in {} after {MAX_TRIES} tries (file kept changing)",
+        "could not confirm the change to {} after {MAX_TRIES} tries (file kept changing)",
         config.display()
     )
 }
@@ -274,5 +339,71 @@ mod tests {
         fs::write(&p, b"not json").unwrap();
         assert!(trust_worktree(&p, "/r", "/r/w").is_err());
         assert_eq!(fs::read(&p).unwrap(), b"not json");
+    }
+
+    #[test]
+    fn untrust_restores_the_file_byte_for_byte() {
+        for newline in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join(".claude.json");
+            let mut body = serde_json::to_vec_pretty(&serde_json::json!({
+                "zFirst": 1,
+                "projects": {
+                    "/r": {"hasTrustDialogAccepted": true, "allowedTools": ["x"]},
+                    "/other": {"hasTrustDialogAccepted": true}
+                },
+                "aLast": {"k": "v"}
+            }))
+            .unwrap();
+            if newline {
+                body.push(b'\n');
+            }
+            fs::write(&p, &body).unwrap();
+            trust_worktree(&p, "/r", "/r/w").unwrap();
+            assert_ne!(fs::read(&p).unwrap(), body);
+            assert_eq!(
+                untrust_worktree(&p, "/r", "/r/w").unwrap(),
+                Untrusted::Removed
+            );
+            assert_eq!(fs::read(&p).unwrap(), body, "newline={newline}");
+            assert_eq!(
+                untrust_worktree(&p, "/r", "/r/w").unwrap(),
+                Untrusted::NotPresent
+            );
+            assert_eq!(fs::read(&p).unwrap(), body);
+        }
+    }
+
+    #[test]
+    fn untrust_keeps_other_keys_of_the_worktree_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_cfg(
+            dir.path(),
+            &serde_json::json!({"projects": {
+                "/r": {"hasTrustDialogAccepted": true},
+                "/r/w": {"hasTrustDialogAccepted": true, "history": [1]}
+            }}),
+        );
+        assert_eq!(
+            untrust_worktree(&cfg, "/r", "/r/w").unwrap(),
+            Untrusted::Removed
+        );
+        let v: Value = serde_json::from_slice(&fs::read(&cfg).unwrap()).unwrap();
+        assert_eq!(v["projects"]["/r/w"], serde_json::json!({"history": [1]}));
+        assert_eq!(v["projects"]["/r"]["hasTrustDialogAccepted"], true);
+        let mode = fs::metadata(&cfg).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn untrust_refuses_the_repo_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_cfg(
+            dir.path(),
+            &serde_json::json!({"projects": {"/r": {"hasTrustDialogAccepted": true}}}),
+        );
+        let before = fs::read(&cfg).unwrap();
+        assert!(untrust_worktree(&cfg, "/r", "/r/").is_err());
+        assert_eq!(fs::read(&cfg).unwrap(), before);
     }
 }

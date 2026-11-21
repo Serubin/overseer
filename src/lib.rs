@@ -1,6 +1,7 @@
 //! Overseer: `sr` owns task state in SQLite and drives Orca workers.
 
 pub mod app;
+pub mod cleanup;
 pub mod db;
 pub mod git;
 pub mod ingest;

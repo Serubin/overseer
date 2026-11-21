@@ -142,3 +142,36 @@ except to add a `Superseded by` line.
 - **Trade-off accepted:** The refusal prints the flag with the task's workspace filled in, so
   a careless caller can still paste it; the check makes the crossing deliberate and recorded,
   not impossible.
+
+## D-12: Cleanup on `sr task done` and `sr task cancel`
+
+- **Date:** 2026-11-20
+- **Decision:** After recording the `done` or `canceled` event, `sr` cleans up in order and
+  records each step as a `cleanup_<step>` event whose body starts `taken`, `skipped` or
+  `failed`. Cleanup never stops the task from closing.
+  1. `terminals`: releases (`worker-release`) every settled attempt not already released. If
+     any attempt is still running, or Orca's worker list could not be read, nothing else runs.
+  2. `worktree`: `git worktree remove` without `--force`, only when the tree has no
+     uncommitted or untracked paths, no rebase, merge, cherry-pick, revert or bisect in
+     progress, and its `HEAD` has landed on the base. Ignored files it deletes are named in
+     the event.
+  3. `branch`: deletes `sr/t-<n>` only once its worktree is gone, no other worktree has it
+     checked out, and it has landed by the same test. The delete is `git update-ref -d <ref>
+     <tested sha>`, so a branch that moved after the check is kept.
+  4. `trust`: once the worktree is gone, removes `hasTrustDialogAccepted` for its path from
+     each recorded `.claude.json`, and the path's entry if nothing else is left in it. The repo
+     root and every other entry are untouched; the write is D-6's atomic replace, and the
+     file is not rewritten when there is nothing to remove.
+
+  "Landed" compares content against `origin/<base>` (fetched first) or the local `<base>`
+  without a remote: the tip is an ancestor of base, or `git cherry` finds every patch on
+  base (rebase), or `git merge-tree --write-tree` of the tip into base yields base's own tree
+  (squash). `--keep-worktree` skips steps 2 to 4 and still releases terminals.
+- **Why:** D-4 asks for cleanup only when the work has landed and the tree is clean. Squash
+  and rebase merges rewrite SHAs, so a SHA test would keep landed work forever, and `git branch
+  -d` refuses squash-merged branches; the compare-and-swap delete is gated on sr's own content
+  test instead of `-D`. Trust for a path that no longer holds a worktree only widens what a
+  later checkout at that path would be trusted to run.
+- **Trade-off accepted:** Trust is removed by path, from every recorded config, without a
+  record of which config `sr task start` changed; the path is one `sr` created and refuses to
+  reuse. Cleanup that was skipped is not retried by a later command.

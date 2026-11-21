@@ -1,4 +1,4 @@
-//! Minimal git helpers; nothing here is destructive.
+//! Minimal git helpers; nothing here is destructive (cleanup.rs owns the removals).
 
 use std::path::Path;
 use std::process::Command;
@@ -21,6 +21,20 @@ pub fn run(dir: &Path, args: &[&str]) -> Result<String> {
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// Runs git and returns whether it exited 0, with stdout; errors only if git cannot run.
+pub fn run_status(dir: &Path, args: &[&str]) -> Result<(bool, String)> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .with_context(|| format!("running git {}", args.join(" ")))?;
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+    ))
 }
 
 fn try_run(dir: &Path, args: &[&str]) -> Option<String> {
