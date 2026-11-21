@@ -81,9 +81,9 @@ Several workers may run in one task worktree.
 
 `sr task done` and `sr task cancel` close the task, then clean up (D-12): they release the
 task's settled worker terminals, and remove the worktree, delete `sr/t-<n>` and drop the
-worktree's trust entries only when the tree is clean and its work has landed on the base
-(rebase and squash merges count; content only in a merge commit, or reverted on the base,
-does not). A worker whose terminal is still live, even after `worker_done`, or whose liveness
+worktree's trust entries only when the tree is clean and its work has landed on the repo's
+base from `sr init`, whatever `--base` the task was started from (rebase and squash merges
+count; content only in a merge commit, or reverted on the base, does not). A worker whose terminal is still live, even after `worker_done`, or whose liveness
 Orca has not reported, stops all cleanup; so does an Orca worker list sr could not read. A
 worker Orca no longer reports at all also stops cleanup, because Orca forgetting a dispatch, or
 not finding its terminal, does not prove it ended. Check that it has (close a leftover terminal

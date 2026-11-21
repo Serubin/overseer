@@ -121,6 +121,7 @@ Orca error fails at once. Options:
 
 - `--agent <agent>`: the Orca agent to start (default `claude`).
 - `--base <branch>`: base for a new worktree (default: the repo's base from `sr init`).
+  Cleanup still judges landed against the repo's base, not this one.
 - `--fresh`: after a failed attempt, start a new Orca task instead of retrying the last one
   with `--retry-of`.
 - `--confirm-workspace <path|orca-id>`: act on a task from another workspace (see

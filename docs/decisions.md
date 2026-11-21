@@ -207,8 +207,11 @@ except to add a `Superseded by` line.
      other entry is untouched; the write is D-6's atomic replace, and the file is not
      rewritten when there is nothing to remove.
 
-  "Landed" is a content test against `origin/<base>` or, without a remote, the local
-  `<base>`: the tip is an ancestor of base, or `git merge-tree --write-tree` of the tip into
+  "Landed" is a content test against the repo's trunk: `origin/<base>` or, without a remote,
+  the local `<base>`, where `<base>` is the base `sr init` recorded for the repo. The base a
+  task was started from (`sr task start --base`) plays no part, so a task stacked on another
+  task's branch is cleaned up once its work reaches the trunk, and work that has reached only
+  the start base is kept. The tip is an ancestor of base, or `git merge-tree --write-tree` of the tip into
   base merges cleanly and yields base's own tree. Both commit ids are resolved in the repo
   with `--no-replace-objects`; every check after that (object type, ancestry, the merge,
   base's tree and the `git cherry` count) runs in a scratch bare repo that borrows the repo's
@@ -230,7 +233,9 @@ except to add a `Superseded by` line.
   tip's changes. That is the same attacker grafts and replace refs assumed, with more effort,
   and is out of scope: the landed test guards against honest mistakes and repo configuration
   steering a merge, not against a worker set on destroying its own work.
-- **Why:** D-4 asks for cleanup only when the work has landed and the tree is clean. Squash
+- **Why:** D-4 asks for cleanup only when the work has landed and the tree is clean. Work is
+  landed when it is on the trunk; a start base such as `sr/t-<n>` is itself unlanded work, and
+  testing against it kept fully merged stacked tasks forever. Squash
   and rebase merges rewrite SHAs, so a SHA test would keep landed work forever, and `git branch
   -d` refuses squash-merged branches; the compare-and-swap delete is gated on sr's own content
   test instead of `-D`. Patch-id matching is not a landed test because it ignores merge
