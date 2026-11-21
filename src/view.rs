@@ -1,0 +1,164 @@
+//! Read models shared by `sr task list|show` and the UI.
+
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+
+use crate::status::{self, Status};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskRow {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub status: Status,
+    pub repo: String,
+    pub workspace: String,
+    pub worktree: Option<String>,
+    pub branch: Option<String>,
+    /// Open wait kinds, one entry per wait.
+    pub waits: Vec<String>,
+    /// Open user_input waits plus unanswered escalations.
+    pub needs_you: usize,
+    pub running_workers: usize,
+    pub last_worker: Option<WorkerRow>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkerRow {
+    pub dispatch_id: String,
+    pub agent: Option<String>,
+    pub state: Option<String>,
+    pub liveness: Option<String>,
+    pub outcome: Option<String>,
+    pub started_at: String,
+}
+
+pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.id, t.title, t.kind, r.path, w.path, t.worktree, t.branch
+         FROM task t JOIN workspace w ON w.id = t.workspace_id JOIN repo r ON r.id = w.repo_id
+         WHERE ?1 IS NULL OR t.workspace_id = ?1 ORDER BY t.id",
+    )?;
+    let base = stmt
+        .query_map(params![workspace_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    base.into_iter()
+        .map(|(id, title, kind, repo, workspace, worktree, branch)| {
+            let facts = status::load_facts(conn, id)?;
+            let open_user_input = facts
+                .open_wait_kinds
+                .iter()
+                .filter(|k| *k == "user_input")
+                .count();
+            let running_workers = facts.attempts.iter().filter(|a| a.is_running()).count();
+            Ok(TaskRow {
+                id: format!("T-{id}"),
+                title,
+                kind,
+                status: status::derive(&facts),
+                repo,
+                workspace,
+                worktree,
+                branch,
+                needs_you: open_user_input + facts.open_escalations,
+                waits: facts.open_wait_kinds,
+                running_workers,
+                last_worker: last_worker(conn, id)?,
+            })
+        })
+        .collect()
+}
+
+fn last_worker(conn: &Connection, task_id: i64) -> Result<Option<WorkerRow>> {
+    Ok(conn
+        .query_row(
+            "SELECT orca_dispatch_id, agent, orca_state, liveness, outcome, started_at
+             FROM attempt WHERE task_id = ?1 ORDER BY id DESC LIMIT 1",
+            params![task_id],
+            |r| {
+                Ok(WorkerRow {
+                    dispatch_id: r.get(0)?,
+                    agent: r.get(1)?,
+                    state: r.get(2)?,
+                    liveness: r.get(3)?,
+                    outcome: r.get(4)?,
+                    started_at: r.get(5)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+#[derive(Debug, Serialize)]
+pub struct QuestionRow {
+    pub id: String,
+    pub task: String,
+    pub kind: String,
+    pub text: String,
+    pub options: Option<String>,
+    pub asked_at: String,
+    pub answer: Option<String>,
+}
+
+pub fn questions(
+    conn: &Connection,
+    task_id: Option<i64>,
+    open_only: bool,
+) -> Result<Vec<QuestionRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, task_id, kind, text, options, asked_at, answer FROM question
+         WHERE (?1 IS NULL OR task_id = ?1) AND (?2 = 0 OR answer IS NULL) ORDER BY id",
+    )?;
+    let rows = stmt
+        .query_map(params![task_id, open_only], |r| {
+            Ok(QuestionRow {
+                id: format!("Q-{}", r.get::<_, i64>(0)?),
+                task: format!("T-{}", r.get::<_, i64>(1)?),
+                kind: r.get(2)?,
+                text: r.get(3)?,
+                options: r.get(4)?,
+                asked_at: r.get(5)?,
+                answer: r.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+#[derive(Debug, Serialize)]
+pub struct EventRow {
+    pub at: String,
+    pub kind: String,
+    pub actor: String,
+    pub body: Option<String>,
+}
+
+pub fn events(conn: &Connection, task_id: i64, limit: usize) -> Result<Vec<EventRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT created_at, kind, actor, body FROM
+           (SELECT * FROM task_event WHERE task_id = ?1 ORDER BY id DESC LIMIT ?2)
+         ORDER BY id",
+    )?;
+    let rows = stmt
+        .query_map(params![task_id, limit as i64], |r| {
+            Ok(EventRow {
+                at: r.get(0)?,
+                kind: r.get(1)?,
+                actor: r.get(2)?,
+                body: r.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}

@@ -1,0 +1,327 @@
+//! Derived task status (PLAN.md "Data model", D-3). Nothing here is ever stored.
+
+use std::fmt;
+
+use anyhow::Result;
+use rusqlite::{Connection, params};
+use serde::Serialize;
+
+/// Consecutive failed attempts that trip the retry breaker.
+pub const RETRY_BREAKER: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Todo,
+    Waiting,
+    InProgress,
+    NeedsAttention,
+    Failed,
+    Done,
+    Canceled,
+}
+
+impl Status {
+    pub const ALL: [Status; 7] = [
+        Status::NeedsAttention,
+        Status::Waiting,
+        Status::InProgress,
+        Status::Todo,
+        Status::Failed,
+        Status::Done,
+        Status::Canceled,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Todo => "todo",
+            Status::Waiting => "waiting",
+            Status::InProgress => "in_progress",
+            Status::NeedsAttention => "needs_attention",
+            Status::Failed => "failed",
+            Status::Done => "done",
+            Status::Canceled => "canceled",
+        }
+    }
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AttemptFacts {
+    pub outcome: Option<String>,
+    pub orca_state: Option<String>,
+    pub liveness: Option<String>,
+    pub attention: Vec<String>,
+}
+
+impl AttemptFacts {
+    /// Reads `outcome, orca_state, liveness` starting at column `at`; attention is left empty.
+    pub fn from_columns(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Self> {
+        Ok(AttemptFacts {
+            outcome: r.get(at)?,
+            orca_state: r.get(at + 1)?,
+            liveness: r.get(at + 2)?,
+            attention: Vec::new(),
+        })
+    }
+
+    pub fn is_running(&self) -> bool {
+        let ended_state = matches!(
+            self.orca_state.as_deref(),
+            Some("succeeded" | "failed" | "stopped" | "canceled" | "cancelled")
+        );
+        self.outcome.is_none() && !ended_state && self.liveness.as_deref() != Some("exited")
+    }
+
+    /// An ended attempt that did not report success counts as failed.
+    pub fn is_failed(&self) -> bool {
+        if self.is_running() {
+            return false;
+        }
+        match self.outcome.as_deref() {
+            Some(o) => o == "failed",
+            None => self.orca_state.as_deref() != Some("succeeded"),
+        }
+    }
+
+    fn flagged_failure(&self) -> bool {
+        self.attention.iter().any(|a| a == "failure")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Terminal {
+    Done,
+    Canceled,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TaskFacts {
+    pub terminal: Option<Terminal>,
+    pub open_wait_kinds: Vec<String>,
+    pub open_escalations: usize,
+    /// Oldest first.
+    pub attempts: Vec<AttemptFacts>,
+}
+
+pub fn derive(f: &TaskFacts) -> Status {
+    match f.terminal {
+        Some(Terminal::Done) => return Status::Done,
+        Some(Terminal::Canceled) => return Status::Canceled,
+        None => {}
+    }
+    let running: Vec<_> = f.attempts.iter().filter(|a| a.is_running()).collect();
+    let trailing_failures = f
+        .attempts
+        .iter()
+        .rev()
+        .take_while(|a| a.is_failed())
+        .count();
+    if f.open_escalations > 0
+        || trailing_failures >= RETRY_BREAKER
+        || running.iter().any(|a| a.flagged_failure())
+    {
+        return Status::NeedsAttention;
+    }
+    if running.is_empty() && f.attempts.last().is_some_and(|a| a.is_failed()) {
+        return Status::Failed;
+    }
+    if !f.open_wait_kinds.is_empty() {
+        return Status::Waiting;
+    }
+    if !running.is_empty() {
+        return Status::InProgress;
+    }
+    Status::Todo
+}
+
+/// Loads the facts for one task from the DB.
+pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
+    let terminal = conn
+        .query_row(
+            "SELECT kind FROM task_event WHERE task_id = ?1 AND kind IN ('done', 'canceled')
+             ORDER BY id DESC LIMIT 1",
+            params![task_id],
+            |r| r.get::<_, String>(0),
+        )
+        .map(|k| {
+            if k == "done" {
+                Terminal::Done
+            } else {
+                Terminal::Canceled
+            }
+        })
+        .ok();
+    let mut stmt = conn.prepare_cached(
+        "SELECT kind FROM wait WHERE task_id = ?1 AND closed_at IS NULL ORDER BY id",
+    )?;
+    let open_wait_kinds = stmt
+        .query_map(params![task_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    let open_escalations: i64 = conn.query_row(
+        "SELECT count(*) FROM question WHERE task_id = ?1 AND kind = 'escalation' AND answer IS NULL",
+        params![task_id],
+        |r| r.get(0),
+    )?;
+    let open_escalations = open_escalations as usize;
+    let mut stmt = conn.prepare_cached(
+        "SELECT outcome, orca_state, liveness, attention FROM attempt WHERE task_id = ?1 ORDER BY id",
+    )?;
+    let attempts = stmt
+        .query_map(params![task_id], |r| {
+            let attention: Option<String> = r.get(3)?;
+            Ok(AttemptFacts {
+                outcome: r.get(0)?,
+                orca_state: r.get(1)?,
+                liveness: r.get(2)?,
+                attention: attention
+                    .and_then(|a| serde_json::from_str(&a).ok())
+                    .unwrap_or_default(),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(TaskFacts {
+        terminal,
+        open_wait_kinds,
+        open_escalations,
+        attempts,
+    })
+}
+
+pub fn task_status(conn: &Connection, task_id: i64) -> Result<Status> {
+    Ok(derive(&load_facts(conn, task_id)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn running() -> AttemptFacts {
+        AttemptFacts {
+            orca_state: Some("ready".into()),
+            liveness: Some("live".into()),
+            ..Default::default()
+        }
+    }
+    fn ended(outcome: &str) -> AttemptFacts {
+        AttemptFacts {
+            outcome: Some(outcome.into()),
+            orca_state: Some(outcome.into()),
+            liveness: Some("exited".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn no_attempts_is_todo() {
+        assert_eq!(derive(&TaskFacts::default()), Status::Todo);
+    }
+
+    #[test]
+    fn terminal_events_win() {
+        let f = TaskFacts {
+            terminal: Some(Terminal::Done),
+            open_escalations: 2,
+            attempts: vec![running()],
+            ..Default::default()
+        };
+        assert_eq!(derive(&f), Status::Done);
+        let f = TaskFacts {
+            terminal: Some(Terminal::Canceled),
+            ..f
+        };
+        assert_eq!(derive(&f), Status::Canceled);
+    }
+
+    #[test]
+    fn running_attempt_is_in_progress() {
+        let f = TaskFacts {
+            attempts: vec![running()],
+            ..Default::default()
+        };
+        assert_eq!(derive(&f), Status::InProgress);
+    }
+
+    #[test]
+    fn open_wait_beats_running() {
+        let f = TaskFacts {
+            open_wait_kinds: vec!["user_input".into()],
+            attempts: vec![running()],
+            ..Default::default()
+        };
+        assert_eq!(derive(&f), Status::Waiting);
+    }
+
+    #[test]
+    fn last_failed_attempt_is_failed_unless_retry_running() {
+        let mut f = TaskFacts {
+            attempts: vec![ended("failed")],
+            ..Default::default()
+        };
+        assert_eq!(derive(&f), Status::Failed);
+        f.attempts.push(running());
+        assert_eq!(derive(&f), Status::InProgress);
+    }
+
+    #[test]
+    fn exit_without_worker_done_is_failed() {
+        let f = TaskFacts {
+            attempts: vec![AttemptFacts {
+                orca_state: Some("stopped".into()),
+                liveness: Some("exited".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(derive(&f), Status::Failed);
+    }
+
+    #[test]
+    fn success_without_done_event_returns_to_todo() {
+        let f = TaskFacts {
+            attempts: vec![ended("succeeded")],
+            ..Default::default()
+        };
+        assert_eq!(derive(&f), Status::Todo);
+    }
+
+    #[test]
+    fn escalation_needs_attention() {
+        let f = TaskFacts {
+            open_escalations: 1,
+            open_wait_kinds: vec!["user_input".into()],
+            attempts: vec![running()],
+            ..Default::default()
+        };
+        assert_eq!(derive(&f), Status::NeedsAttention);
+    }
+
+    #[test]
+    fn retry_breaker_trips_after_consecutive_failures() {
+        let mut f = TaskFacts {
+            attempts: vec![ended("failed"); RETRY_BREAKER - 1],
+            ..Default::default()
+        };
+        assert_eq!(derive(&f), Status::Failed);
+        f.attempts.push(ended("failed"));
+        assert_eq!(derive(&f), Status::NeedsAttention);
+        f.attempts.insert(1, ended("succeeded"));
+        assert_eq!(derive(&f), Status::Failed);
+    }
+
+    #[test]
+    fn orca_failure_flag_on_live_worker_needs_attention() {
+        let mut a = running();
+        a.attention = vec!["failure".into()];
+        let f = TaskFacts {
+            attempts: vec![a],
+            ..Default::default()
+        };
+        assert_eq!(derive(&f), Status::NeedsAttention);
+    }
+}

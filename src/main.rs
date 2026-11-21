@@ -1,0 +1,220 @@
+//! `sr`: the Overseer CLI.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand, ValueEnum};
+
+use sr::app::{self, Ctx, InitArgs, StartArgs};
+use sr::db;
+
+#[derive(Parser)]
+#[command(
+    name = "sr",
+    version,
+    about = "Overseer: coordinate Claude workers on top of Orca"
+)]
+struct Cli {
+    /// SQLite database path [env: SR_DB] [default: ~/.local/share/overseer/sr.db]
+    #[arg(long, global = true)]
+    db: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Register the current Orca workspace as a coordinator workspace.
+    Init {
+        /// Claude config to trust task worktrees into; repeatable. Default: ~/.claude-*/.claude.json
+        #[arg(long = "claude-config", value_name = "PATH")]
+        claude_configs: Vec<PathBuf>,
+        /// Base branch for task worktrees. Default: origin's HEAD, else main/master.
+        #[arg(long)]
+        base: Option<String>,
+        /// Objective for the Orca run.
+        #[arg(long)]
+        objective: Option<String>,
+    },
+    /// Manage tasks.
+    #[command(subcommand)]
+    Task(TaskCmd),
+    /// Answer a worker's question (or escalation) and reply through Orca.
+    Answer {
+        /// Question id, Q-n.
+        question: String,
+        text: String,
+    },
+    /// List open questions.
+    Questions {
+        /// Include answered questions.
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Append a note to a task. Inside a task worktree the task comes from SR_TASK or the path.
+    Note {
+        /// `[T-n] <text>`
+        #[arg(num_args = 1..=2, required = true, value_name = "ARGS")]
+        args: Vec<String>,
+    },
+    /// Serve the read-only status page on 127.0.0.1.
+    Ui {
+        /// Port; 0 picks a free one.
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Kind {
+    Build,
+    Debug,
+    Misc,
+}
+
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Kind::Build => "build",
+            Kind::Debug => "debug",
+            Kind::Misc => "misc",
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum TaskCmd {
+    /// Add a task to the current workspace; prints its id.
+    Add {
+        title: String,
+        #[arg(long, value_enum, default_value = "misc")]
+        kind: Kind,
+        #[arg(long)]
+        brief: Option<String>,
+        /// Read the brief from a file, or `-` for stdin.
+        #[arg(long, value_name = "PATH")]
+        brief_file: Option<PathBuf>,
+        /// Workspace path or Orca id [env: SR_WORKSPACE]
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
+    },
+    /// List tasks in the current workspace.
+    List {
+        /// All workspaces.
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
+    },
+    /// Show one task with its questions and recent events.
+    Show {
+        task: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create the task worktree if needed, trust it, and start a worker.
+    Start {
+        task: String,
+        #[arg(long, default_value = "claude")]
+        agent: String,
+        /// Base branch for a new worktree (default: the repo's base).
+        #[arg(long)]
+        base: Option<String>,
+        /// Start a new Orca task even if the last attempt failed (no --retry-of).
+        #[arg(long)]
+        fresh: bool,
+    },
+    /// Mark a task done.
+    Done {
+        task: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Cancel a task.
+    Cancel {
+        task: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let db_path = match cli.db {
+        Some(p) => p,
+        None => db::default_path()?,
+    };
+    let mut ctx = Ctx::open(db_path)?;
+    match cli.cmd {
+        Cmd::Init {
+            claude_configs,
+            base,
+            objective,
+        } => app::init(
+            &mut ctx,
+            InitArgs {
+                claude_configs,
+                base,
+                objective,
+            },
+        ),
+        Cmd::Task(t) => match t {
+            TaskCmd::Add {
+                title,
+                kind,
+                brief,
+                brief_file,
+                workspace,
+            } => {
+                let brief = app::read_brief(brief, brief_file)?;
+                app::task_add(
+                    &mut ctx,
+                    workspace.as_deref(),
+                    &title,
+                    kind.as_str(),
+                    &brief,
+                )
+            }
+            TaskCmd::List {
+                all,
+                json,
+                workspace,
+            } => app::task_list(&mut ctx, workspace.as_deref(), all, json),
+            TaskCmd::Show { task, json } => app::task_show(&mut ctx, &task, json),
+            TaskCmd::Start {
+                task,
+                agent,
+                base,
+                fresh,
+            } => app::task_start(&mut ctx, &task, StartArgs { agent, base, fresh }),
+            TaskCmd::Done { task, reason } => {
+                app::task_finish(&mut ctx, &task, "done", reason.as_deref())
+            }
+            TaskCmd::Cancel { task, reason } => {
+                app::task_finish(&mut ctx, &task, "canceled", reason.as_deref())
+            }
+        },
+        Cmd::Answer { question, text } => app::answer(&mut ctx, &question, &text),
+        Cmd::Questions { all, json } => app::questions(&mut ctx, all, json),
+        Cmd::Note { args } => match args.as_slice() {
+            [text] => app::note(&mut ctx, None, text),
+            [task, text] => app::note(&mut ctx, Some(task), text),
+            _ => unreachable!("clap enforces 1..=2 args"),
+        },
+        Cmd::Ui { port } => sr::ui::serve(&mut ctx, port),
+    }
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("sr: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}

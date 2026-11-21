@@ -1,0 +1,253 @@
+//! Marks a task worktree trusted in a per-account Claude config (D-6).
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value};
+
+const TRUST_KEY: &str = "hasTrustDialogAccepted";
+const MAX_TRIES: usize = 5;
+const PROJECTS: &str = "projects";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trusted {
+    Added,
+    AlreadyTrusted,
+}
+
+#[derive(Debug)]
+pub struct RootUntrusted {
+    pub config: PathBuf,
+    pub root: String,
+}
+
+impl std::fmt::Display for RootUntrusted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} does not trust the repo root {}; trust it in Claude first",
+            self.config.display(),
+            self.root
+        )
+    }
+}
+
+impl std::error::Error for RootUntrusted {}
+
+/// Default configs: every `~/.claude-*/.claude.json` that exists.
+pub fn default_configs() -> Result<Vec<PathBuf>> {
+    let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
+    let mut found = Vec::new();
+    for entry in fs::read_dir(&home).with_context(|| format!("reading {}", home.display()))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(".claude-") {
+            let cfg = entry.path().join(".claude.json");
+            if cfg.is_file() {
+                found.push(cfg);
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+fn is_trusted(projects: &Map<String, Value>, path: &str) -> bool {
+    projects
+        .get(path)
+        .and_then(|p| p.get(TRUST_KEY))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+/// Adds `worktree` to `config`'s trusted projects, only if `repo_root` is already trusted there.
+///
+/// Claude sessions rewrite the file concurrently, so the write is a same-directory atomic
+/// rename guarded by a compare-before-rename and a re-read; it retries on interference.
+/// Returns `RootUntrusted` (downcastable) when the root is not trusted.
+pub fn trust_worktree(config: &Path, repo_root: &str, worktree: &str) -> Result<Trusted> {
+    let target =
+        fs::canonicalize(config).with_context(|| format!("resolving {}", config.display()))?;
+    let dir = target.parent().context("config has no parent directory")?;
+    for _ in 0..MAX_TRIES {
+        let before = fs::read(&target).with_context(|| format!("reading {}", target.display()))?;
+        let mode = fs::metadata(&target)?.permissions().mode() & 0o7777;
+        let mut doc: Value = serde_json::from_slice(&before)
+            .with_context(|| format!("parsing {}", target.display()))?;
+        let root_obj = doc
+            .as_object_mut()
+            .context("Claude config is not a JSON object")?;
+        let projects = root_obj
+            .get(PROJECTS)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if !is_trusted(&projects, repo_root) {
+            return Err(RootUntrusted {
+                config: config.to_owned(),
+                root: repo_root.to_owned(),
+            }
+            .into());
+        }
+        if is_trusted(&projects, worktree) {
+            return Ok(Trusted::AlreadyTrusted);
+        }
+        let projects = root_obj
+            .get_mut(PROJECTS)
+            .and_then(Value::as_object_mut)
+            .context("projects is not an object")?;
+        let entry = projects
+            .entry(worktree.to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        entry
+            .as_object_mut()
+            .context("existing project entry is not an object")?
+            .insert(TRUST_KEY.into(), Value::Bool(true));
+
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".claude.json.sr-")
+            .tempfile_in(dir)?;
+        let mut body = serde_json::to_vec_pretty(&doc)?;
+        body.push(b'\n');
+        tmp.write_all(&body)?;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))?;
+        tmp.as_file().sync_all()?;
+
+        if fs::read(&target)? != before {
+            continue;
+        }
+        tmp.persist(&target)
+            .with_context(|| format!("replacing {}", target.display()))?;
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+
+        let after: Value = serde_json::from_slice(&fs::read(&target)?)?;
+        let ok = after
+            .get(PROJECTS)
+            .and_then(Value::as_object)
+            .is_some_and(|p| is_trusted(p, worktree));
+        if ok {
+            return Ok(Trusted::Added);
+        }
+    }
+    bail!(
+        "could not confirm trust for {worktree} in {} after {MAX_TRIES} tries (file kept changing)",
+        config.display()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_cfg(dir: &Path, v: &Value) -> PathBuf {
+        let p = dir.join(".claude.json");
+        fs::write(&p, serde_json::to_vec_pretty(v).unwrap()).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        p
+    }
+
+    #[test]
+    fn adds_trust_and_preserves_everything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_cfg(
+            dir.path(),
+            &serde_json::json!({
+                "zFirst": 1,
+                "projects": {
+                    "/r": {"hasTrustDialogAccepted": true, "allowedTools": ["x"]},
+                    "/r/.claude/worktrees/t-1": {"history": [1]}
+                },
+                "aLast": {"k": "v"}
+            }),
+        );
+        let got = trust_worktree(&cfg, "/r", "/r/.claude/worktrees/t-1").unwrap();
+        assert_eq!(got, Trusted::Added);
+        let v: Value = serde_json::from_slice(&fs::read(&cfg).unwrap()).unwrap();
+        let keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["zFirst", "projects", "aLast"]);
+        assert_eq!(v["projects"]["/r"]["allowedTools"][0], "x");
+        let wt = &v["projects"]["/r/.claude/worktrees/t-1"];
+        assert_eq!(wt["hasTrustDialogAccepted"], true);
+        assert_eq!(wt["history"][0], 1);
+        let mode = fs::metadata(&cfg).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let leftovers: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(leftovers.len(), 1, "temp file left behind");
+    }
+
+    #[test]
+    fn second_call_is_a_no_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_cfg(
+            dir.path(),
+            &serde_json::json!({"projects": {"/r": {"hasTrustDialogAccepted": true}}}),
+        );
+        trust_worktree(&cfg, "/r", "/r/w").unwrap();
+        let before = fs::read(&cfg).unwrap();
+        assert_eq!(
+            trust_worktree(&cfg, "/r", "/r/w").unwrap(),
+            Trusted::AlreadyTrusted
+        );
+        assert_eq!(fs::read(&cfg).unwrap(), before);
+    }
+
+    #[test]
+    fn refuses_when_root_untrusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = serde_json::json!({
+            "projects": {
+                "/r": {"hasTrustDialogAccepted": false},
+                "/parent": {"hasTrustDialogAccepted": true}
+            }
+        });
+        let cfg = write_cfg(dir.path(), &original);
+        let before = fs::read(&cfg).unwrap();
+        let err = trust_worktree(&cfg, "/r", "/r/w").unwrap_err();
+        assert!(err.downcast_ref::<RootUntrusted>().is_some(), "{err}");
+        assert_eq!(fs::read(&cfg).unwrap(), before, "file must be untouched");
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let cfg2 = write_cfg(dir2.path(), &serde_json::json!({}));
+        assert!(
+            trust_worktree(&cfg2, "/r", "/r/w")
+                .unwrap_err()
+                .downcast_ref::<RootUntrusted>()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn writes_through_a_symlinked_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = write_cfg(
+            dir.path(),
+            &serde_json::json!({"projects": {"/r": {"hasTrustDialogAccepted": true}}}),
+        );
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        trust_worktree(&link, "/r", "/r/w").unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let v: Value = serde_json::from_slice(&fs::read(&real).unwrap()).unwrap();
+        assert_eq!(v["projects"]["/r/w"]["hasTrustDialogAccepted"], true);
+    }
+
+    #[test]
+    fn rejects_non_json_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(".claude.json");
+        fs::write(&p, b"not json").unwrap();
+        assert!(trust_worktree(&p, "/r", "/r/w").is_err());
+        assert_eq!(fs::read(&p).unwrap(), b"not json");
+    }
+}

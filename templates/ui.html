@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="{{ refresh_secs }}">
+<meta name="referrer" content="no-referrer">
+<title>Overseer</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header>
+  <h1>Overseer</h1>
+  {% if needs_you > 0 %}<span class="badge needs">{{ needs_you }} need you</span>{% else %}<span class="badge calm">nothing needs you</span>{% endif %}
+  <nav>
+    group by
+    {% if group_by == "repo" %}<strong>repo</strong>{% else %}<a href="/?t={{ token }}&amp;group=repo">repo</a>{% endif %}
+    ·
+    {% if group_by == "workspace" %}<strong>workspace</strong>{% else %}<a href="/?t={{ token }}&amp;group=workspace">workspace</a>{% endif %}
+  </nav>
+  <span class="stamp">updated {{ generated_at }}</span>
+</header>
+{% if groups.is_empty() %}
+<p class="empty">No tasks yet. Add one with <code>sr task add</code>.</p>
+{% endif %}
+{% for g in groups %}
+<section class="group">
+  <h2>{{ g.name }} {% if g.needs_you > 0 %}<span class="badge needs">{{ g.needs_you }} need you</span>{% endif %}</h2>
+  <div class="lanes">
+  {% for lane in g.lanes %}
+    <div class="lane lane-{{ lane.status }}">
+      <h3>{{ lane.label }} <span class="count">{{ lane.tasks.len() }}</span></h3>
+      {% for t in lane.tasks %}
+      <article class="card">
+        <div class="card-head"><span class="id">{{ t.id }}</span> <span class="kind">{{ t.kind }}</span>
+          {% if t.needs_you > 0 %}<span class="badge needs">needs you</span>{% endif %}</div>
+        <div class="title">{{ t.title }}</div>
+        {% if !t.waits.is_empty() %}<div class="chips">{% for w in t.waits %}<span class="chip chip-{{ w }}">{{ w }}</span>{% endfor %}</div>{% endif %}
+        {% match t.last_worker %}{% when Some with (w) %}
+        <div class="worker">{{ w.agent.as_deref().unwrap_or("worker") }} · {{ w.dispatch_id }} · {{ w.state.as_deref().unwrap_or("starting") }}{% if t.running_workers > 1 %} · {{ t.running_workers }} running{% endif %}</div>
+        {% when None %}<div class="worker idle">no worker yet</div>{% endmatch %}
+        {% if g.show_workspace %}<div class="where">{{ t.workspace }}</div>{% endif %}
+      </article>
+      {% endfor %}
+    </div>
+  {% endfor %}
+  </div>
+</section>
+{% endfor %}
+</body>
+</html>
