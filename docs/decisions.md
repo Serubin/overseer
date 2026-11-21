@@ -37,6 +37,7 @@ except to add a `Superseded by` line.
   `canceled`.
 - **Why:** User was unsure between one status with a reason and separate statuses. A task can
   wait on CI and on the user at the same time; separate status fields could disagree.
+- **Superseded by:** D-9 (adds `review` to the status set).
 
 ## D-4: What "done" means depends on the kind
 
@@ -83,3 +84,28 @@ except to add a `Superseded by` line.
 - **Decision:** The project is Overseer; the CLI binary is `sr`. Replaces the working name
   `coord`.
 - **Why:** User's choice.
+
+## D-8: `sr init` trusts the repo root in every configured Claude account
+
+- **Date:** 2026-11-20
+- **Decision:** `sr init` marks the repo root trusted in each configured per-account
+  `.claude.json` that does not trust it yet, using the same atomic replace and re-read check
+  as worktree trust. Task worktrees are then trusted in every account. Extends D-6, whose
+  rule that a worktree is trusted only where its repo root is trusted still holds.
+- **Why:** User's choice. The first real config check found `~/.claude-work` not trusting the
+  coordinator repo, so `sr` would have skipped that account and its workers would stop at the
+  trust prompt.
+- **Trade-off accepted:** Trusting the root lets that repo's project settings and hooks run
+  under every configured account, not only the one the user trusted it from.
+
+## D-9: `review` status when the latest attempt succeeded
+
+- **Date:** 2026-11-20
+- **Decision:** A task whose latest attempt succeeded (`worker_done` with
+  `outcome=succeeded`) and that has no `done` or `canceled` event is `review`. It replaces the
+  fallback to `todo` and has its own swimlane in the UI. Full status set: `todo`, `waiting`,
+  `in_progress`, `review`, `needs_attention`, `failed`, `done`, `canceled`. Supersedes the
+  status set in D-3.
+- **Why:** User's choice. Until now a finished worker dropped its task back to `todo`.
+  Nothing beyond the status is built yet; a verifier step is still being discussed with the
+  user.

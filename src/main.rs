@@ -27,7 +27,11 @@ struct Cli {
 enum Cmd {
     /// Register the current Orca workspace as a coordinator workspace.
     Init {
-        /// Claude config to trust task worktrees into; repeatable. Default: ~/.claude-*/.claude.json
+        /// Orca worktree selector for the coordinator workspace (e.g. path:/repo). Default: current.
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Claude config to trust the repo and its task worktrees in; repeatable.
+        /// Default: ~/.claude-*/.claude.json
         #[arg(long = "claude-config", value_name = "PATH")]
         claude_configs: Vec<PathBuf>,
         /// Base branch for task worktrees. Default: origin's HEAD, else main/master.
@@ -151,12 +155,14 @@ fn run(cli: Cli) -> Result<()> {
     let mut ctx = Ctx::open(db_path)?;
     match cli.cmd {
         Cmd::Init {
+            workspace,
             claude_configs,
             base,
             objective,
         } => app::init(
             &mut ctx,
             InitArgs {
+                workspace,
                 claude_configs,
                 base,
                 objective,

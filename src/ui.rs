@@ -110,6 +110,7 @@ fn label(s: Status) -> &'static str {
         Status::NeedsAttention => "Needs attention",
         Status::Waiting => "Waiting",
         Status::InProgress => "In progress",
+        Status::Review => "Review",
         Status::Todo => "To do",
         Status::Failed => "Failed",
         Status::Done => "Done",
@@ -348,5 +349,6 @@ mod tests {
         assert!(html.contains("1 need you"));
         assert!(html.contains("claude · ctx_1 · ready"));
         assert!(!html.contains("<script"), "page has no scripts at all");
+        assert!(html.contains("lane lane-review"), "review has its own lane");
     }
 }

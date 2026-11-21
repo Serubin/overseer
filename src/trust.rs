@@ -69,6 +69,16 @@ fn is_trusted(projects: &Map<String, Value>, path: &str) -> bool {
 /// rename guarded by a compare-before-rename and a re-read; it retries on interference.
 /// Returns `RootUntrusted` (downcastable) when the root is not trusted.
 pub fn trust_worktree(config: &Path, repo_root: &str, worktree: &str) -> Result<Trusted> {
+    mark_trusted(config, worktree, Some(repo_root))
+}
+
+/// Trusts `repo_root` itself in `config` (D-8), with the same atomic write as `trust_worktree`.
+pub fn trust_root(config: &Path, repo_root: &str) -> Result<Trusted> {
+    mark_trusted(config, repo_root, None)
+}
+
+fn mark_trusted(config: &Path, path: &str, require_root: Option<&str>) -> Result<Trusted> {
+    let worktree = path;
     let target =
         fs::canonicalize(config).with_context(|| format!("resolving {}", config.display()))?;
     let dir = target.parent().context("config has no parent directory")?;
@@ -85,10 +95,12 @@ pub fn trust_worktree(config: &Path, repo_root: &str, worktree: &str) -> Result<
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        if !is_trusted(&projects, repo_root) {
+        if let Some(root) = require_root
+            && !is_trusted(&projects, root)
+        {
             return Err(RootUntrusted {
                 config: config.to_owned(),
-                root: repo_root.to_owned(),
+                root: root.to_owned(),
             }
             .into());
         }
@@ -96,8 +108,9 @@ pub fn trust_worktree(config: &Path, repo_root: &str, worktree: &str) -> Result<
             return Ok(Trusted::AlreadyTrusted);
         }
         let projects = root_obj
-            .get_mut(PROJECTS)
-            .and_then(Value::as_object_mut)
+            .entry(PROJECTS)
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
             .context("projects is not an object")?;
         let entry = projects
             .entry(worktree.to_owned())
@@ -220,6 +233,18 @@ mod tests {
                 .downcast_ref::<RootUntrusted>()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn trust_root_adds_root_without_a_prior_projects_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_cfg(dir.path(), &serde_json::json!({"numStartups": 1}));
+        assert_eq!(trust_root(&cfg, "/r").unwrap(), Trusted::Added);
+        assert_eq!(trust_root(&cfg, "/r").unwrap(), Trusted::AlreadyTrusted);
+        let v: Value = serde_json::from_slice(&fs::read(&cfg).unwrap()).unwrap();
+        assert_eq!(v["projects"]["/r"]["hasTrustDialogAccepted"], true);
+        assert_eq!(v["numStartups"], 1);
+        assert_eq!(trust_worktree(&cfg, "/r", "/r/w").unwrap(), Trusted::Added);
     }
 
     #[test]

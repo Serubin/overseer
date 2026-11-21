@@ -37,12 +37,14 @@ sr init
 It resolves the workspace with `orca worktree current`, records the repo and its base
 branch, creates the Orca run, sets the repo's non-Orca worktrees to `show`, and records which
 Claude configs to trust task worktrees into (every `~/.claude-*/.claude.json` by default;
-pass `--claude-config <path>` one or more times to choose). Re-running it is safe: it keeps
-the run.
+pass `--claude-config <path>` one or more times to choose). It also trusts the repo root in
+each of those configs (D-8). It prints the workspace it recorded; if that is not the
+coordinator workspace (for example `orca worktree current` resolved to the main checkout),
+rerun with `--workspace <selector>` such as `--workspace path:/abs/path`. Re-running is
+safe: it keeps the run.
 
-Task worktrees are trusted only in configs that already trust the repo root. If `sr task
-start` says no account trusts the root, ask the user to open Claude once in the repo root and
-accept the trust prompt; do not edit `.claude.json` yourself.
+Task worktrees are trusted only in configs that trust the repo root. If `sr task start` says
+no account trusts the root, rerun `sr init`; do not edit `.claude.json` yourself.
 
 ## Tasks
 
@@ -62,8 +64,8 @@ enforced.
 
 `sr task start` creates `<repo>/.claude/worktrees/t-<n>` on branch `sr/t-<n>` from
 `origin/<base>` (local `<base>` when there is no remote), attaches it under this workspace in
-Orca, and starts the worker. Starting again after a failed attempt retries the same Orca task
-with `--retry-of`; pass `--fresh` to start a new Orca task from the current brief instead.
+Orca, and starts the worker. Starting again after a failed attempt, including a start that failed before the worker ran,
+retries the same Orca task with `--retry-of`; pass `--fresh` to start a new Orca task from the current brief instead.
 Several workers may run in one task worktree.
 
 ## Status
@@ -72,8 +74,9 @@ Status is derived, never set by hand:
 
 | Status | Meaning |
 |---|---|
-| `todo` | no worker running (also after a worker succeeded, until you mark it done) |
+| `todo` | no worker has finished successfully and none is running |
 | `in_progress` | a worker is running |
+| `review` | the latest worker reported success; check it, then mark it done or start another |
 | `waiting` | an open wait; `user_input` means a question is waiting for an answer |
 | `needs_attention` | an escalation is unanswered, Orca flagged a live worker, or 3 attempts failed in a row |
 | `failed` | the last attempt failed and none is running |

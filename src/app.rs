@@ -48,19 +48,31 @@ fn cwd() -> Result<PathBuf> {
 // ---- init -------------------------------------------------------------------------------
 
 pub struct InitArgs {
+    pub workspace: Option<String>,
     pub claude_configs: Vec<PathBuf>,
     pub base: Option<String>,
     pub objective: Option<String>,
 }
 
 pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
-    let cur = ctx.orca.json(["worktree", "current", "--json"])?;
+    let (cur, source) = match &args.workspace {
+        Some(sel) => (
+            ctx.orca
+                .json(["worktree", "show", "--worktree", sel.as_str(), "--json"])?,
+            "orca worktree show",
+        ),
+        None => (
+            ctx.orca.json(["worktree", "current", "--json"])?,
+            "orca worktree current",
+        ),
+    };
     let wt = cur
         .get("worktree")
-        .context("orca worktree current: no worktree in output")?;
+        .with_context(|| format!("{source}: no worktree in output"))?;
     let field = |k: &str| wt.get(k).and_then(Value::as_str).map(str::to_owned);
-    let orca_id = field("id").context("orca worktree current: no id")?;
-    let ws_path = field("path").context("orca worktree current: no path")?;
+    let orca_id = field("id").with_context(|| format!("{source}: no id"))?;
+    let ws_path = field("path").with_context(|| format!("{source}: no path"))?;
+    let ws_name = field("displayName").unwrap_or_else(|| ws_path.clone());
     let orca_repo_id = field("repoId");
     let branch = field("branch").map(|b| b.strip_prefix("refs/heads/").unwrap_or(&b).to_owned());
 
@@ -83,6 +95,15 @@ pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
                 .map(|p| p.to_string_lossy().into_owned())
         })
         .collect::<Result<Vec<_>>>()?;
+
+    let mut trust_lines = Vec::new();
+    for c in &configs {
+        let line = match trust::trust_root(Path::new(c), &repo_path)? {
+            trust::Trusted::Added => format!("{c} (repo root trusted now)"),
+            trust::Trusted::AlreadyTrusted => format!("{c} (repo root already trusted)"),
+        };
+        trust_lines.push(line);
+    }
 
     ctx.orca.run([
         "repo",
@@ -156,7 +177,12 @@ pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
     tx.commit()?;
     ctx.ingest();
 
-    println!("workspace  {ws_path}");
+    println!("workspace  {ws_name} ({ws_path}) [{orca_id}]");
+    if args.workspace.is_none() {
+        println!(
+            "           from `{source}`; pass --workspace <selector> if this is not the coordinator"
+        );
+    }
     println!(
         "repo       {repo_path} (base {base}{})",
         remote.map(|r| format!(", origin {r}")).unwrap_or_default()
@@ -167,7 +193,7 @@ pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
             "trust      none: no ~/.claude-*/.claude.json found; workers may stop at the trust prompt"
         );
     }
-    for c in &configs {
+    for c in &trust_lines {
         println!("trust      {c}");
     }
     Ok(())
@@ -555,13 +581,15 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
         "--json".into(),
     ]);
 
-    let started = ctx
-        .orca
-        .run(&cmd)
-        .and_then(|out| orca::parse_worker_start(&out));
-    let ws = match started {
+    let raw = ctx.orca.run_raw(&cmd)?;
+    let ws = match orca::parse_worker_start(&raw.stdout) {
         Ok(ws) => ws,
         Err(e) => {
+            let e = if raw.status.success() {
+                e
+            } else {
+                anyhow::anyhow!("{}", raw.failure_message())
+            };
             store::add_event(
                 &ctx.conn,
                 id,
@@ -574,36 +602,84 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
             return Err(e.context(format!("starting a worker for {task_ref}")));
         }
     };
+    let failed = !raw.status.success() || ws.reported_failure();
 
     let tx = ctx.conn.transaction()?;
     tx.execute(
-        "INSERT INTO attempt(task_id, orca_dispatch_id, orca_task_id, retry_of, agent, spec_path)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO attempt(task_id, orca_dispatch_id, orca_task_id, retry_of, agent, spec_path,
+                             orca_state, outcome, failed_stage, last_error)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             id,
             ws.dispatch_id,
             ws.task_id,
             retry.as_ref().map(|r| r.0),
             args.agent,
-            spec_path.as_ref().map(|p| p.to_string_lossy().into_owned())
+            spec_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            failed.then(|| ws.state.clone().unwrap_or_else(|| "failed".into())),
+            failed.then_some("failed"),
+            ws.failed_stage,
+            ws.last_error
         ],
     )?;
     let aid = tx.last_insert_rowid();
-    let what = if retry.is_some() {
-        "retry started"
-    } else {
-        "worker started"
+    let what = match (failed, retry.is_some()) {
+        (true, _) => "start failed",
+        (false, true) => "retry started",
+        (false, false) => "worker started",
     };
-    store::add_event(
-        &tx,
-        id,
-        Some(aid),
-        "attempt_started",
-        "sr",
-        Some(&format!("{what}: {} ({})", ws.dispatch_id, args.agent)),
-        None,
-    )?;
+    let detail = if failed {
+        format!(
+            "{what}: {} ({}) failedStage={} lastError={}",
+            ws.dispatch_id,
+            args.agent,
+            ws.failed_stage.as_deref().unwrap_or("-"),
+            ws.last_error.as_deref().unwrap_or("-")
+        )
+    } else {
+        format!("{what}: {} ({})", ws.dispatch_id, args.agent)
+    };
+    let kind = if failed {
+        "start_failed"
+    } else {
+        "attempt_started"
+    };
+    store::add_event(&tx, id, Some(aid), kind, "sr", Some(&detail), None)?;
     tx.commit()?;
+
+    if failed {
+        if let Some(d) = &ws.release_dispatch {
+            let released = ctx.orca.run([
+                "orchestration",
+                "worker-release",
+                "--dispatch",
+                d.as_str(),
+                "--json",
+            ]);
+            let note = match &released {
+                Ok(_) => format!("released the terminal of {d}"),
+                Err(e) => format!("worker-release {d} failed: {e:#}"),
+            };
+            if released.is_err() {
+                eprintln!("sr: warning: {note}");
+            }
+            store::add_event(
+                &ctx.conn,
+                id,
+                Some(aid),
+                "worker_released",
+                "sr",
+                Some(&note),
+                None,
+            )?;
+        }
+        bail!(
+            "{task_ref}: worker start failed at {} ({}); recorded as attempt {}, the next start retries it",
+            ws.failed_stage.as_deref().unwrap_or("unknown stage"),
+            ws.last_error.as_deref().unwrap_or("no error given"),
+            ws.dispatch_id
+        );
+    }
 
     println!("{task_ref} {what}");
     println!("worktree  {worktree} ({branch})");

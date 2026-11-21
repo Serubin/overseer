@@ -7,7 +7,10 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 
 /// Ordered migrations; index + 1 is the `user_version` after applying it.
-const MIGRATIONS: &[&str] = &[include_str!("migrations/0001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("migrations/0001_init.sql"),
+    include_str!("migrations/0002_failed_start.sql"),
+];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
 pub fn default_path() -> Result<PathBuf> {

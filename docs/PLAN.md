@@ -56,7 +56,8 @@ SQLite, WAL, `busy_timeout`, global at `~/.local/share/overseer/sr.db`.
 
 Event tables are append-only, enforced by triggers. Status is derived: `done`/`canceled` from
 events; `needs_attention` on escalation or a tripped retry breaker; `failed` on a reported
-failure; `waiting` while any wait is open; `in_progress` while a worker runs; else `todo`.
+failure; `waiting` while any wait is open; `in_progress` while a worker runs; `review` when
+the latest attempt succeeded (D-9); else `todo`.
 
 ## Security
 
