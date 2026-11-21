@@ -7,7 +7,7 @@ use rusqlite::{Connection, params};
 
 use crate::orca::Orca;
 use crate::status::AttemptFacts;
-use crate::{git, store, trust};
+use crate::{git, orca, store, trust};
 
 /// The repo state files that mean a git operation is still in progress in a worktree.
 const IN_PROGRESS: [&str; 6] = [
@@ -141,11 +141,7 @@ pub fn run(conn: &Connection, orca: &Orca, id: i64, opts: &Options) {
     }
     match release_terminals(conn, orca, id) {
         Ok(Released::Running(d)) => {
-            step.record(
-                "terminals",
-                Outcome::Skipped,
-                &format!("worker {} is still running; stop it first", d.join(", ")),
-            );
+            step.record("terminals", Outcome::Skipped, &d.join("; "));
             skip_rest("a worker is still running");
             return;
         }
@@ -237,13 +233,15 @@ enum Released {
 
 /// Releases every settled attempt's terminal that sr has not released yet.
 fn release_terminals(conn: &Connection, orca: &Orca, id: i64) -> Result<Released> {
-    let attempts: Vec<(i64, String, AttemptFacts, bool, bool)> = conn
+    type Row = (i64, String, AttemptFacts, bool, bool, Option<String>);
+    let attempts: Vec<Row> = conn
         .prepare(
             "SELECT a.id, a.orca_dispatch_id, a.outcome, a.orca_state, a.liveness,
                     EXISTS(SELECT 1 FROM task_event e
                            WHERE e.attempt_id = a.id AND e.kind = 'worker_released'),
                     EXISTS(SELECT 1 FROM task_event e
-                           WHERE e.attempt_id = a.id AND e.kind = 'attempt_failed')
+                           WHERE e.attempt_id = a.id AND e.kind = 'attempt_failed'),
+                    a.terminal
              FROM attempt a WHERE a.task_id = ?1 ORDER BY a.id",
         )?
         .query_map(params![id], |r| {
@@ -253,21 +251,39 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64) -> Result<Released
                 AttemptFacts::from_columns(r, 2)?,
                 r.get(5)?,
                 r.get(6)?,
+                r.get(7)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
     // A start Orca reported failed never ran the task, so its leftover terminal is releasable.
-    let running: Vec<String> = attempts
-        .iter()
-        .filter(|a| !a.4 && a.2.may_be_live())
-        .map(|a| a.1.clone())
-        .collect();
+    let (mut running, mut gone) = (Vec::new(), Vec::new());
+    for (aid, dispatch, facts, already, start_failed, terminal) in &attempts {
+        if *already || *start_failed || !facts.may_be_live() {
+            continue;
+        }
+        match forgotten_and_closed(orca, dispatch, terminal.as_deref()) {
+            Ok(proof) => gone.push((*aid, proof)),
+            Err(why) => running.push(why),
+        }
+    }
     if !running.is_empty() {
         return Ok(Released::Running(running));
     }
     let (mut released, mut failed) = (Vec::new(), Vec::new());
-    for (aid, dispatch, _, already, _) in attempts {
-        if already {
+    for (aid, proof) in &gone {
+        store::add_event(
+            conn,
+            id,
+            Some(*aid),
+            "worker_released",
+            "sr",
+            Some(proof),
+            None,
+        )?;
+        released.push(proof.clone());
+    }
+    for (aid, dispatch, _, already, _, _) in attempts {
+        if already || gone.iter().any(|g| g.0 == aid) {
             continue;
         }
         let res = orca.run([
@@ -302,6 +318,51 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64) -> Result<Released
     Ok(Released::Done { released, failed })
 }
 
+/// Proof that a worker Orca last saw live has ended: Orca no longer knows its dispatch and its
+/// recorded terminal no longer exists. `Err` says why it may still run and how to release it.
+fn forgotten_and_closed(
+    orca: &Orca,
+    dispatch: &str,
+    terminal: Option<&str>,
+) -> Result<String, String> {
+    let still = format!("worker {dispatch} is still running");
+    match orca.run([
+        "orchestration",
+        "worker-show",
+        "--dispatch",
+        dispatch,
+        "--json",
+    ]) {
+        Ok(_) => return Err(format!("{still}; stop it first")),
+        Err(e) if orca::failure_code(&e) == Some("dispatch_not_found") => {}
+        Err(e) => {
+            return Err(format!(
+                "{still} as far as sr can tell ({e:#}); stop it first"
+            ));
+        }
+    }
+    let Some(t) = terminal else {
+        return Err(format!(
+            "{still} as far as sr can tell: Orca no longer knows it and sr has no terminal \
+             handle to check, so its worktree, branch and trust are kept; close the worker's \
+             terminal in Orca if it is open, then remove them by hand"
+        ));
+    };
+    match orca.run(["terminal", "show", "--terminal", t, "--json"]) {
+        Err(e) if orca::failure_code(&e) == Some("terminal_handle_stale") => Ok(format!(
+            "Orca no longer knows {dispatch} and its terminal {t} is closed; nothing to release"
+        )),
+        Ok(_) => Err(format!(
+            "{still}: Orca no longer knows it but its terminal {t} is open; close it with \
+             `orca terminal close --terminal {t}`, then rerun `sr task cleanup`"
+        )),
+        Err(e) => Err(format!(
+            "{still}: Orca no longer knows it and its terminal {t} could not be checked ({e:#}); \
+             close it with `orca terminal close --terminal {t}`, then rerun `sr task cleanup`"
+        )),
+    }
+}
+
 /// The ref work must have landed on: `origin/<base>` freshly fetched when there is a remote.
 /// `Err(why)` when the fetch failed, since a stale `origin/<base>` cannot prove anything.
 fn base_ref(repo: &Path, t: &TaskRow) -> Result<String, String> {
@@ -321,13 +382,26 @@ fn base_ref(repo: &Path, t: &TaskRow) -> Result<String, String> {
 ///
 /// Landed means `tip` is an ancestor of `base`, or merging `tip` into `base` cleanly leaves
 /// `base`'s tree unchanged; that covers rebase and squash merges and sees content that only
-/// merge commits carry. `git cherry` only counts commits for the message.
+/// merge commits carry. `git cherry` only counts commits for the message. Every check runs in
+/// a scratch repo (`Scratch`), so `repo`'s replace refs, grafts and config cannot sway it.
 pub fn unlanded(repo: &Path, base: &str, tip: &str) -> Result<Option<String>> {
     if !git::ref_exists(repo, base) {
         bail!("base {base} does not exist");
     }
-    let (is_ancestor, _) = git::run_status(repo, &["merge-base", "--is-ancestor", tip, base])?;
-    if is_ancestor {
+    let base_sha = raw_commit(repo, base)?;
+    let tip_sha = raw_commit(repo, tip)?;
+    let scratch = Scratch::new(repo)?;
+    for sha in [&base_sha, &tip_sha] {
+        let (_, kind) = scratch.git(&["cat-file", "-t", sha], &[0])?;
+        if kind != "commit" {
+            bail!("{sha} is a {kind}, not a commit");
+        }
+    }
+    let (code, _) = scratch.git(
+        &["merge-base", "--is-ancestor", &tip_sha, &base_sha],
+        &[0, 1],
+    )?;
+    if code == 0 {
         return Ok(None);
     }
     let short = base
@@ -340,28 +414,31 @@ pub fn unlanded(repo: &Path, base: &str, tip: &str) -> Result<Option<String>> {
              repo's merge drivers"
         )));
     }
-    let base_sha = git::run(
-        repo,
-        &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
-    )?;
-    let tip_sha = git::run(
-        repo,
-        &["rev-parse", "--verify", &format!("{tip}^{{commit}}")],
-    )?;
-    let merged = isolated_merge_tree(repo, &base_sha, &tip_sha)?;
-    let base_tree = git::run(repo, &["rev-parse", &format!("{base_sha}^{{tree}}")])?;
+    let merged = scratch.merge_tree(&base_sha, &tip_sha)?;
+    let (_, base_tree) = scratch.git(&["rev-parse", &format!("{base_sha}^{{tree}}")], &[0])?;
     if merged.as_deref() == Some(base_tree.as_str()) {
         return Ok(None);
     }
-    let pending = git::run(repo, &["cherry", base, tip])?
-        .lines()
-        .filter(|l| l.starts_with('+'))
-        .count();
+    let (_, cherry) = scratch.git(&["cherry", &base_sha, &tip_sha], &[0])?;
+    let pending = cherry.lines().filter(|l| l.starts_with('+')).count();
     Ok(Some(if pending > 0 {
         format!("{pending} commit(s) whose changes are not on {short}")
     } else {
         format!("changes in a merge commit, or reverted on {short}, are not on {short}")
     }))
+}
+
+/// The object id `rev` names, read without replace refs; grafts never change a ref's value.
+fn raw_commit(repo: &Path, rev: &str) -> Result<String> {
+    git::run(
+        repo,
+        &[
+            "--no-replace-objects",
+            "rev-parse",
+            "--verify",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
 }
 
 /// Whether `git --version` output is at least 2.40, the first with `--attr-source`.
@@ -376,61 +453,87 @@ fn supports_isolated_merge(version: &str) -> bool {
     }
 }
 
-/// The tree of a clean merge of `tip` into `base`, or `None` on conflict, judged by content
-/// alone: it runs in a scratch repo borrowing `repo`'s objects, so no config, merge driver or
-/// attribute (`.gitattributes`, `info/attributes`, global or system) of `repo` applies.
-fn isolated_merge_tree(repo: &Path, base: &str, tip: &str) -> Result<Option<String>> {
-    let objects = git::run(
-        repo,
-        &[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "objects",
-        ],
-    )?;
-    let format = git::run(repo, &["rev-parse", "--show-object-format"])?;
-    let scratch = tempfile::tempdir().context("creating a scratch repo for the merge")?;
-    let dir = scratch.path();
-    let git_in = |args: &[&str]| -> Result<(bool, String)> {
+/// A fresh bare repo borrowing `repo`'s objects through alternates, so commits are judged by
+/// content alone: no refs, replace refs, grafts, shallow file, commit-graph, config, merge driver
+/// or attribute (`.gitattributes`, `info/attributes`, global or system) of `repo` applies.
+struct Scratch {
+    dir: tempfile::TempDir,
+}
+
+impl Scratch {
+    fn new(repo: &Path) -> Result<Self> {
+        let objects = git::run(
+            repo,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "objects",
+            ],
+        )?;
+        let format = git::run(repo, &["rev-parse", "--show-object-format"])?;
+        let scratch = Scratch {
+            dir: tempfile::tempdir().context("creating a scratch repo")?,
+        };
+        scratch.git(
+            &[
+                "init",
+                "--quiet",
+                "--bare",
+                &format!("--object-format={format}"),
+            ],
+            &[0],
+        )?;
+        std::fs::write(
+            scratch.dir.path().join("objects/info/alternates"),
+            format!("{objects}\n"),
+        )
+        .context("writing the scratch repo's alternates")?;
+        Ok(scratch)
+    }
+
+    /// Runs git in the scratch repo; an exit code outside `ok` is an error.
+    fn git(&self, args: &[&str], ok: &[i32]) -> Result<(i32, String)> {
         let out = clean_git_env(std::process::Command::new("git"))
             .arg("-C")
-            .arg(dir)
-            .args(["-c", "core.attributesFile=/dev/null"])
+            .arg(self.dir.path())
+            .args([
+                "--no-replace-objects",
+                "-c",
+                "core.attributesFile=/dev/null",
+                "-c",
+                "core.commitGraph=false",
+            ])
             .args(args)
             .output()
             .with_context(|| format!("running git {}", args.join(" ")))?;
-        let conflicted = args.contains(&"merge-tree") && out.status.code() == Some(1);
-        if !out.status.success() && !conflicted {
+        let code = out.status.code().unwrap_or(-1);
+        if !ok.contains(&code) {
             bail!(
                 "git {} failed in the scratch repo: {}",
                 args.join(" "),
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        Ok((
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
-        ))
-    };
-    git_in(&[
-        "init",
-        "--quiet",
-        "--bare",
-        &format!("--object-format={format}"),
-    ])?;
-    std::fs::write(dir.join("objects/info/alternates"), format!("{objects}\n"))
-        .context("writing the scratch repo's alternates")?;
-    let (_, empty) = git_in(&["hash-object", "-w", "-t", "tree", "/dev/null"])?;
-    let (clean, out) = git_in(&[
-        &format!("--attr-source={empty}"),
-        "merge-tree",
-        "--write-tree",
-        "--no-messages",
-        base,
-        tip,
-    ])?;
-    Ok(clean.then(|| out.lines().next().unwrap_or_default().to_owned()))
+        Ok((code, String::from_utf8_lossy(&out.stdout).trim().to_owned()))
+    }
+
+    /// The tree of a clean merge of `tip` into `base`, or `None` on conflict.
+    fn merge_tree(&self, base: &str, tip: &str) -> Result<Option<String>> {
+        let (_, empty) = self.git(&["hash-object", "-w", "-t", "tree", "/dev/null"], &[0])?;
+        let (code, out) = self.git(
+            &[
+                &format!("--attr-source={empty}"),
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                base,
+                tip,
+            ],
+            &[0, 1],
+        )?;
+        Ok((code == 0).then(|| out.lines().next().unwrap_or_default().to_owned()))
+    }
 }
 
 /// Strips every environment variable that could point git at another repo or inject config.
@@ -466,19 +569,32 @@ const BUILD_OUTPUT: [&str; 15] = [
 ];
 const IGNORED_JUNK: [&str; 1] = [".DS_Store"];
 
-/// Whether an ignored path from `git status` is build output: a wholly ignored directory
-/// (listed with a trailing `/`) with an allowlisted name, or a junk file.
-fn is_build_output(path: &str) -> bool {
-    let name = path
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or_default();
-    if path.ends_with('/') {
-        BUILD_OUTPUT.contains(&name)
-    } else {
-        IGNORED_JUNK.contains(&name)
+/// Whether an ignored entry from `git status --ignored=matching` is build output: a junk file,
+/// or anything under an allowlisted directory that an ignore rule matches itself and that holds
+/// no tracked file. A directory whose files merely match a rule like `*.local` is not one.
+fn is_build_output(wt: &Path, entry: &str) -> Result<bool> {
+    let name = entry.rsplit('/').next().unwrap_or_default();
+    if !entry.ends_with('/') && IGNORED_JUNK.contains(&name) {
+        return Ok(true);
     }
+    let parts: Vec<&str> = entry.trim_end_matches('/').split('/').collect();
+    let dirs = if entry.ends_with('/') {
+        parts.len()
+    } else {
+        parts.len() - 1
+    };
+    for i in 0..dirs {
+        if !BUILD_OUTPUT.contains(&parts[i]) {
+            continue;
+        }
+        let dir = format!("{}/", parts[..=i].join("/"));
+        let (ignored, _) = git::run_status(wt, &["check-ignore", "-q", "--", &dir])?;
+        let tracked = git::run(wt, &["ls-files", "-z", "--", &dir])?;
+        if ignored && tracked.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn list_some(paths: &[String]) -> String {
@@ -509,23 +625,28 @@ fn remove_worktree(repo: &Path, worktree: &str, base: &str) -> Result<Result<Str
             Err(e) => return Ok(Err(format!("could not check for {marker}: {e}"))),
         }
     }
-    let head = git::run(wt, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let head = raw_commit(wt, "HEAD")?;
     if let Some(why) = unlanded(repo, base, &head)? {
         return Ok(Err(why));
     }
-    let (kept, output): (Vec<String>, Vec<String>) = git::run(
+    let status = git::run(
         wt,
         &[
             "status",
             "--porcelain=v1",
-            "--ignored",
+            "-z",
+            "--ignored=matching",
             "--untracked-files=normal",
         ],
-    )?
-    .lines()
-    .filter_map(|l| l.strip_prefix("!! "))
-    .map(str::to_owned)
-    .partition(|p| !is_build_output(p));
+    )?;
+    let (mut kept, mut output) = (Vec::new(), Vec::new());
+    for entry in status.split('\0').filter_map(|l| l.strip_prefix("!! ")) {
+        if is_build_output(wt, entry)? {
+            output.push(entry.to_owned());
+        } else {
+            kept.push(entry.to_owned());
+        }
+    }
     if !kept.is_empty() {
         return Ok(Err(format!(
             "ignored files that are not build output: {}",
@@ -635,10 +756,7 @@ fn delete_branch(repo: &Path, branch: &str, base: &str) -> Result<Result<String,
     if let Some(why) = branch_in_progress(repo, &full)? {
         return Ok(Err(why));
     }
-    let sha = git::run(
-        repo,
-        &["rev-parse", "--verify", &format!("{full}^{{commit}}")],
-    )?;
+    let sha = raw_commit(repo, &full)?;
     if let Some(why) = unlanded(repo, base, &sha)? {
         return Ok(Err(why));
     }
@@ -795,6 +913,79 @@ mod tests {
         );
     }
 
+    /// `main` gains `h` and `sr/t-1` adds `g`, so the branch has not landed.
+    fn unlanded_branch() -> (tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_in(repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("f"), "a\n").unwrap();
+        git_in(repo, &["add", "f"]);
+        git_in(repo, &["commit", "-q", "-m", "one"]);
+        git_in(repo, &["checkout", "-q", "-b", "sr/t-1"]);
+        std::fs::write(repo.join("g"), "b\n").unwrap();
+        git_in(repo, &["add", "g"]);
+        git_in(repo, &["commit", "-q", "-m", "branch"]);
+        git_in(repo, &["checkout", "-q", "main"]);
+        std::fs::write(repo.join("h"), "c\n").unwrap();
+        git_in(repo, &["add", "h"]);
+        git_in(repo, &["commit", "-q", "-m", "main"]);
+        let main = git_in(repo, &["rev-parse", "main"]);
+        let tip = git_in(repo, &["rev-parse", "sr/t-1"]);
+        assert!(unlanded(repo, "refs/heads/main", &tip).unwrap().is_some());
+        (dir, main, tip)
+    }
+
+    #[test]
+    fn replace_ref_carrying_the_merged_tree_is_not_landed() {
+        let (dir, main, tip) = unlanded_branch();
+        let repo = dir.path();
+        let merged = git_in(repo, &["merge-tree", "--write-tree", "main", "sr/t-1"]);
+        let fake = git_in(repo, &["commit-tree", &merged, "-p", &main, "-m", "fake"]);
+        git_in(repo, &["replace", &main, &fake]);
+        let got = unlanded(repo, "refs/heads/main", &tip).unwrap();
+        assert!(got.is_some(), "{got:?}");
+    }
+
+    #[test]
+    fn replace_ref_making_the_tip_an_ancestor_is_not_landed() {
+        let (dir, main, tip) = unlanded_branch();
+        let repo = dir.path();
+        let tree = git_in(repo, &["rev-parse", "main^{tree}"]);
+        let fake = git_in(
+            repo,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                "main~1",
+                "-p",
+                &tip,
+                "-m",
+                "fake",
+            ],
+        );
+        git_in(repo, &["replace", &main, &fake]);
+        let (ancestor, _) =
+            git::run_status(repo, &["merge-base", "--is-ancestor", &tip, "main"]).unwrap();
+        assert!(ancestor, "the replace ref fools a plain ancestor check");
+        let got = unlanded(repo, "refs/heads/main", &tip).unwrap();
+        assert!(got.is_some(), "{got:?}");
+    }
+
+    #[test]
+    fn grafts_do_not_make_the_tip_an_ancestor() {
+        let (dir, main, tip) = unlanded_branch();
+        let repo = dir.path();
+        let parent = git_in(repo, &["rev-parse", "main~1"]);
+        std::fs::write(
+            repo.join(".git/info/grafts"),
+            format!("{main} {parent} {tip}\n"),
+        )
+        .unwrap();
+        let got = unlanded(repo, "refs/heads/main", &tip).unwrap();
+        assert!(got.is_some(), "{got:?}");
+    }
+
     #[test]
     fn isolated_merge_needs_git_2_40() {
         for v in [
@@ -844,29 +1035,35 @@ mod tests {
     }
 
     #[test]
-    fn build_output_allowlist() {
+    fn build_output_needs_an_ignored_untracked_allowlisted_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path();
+        git_in(wt, &["init", "-q", "-b", "main"]);
+        std::fs::write(wt.join(".gitignore"), "target/\n/dist/\n*.local\nnotes/\n").unwrap();
+        std::fs::create_dir_all(wt.join("dist")).unwrap();
+        std::fs::write(wt.join("dist/kept.txt"), "x").unwrap();
+        git_in(wt, &["add", ".gitignore"]);
+        git_in(wt, &["add", "-f", "dist/kept.txt"]);
+        git_in(wt, &["commit", "-q", "-m", "one"]);
         for p in [
             "target/",
-            "sub/node_modules/",
-            "src/build/",
+            "sub/target/",
+            "target/x.local",
             ".DS_Store",
             "a/.DS_Store",
         ] {
-            assert!(is_build_output(p), "{p}");
+            assert!(is_build_output(wt, p).unwrap(), "{p}");
         }
         for p in [
             ".env",
-            "config/local.toml",
-            "target",
-            "notes/",
-            "target.txt",
-            "build/x.log",
             "build/creds.local",
+            "src/build/",
+            "notes/",
+            "dist/creds.local",
             "src/dist/notes.local",
-            "dist/sub/",
-            "node_modules/x/cache/",
+            "target.local",
         ] {
-            assert!(!is_build_output(p), "{p}");
+            assert!(!is_build_output(wt, p).unwrap(), "{p}");
         }
     }
 }
