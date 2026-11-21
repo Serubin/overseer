@@ -7,6 +7,7 @@
 <meta name="referrer" content="no-referrer">
 <title>Overseer</title>
 <link rel="stylesheet" href="/app.css">
+<script src="/app.js"></script>
 </head>
 <body>
 <header>
@@ -18,6 +19,7 @@
     ·
     {% if group_by == "workspace" %}<strong>workspace</strong>{% else %}<a href="/?t={{ token }}&amp;group=workspace">workspace</a>{% endif %}
   </nav>
+  <button type="button" id="closed-toggle" class="toggle" aria-pressed="false" hidden>Show closed (0)</button>
   <span class="stamp">updated {{ generated_at }}</span>
 </header>
 {% if groups.is_empty() %}
@@ -31,7 +33,7 @@
     <div class="lane lane-{{ lane.status }}">
       <h3>{{ lane.label }} <span class="count">{{ lane.tasks.len() }}</span></h3>
       {% for t in lane.tasks %}
-      <article class="card">
+      <article class="card"{% match t.closed_event_id %}{% when Some with (e) %} data-closed="{{ t.id }}:{{ e }}"{% when None %}{% endmatch %}>
         <div class="card-head"><span class="id">{{ t.id }}</span> <span class="kind">{{ t.kind }}</span>
           {% if t.needs_you > 0 %}<span class="badge needs">needs you</span>{% endif %}</div>
         <div class="title">{{ t.title }}</div>

@@ -12,9 +12,10 @@ use crate::spec::random_hex;
 use crate::status::Status;
 use crate::view::{self, TaskRow};
 
-const CSP: &str = "default-src 'none'; style-src 'self'; img-src 'none'; base-uri 'none'; \
-                   form-action 'none'; frame-ancestors 'none'";
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'none'; \
+                   base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const CSS: &str = include_str!("../templates/app.css");
+const JS: &str = include_str!("../templates/app.js");
 const REFRESH_SECS: u64 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +28,7 @@ pub enum GroupBy {
 pub enum Route {
     Page(GroupBy),
     Css,
+    Js,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -62,6 +64,7 @@ pub fn authorize(
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
     match path {
         "/app.css" => Ok(Route::Css),
+        "/app.js" => Ok(Route::Js),
         "/" => {
             let mut tok = None;
             let mut group = GroupBy::Repo;
@@ -208,6 +211,11 @@ pub fn serve(ctx: &mut Ctx, port: u16) -> Result<()> {
                 "text/plain; charset=utf-8",
             ),
             Ok(Route::Css) => respond(CSS.as_bytes().to_vec(), 200, "text/css; charset=utf-8"),
+            Ok(Route::Js) => respond(
+                JS.as_bytes().to_vec(),
+                200,
+                "text/javascript; charset=utf-8",
+            ),
             Ok(Route::Page(group)) => {
                 if last_ingest.is_none_or(|t| t.elapsed() >= Duration::from_secs(REFRESH_SECS)) {
                     ctx.ingest();
@@ -257,6 +265,7 @@ mod tests {
             Ok(Route::Page(GroupBy::Workspace))
         );
         assert_eq!(get(Some("127.0.0.1:8080"), "/app.css"), Ok(Route::Css));
+        assert_eq!(get(Some("127.0.0.1:8080"), "/app.js"), Ok(Route::Js));
     }
 
     #[test]
@@ -270,6 +279,7 @@ mod tests {
         ] {
             assert_eq!(get(h, "/?t=abc123").unwrap_err().code, 421, "{h:?}");
             assert_eq!(get(h, "/app.css").unwrap_err().code, 421, "{h:?}");
+            assert_eq!(get(h, "/app.js").unwrap_err().code, 421, "{h:?}");
         }
     }
 
@@ -334,6 +344,7 @@ mod tests {
                 outcome: None,
                 started_at: "now".into(),
             }),
+            closed_event_id: None,
         }
     }
 
@@ -348,7 +359,37 @@ mod tests {
         assert!(html.contains("&#60;script&#62;") || html.contains("&lt;script&gt;"));
         assert!(html.contains("1 need you"));
         assert!(html.contains("claude · ctx_1 · ready"));
-        assert!(!html.contains("<script"), "page has no scripts at all");
+        assert_eq!(
+            html.matches("<script").count(),
+            1,
+            "the only script is the same-origin /app.js"
+        );
+        assert!(html.contains(r#"<script src="/app.js"></script>"#));
         assert!(html.contains("lane lane-review"), "review has its own lane");
+    }
+
+    #[test]
+    fn closed_cards_carry_their_closing_event() {
+        let mut done = row("T-3", Status::Done, "shipped", 0);
+        done.closed_event_id = Some(42);
+        let mut canceled = row("T-4", Status::Canceled, "dropped", 0);
+        canceled.closed_event_id = Some(7);
+        let rows = vec![row("T-1", Status::InProgress, "open", 0), done, canceled];
+        let html = render(rows, GroupBy::Repo, TOK, "now".into()).unwrap();
+        assert!(html.contains(r#"data-closed="T-3:42""#), "{html}");
+        assert!(html.contains(r#"data-closed="T-4:7""#), "{html}");
+        assert_eq!(
+            html.matches("data-closed=").count(),
+            2,
+            "open tasks carry none"
+        );
+        assert!(html.contains(r#"id="closed-toggle""#));
+    }
+
+    #[test]
+    fn csp_allows_only_same_origin_scripts() {
+        assert!(CSP.contains("script-src 'self';"));
+        assert!(!CSP.contains("unsafe-inline") && !CSP.contains("unsafe-eval"));
+        assert!(CSP.starts_with("default-src 'none';"));
     }
 }

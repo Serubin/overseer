@@ -3,7 +3,7 @@
 use std::fmt;
 
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 /// Consecutive failed attempts that trip the retry breaker.
@@ -120,6 +120,8 @@ pub enum Terminal {
 #[derive(Debug, Clone, Default)]
 pub struct TaskFacts {
     pub terminal: Option<Terminal>,
+    /// The `task_event` id that set `terminal`, so each close is distinguishable.
+    pub terminal_event_id: Option<i64>,
     pub open_wait_kinds: Vec<String>,
     pub open_escalations: usize,
     /// Oldest first.
@@ -162,21 +164,23 @@ pub fn derive(f: &TaskFacts) -> Status {
 
 /// Loads the facts for one task from the DB.
 pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
-    let terminal = conn
+    let (terminal, terminal_event_id) = conn
         .query_row(
-            "SELECT kind FROM task_event WHERE task_id = ?1 AND kind IN ('done', 'canceled')
+            "SELECT id, kind FROM task_event WHERE task_id = ?1 AND kind IN ('done', 'canceled')
              ORDER BY id DESC LIMIT 1",
             params![task_id],
-            |r| r.get::<_, String>(0),
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
         )
-        .map(|k| {
-            if k == "done" {
+        .optional()?
+        .map(|(id, k)| {
+            let t = if k == "done" {
                 Terminal::Done
             } else {
                 Terminal::Canceled
-            }
+            };
+            (Some(t), Some(id))
         })
-        .ok();
+        .unwrap_or_default();
     let mut stmt = conn.prepare_cached(
         "SELECT kind FROM wait WHERE task_id = ?1 AND closed_at IS NULL ORDER BY id",
     )?;
@@ -207,6 +211,7 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(TaskFacts {
         terminal,
+        terminal_event_id,
         open_wait_kinds,
         open_escalations,
         attempts,

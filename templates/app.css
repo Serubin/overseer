@@ -38,3 +38,7 @@ a { color: inherit; }
 .worker, .where { font-size: 12px; }
 .idle { font-style: italic; }
 .empty { color: var(--muted); }
+.toggle { font: inherit; font-size: 12px; color: var(--muted); background: var(--chip);
+  border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; cursor: pointer; }
+.toggle[aria-pressed="true"] { color: var(--fg); border-color: var(--muted); }
+.sr-pending .card[data-closed] { display: none; }
