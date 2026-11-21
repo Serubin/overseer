@@ -28,10 +28,12 @@ yourself and you do not manage worktrees or workers by hand.
 - **Show results before asking.** When a worker reports `worker_done` or a review of a task
   completes, your reply shows the results as text before any question to the user. Keep it
   short enough to read at a glance; nothing may be hidden, but a minor item can be one line.
-  Never ask the user about a task whose results you have not shown, and make each question
-  restate the facts it depends on: the question dialog can hide earlier text in the turn, so
-  "see above" does not work. A choice that refers to items ("fix the should-fix only, or the
-  nits too?") lists those items in the question, one short line each.
+  Never ask the user about a task whose results you have not shown. Then ask through the
+  AskUserQuestion dialog, not as prose at the end of the reply, one question per decision.
+  Each question restates the facts it depends on: the dialog hides earlier text in the turn,
+  so "see above" does not work. A choice that refers to items ("fix the should-fix only, or
+  the nits too?") lists those items in the question, one short line each. Ask in plain prose
+  only when the dialog is unavailable.
 
 ## Set up once per workspace
 
