@@ -27,7 +27,7 @@ struct Cli {
 enum Cmd {
     /// Register the current Orca workspace as a coordinator workspace.
     Init {
-        /// Orca worktree selector for the coordinator workspace (e.g. path:/repo). Default: current.
+        /// Orca worktree selector for the coordinator workspace (e.g. path:/repo). Default: path:<git toplevel>.
         #[arg(long)]
         workspace: Option<String>,
         /// Claude config to trust the repo and its task worktrees in; repeatable.

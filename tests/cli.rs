@@ -222,7 +222,11 @@ fn full_task_lifecycle_against_fake_orca() {
     let env = setup(true);
     env.init();
     let log = env.log();
-    assert!(log.contains("worktree current --json"));
+    assert!(log.contains(&format!(
+        "worktree show --worktree path:{} --json",
+        env.repo.display()
+    )));
+    assert!(!log.contains("worktree current"), "{log}");
     assert!(log.contains(&format!(
         "repo set --repo path:{} --external-worktree-visibility show",
         env.repo.display()
@@ -535,8 +539,10 @@ fn start_waits_for_orca_to_discover_the_worktree() {
     fs::write(env.root.join("fail_set"), "1").unwrap();
     env.sr(&["task", "start", "T-1"]);
     let log = env.log();
+    let wt = env.repo.join(".claude/worktrees/t-1");
     assert_eq!(
-        log.matches("worktree show --worktree path:").count(),
+        log.matches(&format!("worktree show --worktree path:{}", wt.display()))
+            .count(),
         3,
         "{log}"
     );
@@ -595,4 +601,98 @@ fn every_failed_start_step_records_an_event() {
     let failed = events_of(&env, "T-1", "start_failed");
     assert_eq!(failed.len(), 1, "{failed:?}");
     assert!(failed[0].starts_with("trust: "), "{failed:?}");
+}
+
+fn nested_worktree(env: &Env) -> PathBuf {
+    let wt = env.repo.join(".claude/worktrees/t-9");
+    git(
+        &env.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "sr/t-9",
+            wt.to_str().unwrap(),
+        ],
+    );
+    fs::create_dir(wt.join("sub")).unwrap();
+    wt
+}
+
+#[test]
+fn init_resolves_the_exact_toplevel_and_waits_for_orca() {
+    let env = setup(false);
+    let wt = nested_worktree(&env);
+    fs::write(env.root.join("fail_show"), "2").unwrap();
+    let cfg = env.cfg_trusted.to_str().unwrap();
+    let out = env.sr_in(&wt.join("sub"), &["init", "--claude-config", cfg], &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sel = format!("worktree show --worktree path:{} --json", wt.display());
+    let log = env.log();
+    assert_eq!(log.matches(&sel).count(), 3, "{log}");
+    assert!(!log.contains("worktree current"), "{log}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!("path:{}", wt.display())),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn init_fails_loudly_when_orca_never_registers_the_toplevel() {
+    let env = setup(false);
+    let wt = nested_worktree(&env);
+    fs::write(env.root.join("fail_show"), "1000").unwrap();
+    let cfg = env.cfg_trusted.to_str().unwrap();
+    let out = env.sr_in(
+        &wt,
+        &["init", "--claude-config", cfg],
+        &[("SR_ORCA_WAIT_MS", "400")],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!("Orca has no worktree at {}", wt.display())),
+        "{err}"
+    );
+    assert!(err.contains("pass --workspace"), "{err}");
+    assert!(err.contains("worktree not found"), "{err}");
+    let log = env.log();
+    assert!(log.matches("worktree show").count() > 1, "retried: {log}");
+    assert!(!log.contains("worktree current"), "{log}");
+    assert!(!log.contains("repo set"), "{log}");
+    assert!(!log.contains("run-create"), "{log}");
+}
+
+#[test]
+fn init_workspace_flag_bypasses_toplevel_resolution() {
+    let env = setup(false);
+    let wt = nested_worktree(&env);
+    let repo = env.repo.to_str().unwrap();
+    let cfg = env.cfg_trusted.to_str().unwrap();
+    let out = env.sr_in(
+        &wt,
+        &[
+            "init",
+            "--workspace",
+            &format!("path:{repo}"),
+            "--claude-config",
+            cfg,
+        ],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = env.log();
+    assert_eq!(log.matches("worktree show").count(), 1, "{log}");
+    assert!(log.contains(&format!("worktree show --worktree path:{repo} --json")));
+    assert!(!log.contains(&format!("path:{}", wt.display())), "{log}");
 }
