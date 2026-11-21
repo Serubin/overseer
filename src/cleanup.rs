@@ -80,15 +80,15 @@ impl Step<'_> {
 struct TaskRow {
     worktree: Option<String>,
     branch: Option<String>,
-    base: String,
+    trunk: String,
     repo_path: String,
     remote: Option<String>,
     configs: Vec<String>,
 }
 
 fn load(conn: &Connection, id: i64) -> Result<TaskRow> {
-    let (worktree, branch, base, repo_path, remote, ws_id) = conn.query_row(
-        "SELECT t.worktree, t.branch, coalesce(t.base, r.default_base), r.path, r.remote, w.id
+    let (worktree, branch, trunk, repo_path, remote, ws_id) = conn.query_row(
+        "SELECT t.worktree, t.branch, r.default_base, r.path, r.remote, w.id
          FROM task t JOIN workspace w ON w.id = t.workspace_id JOIN repo r ON r.id = w.repo_id
          WHERE t.id = ?1",
         params![id],
@@ -110,7 +110,7 @@ fn load(conn: &Connection, id: i64) -> Result<TaskRow> {
     Ok(TaskRow {
         worktree,
         branch,
-        base,
+        trunk,
         repo_path,
         remote,
         configs,
@@ -181,7 +181,7 @@ pub fn run(conn: &Connection, orca: &Orca, id: i64, opts: &Options) {
     let base = if opts.keep_worktree {
         Err("--keep-worktree".to_owned())
     } else {
-        base_ref(repo, &t)
+        trunk_ref(repo, &t)
     };
 
     let (outcome, detail) = if opts.keep_worktree {
@@ -399,19 +399,25 @@ fn unreported(
     }
 }
 
-/// The ref work must have landed on: `origin/<base>` freshly fetched when there is a remote.
-/// `Err(why)` when the fetch failed, since a stale `origin/<base>` cannot prove anything.
-fn base_ref(repo: &Path, t: &TaskRow) -> Result<String, String> {
+/// The repo's trunk (not the task's start base): `origin/<trunk>` freshly fetched with a remote.
+/// `Err(why)` when the fetch failed, since a stale `origin/<trunk>` cannot prove anything.
+fn trunk_ref(repo: &Path, t: &TaskRow) -> Result<String, String> {
     if t.remote.is_none() {
-        return Ok(format!("refs/heads/{}", t.base));
+        return Ok(format!("refs/heads/{}", t.trunk));
     }
-    match git::run(repo, &["fetch", "--quiet", "origin", &t.base]) {
-        Ok(_) => Ok(format!("refs/remotes/origin/{}", t.base)),
+    match git::run(repo, &["fetch", "--quiet", "origin", &t.trunk]) {
+        Ok(_) => Ok(format!("refs/remotes/origin/{}", t.trunk)),
         Err(e) => Err(format!(
             "could not fetch origin/{}, so landed cannot be judged: {e:#}",
-            t.base
+            t.trunk
         )),
     }
+}
+
+/// `origin/main` for `refs/remotes/origin/main`, `main` for `refs/heads/main`.
+fn short_ref(full: &str) -> &str {
+    full.trim_start_matches("refs/remotes/")
+        .trim_start_matches("refs/heads/")
 }
 
 /// `Ok(None)` when everything `tip` changes is already on `base`, else why not.
@@ -441,9 +447,7 @@ pub fn unlanded(repo: &Path, base: &str, tip: &str) -> Result<Option<String>> {
     if code == 0 {
         return Ok(None);
     }
-    let short = base
-        .trim_start_matches("refs/remotes/")
-        .trim_start_matches("refs/heads/");
+    let short = short_ref(base);
     let version = git::run(repo, &["--version"])?;
     if !supports_isolated_merge(&version) {
         return Ok(Some(format!(
@@ -766,7 +770,7 @@ fn remove_worktree(repo: &Path, worktree: &str, base: &str) -> Result<Result<Str
     }
     git::run(repo, &["worktree", "remove", worktree])
         .context("git worktree remove (without --force)")?;
-    let mut detail = format!("removed {worktree}; its work is on the base");
+    let mut detail = format!("removed {worktree}; its work is on {}", short_ref(base));
     if !output.is_empty() {
         detail.push_str(&format!("; build output deleted: {}", list_some(&output)));
     }

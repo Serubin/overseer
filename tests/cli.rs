@@ -1738,6 +1738,56 @@ fn branch_in_another_worktrees_update_refs_rebase_is_kept() {
     assert!(b.contains(other.to_str().unwrap()), "{b}");
 }
 
+/// T-1 started from `side`, a branch one commit ahead of `main`, with one more commit of its own.
+fn task_on_a_side_base(env: &Env) -> PathBuf {
+    env.init();
+    git(&env.repo, &["checkout", "-q", "-b", "side"]);
+    fs::write(env.repo.join("side.txt"), "s\n").unwrap();
+    git(&env.repo, &["add", "side.txt"]);
+    git(&env.repo, &["commit", "-q", "-m", "side"]);
+    git(&env.repo, &["checkout", "-q", "main"]);
+    env.sr(&["task", "add", "Stacked"]);
+    env.sr(&["task", "start", "T-1", "--base", "side"]);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "succeeded", "liveness": "exited"}]));
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    fs::write(wt.join("feature.txt"), "one\n").unwrap();
+    git(&wt, &["add", "feature.txt"]);
+    git(&wt, &["commit", "-q", "-m", "feature"]);
+    wt
+}
+
+#[test]
+fn work_on_trunk_is_landed_whatever_the_start_base() {
+    let env = setup(false);
+    let wt = task_on_a_side_base(&env);
+    git(&env.repo, &["merge", "-q", "--ff-only", "sr/t-1"]);
+
+    env.sr(&["task", "done", "T-1"]);
+    assert!(!wt.exists(), "{}", step(&env, "worktree"));
+    assert!(step(&env, "worktree").contains("its work is on main"));
+    assert!(!branch_exists(&env, "sr/t-1"));
+    assert!(branch_exists(&env, "side"));
+}
+
+#[test]
+fn work_only_on_the_start_base_is_kept() {
+    let env = setup(false);
+    let wt = task_on_a_side_base(&env);
+    git(&env.repo, &["checkout", "-q", "side"]);
+    git(&env.repo, &["merge", "-q", "--ff-only", "sr/t-1"]);
+    git(&env.repo, &["checkout", "-q", "main"]);
+
+    env.sr(&["task", "done", "T-1"]);
+    assert!(wt.is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let w = step(&env, "worktree");
+    assert!(
+        w.contains("2 commit(s) whose changes are not on main"),
+        "{w}"
+    );
+}
+
 #[test]
 fn failed_fetch_keeps_the_worktree_and_branch() {
     let env = setup(true);

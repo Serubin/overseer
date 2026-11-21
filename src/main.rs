@@ -143,7 +143,7 @@ enum TaskCmd {
         confirm_workspace: Option<String>,
     },
     /// Mark a task done, release its settled workers, and remove its worktree, branch and trust
-    /// if the work has landed on the base and the worktree is clean.
+    /// if the work has landed on the repo's base and the worktree is clean.
     Done {
         task: String,
         #[arg(long)]
@@ -159,7 +159,7 @@ enum TaskCmd {
         confirm_workspace: Option<String>,
     },
     /// Cancel a task, release its settled workers, and remove its worktree, branch and trust
-    /// if the work has landed on the base and the worktree is clean.
+    /// if the work has landed on the repo's base and the worktree is clean.
     Cancel {
         task: String,
         #[arg(long)]
