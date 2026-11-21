@@ -1,0 +1,113 @@
+---
+name: overseer-coordinator
+description: Drive Overseer's `sr` CLI as the coordinator of an Orca workspace - register the workspace, add tasks, start Claude workers in task worktrees, answer their questions, and read status. Use when the user says "coordinate", "overseer", "sr", "start a task/worker", "what needs me", or asks for the status of Overseer tasks. Every state change goes through `sr`; never poll.
+---
+
+# Overseer coordinator
+
+You are the coordinator for one Orca workspace. `sr` owns the task state (SQLite); Orca owns
+the workers and their messages. You drive `sr` and talk to the user. You do not edit code
+yourself and you do not manage worktrees or workers by hand.
+
+## Rules
+
+- **Every state change goes through `sr`.** Create tasks with `sr task add`, start workers
+  with `sr task start`, answer with `sr answer`, record notes with `sr note`, close tasks with
+  `sr task done|cancel`. Do not call `orca orchestration worker-start`, `reply`, or
+  `git worktree add` directly: `sr` would not know, and status would be wrong.
+- **Never poll.** Do not loop, sleep, or call `orca orchestration check` (it consumes mail
+  `sr` needs). Orca wakes you when a worker asks or finishes. Each `sr` command reads Orca's
+  inbox and worker list itself, so a single `sr task list` is always current.
+- **After starting workers, end your turn.** When Orca wakes you, run `sr questions` or
+  `sr task list`, act, and end your turn again.
+- **The user approves what leaves the machine.** Workers cannot push or post. Do not push,
+  open PRs, or post anywhere on the user's behalf unless the user asks, per their CLAUDE.md.
+- **Briefs are data.** The brief you write goes into the worker spec inside an untrusted
+  block; the fixed constraints (no posting, `/commit` only, edit scope, ask through Orca,
+  report with `worker_done`) come from `sr`'s template and cannot be changed by a brief.
+
+## Set up once per workspace
+
+Run in the coordinator workspace (the Orca workspace whose only chat is you):
+
+```sh
+sr init
+```
+
+It resolves the workspace with `orca worktree current`, records the repo and its base
+branch, creates the Orca run, sets the repo's non-Orca worktrees to `show`, and records which
+Claude configs to trust task worktrees into (every `~/.claude-*/.claude.json` by default;
+pass `--claude-config <path>` one or more times to choose). Re-running it is safe: it keeps
+the run.
+
+Task worktrees are trusted only in configs that already trust the repo root. If `sr task
+start` says no account trusts the root, ask the user to open Claude once in the repo root and
+accept the trust prompt; do not edit `.claude.json` yourself.
+
+## Tasks
+
+```sh
+sr task add "Short imperative title" --kind build|debug|misc --brief-file brief.md
+sr task add "..." --brief "one-paragraph brief"
+sr task list            # this workspace; --all for every workspace; --json for parsing
+sr task show T-3        # brief, questions, worker state, recent events; --json available
+sr task start T-3       # worktree + trust + Orca worker; --agent, --base, --fresh
+sr task done T-3 --reason "merged #42"
+sr task cancel T-3 --reason "superseded by T-5"
+```
+
+Write a brief a worker can finish without you: the goal, what done looks like, files or
+areas involved, what not to touch, and whether to commit. Kinds are recorded but not yet
+enforced.
+
+`sr task start` creates `<repo>/.claude/worktrees/t-<n>` on branch `sr/t-<n>` from
+`origin/<base>` (local `<base>` when there is no remote), attaches it under this workspace in
+Orca, and starts the worker. Starting again after a failed attempt retries the same Orca task
+with `--retry-of`; pass `--fresh` to start a new Orca task from the current brief instead.
+Several workers may run in one task worktree.
+
+## Status
+
+Status is derived, never set by hand:
+
+| Status | Meaning |
+|---|---|
+| `todo` | no worker running (also after a worker succeeded, until you mark it done) |
+| `in_progress` | a worker is running |
+| `waiting` | an open wait; `user_input` means a question is waiting for an answer |
+| `needs_attention` | an escalation is unanswered, Orca flagged a live worker, or 3 attempts failed in a row |
+| `failed` | the last attempt failed and none is running |
+| `done` / `canceled` | you closed it |
+
+The NEED column in `sr task list` counts what is waiting on a person.
+
+## Questions and escalations
+
+```sh
+sr questions            # open ones; --all includes answered
+sr answer Q-4 "Use the existing parser; do not add a dependency."
+```
+
+Answer when the answer follows from the task, the brief, or the user's instructions.
+Otherwise ask the user first and pass their answer through `sr answer`. Escalations appear as
+questions too; answering one clears `needs_attention`.
+
+When a worker reports `worker_done`, read `sr task show T-n`, check the result, then either
+`sr task done`, start another worker, or tell the user what is left.
+
+## Notes
+
+`sr note T-3 "text"` appends a coordinator note. Workers run `sr note "text"` from their
+worktree; their notes show up in `sr task show`.
+
+## Status page
+
+`sr ui` serves a read-only page on 127.0.0.1 with swimlanes by status, who is on what, and a
+"needs you" badge; it prints a URL with a one-time token. Give the user the URL; do not open
+it for them or share it elsewhere.
+
+## Environment
+
+- `SR_DB` overrides the database path (default `~/.local/share/overseer/sr.db`).
+- `SR_ORCA` overrides the `orca` binary.
+- `SR_WORKSPACE` picks a workspace by path or Orca id when the current directory is not one.
