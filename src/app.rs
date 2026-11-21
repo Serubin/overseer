@@ -622,6 +622,14 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// The workspace path a cleanup rerun must confirm, when this action crossed into it (D-11).
+fn rerun_workspace(conn: &Connection, id: i64, cross: &Option<String>) -> Result<Option<String>> {
+    if cross.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(task_title_and_workspace(conn, id)?.1.path))
+}
+
 /// Closes a task, then cleans up after it (`cleanup::run`); cleanup never blocks the close.
 pub fn task_finish(
     ctx: &mut Ctx,
@@ -653,6 +661,7 @@ pub fn task_finish(
     if matches!(st, Status::Done | Status::Canceled) {
         bail!("T-{id} is already {st}");
     }
+    let rerun_workspace = rerun_workspace(&ctx.conn, id, &cross)?;
     record_cross(&ctx.conn, id, "coordinator", cross)?;
     store::add_event(&ctx.conn, id, None, kind, "coordinator", reason, None)?;
     println!("T-{id} {kind}");
@@ -664,6 +673,7 @@ pub fn task_finish(
             keep_worktree,
             orca_state_fresh: fresh,
             worker_ended,
+            rerun_workspace,
         },
     );
     Ok(())
@@ -693,6 +703,7 @@ pub fn task_cleanup(
     if !matches!(st, Status::Done | Status::Canceled) {
         bail!("T-{id} is {st}; close it with `sr task done` or `sr task cancel`");
     }
+    let rerun_workspace = rerun_workspace(&ctx.conn, id, &cross)?;
     record_cross(&ctx.conn, id, "coordinator", cross)?;
     cleanup::run(
         &ctx.conn,
@@ -702,6 +713,7 @@ pub fn task_cleanup(
             keep_worktree,
             orca_state_fresh: fresh,
             worker_ended,
+            rerun_workspace,
         },
     );
     Ok(())

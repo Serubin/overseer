@@ -37,6 +37,7 @@ case "$1 $2" in
     if [ -f "$FAKE_DIR/worker_gone" ]; then echo '{"ok":false,"error":{"code":"dispatch_not_found","message":"Worker Dispatch was not found."}}'; exit 1; fi
     echo '{"ok":true,"result":{"state":"ready","liveness":"live"}}' ;;
   "terminal show")
+    if [ -f "$FAKE_DIR/terminal_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
     if [ -f "$FAKE_DIR/terminal_gone" ]; then echo '{"ok":false,"error":{"code":"terminal_handle_stale","message":"terminal_handle_stale"}}'; exit 1; fi
     echo '{"ok":true,"result":{"terminal":{}}}' ;;
   "orchestration worker-start")
@@ -1353,6 +1354,32 @@ fn nested_repo_under_ignored_build_output_keeps_the_worktree() {
 }
 
 #[test]
+fn bare_repo_under_ignored_build_output_keeps_the_worktree() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    fs::write(wt.join(".gitignore"), "build/\n").unwrap();
+    git(&wt, &["add", ".gitignore"]);
+    git(&wt, &["commit", "-q", "-m", "ignore"]);
+    git(&env.repo, &["cherry-pick", "main..sr/t-1"]);
+    let mirror = wt.join("build/mirror.git");
+    fs::create_dir_all(wt.join("build")).unwrap();
+    git(
+        &wt,
+        &["clone", "-q", "--bare", ".", mirror.to_str().unwrap()],
+    );
+
+    env.sr(&["task", "done", "T-1"]);
+    assert!(mirror.join("HEAD").exists());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let w = step(&env, "worktree");
+    assert!(w.starts_with("skipped: kept"), "{w}");
+    assert!(
+        w.contains("nested git repos") && w.contains("build/mirror.git"),
+        "{w}"
+    );
+}
+
+#[test]
 fn modified_tracked_file_keeps_the_worktree() {
     let env = setup(false);
     let wt = settled_task(&env);
@@ -1512,6 +1539,28 @@ fn worker_orca_forgot_needs_worker_ended_even_once_its_terminal_is_gone() {
             .contains("coordinator confirmed"),
         "{c:?}"
     );
+}
+
+#[test]
+fn worker_ended_does_not_cover_an_orca_error_looking_up_the_terminal() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "ready", "liveness": "live", "terminal": "term_w1"}]));
+    env.sr(&["task", "done", "T-1"]);
+    env.set_workers(json!([]));
+    fs::write(env.root.join("worker_gone"), "").unwrap();
+    fs::write(env.root.join("terminal_err"), "").unwrap();
+    env.sr(&["task", "cleanup", "T-1", "--worker-ended"]);
+    assert!(wt.is_dir(), "{:?}", steps(&env, "terminals"));
+    let t = steps(&env, "terminals").pop().unwrap();
+    assert!(t.starts_with("skipped"), "{t}");
+    assert!(
+        t.contains("term_w1") && t.contains("Orca runtime is not running"),
+        "{t}"
+    );
+    assert!(confirmations(&env).is_empty());
 }
 
 #[test]
@@ -1763,4 +1812,30 @@ fn closed_task_cleanup_is_retried_once_the_worker_exits() {
     assert_eq!(env.log().matches("worker-release").count(), 1);
     assert!(steps(&env, "worktree")[2].contains("already gone"));
     assert_eq!(env.task("T-1")["task"]["status"], "done");
+}
+
+#[test]
+fn rerun_hint_names_the_workspace_of_another_workspaces_task() {
+    let (env, other) = two_workspaces();
+    let other_s = other.to_str().unwrap();
+    env.set_workers(json!([{"dispatchId": "ctx_fake2", "taskId": "task_fake2",
+                            "state": "ready", "liveness": "live"}]));
+    env.sr(&["task", "cancel", "T-2", "--confirm-workspace", other_s]);
+    env.set_workers(json!([]));
+    fs::write(env.root.join("worker_gone"), "").unwrap();
+    env.sr(&["task", "cleanup", "T-2", "--confirm-workspace", other_s]);
+    let t = events_of(&env, "T-2", "cleanup_terminals").pop().unwrap();
+    assert!(
+        t.contains(&format!(
+            "sr task cleanup T-2 --worker-ended --confirm-workspace {other_s}"
+        )),
+        "{t}"
+    );
+    env.sr(&["task", "cancel", "T-1"]);
+    let t = events_of(&env, "T-1", "cleanup_terminals");
+    assert!(t.iter().any(|e| e.contains("--worker-ended")), "{t:?}");
+    assert!(
+        t.iter().all(|e| !e.contains("--confirm-workspace")),
+        "{t:?}"
+    );
 }
