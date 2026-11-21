@@ -992,6 +992,61 @@ fn show_works_across_workspaces_and_names_the_workspace() {
 }
 
 #[test]
+fn questions_are_scoped_to_the_current_workspace() {
+    let (env, other) = two_workspaces();
+    let other_s = other.to_str().unwrap();
+    let repo_s = env.repo.to_str().unwrap();
+    let ws = [("FAKE_WS", other_s), ("FAKE_REPO", "repo2")];
+    assert_eq!(env.sr(&["questions"]).trim(), "no open questions");
+    let theirs = ok(&env.sr_in(&other, &["questions"], &ws));
+    assert_eq!(theirs.trim(), "Q-1 T-2 (question) Which parser?");
+    let via_env = ok(&env.sr_in(&env.root, &["questions"], &[("SR_WORKSPACE", other_s)]));
+    assert_eq!(via_env, theirs);
+    let err = refused(&env.sr_in(&env.root, &["questions"], &[]));
+    assert!(err.contains("not an sr workspace"), "{err}");
+
+    env.set_inbox(json!([question(
+        "msg_q1",
+        "ctx_fake1",
+        "Keep the old API?"
+    )]));
+    let mine = env.sr(&["questions"]);
+    assert_eq!(mine.trim(), "Q-2 T-1 (question) Keep the old API?");
+    let both = env.sr(&["questions", "--all-workspaces"]);
+    assert_eq!(
+        both.lines().collect::<Vec<_>>(),
+        [
+            format!("Q-1 T-2 [{other_s}] (question) Which parser?"),
+            format!("Q-2 T-1 [{repo_s}] (question) Keep the old API?"),
+        ]
+    );
+
+    env.sr(&["answer", "Q-2", "yes"]);
+    assert_eq!(env.sr(&["questions"]).trim(), "no open questions");
+    let mine = env.sr(&["questions", "--all"]);
+    assert_eq!(mine.trim(), "Q-2 T-1 (question) Keep the old API?");
+    let open: Value =
+        serde_json::from_str(&env.sr(&["questions", "--all-workspaces", "--json"])).unwrap();
+    assert_eq!(open.as_array().unwrap().len(), 1, "{open}");
+    assert_eq!(open[0]["id"], "Q-1");
+    assert_eq!(open[0]["workspace"], other_s);
+    let every: Value =
+        serde_json::from_str(&env.sr(&["questions", "--all-workspaces", "--all", "--json"]))
+            .unwrap();
+    let ids: Vec<_> = every
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| (q["id"].as_str().unwrap(), q["workspace"].as_str().unwrap()))
+        .collect();
+    assert_eq!(ids, [("Q-1", other_s), ("Q-2", repo_s)]);
+    let mine: Value = serde_json::from_str(&env.sr(&["questions", "--all", "--json"])).unwrap();
+    assert_eq!(mine.as_array().unwrap().len(), 1, "{mine}");
+    assert_eq!(mine[0]["answer"], "yes");
+    assert_eq!(mine[0]["workspace"], repo_s);
+}
+
+#[test]
 fn outside_any_workspace_typed_ids_need_confirmation() {
     let (env, other) = two_workspaces();
     let err = refused(&env.sr_in(&env.root, &["note", "T-1", "x"], &[]));

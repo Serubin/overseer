@@ -133,9 +133,15 @@ finishes; do not poll.
 ### Answer questions
 
 ```sh
-sr questions                 # open questions and escalations; --all includes answered, --json
+sr questions                 # this workspace's open questions and escalations
 sr answer Q-4 "Use the existing parser; do not add a dependency."
 ```
+
+`sr questions` resolves the workspace as `sr task list` does: `--workspace`, else
+`SR_WORKSPACE`, else the workspace or task worktree enclosing the current directory, and it
+fails outside every registered workspace. `--all-workspaces` lists every workspace and labels
+each row with its workspace path; `--all` adds answered questions; `--json` prints rows that
+carry `workspace`. The flags combine.
 
 `sr answer` records the answer and replies to the worker through Orca. Answering an
 escalation clears `needs_attention`.
@@ -221,6 +227,8 @@ the current directory.
   task as a `cross_workspace` event naming the workspace you acted from.
 - Outside every registered workspace, a typed id always needs the flag. A worker's own task,
   from `SR_TASK` or its worktree, needs nothing.
+- `sr questions` lists only the current workspace's questions; `--all-workspaces` shows the
+  rest, each labelled with its workspace.
 - `sr task show` works for any task. For a task elsewhere it starts with `!!` lines naming its
   workspace and the flag to use; `--json` carries `workspace`, `current_workspace` and
   `other_workspace`.
@@ -247,6 +255,6 @@ explicit `--port` fails if that port is taken.
 | Variable | Effect |
 |---|---|
 | `SR_DB` | database path; `--db` overrides it. Default `~/.local/share/overseer/sr.db` |
-| `SR_WORKSPACE` | workspace path or Orca id for `sr task add` and `sr task list`; also the current workspace for the cross-workspace check (an unknown value is an error) |
+| `SR_WORKSPACE` | workspace path or Orca id for `sr task add`, `sr task list` and `sr questions`; also the current workspace for the cross-workspace check (an unknown value is an error) |
 | `SR_ORCA` | the `orca` binary to run |
 | `SR_ORCA_WAIT_MS` | how long `sr init` and `sr task start` wait for Orca to see a worktree, in ms (default 15000) |

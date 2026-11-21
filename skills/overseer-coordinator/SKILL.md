@@ -137,13 +137,15 @@ The NEED column in `sr task list` counts what is waiting on a person.
 ## Questions and escalations
 
 ```sh
-sr questions            # open ones; --all includes answered
+sr questions            # open ones in this workspace; --all includes answered
+sr questions --all-workspaces   # every workspace, each row labelled with its path
 sr answer Q-4 "Use the existing parser; do not add a dependency."
 ```
 
 Answer when the answer follows from the task, the brief, or the user's instructions.
 Otherwise show the user the worker's question and its context (task, what the worker was
-doing, what it found), then ask, and pass their answer through `sr answer`. A question from
+doing, what it found), then ask, and pass their answer through `sr answer`. `sr questions`
+shows only this workspace's questions, the same scope as `sr task list`. A question from
 another workspace's task needs `--confirm-workspace` (see above). Escalations appear as
 questions too; answering one clears `needs_attention`.
 

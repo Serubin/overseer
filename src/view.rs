@@ -111,6 +111,8 @@ fn last_worker(conn: &Connection, task_id: i64) -> Result<Option<WorkerRow>> {
 pub struct QuestionRow {
     pub id: String,
     pub task: String,
+    /// Path of the task's workspace.
+    pub workspace: String,
     pub kind: String,
     pub text: String,
     pub options: Option<String>,
@@ -118,25 +120,31 @@ pub struct QuestionRow {
     pub answer: Option<String>,
 }
 
+/// Questions filtered by task and by workspace; `None` for either means any.
 pub fn questions(
     conn: &Connection,
     task_id: Option<i64>,
+    workspace_id: Option<i64>,
     open_only: bool,
 ) -> Result<Vec<QuestionRow>> {
     let mut stmt = conn.prepare(
-        "SELECT id, task_id, kind, text, options, asked_at, answer FROM question
-         WHERE (?1 IS NULL OR task_id = ?1) AND (?2 = 0 OR answer IS NULL) ORDER BY id",
+        "SELECT q.id, q.task_id, w.path, q.kind, q.text, q.options, q.asked_at, q.answer
+         FROM question q JOIN task t ON t.id = q.task_id JOIN workspace w ON w.id = t.workspace_id
+         WHERE (?1 IS NULL OR q.task_id = ?1) AND (?2 IS NULL OR t.workspace_id = ?2)
+           AND (?3 = 0 OR q.answer IS NULL)
+         ORDER BY q.id",
     )?;
     let rows = stmt
-        .query_map(params![task_id, open_only], |r| {
+        .query_map(params![task_id, workspace_id, open_only], |r| {
             Ok(QuestionRow {
                 id: format!("Q-{}", r.get::<_, i64>(0)?),
                 task: format!("T-{}", r.get::<_, i64>(1)?),
-                kind: r.get(2)?,
-                text: r.get(3)?,
-                options: r.get(4)?,
-                asked_at: r.get(5)?,
-                answer: r.get(6)?,
+                workspace: r.get(2)?,
+                kind: r.get(3)?,
+                text: r.get(4)?,
+                options: r.get(5)?,
+                asked_at: r.get(6)?,
+                answer: r.get(7)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
