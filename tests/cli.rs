@@ -18,7 +18,8 @@ fail_left() {
 }
 case "$1 $2" in
   "worktree show"|"worktree set")
-    if fail_left "$2"; then echo '{"ok":false,"error":{"code":"not_found","message":"worktree not found"}}'; exit 1; fi
+    if [ -f "$FAKE_DIR/err_$2" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
+    if fail_left "$2"; then echo '{"ok":false,"error":{"code":"selector_not_found","message":"worktree not found"}}'; exit 1; fi
     printf '{"ok":true,"result":{"worktree":{"id":"repo1::%s","repoId":"repo1","path":"%s","branch":"refs/heads/main"}}}\n' "$FAKE_WS" "$FAKE_WS" ;;
   "worktree current")
     printf '{"ok":true,"result":{"worktree":{"id":"repo1::%s","repoId":"repo1","path":"%s","branch":"refs/heads/main"}}}\n' "$FAKE_WS" "$FAKE_WS" ;;
@@ -592,6 +593,43 @@ fn undiscovered_worktree_fails_clearly_and_records_the_stage() {
 }
 
 #[test]
+fn start_fails_at_once_on_other_orca_errors() {
+    for (sub, stage) in [
+        ("show", "orca_discover_worktree"),
+        ("set", "orca_worktree_set"),
+    ] {
+        let env = setup(false);
+        env.init();
+        env.sr(&["task", "add", "Orca down"]);
+        let wt = env.repo.join(".claude/worktrees/t-1");
+        fs::write(env.root.join(format!("err_{sub}")), "").unwrap();
+        let t = std::time::Instant::now();
+        let out = env.sr_in(
+            &env.repo,
+            &["task", "start", "T-1"],
+            &[("SR_ORCA_WAIT_MS", "10000")],
+        );
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{sub}");
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("Orca runtime is not running"), "{err}");
+        assert!(!err.contains("did not pick up"), "{err}");
+        assert_eq!(
+            env.log()
+                .matches(&format!("worktree {sub} --worktree path:{}", wt.display()))
+                .count(),
+            1,
+            "no retry: {}",
+            env.log()
+        );
+        assert!(!env.log().contains("worker-start"));
+        let failed = events_of(&env, "T-1", "start_failed");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].starts_with(&format!("{stage}: ")), "{failed:?}");
+    }
+}
+
+#[test]
 fn every_failed_start_step_records_an_event() {
     let env = setup(false);
     env.sr(&["init", "--claude-config", env.cfg_trusted.to_str().unwrap()]);
@@ -667,6 +705,29 @@ fn init_fails_loudly_when_orca_never_registers_the_toplevel() {
     assert!(!log.contains("worktree current"), "{log}");
     assert!(!log.contains("repo set"), "{log}");
     assert!(!log.contains("run-create"), "{log}");
+}
+
+#[test]
+fn init_fails_at_once_on_other_orca_errors() {
+    let env = setup(false);
+    let wt = nested_worktree(&env);
+    fs::write(env.root.join("err_show"), "").unwrap();
+    let cfg = env.cfg_trusted.to_str().unwrap();
+    let t = std::time::Instant::now();
+    let out = env.sr_in(
+        &wt,
+        &["init", "--claude-config", cfg],
+        &[("SR_ORCA_WAIT_MS", "10000")],
+    );
+    assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("Orca runtime is not running"), "{err}");
+    assert!(err.contains(&format!("path:{}", wt.display())), "{err}");
+    assert!(!err.contains("Orca has no worktree"), "{err}");
+    let log = env.log();
+    assert_eq!(log.matches("worktree show").count(), 1, "no retry: {log}");
+    assert!(!log.contains("repo set"), "{log}");
 }
 
 #[test]

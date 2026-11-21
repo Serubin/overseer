@@ -78,7 +78,11 @@ impl Orca {
     {
         let out = self.run_raw(args)?;
         if !out.status.success() {
-            bail!("{}", out.failure_message());
+            return Err(OrcaFailure {
+                code: error_code(&out.stdout),
+                message: out.failure_message(),
+            }
+            .into());
         }
         Ok(out.stdout)
     }
@@ -96,9 +100,34 @@ impl Orca {
     }
 }
 
+/// A command Orca ran and reported as failed, with its machine-readable error code if any.
+#[derive(Debug)]
+pub struct OrcaFailure {
+    pub code: Option<String>,
+    message: String,
+}
+
+impl std::fmt::Display for OrcaFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for OrcaFailure {}
+
+/// True when Orca itself answered that the worktree selector matched nothing.
+pub fn is_selector_not_found(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<OrcaFailure>()
+        .is_some_and(|f| f.code.as_deref() == Some("selector_not_found"))
+}
+
 fn envelope_result(doc: Value) -> Result<Value> {
     if doc.get("ok").and_then(Value::as_bool) == Some(false) {
-        bail!("orca reported failure: {}", compact(&doc));
+        return Err(OrcaFailure {
+            code: doc_error_code(&doc),
+            message: format!("orca reported failure: {}", compact(&doc)),
+        }
+        .into());
     }
     Ok(match doc {
         Value::Object(mut m) if m.contains_key("result") => {
@@ -129,11 +158,23 @@ fn failed_stage(stdout: &str) -> Option<String> {
         .find_map(|(k, v)| (k == "failedStage").then_some(v))
 }
 
+fn json_error(d: &Value) -> Option<&Value> {
+    d.get("error").or_else(|| d.get("result")?.get("error"))
+}
+
+fn doc_error_code(d: &Value) -> Option<String> {
+    json_error(d)?.get("code")?.as_str().map(str::to_owned)
+}
+
+fn error_code(stdout: &str) -> Option<String> {
+    json_stream(stdout).ok()?.iter().find_map(doc_error_code)
+}
+
 /// Orca reports failures on stdout: the JSON error message if there is one, else the raw text.
 fn stdout_error(stdout: &str) -> String {
     let docs = json_stream(stdout).unwrap_or_default();
     let from_json = docs.iter().find_map(|d| {
-        let err = d.get("error").or_else(|| d.get("result")?.get("error"))?;
+        let err = json_error(d)?;
         match err {
             Value::String(s) => Some(s.clone()),
             Value::Object(m) => m
@@ -167,8 +208,13 @@ pub fn wait_budget() -> Duration {
     Duration::from_millis(ms)
 }
 
-/// Retries `f` with doubling backoff (250ms up to 2s) until it succeeds or `budget` is spent.
-pub fn retry_until<T>(budget: Duration, mut f: impl FnMut() -> Result<T>) -> Result<T> {
+/// Retries `f` with doubling backoff (250ms up to 2s) while it fails with an error `retry`
+/// accepts and `budget` is not spent; any other error returns at once.
+pub fn retry_until<T>(
+    budget: Duration,
+    retry: impl Fn(&anyhow::Error) -> bool,
+    mut f: impl FnMut() -> Result<T>,
+) -> Result<T> {
     let start = Instant::now();
     let mut delay = Duration::from_millis(250);
     loop {
@@ -176,7 +222,7 @@ pub fn retry_until<T>(budget: Duration, mut f: impl FnMut() -> Result<T>) -> Res
             Ok(v) => return Ok(v),
             Err(e) => {
                 let left = budget.saturating_sub(start.elapsed());
-                if left.is_zero() {
+                if left.is_zero() || !retry(&e) {
                     return Err(e);
                 }
                 std::thread::sleep(delay.min(left));
@@ -471,18 +517,56 @@ mod tests {
     }
 
     #[test]
+    fn error_code_reads_orca_error_envelopes() {
+        let real = "{\n  \"ok\": false,\n  \"error\": {\n    \"code\": \"selector_not_found\",\n    \"message\": \"selector_not_found\"\n  }\n}\n";
+        assert_eq!(error_code(real).as_deref(), Some("selector_not_found"));
+        let nested = r#"{"ok":false,"result":{"error":{"code":"runtime_unavailable"}}}"#;
+        assert_eq!(error_code(nested).as_deref(), Some("runtime_unavailable"));
+        assert_eq!(error_code(r#"{"ok":false,"error":"bad selector"}"#), None);
+        assert_eq!(error_code("plain text"), None);
+
+        let e =
+            envelope_result(serde_json::json!({"ok":false,"error":{"code":"selector_not_found"}}))
+                .unwrap_err();
+        assert!(is_selector_not_found(&e));
+        assert!(is_selector_not_found(&e.context("outer")));
+        assert!(!is_selector_not_found(&anyhow::anyhow!(
+            "selector_not_found"
+        )));
+    }
+
+    #[test]
     fn retry_until_stops_on_success_or_budget() {
         let mut n = 0;
-        let v = retry_until(Duration::from_secs(5), || {
-            n += 1;
-            if n < 3 { bail!("not yet") } else { Ok(n) }
-        })
+        let v = retry_until(
+            Duration::from_secs(5),
+            |_| true,
+            || {
+                n += 1;
+                if n < 3 { bail!("not yet") } else { Ok(n) }
+            },
+        )
         .unwrap();
         assert_eq!(v, 3);
         let t = Instant::now();
-        let e = retry_until::<()>(Duration::from_millis(300), || bail!("never")).unwrap_err();
+        let e =
+            retry_until::<()>(Duration::from_millis(300), |_| true, || bail!("never")).unwrap_err();
         assert_eq!(e.to_string(), "never");
         assert!(t.elapsed() < Duration::from_secs(2));
+
+        let mut n = 0;
+        let t = Instant::now();
+        let e = retry_until::<()>(
+            Duration::from_secs(5),
+            |_| false,
+            || {
+                n += 1;
+                bail!("fatal")
+            },
+        )
+        .unwrap_err();
+        assert_eq!((n, e.to_string().as_str()), (1, "fatal"));
+        assert!(t.elapsed() < Duration::from_millis(200));
     }
 
     #[test]
