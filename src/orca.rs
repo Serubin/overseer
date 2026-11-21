@@ -3,6 +3,7 @@
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -17,11 +18,15 @@ pub struct RawOutput {
 
 impl RawOutput {
     pub fn failure_message(&self) -> String {
+        let detail = match self.stderr.trim() {
+            "" => stdout_error(&self.stdout),
+            e => e.to_owned(),
+        };
         format!(
             "orca {} failed ({}): {}{}",
             self.label,
             self.status,
-            self.stderr.trim(),
+            detail,
             failed_stage(&self.stdout)
                 .map(|s| format!(" [failedStage={s}]"))
                 .unwrap_or_default()
@@ -122,6 +127,63 @@ fn failed_stage(stdout: &str) -> Option<String> {
     receipt_pairs(stdout)
         .into_iter()
         .find_map(|(k, v)| (k == "failedStage").then_some(v))
+}
+
+/// Orca reports failures on stdout: the JSON error message if there is one, else the raw text.
+fn stdout_error(stdout: &str) -> String {
+    let docs = json_stream(stdout).unwrap_or_default();
+    let from_json = docs.iter().find_map(|d| {
+        let err = d.get("error").or_else(|| d.get("result")?.get("error"))?;
+        match err {
+            Value::String(s) => Some(s.clone()),
+            Value::Object(m) => m
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| Some(compact(err))),
+            Value::Null => None,
+            other => Some(compact(other)),
+        }
+    });
+    if let Some(e) = from_json {
+        return e;
+    }
+    let t = stdout.trim();
+    if t.is_empty() {
+        "no error output".to_owned()
+    } else if t.len() > 500 {
+        format!("{}…", &t[..t.floor_char_boundary(500)])
+    } else {
+        t.to_owned()
+    }
+}
+
+/// How long to wait for Orca to catch up with a new git worktree; `$SR_ORCA_WAIT_MS` overrides.
+pub fn wait_budget() -> Duration {
+    let ms = std::env::var("SR_ORCA_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(15_000);
+    Duration::from_millis(ms)
+}
+
+/// Retries `f` with doubling backoff (250ms up to 2s) until it succeeds or `budget` is spent.
+pub fn retry_until<T>(budget: Duration, mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    let start = Instant::now();
+    let mut delay = Duration::from_millis(250);
+    loop {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                let left = budget.saturating_sub(start.elapsed());
+                if left.is_zero() {
+                    return Err(e);
+                }
+                std::thread::sleep(delay.min(left));
+                delay = (delay * 2).min(Duration::from_secs(2));
+            }
+        }
+    }
 }
 
 fn compact(v: &Value) -> String {
@@ -379,6 +441,48 @@ mod tests {
         assert_eq!(ws.dispatch_id, "ctx_9");
         assert_eq!(ws.release_dispatch.as_deref(), Some("ctx_9"));
         assert!(ws.reported_failure());
+    }
+
+    fn raw(stdout: &str, stderr: &str) -> RawOutput {
+        use std::os::unix::process::ExitStatusExt;
+        RawOutput {
+            label: "worktree set".into(),
+            status: ExitStatus::from_raw(1 << 8),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
+    }
+
+    #[test]
+    fn failure_message_falls_back_to_stdout() {
+        let m = raw(
+            r#"{"ok":false,"error":{"code":"not_found","message":"worktree not found"}}"#,
+            "",
+        )
+        .failure_message();
+        assert!(m.ends_with(": worktree not found"), "{m}");
+        let m = raw(r#"{"ok":false,"error":"bad selector"}"#, "  ").failure_message();
+        assert!(m.ends_with(": bad selector"), "{m}");
+        let m = raw("plain text failure\n", "").failure_message();
+        assert!(m.ends_with(": plain text failure"), "{m}");
+        let m = raw("{}", "stderr wins").failure_message();
+        assert!(m.ends_with(": stderr wins"), "{m}");
+        assert!(raw("", "").failure_message().ends_with(": no error output"));
+    }
+
+    #[test]
+    fn retry_until_stops_on_success_or_budget() {
+        let mut n = 0;
+        let v = retry_until(Duration::from_secs(5), || {
+            n += 1;
+            if n < 3 { bail!("not yet") } else { Ok(n) }
+        })
+        .unwrap();
+        assert_eq!(v, 3);
+        let t = Instant::now();
+        let e = retry_until::<()>(Duration::from_millis(300), || bail!("never")).unwrap_err();
+        assert_eq!(e.to_string(), "never");
+        assert!(t.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

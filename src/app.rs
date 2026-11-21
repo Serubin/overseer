@@ -463,6 +463,21 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
     if matches!(st, Status::Done | Status::Canceled) {
         bail!("T-{id} is {st}");
     }
+    let mut stage = "load";
+    let res = start_steps(ctx, id, &args, &mut stage);
+    if let Err(e) = &res {
+        let body = format!("{stage}: {e:#}");
+        if let Err(log_err) =
+            store::add_event(&ctx.conn, id, None, "start_failed", "sr", Some(&body), None)
+        {
+            eprintln!("sr: warning: could not record start_failed: {log_err:#}");
+        }
+    }
+    res
+}
+
+/// The steps of `task start`; `stage` names the step in progress for the failure event.
+fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static str) -> Result<()> {
     let t = ctx.conn.query_row(
         "SELECT t.title, t.kind, t.brief, t.worktree, t.branch, w.path, w.orca_run_id, w.id,
                 r.path, r.remote, r.default_base
@@ -501,22 +516,45 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
             }
             (w.clone(), b.clone())
         }
-        _ => create_worktree(ctx, id, &t, repo, args.base.as_deref())?,
+        _ => {
+            *stage = "create_worktree";
+            create_worktree(ctx, id, &t, repo, args.base.as_deref())?
+        }
     };
 
+    *stage = "trust";
     trust_everywhere(ctx, id, t.ws_id, &t.repo_path, &worktree)?;
 
-    ctx.orca.run([
-        "worktree",
-        "set",
-        "--worktree",
-        &format!("path:{worktree}"),
-        "--parent-worktree",
-        &format!("path:{}", t.ws_path),
-        "--display-name",
-        &format!("{task_ref}: {}", t.title),
-        "--json",
-    ])?;
+    *stage = "orca_discover_worktree";
+    let selector = format!("path:{worktree}");
+    let budget = orca::wait_budget();
+    orca::retry_until(budget, || {
+        ctx.orca
+            .json(["worktree", "show", "--worktree", selector.as_str(), "--json"])
+    })
+    .with_context(|| {
+        format!(
+            "Orca did not pick up the worktree {worktree} within {}s; rerun `sr task start {task_ref}`",
+            budget.as_secs()
+        )
+    })?;
+
+    *stage = "orca_worktree_set";
+    let display = format!("{task_ref}: {}", t.title);
+    let parent = format!("path:{}", t.ws_path);
+    orca::retry_until(budget, || {
+        ctx.orca.run([
+            "worktree",
+            "set",
+            "--worktree",
+            selector.as_str(),
+            "--parent-worktree",
+            parent.as_str(),
+            "--display-name",
+            display.as_str(),
+            "--json",
+        ])
+    })?;
 
     let prev: Option<(i64, String, Option<String>, status::AttemptFacts)> = ctx
         .conn
@@ -553,6 +591,7 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
             None
         }
         None => {
+            *stage = "write_spec";
             let spec = spec::render(&spec::SpecInput {
                 task_ref: &task_ref,
                 title: &t.title,
@@ -581,6 +620,7 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
         "--json".into(),
     ]);
 
+    *stage = "worker_start";
     let raw = ctx.orca.run_raw(&cmd)?;
     let ws = match orca::parse_worker_start(&raw.stdout) {
         Ok(ws) => ws,
@@ -590,15 +630,6 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
             } else {
                 anyhow::anyhow!("{}", raw.failure_message())
             };
-            store::add_event(
-                &ctx.conn,
-                id,
-                None,
-                "start_failed",
-                "sr",
-                Some(&format!("{e:#}")),
-                None,
-            )?;
             return Err(e.context(format!("starting a worker for {task_ref}")));
         }
     };
@@ -640,7 +671,7 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
         format!("{what}: {} ({})", ws.dispatch_id, args.agent)
     };
     let kind = if failed {
-        "start_failed"
+        "attempt_failed"
     } else {
         "attempt_started"
     };
