@@ -15,6 +15,7 @@ pub enum Status {
     Todo,
     Waiting,
     InProgress,
+    Review,
     NeedsAttention,
     Failed,
     Done,
@@ -22,9 +23,10 @@ pub enum Status {
 }
 
 impl Status {
-    pub const ALL: [Status; 7] = [
+    pub const ALL: [Status; 8] = [
         Status::NeedsAttention,
         Status::Waiting,
+        Status::Review,
         Status::InProgress,
         Status::Todo,
         Status::Failed,
@@ -37,6 +39,7 @@ impl Status {
             Status::Todo => "todo",
             Status::Waiting => "waiting",
             Status::InProgress => "in_progress",
+            Status::Review => "review",
             Status::NeedsAttention => "needs_attention",
             Status::Failed => "failed",
             Status::Done => "done",
@@ -89,6 +92,14 @@ impl AttemptFacts {
         }
     }
 
+    pub fn is_succeeded(&self) -> bool {
+        !self.is_running()
+            && match self.outcome.as_deref() {
+                Some(o) => o == "succeeded",
+                None => self.orca_state.as_deref() == Some("succeeded"),
+            }
+    }
+
     fn flagged_failure(&self) -> bool {
         self.attention.iter().any(|a| a == "failure")
     }
@@ -136,6 +147,9 @@ pub fn derive(f: &TaskFacts) -> Status {
     }
     if !running.is_empty() {
         return Status::InProgress;
+    }
+    if f.attempts.last().is_some_and(|a| a.is_succeeded()) {
+        return Status::Review;
     }
     Status::Todo
 }
@@ -282,12 +296,35 @@ mod tests {
     }
 
     #[test]
-    fn success_without_done_event_returns_to_todo() {
-        let f = TaskFacts {
+    fn success_without_done_event_is_review() {
+        let mut f = TaskFacts {
             attempts: vec![ended("succeeded")],
             ..Default::default()
         };
-        assert_eq!(derive(&f), Status::Todo);
+        assert_eq!(derive(&f), Status::Review);
+        f.attempts.push(running());
+        assert_eq!(
+            derive(&f),
+            Status::InProgress,
+            "a newer worker supersedes review"
+        );
+        f.attempts.pop();
+        f.terminal = Some(Terminal::Done);
+        assert_eq!(derive(&f), Status::Done);
+    }
+
+    #[test]
+    fn review_needs_the_latest_attempt_to_have_succeeded() {
+        let f = TaskFacts {
+            attempts: vec![ended("succeeded"), ended("failed")],
+            ..Default::default()
+        };
+        assert_eq!(derive(&f), Status::Failed);
+        let f = TaskFacts {
+            attempts: vec![ended("failed"), ended("succeeded")],
+            ..Default::default()
+        };
+        assert_eq!(derive(&f), Status::Review);
     }
 
     #[test]

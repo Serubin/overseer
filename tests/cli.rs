@@ -10,9 +10,9 @@ use serde_json::{Value, json};
 const FAKE_ORCA: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_DIR/orca.log"
 case "$1 $2" in
-  "worktree current")
+  "worktree current"|"worktree show")
     printf '{"ok":true,"result":{"worktree":{"id":"repo1::%s","repoId":"repo1","path":"%s","branch":"refs/heads/main"}}}\n' "$FAKE_WS" "$FAKE_WS" ;;
-  "repo set"|"worktree set"|"orchestration reply")
+  "repo set"|"worktree set"|"orchestration reply"|"orchestration worker-release")
     echo '{"ok":true,"result":{}}' ;;
   "orchestration run-create")
     echo '{"ok":true,"result":{"run":{"id":"run_fake","objective":"x"}}}' ;;
@@ -21,6 +21,11 @@ case "$1 $2" in
   "orchestration worker-list")
     if [ -f "$FAKE_DIR/workers.json" ]; then cat "$FAKE_DIR/workers.json"; else echo '{"ok":true,"result":{"workers":[]}}'; fi ;;
   "orchestration worker-start")
+    if [ -f "$FAKE_DIR/fail_start" ]; then
+      rm "$FAKE_DIR/fail_start"
+      cat "$FAKE_DIR/fail_receipt"
+      exit 1
+    fi
     n=$(($(cat "$FAKE_DIR/n" 2>/dev/null || echo 0) + 1)); echo $n > "$FAKE_DIR/n"
     prev=""
     for a in "$@"; do
@@ -225,7 +230,6 @@ fn full_task_lifecycle_against_fake_orca() {
     assert_eq!(out.trim(), "T-1");
     assert_eq!(env.task("T-1")["task"]["status"], "todo");
 
-    let untrusted_before = fs::read(&env.cfg_untrusted).unwrap();
     let out = env.sr(&["task", "start", "T-1"]);
     assert!(out.contains("ctx_fake1"), "{out}");
 
@@ -243,10 +247,11 @@ fn full_task_lifecycle_against_fake_orca() {
         true
     );
     assert_eq!(cfg["numStartups"], 3);
+    let other: Value = serde_json::from_slice(&fs::read(&env.cfg_untrusted).unwrap()).unwrap();
     assert_eq!(
-        fs::read(&env.cfg_untrusted).unwrap(),
-        untrusted_before,
-        "untrusted root: file untouched"
+        other["projects"][wt.to_str().unwrap()]["hasTrustDialogAccepted"],
+        true,
+        "init trusted the root, so the worktree is trusted in every account"
     );
 
     let spec = fs::read_to_string(env.root.join("spec1.md")).unwrap();
@@ -390,6 +395,7 @@ fn start_without_remote_uses_local_base_and_refuses_untrusted_root() {
         env.cfg_untrusted.to_str().unwrap(),
     ]);
     env.sr(&["task", "add", "No remote"]);
+    write_cfg(&env.cfg_untrusted, None);
     let before = fs::read(&env.cfg_untrusted).unwrap();
     let err = env.sr_err(&["task", "start", "T-1"]);
     assert!(err.contains("trust the repo root"), "{err}");
@@ -421,4 +427,77 @@ fn commands_outside_a_workspace_fail_clearly() {
     let out = env.sr_in(&env.root, &["task", "add", "x"], &[]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("not an sr workspace"));
+}
+
+const FAILED_RECEIPT: &str = "dispatchId=ctx_6d267b89331f taskId=task_0b8419111f7f runId=run_2db018d85a8e state=failed agent=claude mode=terminal terminal=term_375b... workspace=... failedStage=agent_readiness lastError=\"Agent startup blocked: agent-trust-workspace\" residualResources=\"terminal term_375b...\"\nNext: This start created a terminal that never ran the Task. Close it with: orca orchestration worker-release --dispatch ctx_6d267b89331f\n";
+
+#[test]
+fn failed_start_is_recorded_released_and_retried() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "Flaky start"]);
+    fs::write(env.root.join("fail_receipt"), FAILED_RECEIPT).unwrap();
+    fs::write(env.root.join("fail_start"), "").unwrap();
+
+    let err = env.sr_err(&["task", "start", "T-1"]);
+    assert!(err.contains("agent_readiness"), "{err}");
+    assert!(
+        err.contains("Agent startup blocked: agent-trust-workspace"),
+        "{err}"
+    );
+    assert!(
+        env.log()
+            .contains("orchestration worker-release --dispatch ctx_6d267b89331f --json")
+    );
+
+    let t = env.task("T-1");
+    assert_eq!(t["task"]["status"], "failed");
+    assert_eq!(t["task"]["last_worker"]["dispatch_id"], "ctx_6d267b89331f");
+    assert_eq!(t["task"]["last_worker"]["outcome"], "failed");
+
+    env.sr(&["task", "start", "T-1"]);
+    let retry = env
+        .log()
+        .lines()
+        .filter(|l| l.contains("worker-start"))
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    assert!(
+        retry.contains("--task task_0b8419111f7f --retry-of ctx_6d267b89331f"),
+        "{retry}"
+    );
+}
+
+#[test]
+fn init_trusts_root_everywhere_and_reports_workspace() {
+    let env = setup(false);
+    let out = env.sr(&[
+        "init",
+        "--claude-config",
+        env.cfg_trusted.to_str().unwrap(),
+        "--claude-config",
+        env.cfg_untrusted.to_str().unwrap(),
+    ]);
+    let repo = env.repo.to_str().unwrap();
+    assert!(
+        out.contains(&format!("workspace  {repo} ({repo})")),
+        "{out}"
+    );
+    assert!(out.contains("repo root trusted now"), "{out}");
+    assert!(out.contains("repo root already trusted"), "{out}");
+    let cfg: Value = serde_json::from_slice(&fs::read(&env.cfg_untrusted).unwrap()).unwrap();
+    assert_eq!(cfg["projects"][repo]["hasTrustDialogAccepted"], true);
+    assert_eq!(
+        cfg["projects"]["/elsewhere"]["hasTrustDialogAccepted"],
+        true
+    );
+
+    let out = env.sr(&["init", "--workspace", &format!("path:{repo}")]);
+    assert!(out.contains("workspace"), "{out}");
+    assert!(!out.contains("pass --workspace"), "{out}");
+    assert!(
+        env.log()
+            .contains(&format!("worktree show --worktree path:{repo} --json"))
+    );
 }

@@ -1,11 +1,11 @@
 :root {
   --bg: #f6f7f9; --fg: #1d2330; --muted: #677084; --card: #ffffff; --line: #dde1e8;
-  --needs: #b42318; --needs-bg: #fde8e7; --calm: #1f7a4d; --calm-bg: #e3f4ea; --chip: #eef0f4;
+  --needs: #b42318; --needs-bg: #fde8e7; --calm: #1f7a4d; --calm-bg: #e3f4ea; --chip: #eef0f4; --review: #6941c6;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #14171c; --fg: #e6e9ef; --muted: #9aa3b5; --card: #1d2128; --line: #2c323c;
-    --needs: #ff8a80; --needs-bg: #3a1d1b; --calm: #7fd4a4; --calm-bg: #17301f; --chip: #2a2f38;
+    --needs: #ff8a80; --needs-bg: #3a1d1b; --calm: #7fd4a4; --calm-bg: #17301f; --chip: #2a2f38; --review: #b69cf6;
   }
 }
 * { box-sizing: border-box; }
@@ -25,6 +25,7 @@ a { color: inherit; }
 .lane { background: transparent; border-top: 3px solid var(--line); padding-top: 8px; min-width: 0; }
 .lane-needs_attention, .lane-waiting { border-top-color: var(--needs); }
 .lane-in_progress { border-top-color: var(--calm); }
+.lane-review { border-top-color: var(--review); }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
   margin-bottom: 8px; overflow-wrap: anywhere; }
 .card-head { display: flex; gap: 6px; align-items: center; font-size: 12px; }

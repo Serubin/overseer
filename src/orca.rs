@@ -2,10 +2,32 @@
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
+
+#[derive(Debug)]
+pub struct RawOutput {
+    pub label: String,
+    pub status: ExitStatus,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl RawOutput {
+    pub fn failure_message(&self) -> String {
+        format!(
+            "orca {} failed ({}): {}{}",
+            self.label,
+            self.status,
+            self.stderr.trim(),
+            failed_stage(&self.stdout)
+                .map(|s| format!(" [failedStage={s}]"))
+                .unwrap_or_default()
+        )
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Orca {
@@ -18,8 +40,8 @@ impl Orca {
         Orca { bin }
     }
 
-    /// Runs `orca <args>` and returns stdout; a non-zero exit is an error carrying stderr.
-    pub fn run<I, S>(&self, args: I) -> Result<String>
+    /// Runs `orca <args>` and returns its exit status and output; errors only if it cannot run.
+    pub fn run_raw<I, S>(&self, args: I) -> Result<RawOutput>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
@@ -35,19 +57,25 @@ impl Orca {
             .args(&args)
             .output()
             .with_context(|| format!("running {} {label}", self.bin.display()))?;
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        Ok(RawOutput {
+            label,
+            status: out.status,
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+
+    /// Runs `orca <args>` and returns stdout; a non-zero exit is an error carrying stderr.
+    pub fn run<I, S>(&self, args: I) -> Result<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let out = self.run_raw(args)?;
         if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            bail!(
-                "orca {label} failed ({}): {}{}",
-                out.status,
-                stderr.trim(),
-                failed_stage(&stdout)
-                    .map(|s| format!(" [failedStage={s}]"))
-                    .unwrap_or_default()
-            );
+            bail!("{}", out.failure_message());
         }
-        Ok(stdout)
+        Ok(out.stdout)
     }
 
     /// Runs a `--json` command that prints exactly one envelope and returns its `result`.
@@ -84,9 +112,16 @@ pub fn json_stream(s: &str) -> Result<Vec<Value>> {
 }
 
 fn failed_stage(stdout: &str) -> Option<String> {
-    let docs = json_stream(stdout).ok()?;
-    docs.iter()
-        .find_map(|d| find_key(d, "failedStage")?.as_str().map(str::to_owned))
+    if let Ok(docs) = json_stream(stdout)
+        && let Some(s) = docs
+            .iter()
+            .find_map(|d| find_key(d, "failedStage")?.as_str().map(str::to_owned))
+    {
+        return Some(s);
+    }
+    receipt_pairs(stdout)
+        .into_iter()
+        .find_map(|(k, v)| (k == "failedStage").then_some(v))
 }
 
 fn compact(v: &Value) -> String {
@@ -120,52 +155,136 @@ fn find_str(docs: &[Value], keys: &[&str], prefix: &str) -> Option<String> {
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkerStart {
     pub dispatch_id: String,
     pub task_id: Option<String>,
+    pub state: Option<String>,
+    pub failed_stage: Option<String>,
+    pub last_error: Option<String>,
+    /// Set when the receipt asks for `worker-release` of this same dispatch.
+    pub release_dispatch: Option<String>,
+}
+
+impl WorkerStart {
+    /// A failed or unknown start per the receipt, independent of the exit status.
+    pub fn reported_failure(&self) -> bool {
+        self.failed_stage.is_some()
+            || matches!(self.state.as_deref(), Some("failed" | "outcome_unknown"))
+    }
+}
+
+/// Splits `key=value` tokens from receipt text; values may be double-quoted with `\` escapes.
+pub fn receipt_pairs(text: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for line in text.lines() {
+        let mut chars = line.chars().peekable();
+        loop {
+            while chars.next_if(|c| c.is_whitespace()).is_some() {}
+            let mut key = String::new();
+            while let Some(c) = chars.next_if(|c| !c.is_whitespace() && *c != '=') {
+                key.push(c);
+            }
+            if chars.peek().is_none() && key.is_empty() {
+                break;
+            }
+            if chars.next_if_eq(&'=').is_none() {
+                if chars.peek().is_none() {
+                    break;
+                }
+                continue;
+            }
+            let mut value = String::new();
+            if chars.next_if_eq(&'"').is_some() {
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => value.extend(chars.next()),
+                        c => value.push(c),
+                    }
+                }
+            } else {
+                while let Some(c) = chars.next_if(|c| !c.is_whitespace()) {
+                    value.push(c);
+                }
+            }
+            if !key.is_empty() {
+                pairs.push((key, value));
+            }
+        }
+    }
+    pairs
+}
+
+fn is_dispatch_id(s: &str) -> bool {
+    s.strip_prefix("ctx_")
+        .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+}
+
+/// The dispatch named by a `worker-release --dispatch <id>` recovery hint anywhere in `text`.
+fn release_hint(text: &str) -> Option<String> {
+    let at = text.find("worker-release")?;
+    let mut words = text[at..].split_whitespace();
+    while let Some(w) = words.next() {
+        if w == "--dispatch" {
+            return words.next().map(|d| {
+                d.chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect()
+            });
+        }
+        if let Some(d) = w.strip_prefix("--dispatch=") {
+            return Some(
+                d.chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect(),
+            );
+        }
+    }
+    None
 }
 
 /// Parses `worker-start` output: a stream of JSON documents, or `key=value` text without `--json`.
+/// Succeeds whenever a dispatch id is present, including for failed starts.
 pub fn parse_worker_start(stdout: &str) -> Result<WorkerStart> {
+    let mut ws = WorkerStart::default();
     if let Ok(docs) = json_stream(stdout)
         && !docs.is_empty()
     {
-        if let Some(bad) = docs
-            .iter()
-            .find(|d| d.get("ok").and_then(Value::as_bool) == Some(false))
+        let get = |keys: &[&str], prefix: &str| find_str(&docs, keys, prefix);
+        ws.dispatch_id = get(&["dispatchId", "dispatch_id"], "ctx_").unwrap_or_default();
+        ws.task_id = get(&["taskId", "task_id"], "task_");
+        ws.state = get(&["state"], "");
+        ws.failed_stage = get(&["failedStage"], "");
+        ws.last_error = get(&["lastError", "error"], "");
+        if ws.failed_stage.is_none()
+            && let Some(bad) = docs
+                .iter()
+                .find(|d| d.get("ok").and_then(Value::as_bool) == Some(false))
         {
-            bail!("worker-start reported failure: {}", compact(bad));
+            ws.failed_stage = Some("unknown".into());
+            ws.last_error.get_or_insert_with(|| compact(bad));
         }
-        if let Some(dispatch_id) = find_str(&docs, &["dispatchId", "dispatch_id"], "ctx_") {
-            let task_id = find_str(&docs, &["taskId", "task_id"], "task_");
-            return Ok(WorkerStart {
-                dispatch_id,
-                task_id,
-            });
-        }
-    }
-    let mut dispatch_id = None;
-    let mut task_id = None;
-    for tok in stdout.split_whitespace() {
-        if let Some((k, v)) = tok.split_once('=') {
-            match k {
-                "dispatchId" | "dispatch_id" | "dispatch" => dispatch_id = Some(v.to_owned()),
-                "taskId" | "task_id" | "task" => task_id = Some(v.to_owned()),
+    } else {
+        for (k, v) in receipt_pairs(stdout) {
+            match k.as_str() {
+                "dispatchId" | "dispatch_id" => ws.dispatch_id = v,
+                "taskId" | "task_id" => ws.task_id = Some(v),
+                "state" => ws.state = Some(v),
+                "failedStage" => ws.failed_stage = Some(v),
+                "lastError" => ws.last_error = Some(v),
                 _ => {}
             }
         }
     }
-    match dispatch_id {
-        Some(d) if d.starts_with("ctx_") => Ok(WorkerStart {
-            dispatch_id: d,
-            task_id,
-        }),
-        _ => bail!(
+    if !is_dispatch_id(&ws.dispatch_id) {
+        bail!(
             "could not find a dispatch id in worker-start output: {}",
             stdout.trim()
-        ),
+        );
     }
+    ws.release_dispatch = release_hint(stdout).filter(|d| *d == ws.dispatch_id);
+    Ok(ws)
 }
 
 /// Extracts the run id from `run-create --json` output.
@@ -213,6 +332,53 @@ mod tests {
         let out = r#"{"ok":false,"error":{"failedStage":"terminal"}}"#;
         assert!(parse_worker_start(out).is_err());
         assert!(parse_worker_start("nothing useful").is_err());
+    }
+
+    pub(crate) const FAILED_START: &str = "dispatchId=ctx_6d267b89331f taskId=task_0b8419111f7f runId=run_2db018d85a8e state=failed agent=claude mode=terminal terminal=term_375b... workspace=... failedStage=agent_readiness lastError=\"Agent startup blocked: agent-trust-workspace\" residualResources=\"terminal term_375b...\"\nNext: This start created a terminal that never ran the Task. Close it with: orca orchestration worker-release --dispatch ctx_6d267b89331f\n";
+
+    #[test]
+    fn failed_start_receipt_keeps_dispatch_and_quoted_error() {
+        let ws = parse_worker_start(FAILED_START).unwrap();
+        assert_eq!(ws.dispatch_id, "ctx_6d267b89331f");
+        assert_eq!(ws.task_id.as_deref(), Some("task_0b8419111f7f"));
+        assert_eq!(ws.state.as_deref(), Some("failed"));
+        assert_eq!(ws.failed_stage.as_deref(), Some("agent_readiness"));
+        assert_eq!(
+            ws.last_error.as_deref(),
+            Some("Agent startup blocked: agent-trust-workspace")
+        );
+        assert_eq!(ws.release_dispatch.as_deref(), Some("ctx_6d267b89331f"));
+        assert!(ws.reported_failure());
+    }
+
+    #[test]
+    fn release_hint_for_another_dispatch_is_ignored() {
+        let out = "dispatchId=ctx_a state=failed\nNext: orca orchestration worker-release --dispatch ctx_b\n";
+        assert_eq!(parse_worker_start(out).unwrap().release_dispatch, None);
+    }
+
+    #[test]
+    fn receipt_pairs_handle_quotes_and_escapes() {
+        let got = receipt_pairs(r#"a=1 b="two words" c="say \"hi\"" bare d= e"#);
+        let want = [
+            ("a", "1"),
+            ("b", "two words"),
+            ("c", "say \"hi\""),
+            ("d", ""),
+        ];
+        assert_eq!(
+            got,
+            want.map(|(k, v)| (k.to_owned(), v.to_owned())).to_vec()
+        );
+    }
+
+    #[test]
+    fn json_failed_start_keeps_dispatch() {
+        let out = r#"{"ok":false,"result":{"dispatchId":"ctx_9","taskId":"task_9","state":"failed","failedStage":"agent_readiness","lastError":"blocked","recovery":["orca orchestration worker-release --dispatch ctx_9"]}}"#;
+        let ws = parse_worker_start(out).unwrap();
+        assert_eq!(ws.dispatch_id, "ctx_9");
+        assert_eq!(ws.release_dispatch.as_deref(), Some("ctx_9"));
+        assert!(ws.reported_failure());
     }
 
     #[test]
