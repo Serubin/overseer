@@ -115,6 +115,11 @@ impl std::fmt::Display for OrcaFailure {
 
 impl std::error::Error for OrcaFailure {}
 
+/// The machine-readable code of an error Orca itself reported, if it gave one.
+pub fn failure_code(e: &anyhow::Error) -> Option<&str> {
+    e.downcast_ref::<OrcaFailure>()?.code.as_deref()
+}
+
 /// True when Orca itself answered that the worktree selector matched nothing.
 pub fn is_selector_not_found(e: &anyhow::Error) -> bool {
     e.downcast_ref::<OrcaFailure>()

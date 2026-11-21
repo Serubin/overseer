@@ -353,6 +353,12 @@ fn apply_worker(conn: &Connection, w: &Value) -> Result<bool> {
     else {
         return Ok(false);
     };
+    if let Some(t) = s(w, &["terminal"]) {
+        conn.execute(
+            "UPDATE attempt SET terminal = ?2 WHERE id = ?1 AND terminal IS NOT ?2",
+            params![attempt_id, t],
+        )?;
+    }
     let state = s(w, &["state"]);
     let liveness = s(w, &["liveness"]);
     let mut attention: Vec<String> = w
