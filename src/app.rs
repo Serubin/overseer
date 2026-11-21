@@ -59,12 +59,15 @@ pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
         Some(sel) => (
             ctx.orca
                 .json(["worktree", "show", "--worktree", sel.as_str(), "--json"])?,
-            "orca worktree show",
+            "orca worktree show".to_owned(),
         ),
-        None => (
-            ctx.orca.json(["worktree", "current", "--json"])?,
-            "orca worktree current",
-        ),
+        None => {
+            let sel = toplevel_selector()?;
+            (
+                show_toplevel(&ctx.orca, &sel)?,
+                format!("orca worktree show --worktree {sel}"),
+            )
+        }
     };
     let wt = cur
         .get("worktree")
@@ -197,6 +200,32 @@ pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
         println!("trust      {c}");
     }
     Ok(())
+}
+
+/// `path:<toplevel of cwd>`, so a nested worktree never resolves to a registered ancestor.
+fn toplevel_selector() -> Result<String> {
+    let here = cwd()?;
+    let top = git::toplevel(&here).with_context(|| {
+        format!(
+            "{} is not inside a git worktree; pass --workspace <selector>",
+            here.display()
+        )
+    })?;
+    Ok(format!("path:{top}"))
+}
+
+fn show_toplevel(orca: &Orca, sel: &str) -> Result<Value> {
+    let budget = orca::wait_budget();
+    orca::retry_until(budget, || {
+        orca.json(["worktree", "show", "--worktree", sel, "--json"])
+    })
+    .with_context(|| {
+        format!(
+            "Orca has no worktree at {} after {}s; pass --workspace <selector> to choose one",
+            sel.trim_start_matches("path:"),
+            budget.as_secs_f32()
+        )
+    })
 }
 
 // ---- workspace / task resolution ---------------------------------------------------------

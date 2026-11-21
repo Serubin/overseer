@@ -34,14 +34,15 @@ Run in the coordinator workspace (the Orca workspace whose only chat is you):
 sr init
 ```
 
-It resolves the workspace with `orca worktree current`, records the repo and its base
-branch, creates the Orca run, sets the repo's non-Orca worktrees to `show`, and records which
-Claude configs to trust task worktrees into (every `~/.claude-*/.claude.json` by default;
-pass `--claude-config <path>` one or more times to choose). It also trusts the repo root in
-each of those configs (D-8). It prints the workspace it recorded; if that is not the
-coordinator workspace (for example `orca worktree current` resolved to the main checkout),
-rerun with `--workspace <selector>` such as `--workspace path:/abs/path`. Re-running is
-safe: it keeps the run.
+It resolves the workspace with `orca worktree show --worktree path:<git toplevel>`, waiting
+briefly for Orca to discover a new worktree and failing if Orca never does. It records the
+repo and its base branch, creates the Orca run, sets the repo's non-Orca worktrees to `show`,
+and records which Claude configs to trust task worktrees into (every
+`~/.claude-*/.claude.json` by default; pass `--claude-config <path>` one or more times to
+choose). It also trusts the repo root in each of those configs (D-8). It prints the workspace
+it recorded; if that is not the coordinator workspace, or init failed because Orca has no
+worktree at that path, rerun with `--workspace <selector>` such as
+`--workspace path:/abs/path`. Re-running is safe: it keeps the run.
 
 Task worktrees are trusted only in configs that trust the repo root. If `sr task start` says
 no account trusts the root, rerun `sr init`; do not edit `.claude.json` yourself.
