@@ -629,6 +629,7 @@ pub fn task_finish(
     kind: &str,
     reason: Option<&str>,
     keep_worktree: bool,
+    worker_ended: bool,
     confirm: Option<&str>,
 ) -> Result<()> {
     let fresh = ctx.try_ingest();
@@ -662,6 +663,7 @@ pub fn task_finish(
         &cleanup::Options {
             keep_worktree,
             orca_state_fresh: fresh,
+            worker_ended,
         },
     );
     Ok(())
@@ -672,6 +674,7 @@ pub fn task_cleanup(
     ctx: &mut Ctx,
     task: &str,
     keep_worktree: bool,
+    worker_ended: bool,
     confirm: Option<&str>,
 ) -> Result<()> {
     let fresh = ctx.try_ingest();
@@ -698,6 +701,7 @@ pub fn task_cleanup(
         &cleanup::Options {
             keep_worktree,
             orca_state_fresh: fresh,
+            worker_ended,
         },
     );
     Ok(())

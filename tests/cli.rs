@@ -1327,6 +1327,32 @@ fn ignored_files_keep_the_worktree_but_build_output_does_not() {
 }
 
 #[test]
+fn nested_repo_under_ignored_build_output_keeps_the_worktree() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    fs::write(wt.join(".gitignore"), "build/\n").unwrap();
+    git(&wt, &["add", ".gitignore"]);
+    git(&wt, &["commit", "-q", "-m", "ignore"]);
+    git(&env.repo, &["cherry-pick", "main..sr/t-1"]);
+    let dep = wt.join("build/_deps/foo");
+    fs::create_dir_all(&dep).unwrap();
+    git(&dep, &["init", "-q", "-b", "main"]);
+    fs::write(dep.join("patch.c"), "int x;\n").unwrap();
+    git(&dep, &["add", "patch.c"]);
+    git(&dep, &["commit", "-q", "-m", "unpushed"]);
+
+    env.sr(&["task", "done", "T-1"]);
+    assert!(dep.join("patch.c").exists());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let w = step(&env, "worktree");
+    assert!(w.starts_with("skipped: kept"), "{w}");
+    assert!(
+        w.contains("nested git repos") && w.contains("build/_deps/foo"),
+        "{w}"
+    );
+}
+
+#[test]
 fn modified_tracked_file_keeps_the_worktree() {
     let env = setup(false);
     let wt = settled_task(&env);
@@ -1423,8 +1449,18 @@ fn ignored_dir_with_tracked_files_keeps_the_worktree() {
     assert!(w.contains("build/creds.local"), "{w}");
 }
 
+fn confirmations(env: &Env) -> Vec<Value> {
+    env.task("T-1")["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "worker_ended_confirmed")
+        .cloned()
+        .collect()
+}
+
 #[test]
-fn worker_orca_forgot_is_exited_only_once_its_terminal_is_gone() {
+fn worker_orca_forgot_needs_worker_ended_even_once_its_terminal_is_gone() {
     let env = setup(false);
     let wt = settled_task(&env);
     git(&env.repo, &["cherry-pick", "sr/t-1"]);
@@ -1434,31 +1470,52 @@ fn worker_orca_forgot_is_exited_only_once_its_terminal_is_gone() {
     assert!(wt.is_dir());
 
     env.set_workers(json!([]));
-    env.sr(&["task", "cleanup", "T-1"]);
+    env.sr(&["task", "cleanup", "T-1", "--worker-ended"]);
     assert!(wt.is_dir(), "Orca still answers for the dispatch");
     let t = steps(&env, "terminals").pop().unwrap();
     assert!(t.contains("still running"), "{t}");
 
     fs::write(env.root.join("worker_gone"), "").unwrap();
-    env.sr(&["task", "cleanup", "T-1"]);
-    assert!(wt.is_dir(), "the terminal may still be open");
+    env.sr(&["task", "cleanup", "T-1", "--worker-ended"]);
+    assert!(wt.is_dir(), "an open terminal outweighs the override");
     let t = steps(&env, "terminals").pop().unwrap();
     assert!(
-        t.contains("term_w1") && t.contains("orca terminal close"),
+        t.contains("term_w1") && t.contains("orca terminal close --terminal term_w1"),
         "{t}"
     );
 
     fs::write(env.root.join("terminal_gone"), "").unwrap();
     env.sr(&["task", "cleanup", "T-1"]);
+    assert!(
+        wt.is_dir(),
+        "terminal_handle_stale answers any unknown handle"
+    );
+    let t = steps(&env, "terminals").pop().unwrap();
+    assert!(t.contains("does not prove"), "{t}");
+    assert!(t.contains("orca terminal close --terminal term_w1"), "{t}");
+    assert!(t.contains("sr task cleanup T-1 --worker-ended"), "{t}");
+    assert!(confirmations(&env).is_empty());
+
+    env.sr(&["task", "cleanup", "T-1", "--worker-ended"]);
     assert!(!wt.exists());
     assert!(!branch_exists(&env, "sr/t-1"));
     assert!(!env.log().contains("worker-release"));
     let t = steps(&env, "terminals").pop().unwrap();
     assert!(t.starts_with("taken") && t.contains("term_w1"), "{t}");
+    let c = confirmations(&env);
+    assert_eq!(c.len(), 1, "{c:?}");
+    assert_eq!(c[0]["actor"], "coordinator");
+    assert!(
+        c[0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("coordinator confirmed"),
+        "{c:?}"
+    );
 }
 
 #[test]
-fn forgotten_worker_without_a_known_terminal_stays_blocked() {
+fn forgotten_worker_without_a_known_terminal_needs_worker_ended() {
     let env = setup(false);
     let wt = settled_task(&env);
     git(&env.repo, &["cherry-pick", "sr/t-1"]);
@@ -1472,6 +1529,26 @@ fn forgotten_worker_without_a_known_terminal_stays_blocked() {
     assert!(wt.is_dir());
     let t = steps(&env, "terminals").pop().unwrap();
     assert!(t.contains("no terminal handle"), "{t}");
+    assert!(t.contains("sr task cleanup T-1 --worker-ended"), "{t}");
+
+    env.sr(&["task", "cleanup", "T-1", "--worker-ended"]);
+    assert!(!wt.exists(), "{:?}", steps(&env, "worktree"));
+    assert_eq!(confirmations(&env).len(), 1);
+}
+
+#[test]
+fn worker_ended_on_done_covers_a_worker_with_no_terminal() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "ready", "liveness": "live"}]));
+    env.task("T-1");
+    env.set_workers(json!([]));
+    fs::write(env.root.join("worker_gone"), "").unwrap();
+    env.sr(&["task", "done", "T-1", "--worker-ended"]);
+    assert!(!wt.exists(), "{:?}", steps(&env, "terminals"));
+    assert_eq!(confirmations(&env).len(), 1);
 }
 
 #[test]

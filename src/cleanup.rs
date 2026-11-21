@@ -24,6 +24,8 @@ pub struct Options {
     pub keep_worktree: bool,
     /// False when Orca could not be read, so running workers cannot be ruled out.
     pub orca_state_fresh: bool,
+    /// `--worker-ended`: the user confirms that workers Orca no longer reports have ended.
+    pub worker_ended: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,7 +141,7 @@ pub fn run(conn: &Connection, orca: &Orca, id: i64, opts: &Options) {
         skip_rest("Orca state unknown");
         return;
     }
-    match release_terminals(conn, orca, id) {
+    match release_terminals(conn, orca, id, opts.worker_ended) {
         Ok(Released::Running(d)) => {
             step.record("terminals", Outcome::Skipped, &d.join("; "));
             skip_rest("a worker is still running");
@@ -232,7 +234,12 @@ enum Released {
 }
 
 /// Releases every settled attempt's terminal that sr has not released yet.
-fn release_terminals(conn: &Connection, orca: &Orca, id: i64) -> Result<Released> {
+fn release_terminals(
+    conn: &Connection,
+    orca: &Orca,
+    id: i64,
+    worker_ended: bool,
+) -> Result<Released> {
     type Row = (i64, String, AttemptFacts, bool, bool, Option<String>);
     let attempts: Vec<Row> = conn
         .prepare(
@@ -261,8 +268,8 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64) -> Result<Released
         if *already || *start_failed || !facts.may_be_live() {
             continue;
         }
-        match forgotten_and_closed(orca, dispatch, terminal.as_deref()) {
-            Ok(proof) => gone.push((*aid, proof)),
+        match unreported(orca, id, dispatch, terminal.as_deref(), worker_ended) {
+            Ok(note) => gone.push((*aid, note)),
             Err(why) => running.push(why),
         }
     }
@@ -270,17 +277,19 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64) -> Result<Released
         return Ok(Released::Running(running));
     }
     let (mut released, mut failed) = (Vec::new(), Vec::new());
-    for (aid, proof) in &gone {
-        store::add_event(
-            conn,
-            id,
-            Some(*aid),
-            "worker_released",
-            "sr",
-            Some(proof),
-            None,
-        )?;
-        released.push(proof.clone());
+    for (aid, note) in &gone {
+        let confirmed = format!("{note}; the coordinator confirmed it ended (--worker-ended)");
+        for (kind, actor, body) in [
+            ("worker_ended_confirmed", "coordinator", confirmed.clone()),
+            (
+                "worker_released",
+                "sr",
+                format!("{confirmed}; nothing to release"),
+            ),
+        ] {
+            store::add_event(conn, id, Some(*aid), kind, actor, Some(&body), None)?;
+        }
+        released.push(confirmed);
     }
     for (aid, dispatch, _, already, _, _) in attempts {
         if already || gone.iter().any(|g| g.0 == aid) {
@@ -318,14 +327,17 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64) -> Result<Released
     Ok(Released::Done { released, failed })
 }
 
-/// Proof that a worker Orca last saw live has ended: Orca no longer knows its dispatch and its
-/// recorded terminal no longer exists. `Err` says why it may still run and how to release it.
-fn forgotten_and_closed(
+/// Whether a worker Orca last saw live may be treated as ended. Orca forgetting its dispatch
+/// proves nothing, and `terminal_handle_stale` answers any handle this Orca server did not
+/// issue, so only `--worker-ended` releases it. `Err` says why it blocks and how to unblock.
+fn unreported(
     orca: &Orca,
+    id: i64,
     dispatch: &str,
     terminal: Option<&str>,
+    worker_ended: bool,
 ) -> Result<String, String> {
-    let still = format!("worker {dispatch} is still running");
+    let still = format!("worker {dispatch} may still be running");
     match orca.run([
         "orchestration",
         "worker-show",
@@ -333,7 +345,7 @@ fn forgotten_and_closed(
         dispatch,
         "--json",
     ]) {
-        Ok(_) => return Err(format!("{still}; stop it first")),
+        Ok(_) => return Err(format!("worker {dispatch} is still running; stop it first")),
         Err(e) if orca::failure_code(&e) == Some("dispatch_not_found") => {}
         Err(e) => {
             return Err(format!(
@@ -341,24 +353,32 @@ fn forgotten_and_closed(
             ));
         }
     }
+    let rerun = format!("rerun `sr task cleanup T-{id} --worker-ended`");
     let Some(t) = terminal else {
-        return Err(format!(
-            "{still} as far as sr can tell: Orca no longer knows it and sr has no terminal \
-             handle to check, so its worktree, branch and trust are kept; close the worker's \
-             terminal in Orca if it is open, then remove them by hand"
-        ));
+        let note =
+            format!("Orca no longer reports {dispatch} and sr has no terminal handle for it");
+        return if worker_ended {
+            Ok(note)
+        } else {
+            Err(format!(
+                "{still}: {note}, so its worktree, branch and trust are kept; close the worker's \
+                 terminal in Orca if it is open, then {rerun} to confirm it has ended"
+            ))
+        };
     };
+    let close = format!("`orca terminal close --terminal {t}`");
     match orca.run(["terminal", "show", "--terminal", t, "--json"]) {
-        Err(e) if orca::failure_code(&e) == Some("terminal_handle_stale") => Ok(format!(
-            "Orca no longer knows {dispatch} and its terminal {t} is closed; nothing to release"
-        )),
         Ok(_) => Err(format!(
-            "{still}: Orca no longer knows it but its terminal {t} is open; close it with \
-             `orca terminal close --terminal {t}`, then rerun `sr task cleanup`"
+            "{still}: Orca no longer reports it but its terminal {t} is open; close it with \
+             {close}, then {rerun}"
+        )),
+        Err(_) if worker_ended => Ok(format!(
+            "Orca no longer reports {dispatch} or its terminal {t}"
         )),
         Err(e) => Err(format!(
-            "{still}: Orca no longer knows it and its terminal {t} could not be checked ({e:#}); \
-             close it with `orca terminal close --terminal {t}`, then rerun `sr task cleanup`"
+            "{still}: Orca no longer reports it, and Orca not finding its terminal {t} ({e:#}) \
+             does not prove the terminal closed; if it is open, close it with {close}, then \
+             {rerun} to confirm the worker has ended"
         )),
     }
 }
@@ -383,7 +403,8 @@ fn base_ref(repo: &Path, t: &TaskRow) -> Result<String, String> {
 /// Landed means `tip` is an ancestor of `base`, or merging `tip` into `base` cleanly leaves
 /// `base`'s tree unchanged; that covers rebase and squash merges and sees content that only
 /// merge commits carry. `git cherry` only counts commits for the message. Every check runs in
-/// a scratch repo (`Scratch`), so `repo`'s replace refs, grafts and config cannot sway it.
+/// a scratch repo (`Scratch`), so `repo`'s replace refs, grafts and config cannot sway it; its
+/// object store can, so whoever can rewrite `.git/objects` can forge landed (D-12).
 pub fn unlanded(repo: &Path, base: &str, tip: &str) -> Result<Option<String>> {
     if !git::ref_exists(repo, base) {
         bail!("base {base} does not exist");
@@ -453,9 +474,9 @@ fn supports_isolated_merge(version: &str) -> bool {
     }
 }
 
-/// A fresh bare repo borrowing `repo`'s objects through alternates, so commits are judged by
-/// content alone: no refs, replace refs, grafts, shallow file, commit-graph, config, merge driver
-/// or attribute (`.gitattributes`, `info/attributes`, global or system) of `repo` applies.
+/// A fresh bare repo borrowing `repo`'s objects through alternates: no refs, replace refs,
+/// grafts, shallow file, commit-graph, config, merge driver or attribute (`.gitattributes`,
+/// `info/attributes`, global or system) of `repo` applies, but its objects are trusted as stored.
 struct Scratch {
     dir: tempfile::TempDir,
 }
@@ -597,6 +618,43 @@ fn is_build_output(wt: &Path, entry: &str) -> Result<bool> {
     Ok(false)
 }
 
+/// Every directory under the ignored `entries` that holds a `.git` (dir, file or link): a
+/// nested repo, which `git worktree remove` deletes without looking. Symlinks are not followed.
+/// `Err` names a directory that could not be read, since a repo in it cannot be ruled out.
+fn nested_repos(wt: &Path, entries: &[&str]) -> Result<Vec<String>, String> {
+    let mut found = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    for e in entries {
+        let rel = e.trim_end_matches('/');
+        if rel.rsplit('/').next() == Some(".git") {
+            found.push(rel.rsplit_once('/').map_or(".", |(d, _)| d).to_owned());
+            continue;
+        }
+        match std::fs::symlink_metadata(wt.join(rel)) {
+            Ok(m) if m.is_dir() => stack.push(rel.to_owned()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("could not scan {rel} for nested git repos: {e}")),
+        }
+    }
+    while let Some(dir) = stack.pop() {
+        let unreadable =
+            |e: std::io::Error| format!("could not scan {dir} for nested git repos: {e}");
+        for entry in std::fs::read_dir(wt.join(&dir)).map_err(unreadable)? {
+            let entry = entry.map_err(unreadable)?;
+            let name = entry.file_name();
+            let rel = format!("{dir}/{}", name.to_string_lossy());
+            if name == ".git" {
+                found.push(dir.clone());
+            } else if entry.file_type().map_err(unreadable)?.is_dir() {
+                stack.push(rel);
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
 fn list_some(paths: &[String]) -> String {
     let more = paths.len().saturating_sub(IGNORED_SHOWN);
     let mut s = paths[..paths.len().min(IGNORED_SHOWN)].join(", ");
@@ -639,8 +697,22 @@ fn remove_worktree(repo: &Path, worktree: &str, base: &str) -> Result<Result<Str
             "--untracked-files=normal",
         ],
     )?;
+    let ignored: Vec<&str> = status
+        .split('\0')
+        .filter_map(|l| l.strip_prefix("!! "))
+        .collect();
+    match nested_repos(wt, &ignored) {
+        Ok(repos) if repos.is_empty() => {}
+        Ok(repos) => {
+            return Ok(Err(format!(
+                "nested git repos under ignored paths, which may hold unpushed work: {}",
+                list_some(&repos)
+            )));
+        }
+        Err(why) => return Ok(Err(why)),
+    }
     let (mut kept, mut output) = (Vec::new(), Vec::new());
-    for entry in status.split('\0').filter_map(|l| l.strip_prefix("!! ")) {
+    for entry in ignored {
         if is_build_output(wt, entry)? {
             output.push(entry.to_owned());
         } else {
@@ -1032,6 +1104,23 @@ mod tests {
             got.contains("could not read") && got.contains("worktrees"),
             "{got}"
         );
+    }
+
+    #[test]
+    fn nested_repos_are_found_without_following_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let wt = dir.path();
+        std::fs::create_dir_all(outside.path().join("other/.git")).unwrap();
+        std::fs::create_dir_all(wt.join("build/_deps/foo/.git")).unwrap();
+        std::fs::create_dir_all(wt.join("build/sub")).unwrap();
+        std::fs::write(wt.join("build/sub/.git"), "gitdir: /x\n").unwrap();
+        std::fs::create_dir_all(wt.join("target/plain")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), wt.join("target/link")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), wt.join("out")).unwrap();
+        let got = nested_repos(wt, &["build/", "target/", "out", "gone/"]).unwrap();
+        assert_eq!(got, ["build/_deps/foo", "build/sub"]);
+        assert!(nested_repos(wt, &["target/"]).unwrap().is_empty());
     }
 
     #[test]

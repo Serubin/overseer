@@ -151,6 +151,9 @@ enum TaskCmd {
         /// Keep the worktree, branch and trust; still release settled worker terminals.
         #[arg(long)]
         keep_worktree: bool,
+        /// Confirm that workers Orca no longer reports have ended, so cleanup may proceed.
+        #[arg(long)]
+        worker_ended: bool,
         /// Required to act on a task in another workspace: that workspace's path or Orca id.
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
@@ -164,6 +167,9 @@ enum TaskCmd {
         /// Keep the worktree, branch and trust; still release settled worker terminals.
         #[arg(long)]
         keep_worktree: bool,
+        /// Confirm that workers Orca no longer reports have ended, so cleanup may proceed.
+        #[arg(long)]
+        worker_ended: bool,
         /// Required to act on a task in another workspace: that workspace's path or Orca id.
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
@@ -174,6 +180,9 @@ enum TaskCmd {
         /// Keep the worktree, branch and trust; still release settled worker terminals.
         #[arg(long)]
         keep_worktree: bool,
+        /// Confirm that workers Orca no longer reports have ended, so cleanup may proceed.
+        #[arg(long)]
+        worker_ended: bool,
         /// Required to act on a task in another workspace: that workspace's path or Orca id.
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
@@ -244,6 +253,7 @@ fn run(cli: Cli) -> Result<()> {
                 task,
                 reason,
                 keep_worktree,
+                worker_ended,
                 confirm_workspace,
             } => app::task_finish(
                 &mut ctx,
@@ -251,12 +261,14 @@ fn run(cli: Cli) -> Result<()> {
                 "done",
                 reason.as_deref(),
                 keep_worktree,
+                worker_ended,
                 confirm_workspace.as_deref(),
             ),
             TaskCmd::Cancel {
                 task,
                 reason,
                 keep_worktree,
+                worker_ended,
                 confirm_workspace,
             } => app::task_finish(
                 &mut ctx,
@@ -264,13 +276,21 @@ fn run(cli: Cli) -> Result<()> {
                 "canceled",
                 reason.as_deref(),
                 keep_worktree,
+                worker_ended,
                 confirm_workspace.as_deref(),
             ),
             TaskCmd::Cleanup {
                 task,
                 keep_worktree,
+                worker_ended,
                 confirm_workspace,
-            } => app::task_cleanup(&mut ctx, &task, keep_worktree, confirm_workspace.as_deref()),
+            } => app::task_cleanup(
+                &mut ctx,
+                &task,
+                keep_worktree,
+                worker_ended,
+                confirm_workspace.as_deref(),
+            ),
         },
         Cmd::Answer {
             question,

@@ -65,8 +65,8 @@ sr task list            # this workspace; --all for every workspace; --json for 
 sr task show T-3        # brief, questions, worker state, recent events; --json available
 sr task start T-3       # worktree + trust + Orca worker; --agent, --base, --fresh
 sr task done T-3 --reason "merged #42"
-sr task cancel T-3 --reason "superseded by T-5"   # both take --keep-worktree
-sr task cleanup T-3     # retry cleanup on a done or canceled task
+sr task cancel T-3 --reason "superseded by T-5"   # both take --keep-worktree, --worker-ended
+sr task cleanup T-3     # retry cleanup on a done or canceled task; same flags
 ```
 
 Write a brief a worker can finish without you: the goal, what done looks like, files or
@@ -84,9 +84,15 @@ task's settled worker terminals, and remove the worktree, delete `sr/t-<n>` and 
 worktree's trust entries only when the tree is clean and its work has landed on the base
 (rebase and squash merges count; content only in a merge commit, or reverted on the base,
 does not). A worker whose terminal is still live, even after `worker_done`, or whose liveness
-Orca has not reported, stops all cleanup; so does an Orca worker list sr could not read. The
-worktree is also kept when it holds ignored files other than wholly ignored build directories
-(an ignored `.env` or notes file, even inside a tracked `build/`), and the worktree and branch
+Orca has not reported, stops all cleanup; so does an Orca worker list sr could not read. A
+worker Orca no longer reports at all also stops cleanup, because Orca forgetting a dispatch, or
+not finding its terminal, does not prove it ended. Check that it has (close a leftover terminal
+with the `orca terminal close --terminal <handle>` the event gives), then rerun with
+`sr task cleanup T-3 --worker-ended`; sr records that you confirmed it. Only pass
+`--worker-ended` once you know the worker is gone, never to get past a block. The
+worktree is also kept when it holds ignored files other than ignored build directories
+(an ignored `.env` or notes file, even inside a tracked `build/`), or a nested git repo under
+any ignored path (such as `build/_deps/foo`), and the worktree and branch
 are kept when fetching the base fails. The branch is kept while any worktree is rebasing it,
 including as an `--update-refs` target, or when that cannot be checked. `--keep-worktree` keeps the worktree, branch and trust but
 still releases terminals. Each step appears in `sr task show` as a `cleanup_*` event with the
