@@ -161,10 +161,13 @@ except to add a `Superseded by` line.
      dispatches, and its `terminal show` answers `terminal_handle_stale` for any handle this
      Orca server did not issue, garbage included, so neither proves the worker ended. Such a
      worker stays blocking until the user reruns with `--worker-ended` (on done, cancel and
-     cleanup), which covers both a stale terminal handle and an attempt with no recorded
-     terminal (those started before migration 0003). Even then a terminal `terminal show`
-     still finds open keeps blocking. The blocked event names `--worker-ended` and, when sr
-     has a handle, `orca terminal close --terminal <handle>`. Each attempt the override
+     cleanup), which covers only a terminal `terminal show` answers `terminal_handle_stale`
+     and an attempt with no recorded terminal (those started before migration 0003). A
+     terminal `terminal show` still finds open keeps blocking, and so does any other error
+     from it (`runtime_unavailable`, say), whose event carries Orca's error and says the
+     override does not cover it. The blocked event names `--worker-ended` and, when sr has a
+     handle, `orca terminal close --terminal <handle>`; for a task in another workspace the
+     rerun it suggests includes `--confirm-workspace <path>` (D-11). Each attempt the override
      releases gets a `worker_ended_confirmed` event with actor `coordinator`, saying the
      coordinator confirmed it, and a `worker_released` event, so it is not asked again.
   2. `worktree`: `git worktree remove` without `--force`, only when the tree has no
@@ -172,8 +175,11 @@ except to add a `Superseded by` line.
      progress, its `HEAD` has landed on the base, no nested git repo sits under an ignored
      path, and it holds no ignored files outside build output. Every entry `git status
      --porcelain --ignored=matching` lists is scanned on disk, without following symlinks,
-     for a `.git` directory, file or link anywhere beneath it; each one found is a nested repo
-     (a CMake `build/_deps/<dep>` checkout, say) that may hold unpushed commits, and removal
+     for a `.git` directory, file or link anywhere beneath it, matched in any case since git
+     on a case-insensitive filesystem opens `.GIT` as `.git`, and for a directory that is a
+     bare repo, meaning it holds entries named `HEAD`, `objects` and `refs` (a
+     `build/mirror.git` clone, or a non-colocated `.jj`'s git store). Each one found is a
+     nested repo (a CMake `build/_deps/<dep>` checkout, say) that may hold unpushed commits, and removal
      would delete it, so the worktree is kept and the event names the repos. A directory that
      cannot be read during the scan keeps the worktree too. An ignored entry is build output
      when it is a `.DS_Store` file, or when it is or lies under a directory named one of
