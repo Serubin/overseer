@@ -8,9 +8,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
 use crate::orca::{self, Orca};
+use crate::pipeline::{self, Role};
 use crate::status::{self, Status};
 use crate::done::{self, DoneWhen};
-use crate::{cleanup, db, detect, git, ingest, spec, store, trust, view};
+use crate::{cleanup, db, detect, flow, git, ingest, spec, store, trust, view};
 
 pub struct Ctx {
     pub conn: Connection,
@@ -58,7 +59,7 @@ impl Ctx {
         fresh
     }
 
-    fn data_dir(&self) -> PathBuf {
+    pub(crate) fn data_dir(&self) -> PathBuf {
         self.db_path
             .parent()
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
@@ -381,7 +382,7 @@ fn lookup_workspace(conn: &Connection, sel: &str) -> Result<Option<i64>> {
     Ok(None)
 }
 
-fn cwd_top() -> Result<String> {
+pub(crate) fn cwd_top() -> Result<String> {
     let here = cwd()?;
     Ok(git::toplevel(&here).unwrap_or_else(|| here.to_string_lossy().into_owned()))
 }
@@ -464,7 +465,11 @@ pub struct CrossWorkspace<'a> {
 
 /// Refuses to act on a task outside the current workspace unless `confirm` names its
 /// workspace. Returns the `cross_workspace` event body when the action does cross.
-fn check_workspace(conn: &Connection, task_id: i64, x: &CrossWorkspace) -> Result<Option<String>> {
+pub(crate) fn check_workspace(
+    conn: &Connection,
+    task_id: i64,
+    x: &CrossWorkspace,
+) -> Result<Option<String>> {
     let (title, target) = task_title_and_workspace(conn, task_id)?;
     if let Some(sel) = x.confirm {
         let named = lookup_workspace(conn, sel)?
@@ -502,7 +507,12 @@ fn check_workspace(conn: &Connection, task_id: i64, x: &CrossWorkspace) -> Resul
     Ok(Some(format!("{} {from}", x.action)))
 }
 
-fn record_cross(conn: &Connection, task_id: i64, actor: &str, body: Option<String>) -> Result<()> {
+pub(crate) fn record_cross(
+    conn: &Connection,
+    task_id: i64,
+    actor: &str,
+    body: Option<String>,
+) -> Result<()> {
     if let Some(b) = body {
         eprintln!("sr: acting on T-{task_id} in another workspace: {b}");
         store::add_event(
@@ -519,7 +529,7 @@ fn record_cross(conn: &Connection, task_id: i64, actor: &str, body: Option<Strin
 }
 
 /// Task for a worker-side command: explicit id, else `$SR_TASK`, else the enclosing task worktree.
-fn resolve_task(conn: &Connection, explicit: Option<&str>) -> Result<(i64, bool)> {
+pub(crate) fn resolve_task(conn: &Connection, explicit: Option<&str>) -> Result<(i64, bool)> {
     if let Some(t) = explicit {
         return Ok((store::parse_task_id(t)?, false));
     }
@@ -544,7 +554,7 @@ fn resolve_task(conn: &Connection, explicit: Option<&str>) -> Result<(i64, bool)
     bail!("no task given, SR_TASK is unset, and this is not a task worktree")
 }
 
-fn require_task(conn: &Connection, id: i64) -> Result<()> {
+pub(crate) fn require_task(conn: &Connection, id: i64) -> Result<()> {
     if !store::task_exists(conn, id)? {
         bail!("no such task T-{id}");
     }
@@ -620,8 +630,8 @@ pub fn task_list(ctx: &mut Ctx, workspace: Option<&str>, all: bool, json: bool) 
     let mut out = std::io::stdout().lock();
     writeln!(
         out,
-        "{:<6} {:<16} {:<6} {:<5} TITLE",
-        "ID", "STATUS", "KIND", "NEED"
+        "{:<6} {:<16} {:<6} {:<20} {:<5} TITLE",
+        "ID", "STATUS", "KIND", "STAGE", "NEED"
     )?;
     for r in rows {
         let waits = if r.waits.is_empty() {
@@ -636,10 +646,11 @@ pub fn task_list(ctx: &mut Ctx, workspace: Option<&str>, all: bool, json: bool) 
         };
         writeln!(
             out,
-            "{:<6} {:<16} {:<6} {:<5} {}{}",
+            "{:<6} {:<16} {:<6} {:<20} {:<5} {}{}",
             r.id,
             r.status.as_str(),
             r.kind,
+            r.stage.map_or("-", |s| s.as_str()),
             need,
             r.title,
             waits
@@ -663,6 +674,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             })?;
     let questions = view::questions(&ctx.conn, Some(id), None, false)?;
     let events = view::events(&ctx.conn, id, 30)?;
+    let pipeline = flow::pipeline_view(&ctx.conn, id)?;
     let (_, target) = task_title_and_workspace(&ctx.conn, id)?;
     let current = current_workspace(&ctx.conn).unwrap_or_else(|e| {
         eprintln!("sr: warning: {e:#}");
@@ -672,6 +684,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     if json {
         let v = serde_json::json!({
             "task": row, "brief": brief, "questions": questions, "events": events,
+            "pipeline": pipeline,
             "workspace": {"path": target.path, "orca_id": target.orca_id},
             "current_workspace": current.as_ref().map(|c| &c.path),
             "other_workspace": elsewhere,
@@ -707,6 +720,9 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             w.liveness.as_deref().unwrap_or("-"),
             w.outcome.as_deref().unwrap_or("-")
         );
+    }
+    if let Some(p) = &pipeline {
+        flow::print_pipeline(p);
     }
     if !brief.trim().is_empty() {
         println!("\nbrief:\n{}", brief.trim_end());
@@ -875,6 +891,35 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
     if matches!(st, Status::Done | Status::Canceled) {
         bail!("T-{id} is {st}");
     }
+    let mut args = args;
+    if let Some(stage) = status::load_facts(&ctx.conn, id)?.stage {
+        use crate::pipeline::Stage;
+        match stage {
+            Stage::AwaitingBuild => {
+                record_cross(&ctx.conn, id, "coordinator", cross)?;
+                let t = flow::load_task(&ctx.conn, id)?;
+                return flow::advance(ctx, &t, &args.agent, false);
+            }
+            Stage::PlanChanges | Stage::StuckNoPlan
+                if !status::load_facts(&ctx.conn, id)?
+                    .attempts
+                    .iter()
+                    .any(|a| a.is_running()) =>
+            {
+                args.fresh = true;
+            }
+            Stage::Planning | Stage::Building | Stage::Reviewing | Stage::Validating => {
+                bail!("T-{id} already has a worker running (stage {stage})")
+            }
+            Stage::PlanApproval | Stage::PlanChanges => {
+                bail!("T-{id} is at stage {stage}; `sr task show T-{id}` says what it waits for")
+            }
+            other => bail!(
+                "T-{id} is at stage {other} of its pipeline; use `sr task advance T-{id}` \
+                 (`sr task show T-{id}` says what comes next)"
+            ),
+        }
+    }
     record_cross(&ctx.conn, id, "coordinator", cross)?;
     let mut stage = "load";
     let res = start_steps(ctx, id, &args, &mut stage);
@@ -995,49 +1040,124 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
         }
         _ => None,
     };
+    let pipeline = pipeline::is_pipeline_kind(&t.kind);
 
-    let mut cmd: Vec<String> = vec!["orchestration".into(), "worker-start".into()];
-    let spec_path = match &retry {
-        Some((_, dispatch, orca_task)) => {
-            cmd.extend([
-                "--task".into(),
-                orca_task.clone(),
-                "--retry-of".into(),
-                dispatch.clone(),
-            ]);
-            None
-        }
+    let spec = match &retry {
+        Some(_) => None,
         None => {
             *stage = "write_spec";
-            let spec = spec::render(&spec::SpecInput {
-                task_ref: &task_ref,
-                title: &t.title,
-                kind: &t.kind,
-                worktree: &worktree,
-                branch: &branch,
-                brief: &t.brief,
-            })?;
-            let path = write_spec(&ctx.data_dir(), &task_ref, &spec)?;
-            cmd.extend([
-                "--spec-file".into(),
-                path.to_string_lossy().into_owned(),
-                "--task-title".into(),
-                format!("{task_ref}: {}", t.title),
-            ]);
-            Some(path)
+            let spec = if pipeline {
+                spec::render_builder_plan(&spec::TaskInfo {
+                    task_ref: &task_ref,
+                    title: &t.title,
+                    kind: &t.kind,
+                    worktree: &worktree,
+                    branch: &branch,
+                    brief: &t.brief,
+                })?
+            } else {
+                spec::render(&spec::SpecInput {
+                    task_ref: &task_ref,
+                    title: &t.title,
+                    kind: &t.kind,
+                    worktree: &worktree,
+                    branch: &branch,
+                    brief: &t.brief,
+                })?
+            };
+            Some(write_spec(&ctx.data_dir(), &task_ref, &spec)?)
         }
     };
-    cmd.extend([
-        "--worktree".into(),
-        format!("path:{worktree}"),
-        "--agent".into(),
-        args.agent.clone(),
-        "--run".into(),
-        run_id,
-        "--json".into(),
-    ]);
-
     *stage = "worker_start";
+    let started = dispatch_worker(
+        ctx,
+        &Dispatch {
+            task_id: id,
+            worktree: &worktree,
+            run_id: &run_id,
+            role: Role::Builder,
+            spec_path: spec.as_deref(),
+            task_title: format!("{task_ref}: {}", t.title),
+            retry: retry.as_ref().map(|(a, d, o)| (*a, d.as_str(), o.as_str())),
+            placement: Placement::Agent {
+                agent: &args.agent,
+                keep_open: pipeline,
+            },
+            plan_id: None,
+            base_sha: None,
+            head_sha: None,
+        },
+    )?;
+    println!("{task_ref} {}", started.what);
+    println!("worktree  {worktree} ({branch})");
+    println!("dispatch  {}", started.dispatch_id);
+    Ok(())
+}
+
+/// Where a worker runs: a new agent terminal, or the terminal of an earlier worker.
+pub(crate) enum Placement<'a> {
+    Agent { agent: &'a str, keep_open: bool },
+    Terminal(&'a str),
+}
+
+pub(crate) struct Dispatch<'a> {
+    pub task_id: i64,
+    pub worktree: &'a str,
+    pub run_id: &'a str,
+    pub role: Role,
+    /// `None` only with `retry`, which reuses the failed Orca task's spec.
+    pub spec_path: Option<&'a Path>,
+    pub task_title: String,
+    /// `(attempt id, dispatch id, Orca task id)` of the failed attempt to retry.
+    pub retry: Option<(i64, &'a str, &'a str)>,
+    pub placement: Placement<'a>,
+    pub plan_id: Option<i64>,
+    pub base_sha: Option<&'a str>,
+    pub head_sha: Option<&'a str>,
+}
+
+pub(crate) struct Started {
+    pub attempt_id: i64,
+    pub dispatch_id: String,
+    pub what: &'static str,
+}
+
+/// Runs `worker-start` and records the attempt. A start Orca reports failed is recorded,
+/// its terminal released, and returned as an error.
+pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started> {
+    let task_ref = format!("T-{}", d.task_id);
+    let mut cmd: Vec<String> = vec!["orchestration".into(), "worker-start".into()];
+    match (d.retry, d.spec_path) {
+        (Some((_, dispatch, orca_task)), _) => cmd.extend([
+            "--task".into(),
+            orca_task.to_owned(),
+            "--retry-of".into(),
+            dispatch.to_owned(),
+        ]),
+        (None, Some(path)) => cmd.extend([
+            "--spec-file".into(),
+            path.to_string_lossy().into_owned(),
+            "--task-title".into(),
+            d.task_title.clone(),
+        ]),
+        (None, None) => bail!("internal: a new worker needs a spec"),
+    }
+    cmd.extend(["--worktree".into(), format!("path:{}", d.worktree)]);
+    let agent = match d.placement {
+        Placement::Agent { agent, keep_open } => {
+            cmd.extend(["--agent".into(), agent.to_owned()]);
+            if keep_open {
+                cmd.push("--keep-open".into());
+            }
+            Some(agent)
+        }
+        Placement::Terminal(handle) => {
+            cmd.extend(["--terminal".into(), handle.to_owned()]);
+            None
+        }
+    };
+    cmd.extend(["--run".into(), d.run_id.to_owned(), "--json".into()]);
+
     let raw = ctx.orca.run_raw(&cmd)?;
     let ws = match orca::parse_worker_start(&raw.stdout) {
         Ok(ws) => ws,
@@ -1051,69 +1171,79 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
         }
     };
     let failed = !raw.status.success() || ws.reported_failure();
+    let label = match &d.placement {
+        Placement::Agent { agent, .. } => (*agent).to_owned(),
+        Placement::Terminal(h) => format!("terminal {h}"),
+    };
 
     let tx = ctx.conn.transaction()?;
     tx.execute(
         "INSERT INTO attempt(task_id, orca_dispatch_id, orca_task_id, retry_of, agent, spec_path,
-                             orca_state, outcome, failed_stage, last_error)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                             orca_state, outcome, failed_stage, last_error, role, plan_id,
+                             base_sha, head_sha)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
-            id,
+            d.task_id,
             ws.dispatch_id,
             ws.task_id,
-            retry.as_ref().map(|r| r.0),
-            args.agent,
-            spec_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            d.retry.map(|r| r.0),
+            agent,
+            d.spec_path.map(|p| p.to_string_lossy().into_owned()),
             failed.then(|| ws.state.clone().unwrap_or_else(|| "failed".into())),
             failed.then_some("failed"),
             ws.failed_stage,
-            ws.last_error
+            ws.last_error,
+            (d.role != Role::Builder).then(|| d.role.as_str()),
+            d.plan_id,
+            d.base_sha,
+            d.head_sha,
         ],
     )?;
     let aid = tx.last_insert_rowid();
-    let what = match (failed, retry.is_some()) {
-        (true, _) => "start failed",
-        (false, true) => "retry started",
-        (false, false) => "worker started",
+    let what = match (failed, d.retry.is_some(), d.role) {
+        (true, _, _) => "start failed",
+        (false, true, _) => "retry started",
+        (false, false, Role::Builder) => "worker started",
+        (false, false, Role::Reviewer) => "reviewer started",
+        (false, false, Role::Validator) => "validator started",
     };
     let detail = if failed {
         format!(
-            "{what}: {} ({}) failedStage={} lastError={}",
+            "{what}: {} ({label}) failedStage={} lastError={}",
             ws.dispatch_id,
-            args.agent,
             ws.failed_stage.as_deref().unwrap_or("-"),
             ws.last_error.as_deref().unwrap_or("-")
         )
     } else {
-        format!("{what}: {} ({})", ws.dispatch_id, args.agent)
+        format!("{what}: {} ({label})", ws.dispatch_id)
     };
     let kind = if failed {
         "attempt_failed"
     } else {
         "attempt_started"
     };
-    store::add_event(&tx, id, Some(aid), kind, "sr", Some(&detail), None)?;
+    store::add_event(&tx, d.task_id, Some(aid), kind, "sr", Some(&detail), None)?;
     tx.commit()?;
 
     if failed {
-        if let Some(d) = &ws.release_dispatch {
+        if let Some(rd) = &ws.release_dispatch {
             let released = ctx.orca.run([
                 "orchestration",
                 "worker-release",
                 "--dispatch",
-                d.as_str(),
+                rd.as_str(),
                 "--json",
             ]);
             let note = match &released {
-                Ok(_) => format!("released the terminal of {d}"),
-                Err(e) => format!("worker-release {d} failed: {e:#}"),
+                Ok(_) => format!("released the terminal of {rd}"),
+                Err(e) => format!("worker-release {rd} failed: {e:#}"),
             };
             if released.is_err() {
                 eprintln!("sr: warning: {note}");
             }
             store::add_event(
                 &ctx.conn,
-                id,
+                d.task_id,
                 Some(aid),
                 "worker_released",
                 "sr",
@@ -1128,11 +1258,11 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
             ws.dispatch_id
         );
     }
-
-    println!("{task_ref} {what}");
-    println!("worktree  {worktree} ({branch})");
-    println!("dispatch  {}", ws.dispatch_id);
-    Ok(())
+    Ok(Started {
+        attempt_id: aid,
+        dispatch_id: ws.dispatch_id,
+        what,
+    })
 }
 
 fn create_worktree(
@@ -1248,7 +1378,7 @@ fn trust_everywhere(ctx: &Ctx, id: i64, ws_id: i64, repo_root: &str, worktree: &
     Ok(())
 }
 
-fn write_spec(data_dir: &Path, task_ref: &str, spec: &str) -> Result<PathBuf> {
+pub(crate) fn write_spec(data_dir: &Path, task_ref: &str, spec: &str) -> Result<PathBuf> {
     use std::os::unix::fs::OpenOptionsExt;
     let dir = data_dir.join("specs");
     db::create_private_dir(&dir)?;

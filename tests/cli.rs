@@ -44,6 +44,13 @@ case "$1 $2" in
     if [ -f "$FAKE_DIR/terminal_gone" ]; then echo '{"ok":false,"error":{"code":"terminal_handle_stale","message":"terminal_handle_stale"}}'; exit 1; fi
     echo '{"ok":true,"result":{"terminal":{}}}' ;;
   "orchestration worker-start")
+    if [ -f "$FAKE_DIR/fail_terminal" ]; then
+      case " $* " in *" --terminal "*)
+        rm "$FAKE_DIR/fail_terminal"
+        echo '{"ok":false,"error":{"code":"terminal_not_found","message":"terminal is gone"}}'
+        exit 1 ;;
+      esac
+    fi
     if [ -f "$FAKE_DIR/fail_start" ]; then
       rm "$FAKE_DIR/fail_start"
       cat "$FAKE_DIR/fail_receipt"
@@ -2669,4 +2676,593 @@ fn manual_done_is_not_preempted_by_detection() {
     let done = events_of(&env, "T-1", "done");
     assert_eq!(done, ["by hand"]);
     assert!(!wt.exists());
+}
+
+// ---- build and debug pipeline (D-14) ------------------------------------------------------
+
+const PLAN_MD: &str = "# Plan\n\nDo the thing.\n\n## VALIDATION\n\n1. `cargo test` passes.\n2. The CLI prints help.\n";
+
+/// Drives one build task through Orca messages and worker states the fake serves.
+struct Pipe<'a> {
+    env: &'a Env,
+    wt: PathBuf,
+    inbox: Vec<Value>,
+    workers: serde_json::Map<String, Value>,
+    msg: usize,
+}
+
+impl<'a> Pipe<'a> {
+    fn new(env: &'a Env, task: &str) -> Self {
+        let n: usize = task.trim_start_matches("T-").parse().unwrap();
+        Pipe {
+            env,
+            wt: env.repo.join(format!(".claude/worktrees/t-{n}")),
+            inbox: Vec::new(),
+            workers: serde_json::Map::new(),
+            msg: 0,
+        }
+    }
+
+    fn flush(&self) {
+        self.env.set_inbox(json!(self.inbox));
+        self.env
+            .set_workers(Value::Array(self.workers.values().cloned().collect()));
+    }
+
+    fn live(&mut self, dispatch: &str, terminal: &str) {
+        self.workers.insert(
+            dispatch.into(),
+            json!({"dispatchId": dispatch, "state": "ready", "liveness": "live", "terminal": terminal}),
+        );
+        self.flush();
+    }
+
+    /// `worker_done`; a builder's terminal stays open, other workers exit.
+    fn done(&mut self, dispatch: &str, outcome: &str, keep_open: bool) {
+        self.msg += 1;
+        self.inbox.push(json!({"id": format!("msg_done{}", self.msg), "run_id": "run_fake",
+            "type": "worker_done", "from_handle": "term_x", "to_handle": "run:run_fake",
+            "subject": outcome, "body": "finished", "created_at": format!("2026-11-21T10:{:02}:00Z", self.msg),
+            "payload": json!({"dispatchId": dispatch, "outcome": outcome}).to_string()}));
+        let mut w = self
+            .workers
+            .get(dispatch)
+            .cloned()
+            .unwrap_or(json!({"dispatchId": dispatch}));
+        w["state"] = json!(outcome);
+        w["liveness"] = json!(if keep_open { "live" } else { "exited" });
+        self.workers.insert(dispatch.into(), w);
+        self.flush();
+    }
+
+    fn ask(&mut self, dispatch: &str, text: &str) -> String {
+        self.msg += 1;
+        let id = format!("msg_q{}", self.msg);
+        let mut q = question(&id, dispatch, text);
+        q["created_at"] = json!(format!("2026-11-21T10:{:02}:00Z", self.msg));
+        self.inbox.push(q);
+        self.flush();
+        id
+    }
+
+    fn commit(&self, file: &str) -> String {
+        fs::write(self.wt.join(file), format!("{file}\n")).unwrap();
+        git(&self.wt, &["add", file]);
+        git(&self.wt, &["commit", "-q", "-m", file]);
+        git(&self.wt, &["rev-parse", "HEAD"])
+    }
+
+    fn in_wt(&self, args: &[&str]) -> Output {
+        self.env.sr_in(&self.wt, args, &[])
+    }
+
+    fn submit(&self, kind: &str, dispatch: &str, report: &str) -> Output {
+        let f = self.env.root.join(format!("report-{dispatch}.json"));
+        fs::write(&f, report).unwrap();
+        self.in_wt(&[
+            kind,
+            "submit",
+            "--dispatch",
+            dispatch,
+            "--file",
+            f.to_str().unwrap(),
+        ])
+    }
+
+    fn stage(&self) -> String {
+        let t = self.env.task("T-1");
+        t["pipeline"]["stage"].as_str().unwrap_or("-").to_owned()
+    }
+}
+
+fn starts(env: &Env) -> Vec<String> {
+    env.log()
+        .lines()
+        .filter(|l| l.starts_with("orchestration worker-start"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn db_events(env: &Env, kind: &str) -> Vec<String> {
+    let conn = rusqlite::Connection::open(&env.db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT coalesce(body, '') FROM task_event WHERE kind = ?1 ORDER BY id")
+        .unwrap();
+    stmt.query_map([kind], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+const BLOCKING: &str = r#"{"findings":[{"severity":"blocking","area":"code","location":"a.rs:1","summary":"UNIQUE-FINDING breaks parsing","detail":"why"},{"severity":"minor","area":"plan","location":"-","summary":"nit"}]}"#;
+const CLEAN: &str = r#"{"findings":[]}"#;
+
+/// Starts T-1 (build), submits PLAN_MD as r1 and approves it; returns the sha256.
+fn planned_and_approved(env: &Env, p: &mut Pipe) -> String {
+    env.init();
+    env.sr(&[
+        "task",
+        "add",
+        "Build it",
+        "--kind",
+        "build",
+        "--brief",
+        "Build the thing.",
+    ]);
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_b");
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, PLAN_MD).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    let sha = out.split("sha256 ").nth(1).unwrap()[..64].to_owned();
+    p.ask("ctx_fake1", "Plan r1 ready");
+    env.sr(&["plan", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]]);
+    sha
+}
+
+#[test]
+fn build_task_runs_plan_review_and_validation_to_ready() {
+    let env = setup(true);
+    env.init();
+    env.sr(&[
+        "task",
+        "add",
+        "Build it",
+        "--kind",
+        "build",
+        "--brief",
+        "Build the thing.",
+    ]);
+    env.sr(&["task", "add", "Chore", "--kind", "misc"]);
+    let mut p = Pipe::new(&env, "T-1");
+
+    // a. plan-first builder, kept open; misc keeps today's spec.
+    env.sr(&["task", "start", "T-1"]);
+    env.sr(&["task", "start", "T-2"]);
+    let s = starts(&env);
+    assert!(s[0].contains("--agent claude --keep-open"), "{}", s[0]);
+    assert!(!s[1].contains("--keep-open"), "{}", s[1]);
+    let spec1 = fs::read_to_string(env.root.join("spec1.md")).unwrap();
+    assert!(spec1.contains("sr plan submit --file") && spec1.contains("<<<SR-BRIEF-"));
+    assert!(
+        !fs::read_to_string(env.root.join("spec2.md"))
+            .unwrap()
+            .contains("sr plan submit")
+    );
+    p.live("ctx_fake1", "term_b");
+    assert_eq!(p.stage(), "planning");
+    assert!(
+        env.sr_err(&["task", "advance", "T-2"])
+            .contains("misc task")
+    );
+
+    // b. plan submit.
+    let bad = env.root.join("bad.md");
+    fs::write(&bad, "# Plan\n\nNo checks.\n").unwrap();
+    assert!(
+        refused(&p.in_wt(&["plan", "submit", "--file", bad.to_str().unwrap()]))
+            .contains("no VALIDATION")
+    );
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, PLAN_MD).unwrap();
+    let out = env.sr_in(
+        &env.root,
+        &["plan", "submit", "--file", plan.to_str().unwrap()],
+        &[("SR_TASK", "T-2")],
+    );
+    assert!(refused(&out).contains("only build and debug"));
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    assert!(out.contains("T-1 plan r1 sha256 "), "{out}");
+    let sha = out.split("sha256 ").nth(1).unwrap()[..64].to_owned();
+    assert_eq!(sha, sr::sha256::hex(PLAN_MD.as_bytes()));
+    let t = env.task("T-1");
+    assert_eq!(t["task"]["status"], "waiting");
+    assert_eq!(t["task"]["needs_you"], 1);
+    assert_eq!(t["pipeline"]["stage"], "plan_approval");
+    assert_eq!(t["pipeline"]["plan"]["steps"].as_array().unwrap().len(), 2);
+    assert!(
+        t["pipeline"]["next"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("--sha {}", &sha[..12]))
+    );
+    let q = p.ask("ctx_fake1", "Plan r1 ready, approve?");
+    assert_eq!(
+        env.task("T-1")["task"]["needs_you"],
+        1,
+        "the plan question is one decision"
+    );
+    let summary = env.sr(&["plan", "show", "T-1", "--summary"]);
+    assert!(
+        summary.contains("1. `cargo test` passes.") && !summary.contains("Do the thing."),
+        "{summary}"
+    );
+    assert!(env.sr(&["plan", "show", "T-1"]).contains("Do the thing."));
+
+    // c. approval: refused from a worker context, stale or wrong; then relayed.
+    let approve = ["plan", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]];
+    assert!(refused(&p.in_wt(&approve)).contains("worktree of T-1"));
+    assert!(
+        refused(&env.sr_in(&env.repo, &approve, &[("SR_TASK", "T-1")])).contains("SR_TASK=T-1")
+    );
+    assert!(
+        env.sr_err(&["plan", "approve", "T-1", "--rev", "2", "--sha", &sha[..12]])
+            .contains("not the latest")
+    );
+    assert!(
+        env.sr_err(&[
+            "plan",
+            "approve",
+            "T-1",
+            "--rev",
+            "1",
+            "--sha",
+            "000000000000"
+        ])
+        .contains("does not match")
+    );
+    assert!(
+        env.sr_err(&["plan", "approve", "T-1", "--rev", "1", "--sha", &sha[..8]])
+            .contains("at least 12")
+    );
+    let out = env.sr(&approve);
+    assert!(out.contains("answer to Q-1"), "{out}");
+    assert!(env.log().contains(&format!(
+        "orchestration reply --id {q} --body Plan revision 1 (sha256 {}) approved by the user.",
+        &sha[..12]
+    )));
+    assert!(env.sr_err(&approve).contains("already decided"));
+    let t = env.task("T-1");
+    assert_eq!(t["task"]["status"], "in_progress");
+    assert_eq!(t["task"]["waits"], json!([]));
+    assert_eq!(t["pipeline"]["stage"], "building");
+    assert!(ok(&p.in_wt(&["plan", "status"])).contains("approved"));
+
+    // e. build done; review needs a clean tree.
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    let t = env.task("T-1");
+    assert_eq!(t["task"]["status"], "review");
+    assert_eq!(t["pipeline"]["stage"], "awaiting_review");
+    fs::write(p.wt.join("stray.txt"), "x").unwrap();
+    assert!(
+        env.sr_err(&["task", "advance", "T-1"])
+            .contains("uncommitted")
+    );
+    fs::remove_file(p.wt.join("stray.txt")).unwrap();
+    assert!(
+        env.sr_err(&["task", "start", "T-1"])
+            .contains("sr task advance")
+    );
+    env.sr(&["task", "advance", "T-1"]);
+    let s = starts(&env);
+    let rv = s.last().unwrap();
+    assert!(
+        rv.contains("--agent claude") && !rv.contains("--terminal") && !rv.contains("--keep-open"),
+        "{rv}"
+    );
+    let head = git(&p.wt, &["rev-parse", "HEAD"]);
+    let base = git(&p.wt, &["merge-base", "HEAD", "origin/main"]);
+    let spec = fs::read_to_string(env.root.join("spec3.md")).unwrap();
+    assert!(spec.contains(&format!("diff {base}...{head}")), "{spec}");
+    assert!(spec.contains("review, round 1") && !spec.contains("diff --git"));
+    p.live("ctx_fake3", "term_r1");
+    assert_eq!(env.task("T-1")["task"]["status"], "review");
+    assert_eq!(p.stage(), "reviewing");
+
+    // f. verdicts: wrong dispatch, malformed, then a blocking finding.
+    assert!(refused(&p.submit("review", "ctx_fake1", CLEAN)).contains("is a builder"));
+    assert!(refused(&p.submit("review", "ctx_nope", CLEAN)).contains("no sr attempt"));
+    assert!(
+        refused(&p.submit("review", "ctx_fake3", r#"{"verdict":"pass"}"#))
+            .contains("not a review report")
+    );
+    assert!(refused(&p.submit("validate", "ctx_fake3", CLEAN)).contains("is a reviewer"));
+    ok(&p.submit("review", "ctx_fake3", BLOCKING));
+    assert!(refused(&p.submit("review", "ctx_fake3", CLEAN)).contains("already submitted"));
+    p.done("ctx_fake3", "succeeded", false);
+    let t = env.task("T-1");
+    assert_eq!(t["pipeline"]["stage"], "review_failed");
+    assert_eq!(t["pipeline"]["failed_rounds"], 1);
+    assert_eq!(
+        t["pipeline"]["review"]["report"]["findings"][0]["severity"],
+        "blocking"
+    );
+    assert!(
+        env.sr(&["task", "show", "T-1"])
+            .contains("[blocking] code a.rs:1 - UNIQUE-FINDING")
+    );
+    env.sr(&["task", "advance", "T-1"]);
+    let fu = starts(&env).last().unwrap().clone();
+    assert!(
+        fu.contains("--terminal term_b") && !fu.contains("--agent"),
+        "{fu}"
+    );
+    let spec = fs::read_to_string(env.root.join("spec4.md")).unwrap();
+    let open = spec.find("<<<SR-FINDINGS-").unwrap();
+    assert!(spec[open..].contains("UNIQUE-FINDING"));
+    assert!(spec.find("## Fixed constraints").unwrap() < open);
+    assert!(db_events(&env, "findings_sent")[0].contains("terminal term_b"));
+    p.live("ctx_fake4", "term_b");
+    assert_eq!(p.stage(), "building");
+
+    // g. a reviewer that moves HEAD has its verdict rejected.
+    p.commit("two.rs");
+    p.done("ctx_fake4", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake5", "term_r2");
+    assert!(
+        fs::read_to_string(env.root.join("spec5.md"))
+            .unwrap()
+            .contains("review, round 2")
+    );
+    p.commit("sneaky.rs");
+    assert!(refused(&p.submit("review", "ctx_fake5", CLEAN)).contains("verdict rejected"));
+    assert!(db_events(&env, "verdict_rejected")[0].contains("HEAD moved"));
+    git(&p.wt, &["reset", "-q", "--hard", "HEAD~1"]);
+    ok(&p.submit("review", "ctx_fake5", CLEAN));
+    p.done("ctx_fake5", "succeeded", false);
+    assert_eq!(p.stage(), "awaiting_validation");
+
+    // h. the validation gate.
+    env.sr(&["task", "advance", "T-1"]);
+    let spec = fs::read_to_string(env.root.join("spec6.md")).unwrap();
+    assert!(
+        spec.contains("1. `cargo test` passes.\n2. The CLI prints help."),
+        "{spec}"
+    );
+    assert!(spec.contains("exactly the 2 numbered steps"));
+    p.live("ctx_fake6", "term_v1");
+    assert_eq!(p.stage(), "validating");
+    let one = r#"{"steps":[{"step":1,"result":"pass","evidence":"ok"}]}"#;
+    assert!(refused(&p.submit("validate", "ctx_fake6", one)).contains("no result for step(s) 2"));
+    ok(&p.submit("validate", "ctx_fake6", r#"{"steps":[{"step":1,"result":"pass","evidence":"ok"},{"step":2,"result":"fail","evidence":"STEP2-BOOM"}]}"#));
+    p.done("ctx_fake6", "succeeded", false);
+    let t = env.task("T-1");
+    assert_eq!(t["pipeline"]["stage"], "validation_failed");
+    assert_eq!(t["pipeline"]["failed_rounds"], 2);
+    assert!(
+        env.sr(&["task", "show", "T-1"])
+            .contains("2 fail The CLI prints help.")
+    );
+
+    // i. failed gate → builder (terminal gone, so a fresh one) → review again, not the gate.
+    fs::write(env.root.join("fail_terminal"), "").unwrap();
+    env.sr(&["task", "advance", "T-1"]);
+    let s = starts(&env);
+    let n = s.len();
+    assert!(s[n - 2].contains("--terminal term_b"), "{}", s[n - 2]);
+    assert!(
+        s[n - 1].contains("--agent claude --keep-open") && !s[n - 1].contains("--terminal"),
+        "{}",
+        s[n - 1]
+    );
+    assert!(
+        fs::read_to_string(env.root.join("spec7.md"))
+            .unwrap()
+            .contains("STEP2-BOOM")
+    );
+    assert_eq!(db_events(&env, "terminal_reuse_failed").len(), 1);
+    p.live("ctx_fake7", "term_b2");
+    p.commit("three.rs");
+    p.done("ctx_fake7", "succeeded", true);
+    assert_eq!(p.stage(), "awaiting_review");
+    env.sr(&["task", "advance", "T-1"]);
+    assert!(
+        fs::read_to_string(env.root.join("spec8.md"))
+            .unwrap()
+            .contains("review, round 3")
+    );
+    p.live("ctx_fake8", "term_r3");
+    ok(&p.submit("review", "ctx_fake8", CLEAN));
+    p.done("ctx_fake8", "succeeded", false);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake9", "term_v2");
+    ok(&p.submit("validate", "ctx_fake9", r#"{"steps":[{"step":2,"result":"pass","evidence":"ok"},{"step":1,"result":"pass","evidence":"ok"}]}"#));
+    p.done("ctx_fake9", "succeeded", false);
+
+    // h/k. ready, shown, counted as needing the user.
+    let t = env.task("T-1");
+    assert_eq!(t["task"]["status"], "ready");
+    assert_eq!(t["task"]["needs_you"], 1);
+    assert_eq!(t["pipeline"]["stage"], "ready");
+    assert_eq!(t["pipeline"]["plan"]["revision"], 1);
+    assert_eq!(t["pipeline"]["plan"]["sha256"], sha.as_str());
+    assert_eq!(t["pipeline"]["plan"]["decision"]["decision"], "approved");
+    assert_eq!(t["pipeline"]["validation"]["result"], "pass");
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(
+        shown.contains("stage ready") && shown.contains("push and open the PR"),
+        "{shown}"
+    );
+    let list = env.sr(&["task", "list"]);
+    assert!(list.contains("ready") && list.contains("STAGE"), "{list}");
+    assert!(env.sr(&["task", "advance", "T-1"]).contains("is ready"));
+
+    // A new commit after the gate voids ready.
+    p.commit("late.rs");
+    let out = env.sr(&["task", "advance", "T-1"]);
+    assert!(out.contains("HEAD moved"), "{out}");
+    let t = env.task("T-1");
+    assert_eq!(t["pipeline"]["stage"], "awaiting_review");
+    assert_eq!(t["task"]["status"], "review");
+    assert!(!env.log().contains("orchestration check"));
+    assert!(!env.log().contains(" push"), "workers and sr never push");
+}
+
+#[test]
+fn request_changes_needs_a_new_revision_and_approval() {
+    let env = setup(true);
+    env.init();
+    env.sr(&["task", "add", "Build it", "--kind", "debug"]);
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_b");
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, PLAN_MD).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    let sha = out.split("sha256 ").nth(1).unwrap()[..12].to_owned();
+    let q = p.ask("ctx_fake1", "approve?");
+    assert!(
+        env.sr_err(&[
+            "plan",
+            "request-changes",
+            "T-1",
+            "--rev",
+            "1",
+            "--sha",
+            &sha,
+            " "
+        ])
+        .contains("which changes")
+    );
+    env.sr(&[
+        "plan",
+        "request-changes",
+        "T-1",
+        "--rev",
+        "1",
+        "--sha",
+        &sha,
+        "Add a fuzz test",
+    ]);
+    assert!(env.log().contains(&format!(
+        "reply --id {q} --body Plan revision 1 (sha256 {sha}): the user requested changes."
+    )));
+    assert!(env.log().contains("Requested changes: Add a fuzz test"));
+    assert_eq!(p.stage(), "plan_changes");
+    assert!(ok(&p.in_wt(&["plan", "status"])).contains("changes requested"));
+    fs::write(&plan, format!("{PLAN_MD}3. Fuzz test runs.\n")).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    assert!(
+        out.contains("plan r2") && out.contains("3 validation steps"),
+        "{out}"
+    );
+    let sha2 = out.split("sha256 ").nth(1).unwrap()[..12].to_owned();
+    assert_eq!(p.stage(), "plan_approval");
+    assert!(
+        env.sr_err(&["plan", "approve", "T-1", "--rev", "2", "--sha", &sha])
+            .contains("does not match")
+    );
+    env.sr(&["plan", "approve", "T-1", "--rev", "2", "--sha", &sha2]);
+    assert!(
+        env.sr(&[
+            "plan", "approve", "T-1", "--rev", "2", "--sha", &sha2, "--help"
+        ])
+        .contains("Usage")
+    );
+    assert_eq!(p.stage(), "building");
+
+    // A builder that ended before the approval is started on the approved plan.
+    let mut p2 = Pipe::new(&env, "T-2");
+    env.sr(&["task", "add", "Second", "--kind", "build"]);
+    env.sr(&["task", "start", "T-2"]);
+    p2.inbox = p.inbox.clone();
+    p2.workers = p.workers.clone();
+    p2.live("ctx_fake2", "term_c");
+    let out = ok(&env.sr_in(
+        &p2.wt,
+        &["plan", "submit", "--file", plan.to_str().unwrap()],
+        &[],
+    ));
+    let sha3 = out.split("sha256 ").nth(1).unwrap()[..12].to_owned();
+    p2.done("ctx_fake2", "succeeded", true);
+    let out = env.sr(&["plan", "approve", "T-2", "--rev", "1", "--sha", &sha3]);
+    assert!(out.contains("sr task advance T-2"), "{out}");
+    assert_eq!(env.task("T-2")["pipeline"]["stage"], "awaiting_build");
+    assert_eq!(env.task("T-2")["task"]["status"], "todo");
+    env.sr(&["task", "start", "T-2"]);
+    let last = starts(&env).last().unwrap().clone();
+    assert!(last.contains("--terminal term_c"), "{last}");
+    let spec = fs::read_to_string(env.root.join("spec3.md")).unwrap();
+    assert!(
+        spec.contains("<<<SR-PLAN-") && spec.contains("revision 1 approved"),
+        "{spec}"
+    );
+}
+
+#[test]
+fn round_limit_needs_the_user() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved(&env, &mut p);
+    let mut n = 1;
+    let mut builder = "ctx_fake1".to_owned();
+    for round in 0..3 {
+        p.commit(&format!("r{round}.rs"));
+        p.done(&builder, "succeeded", true);
+        env.sr(&["task", "advance", "T-1"]);
+        n += 1;
+        let reviewer = format!("ctx_fake{n}");
+        p.live(&reviewer, "term_r");
+        ok(&p.submit("review", &reviewer, BLOCKING));
+        p.done(&reviewer, "succeeded", false);
+        if round < 2 {
+            env.sr(&["task", "advance", "T-1"]);
+            n += 1;
+            builder = format!("ctx_fake{n}");
+            p.live(&builder, "term_b");
+        }
+    }
+    let t = env.task("T-1");
+    assert_eq!(t["task"]["status"], "needs_attention");
+    assert_eq!(t["pipeline"]["stage"], "stuck_round_limit");
+    assert_eq!(t["pipeline"]["failed_rounds"], 3);
+    let e = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(e.contains("--allow-another-round"), "{e}");
+    assert!(
+        env.sr_err(&["task", "start", "T-1"])
+            .contains("sr task advance")
+    );
+    env.sr(&["task", "advance", "T-1", "--allow-another-round"]);
+    assert_eq!(db_events(&env, "round_limit_override").len(), 1);
+    assert!(starts(&env).last().unwrap().contains("--terminal term_b"));
+    assert_eq!(p.stage(), "building");
+    assert!(
+        env.sr_err(&["task", "advance", "T-1", "--allow-another-round"])
+            .contains("only for a task at its round limit")
+    );
+}
+
+#[test]
+fn pipeline_commands_have_help() {
+    let env = setup(false);
+    let top = env.sr(&["--help"]);
+    for c in ["plan", "review", "validate"] {
+        assert!(top.contains(c), "{top}");
+    }
+    let plan = env.sr(&["plan", "--help"]);
+    for c in ["submit", "status", "show", "approve", "request-changes"] {
+        assert!(plan.contains(c), "{plan}");
+    }
+    assert!(env.sr(&["plan", "approve", "--help"]).contains("--sha"));
+    assert!(
+        env.sr(&["task", "advance", "--help"])
+            .contains("--allow-another-round")
+    );
+    assert!(env.sr(&["review", "submit", "--help"]).contains("blocking"));
+    assert!(
+        env.sr(&["validate", "submit", "--help"])
+            .contains("VALIDATION step")
+    );
 }

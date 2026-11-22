@@ -1,0 +1,986 @@
+//! Plan → build → review → validation-gate pipeline for build and debug tasks (D-14).
+//! The stage is derived from rows, never stored, like the status (status.rs).
+
+use std::fmt;
+
+use anyhow::{Result, bail};
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+
+use crate::status::AttemptFacts;
+
+/// Failed review or validation verdicts against one approved plan before the task needs the user.
+pub const MAX_FAILED_ROUNDS: usize = 3;
+/// Consecutive reviewer or validator attempts that end without a verdict before the same.
+pub const MAX_NO_VERDICT: usize = 3;
+pub const MAX_STEPS: usize = 50;
+pub const MAX_PLAN_BYTES: usize = 256 * 1024;
+pub const MAX_REPORT_BYTES: usize = 64 * 1024;
+const MAX_SUMMARY_CHARS: usize = 300;
+const MAX_EVIDENCE_BYTES: usize = 4 * 1024;
+const MAX_FINDINGS: usize = 100;
+
+pub fn is_pipeline_kind(kind: &str) -> bool {
+    matches!(kind, "build" | "debug")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    #[default]
+    Builder,
+    Reviewer,
+    Validator,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Builder => "builder",
+            Role::Reviewer => "reviewer",
+            Role::Validator => "validator",
+        }
+    }
+
+    /// `None` (rows from before the pipeline) is a builder.
+    pub fn parse(s: Option<&str>) -> Role {
+        match s {
+            Some("reviewer") => Role::Reviewer,
+            Some("validator") => Role::Validator,
+            _ => Role::Builder,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    Planning,
+    PlanApproval,
+    PlanChanges,
+    AwaitingBuild,
+    Building,
+    AwaitingReview,
+    Reviewing,
+    ReviewFailed,
+    ReviewIncomplete,
+    AwaitingValidation,
+    Validating,
+    ValidationFailed,
+    ValidationIncomplete,
+    Ready,
+    StuckNoPlan,
+    StuckRoundLimit,
+    StuckNoVerdict,
+}
+
+impl Stage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stage::Planning => "planning",
+            Stage::PlanApproval => "plan_approval",
+            Stage::PlanChanges => "plan_changes",
+            Stage::AwaitingBuild => "awaiting_build",
+            Stage::Building => "building",
+            Stage::AwaitingReview => "awaiting_review",
+            Stage::Reviewing => "reviewing",
+            Stage::ReviewFailed => "review_failed",
+            Stage::ReviewIncomplete => "review_incomplete",
+            Stage::AwaitingValidation => "awaiting_validation",
+            Stage::Validating => "validating",
+            Stage::ValidationFailed => "validation_failed",
+            Stage::ValidationIncomplete => "validation_incomplete",
+            Stage::Ready => "ready",
+            Stage::StuckNoPlan => "stuck_no_plan",
+            Stage::StuckRoundLimit => "stuck_round_limit",
+            Stage::StuckNoVerdict => "stuck_no_verdict",
+        }
+    }
+
+    /// Short text for the UI chip.
+    pub fn label(self) -> &'static str {
+        match self {
+            Stage::Planning => "planning",
+            Stage::PlanApproval => "plan approval",
+            Stage::PlanChanges => "plan changes",
+            Stage::AwaitingBuild => "build approved",
+            Stage::Building => "building",
+            Stage::AwaitingReview => "awaiting review",
+            Stage::Reviewing => "reviewing",
+            Stage::ReviewFailed => "review failed",
+            Stage::ReviewIncomplete => "review incomplete",
+            Stage::AwaitingValidation => "awaiting validation",
+            Stage::Validating => "validating",
+            Stage::ValidationFailed => "validation failed",
+            Stage::ValidationIncomplete => "validation incomplete",
+            Stage::Ready => "ready",
+            Stage::StuckNoPlan => "no plan",
+            Stage::StuckRoundLimit => "round limit",
+            Stage::StuckNoVerdict => "no verdicts",
+        }
+    }
+
+    pub fn is_stuck(self) -> bool {
+        matches!(
+            self,
+            Stage::StuckNoPlan | Stage::StuckRoundLimit | Stage::StuckNoVerdict
+        )
+    }
+
+    /// Stages `sr task advance` acts on.
+    pub fn is_actionable(self) -> bool {
+        matches!(
+            self,
+            Stage::AwaitingBuild
+                | Stage::AwaitingReview
+                | Stage::ReviewFailed
+                | Stage::ReviewIncomplete
+                | Stage::AwaitingValidation
+                | Stage::ValidationFailed
+                | Stage::ValidationIncomplete
+        )
+    }
+}
+
+impl fmt::Display for Stage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+// ---- facts and derivation -----------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct PlanFacts {
+    pub id: i64,
+    pub revision: i64,
+    pub event_id: i64,
+    /// `(approved, decision event id)`.
+    pub decision: Option<(bool, i64)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VerdictFacts {
+    pub pass: bool,
+    pub plan_id: i64,
+    pub event_id: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RoleAttempt {
+    pub id: i64,
+    pub role: Role,
+    /// The attempt's first event; orders attempts on the task's event timeline.
+    pub start_event: i64,
+    /// Its `worker_done` event, else its last event once it ended.
+    pub end_event: Option<i64>,
+    pub facts: AttemptFacts,
+    pub verdict: Option<VerdictFacts>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PipelineFacts {
+    /// Oldest revision first.
+    pub plans: Vec<PlanFacts>,
+    /// Oldest start first.
+    pub attempts: Vec<RoleAttempt>,
+    pub last_override: Option<i64>,
+    pub head_moved: Vec<i64>,
+}
+
+impl PipelineFacts {
+    /// The latest revision, if it is approved.
+    pub fn approved_plan(&self) -> Option<&PlanFacts> {
+        self.plans
+            .last()
+            .filter(|p| matches!(p.decision, Some((true, _))))
+    }
+
+    /// Failed verdicts against the approved plan since the last round-limit override.
+    pub fn failed_rounds(&self) -> usize {
+        let Some(plan) = self.approved_plan() else {
+            return 0;
+        };
+        let since = self.last_override.unwrap_or(0);
+        self.attempts
+            .iter()
+            .filter_map(|a| a.verdict.as_ref())
+            .filter(|v| v.plan_id == plan.id && !v.pass && v.event_id > since)
+            .count()
+    }
+
+    /// Reviewer and validator attempts at the end of the timeline that ended without a verdict.
+    pub fn trailing_no_verdict(&self) -> usize {
+        let since = self.last_override.unwrap_or(0);
+        self.attempts
+            .iter()
+            .rev()
+            .take_while(|a| {
+                a.role != Role::Builder
+                    && a.start_event > since
+                    && !a.facts.is_running()
+                    && a.verdict.is_none()
+            })
+            .count()
+    }
+
+    fn moved_after(&self, event: i64) -> bool {
+        self.head_moved.iter().any(|m| *m > event)
+    }
+}
+
+pub fn derive_stage(p: &PipelineFacts) -> Option<Stage> {
+    let running = p.attempts.iter().rev().find(|a| a.facts.is_running());
+    let last = p.attempts.last();
+    let Some(plan) = p.plans.last() else {
+        if running.is_some_and(|a| a.role == Role::Builder) {
+            return Some(Stage::Planning);
+        }
+        if last.is_some_and(|a| a.role == Role::Builder && a.facts.is_succeeded()) {
+            return Some(Stage::StuckNoPlan);
+        }
+        return None;
+    };
+    let approved_at = match plan.decision {
+        None => return Some(Stage::PlanApproval),
+        Some((false, _)) => return Some(Stage::PlanChanges),
+        Some((true, ev)) => ev,
+    };
+    if p.failed_rounds() >= MAX_FAILED_ROUNDS {
+        return Some(Stage::StuckRoundLimit);
+    }
+    if p.trailing_no_verdict() >= MAX_NO_VERDICT {
+        return Some(Stage::StuckNoVerdict);
+    }
+    if let Some(r) = running {
+        return Some(match r.role {
+            Role::Builder => Stage::Building,
+            Role::Reviewer => Stage::Reviewing,
+            Role::Validator => Stage::Validating,
+        });
+    }
+    let last = last?;
+    if last.role != Role::Builder && last.start_event < approved_at {
+        return Some(Stage::AwaitingBuild);
+    }
+    Some(match last.role {
+        Role::Builder => {
+            if !last.facts.is_succeeded() {
+                return None;
+            }
+            if last.end_event.is_none_or(|e| e < approved_at) {
+                Stage::AwaitingBuild
+            } else {
+                Stage::AwaitingReview
+            }
+        }
+        Role::Reviewer => match &last.verdict {
+            Some(v) if v.pass && p.moved_after(v.event_id) => Stage::AwaitingReview,
+            Some(v) if v.pass => Stage::AwaitingValidation,
+            Some(_) => Stage::ReviewFailed,
+            None => Stage::ReviewIncomplete,
+        },
+        Role::Validator => match &last.verdict {
+            Some(v) if v.pass && p.moved_after(v.event_id) => Stage::AwaitingReview,
+            Some(v) if v.pass => Stage::Ready,
+            Some(_) => Stage::ValidationFailed,
+            None => Stage::ValidationIncomplete,
+        },
+    })
+}
+
+pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT p.id, p.revision, p.event_id, d.decision, d.event_id
+         FROM plan p LEFT JOIN plan_decision d ON d.plan_id = p.id
+         WHERE p.task_id = ?1 ORDER BY p.revision",
+    )?;
+    let plans = stmt
+        .query_map(params![task_id], |r| {
+            let decision: Option<String> = r.get(3)?;
+            let ev: Option<i64> = r.get(4)?;
+            Ok(PlanFacts {
+                id: r.get(0)?,
+                revision: r.get(1)?,
+                event_id: r.get(2)?,
+                decision: decision.zip(ev).map(|(d, e)| (d == "approved", e)),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT a.id, a.role, a.outcome, a.orca_state, a.liveness, a.attention,
+                (SELECT min(e.id) FROM task_event e WHERE e.attempt_id = a.id),
+                (SELECT min(e.id) FROM task_event e WHERE e.attempt_id = a.id AND e.kind = 'worker_done'),
+                (SELECT max(e.id) FROM task_event e WHERE e.attempt_id = a.id),
+                v.result, v.plan_id, v.event_id
+         FROM attempt a LEFT JOIN verdict v ON v.attempt_id = a.id
+         WHERE a.task_id = ?1",
+    )?;
+    let mut attempts = stmt
+        .query_map(params![task_id], |r| {
+            let role = Role::parse(r.get::<_, Option<String>>(1)?.as_deref());
+            let attention: Option<String> = r.get(5)?;
+            let facts = AttemptFacts {
+                outcome: r.get(2)?,
+                orca_state: r.get(3)?,
+                liveness: r.get(4)?,
+                attention: attention
+                    .and_then(|a| serde_json::from_str(&a).ok())
+                    .unwrap_or_default(),
+                role,
+            };
+            let id: i64 = r.get(0)?;
+            let start: Option<i64> = r.get(6)?;
+            let done: Option<i64> = r.get(7)?;
+            let last: Option<i64> = r.get(8)?;
+            let end_event = done.or(if facts.is_running() { None } else { last });
+            let result: Option<String> = r.get(9)?;
+            let verdict = match (
+                result,
+                r.get::<_, Option<i64>>(10)?,
+                r.get::<_, Option<i64>>(11)?,
+            ) {
+                (Some(res), Some(plan_id), Some(event_id)) => Some(VerdictFacts {
+                    pass: res == "pass",
+                    plan_id,
+                    event_id,
+                }),
+                _ => None,
+            };
+            Ok(RoleAttempt {
+                id,
+                role,
+                start_event: start.unwrap_or(0),
+                end_event,
+                facts,
+                verdict,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    attempts.sort_by_key(|a| (a.start_event, a.id));
+    let last_override = conn.query_row(
+        "SELECT max(id) FROM task_event WHERE task_id = ?1 AND kind = 'round_limit_override'",
+        params![task_id],
+        |r| r.get(0),
+    )?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT id FROM task_event WHERE task_id = ?1 AND kind = 'head_moved' ORDER BY id",
+    )?;
+    let head_moved = stmt
+        .query_map(params![task_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    Ok(PipelineFacts {
+        plans,
+        attempts,
+        last_override,
+        head_moved,
+    })
+}
+
+// ---- plan text ----------------------------------------------------------------------------
+
+fn heading(line: &str) -> Option<(usize, &str)> {
+    let t = line.trim_start_matches(' ');
+    if line.len() - t.len() > 3 {
+        return None;
+    }
+    let level = t.bytes().take_while(|b| *b == b'#').count();
+    if !(1..=6).contains(&level) {
+        return None;
+    }
+    let rest = &t[level..];
+    if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    Some((level, rest.trim().trim_end_matches('#').trim()))
+}
+
+fn is_fence(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("```") || t.starts_with("~~~")
+}
+
+/// `(indent, text after the marker)` for a `1.`, `1)`, `-`, `*` or `+` list item.
+fn list_item(line: &str) -> Option<(usize, &str)> {
+    let t = line.trim_start_matches(' ');
+    let indent = line.len() - t.len();
+    let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+    let rest = if digits > 0 && digits <= 9 {
+        t[digits..].strip_prefix(['.', ')'])?
+    } else {
+        t.strip_prefix(['-', '*', '+'])?
+    };
+    if rest.is_empty() {
+        return Some((indent, ""));
+    }
+    rest.starts_with([' ', '\t'])
+        .then(|| (indent, rest.trim_start()))
+}
+
+fn is_validation_heading(text: &str) -> bool {
+    let up = text.to_ascii_uppercase();
+    up.strip_prefix("VALIDATION")
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
+}
+
+/// The steps of the plan's VALIDATION section: its top-level list items, each with its
+/// continuation lines.
+pub fn validation_steps(body: &str) -> Result<Vec<String>> {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut fenced = false;
+    let mut start = None;
+    for (i, l) in lines.iter().enumerate() {
+        if is_fence(l) {
+            fenced = !fenced;
+            continue;
+        }
+        if !fenced
+            && let Some((level, text)) = heading(l)
+            && is_validation_heading(text)
+        {
+            start = Some((i, level));
+            break;
+        }
+    }
+    let Some((start, level)) = start else {
+        bail!(
+            "the plan has no VALIDATION section (a heading named VALIDATION with a list of steps)"
+        );
+    };
+    let mut steps: Vec<Vec<&str>> = Vec::new();
+    let mut base_indent: Option<usize> = None;
+    let mut fenced = false;
+    for l in &lines[start + 1..] {
+        if is_fence(l) {
+            fenced = !fenced;
+            if let Some(s) = steps.last_mut() {
+                s.push(l);
+            }
+            continue;
+        }
+        if !fenced {
+            if let Some((lv, _)) = heading(l)
+                && lv <= level
+            {
+                break;
+            }
+            if let Some((indent, text)) = list_item(l)
+                && base_indent.is_none_or(|b| indent <= b)
+            {
+                base_indent.get_or_insert(indent);
+                steps.push(vec![text]);
+                continue;
+            }
+        }
+        if let Some(s) = steps.last_mut() {
+            s.push(l);
+        }
+    }
+    let steps: Vec<String> = steps
+        .into_iter()
+        .map(|s| s.join("\n").trim_end().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if steps.is_empty() {
+        bail!("the plan's VALIDATION section lists no steps");
+    }
+    if steps.len() > MAX_STEPS {
+        bail!(
+            "the plan's VALIDATION section lists {} steps; the limit is {MAX_STEPS}",
+            steps.len()
+        );
+    }
+    Ok(steps)
+}
+
+// ---- verdict reports ----------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Blocking,
+    Minor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Area {
+    Code,
+    Plan,
+    Brief,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Finding {
+    pub severity: Severity,
+    pub area: Area,
+    pub location: String,
+    pub summary: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewReport {
+    pub findings: Vec<Finding>,
+}
+
+impl ReviewReport {
+    pub fn blocking(&self) -> usize {
+        self.findings
+            .iter()
+            .filter(|f| f.severity == Severity::Blocking)
+            .count()
+    }
+
+    pub fn pass(&self) -> bool {
+        self.blocking() == 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepOutcome {
+    Pass,
+    Fail,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepResult {
+    pub step: usize,
+    pub result: StepOutcome,
+    pub evidence: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidationReport {
+    pub steps: Vec<StepResult>,
+}
+
+impl ValidationReport {
+    pub fn pass(&self) -> bool {
+        self.steps.iter().all(|s| s.result == StepOutcome::Pass)
+    }
+
+    pub fn failed(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|s| s.result == StepOutcome::Fail)
+            .count()
+    }
+}
+
+fn check_size(raw: &str) -> Result<()> {
+    if raw.len() > MAX_REPORT_BYTES {
+        bail!(
+            "the report is {} bytes; the limit is {MAX_REPORT_BYTES}",
+            raw.len()
+        );
+    }
+    Ok(())
+}
+
+pub fn parse_review(raw: &str) -> Result<ReviewReport> {
+    check_size(raw)?;
+    let r: ReviewReport = serde_json::from_str(raw).map_err(|e| {
+        anyhow::anyhow!(
+            "not a review report ({e}); want {{\"findings\":[{{\"severity\":\"blocking|minor\",\
+             \"area\":\"code|plan|brief\",\"location\":\"path:line\",\"summary\":\"...\",\"detail\":\"...\"}}]}}"
+        )
+    })?;
+    if r.findings.len() > MAX_FINDINGS {
+        bail!("{} findings; the limit is {MAX_FINDINGS}", r.findings.len());
+    }
+    for (i, f) in r.findings.iter().enumerate() {
+        if f.summary.trim().is_empty() {
+            bail!("finding {} has an empty summary", i + 1);
+        }
+        if f.summary.chars().count() > MAX_SUMMARY_CHARS {
+            bail!(
+                "finding {} summary is over {MAX_SUMMARY_CHARS} characters",
+                i + 1
+            );
+        }
+    }
+    Ok(r)
+}
+
+pub fn parse_validation(raw: &str, step_count: usize) -> Result<ValidationReport> {
+    check_size(raw)?;
+    let r: ValidationReport = serde_json::from_str(raw).map_err(|e| {
+        anyhow::anyhow!(
+            "not a validation report ({e}); want {{\"steps\":[{{\"step\":1,\"result\":\"pass|fail\",\"evidence\":\"...\"}}]}}"
+        )
+    })?;
+    let mut seen = vec![false; step_count];
+    for s in &r.steps {
+        if s.step == 0 || s.step > step_count {
+            bail!(
+                "step {} is not one of the plan's steps 1..={step_count}",
+                s.step
+            );
+        }
+        if std::mem::replace(&mut seen[s.step - 1], true) {
+            bail!("step {} is reported twice", s.step);
+        }
+        if s.evidence.len() > MAX_EVIDENCE_BYTES {
+            bail!(
+                "step {} evidence is over {MAX_EVIDENCE_BYTES} bytes",
+                s.step
+            );
+        }
+    }
+    let missing: Vec<String> = seen
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !**s)
+        .map(|(i, _)| (i + 1).to_string())
+        .collect();
+    if !missing.is_empty() {
+        bail!("no result for step(s) {}", missing.join(", "));
+    }
+    let mut r = r;
+    r.steps.sort_by_key(|s| s.step);
+    Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ended(role: Role, outcome: &str, start: i64, end: i64) -> RoleAttempt {
+        RoleAttempt {
+            id: start,
+            role,
+            start_event: start,
+            end_event: Some(end),
+            facts: AttemptFacts {
+                outcome: Some(outcome.into()),
+                orca_state: Some(outcome.into()),
+                liveness: Some("exited".into()),
+                role,
+                ..Default::default()
+            },
+            verdict: None,
+        }
+    }
+
+    fn running(role: Role, start: i64) -> RoleAttempt {
+        RoleAttempt {
+            id: start,
+            role,
+            start_event: start,
+            end_event: None,
+            facts: AttemptFacts {
+                orca_state: Some("ready".into()),
+                liveness: Some("live".into()),
+                role,
+                ..Default::default()
+            },
+            verdict: None,
+        }
+    }
+
+    fn with_verdict(mut a: RoleAttempt, pass: bool, plan_id: i64, ev: i64) -> RoleAttempt {
+        a.verdict = Some(VerdictFacts {
+            pass,
+            plan_id,
+            event_id: ev,
+        });
+        a
+    }
+
+    fn plan(id: i64, ev: i64, decision: Option<(bool, i64)>) -> PlanFacts {
+        PlanFacts {
+            id,
+            revision: id,
+            event_id: ev,
+            decision,
+        }
+    }
+
+    fn approved() -> PipelineFacts {
+        PipelineFacts {
+            plans: vec![plan(1, 2, Some((true, 3)))],
+            attempts: vec![ended(Role::Builder, "succeeded", 1, 10)],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn stage_before_and_during_planning() {
+        assert_eq!(derive_stage(&PipelineFacts::default()), None);
+        let mut p = PipelineFacts {
+            attempts: vec![running(Role::Builder, 1)],
+            ..Default::default()
+        };
+        assert_eq!(derive_stage(&p), Some(Stage::Planning));
+        p.attempts = vec![ended(Role::Builder, "succeeded", 1, 2)];
+        assert_eq!(derive_stage(&p), Some(Stage::StuckNoPlan));
+        p.attempts = vec![ended(Role::Builder, "failed", 1, 2)];
+        assert_eq!(
+            derive_stage(&p),
+            None,
+            "a failed builder is the generic failed"
+        );
+    }
+
+    #[test]
+    fn stage_plan_decisions() {
+        let mut p = PipelineFacts {
+            plans: vec![plan(1, 2, None)],
+            attempts: vec![running(Role::Builder, 1)],
+            ..Default::default()
+        };
+        assert_eq!(derive_stage(&p), Some(Stage::PlanApproval));
+        p.plans[0].decision = Some((false, 3));
+        assert_eq!(derive_stage(&p), Some(Stage::PlanChanges));
+        p.plans[0].decision = Some((true, 3));
+        assert_eq!(derive_stage(&p), Some(Stage::Building));
+        p.plans.push(plan(2, 4, None));
+        assert_eq!(
+            derive_stage(&p),
+            Some(Stage::PlanApproval),
+            "a new revision voids the approval"
+        );
+    }
+
+    #[test]
+    fn builder_that_ended_before_approval_awaits_the_build() {
+        let p = PipelineFacts {
+            plans: vec![plan(1, 2, Some((true, 5)))],
+            attempts: vec![ended(Role::Builder, "succeeded", 1, 3)],
+            ..Default::default()
+        };
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingBuild));
+        assert_eq!(derive_stage(&approved()), Some(Stage::AwaitingReview));
+    }
+
+    #[test]
+    fn review_then_validation_then_ready() {
+        let mut p = approved();
+        p.attempts.push(running(Role::Reviewer, 11));
+        assert_eq!(derive_stage(&p), Some(Stage::Reviewing));
+        p.attempts.pop();
+        p.attempts.push(ended(Role::Reviewer, "succeeded", 11, 13));
+        assert_eq!(derive_stage(&p), Some(Stage::ReviewIncomplete));
+        p.attempts.pop();
+        p.attempts.push(with_verdict(
+            ended(Role::Reviewer, "succeeded", 11, 13),
+            false,
+            1,
+            12,
+        ));
+        assert_eq!(derive_stage(&p), Some(Stage::ReviewFailed));
+        p.attempts.pop();
+        p.attempts.push(with_verdict(
+            ended(Role::Reviewer, "succeeded", 11, 13),
+            true,
+            1,
+            12,
+        ));
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingValidation));
+        p.attempts.push(running(Role::Validator, 14));
+        assert_eq!(derive_stage(&p), Some(Stage::Validating));
+        p.attempts.pop();
+        p.attempts.push(ended(Role::Validator, "failed", 14, 15));
+        assert_eq!(derive_stage(&p), Some(Stage::ValidationIncomplete));
+        p.attempts.pop();
+        p.attempts.push(with_verdict(
+            ended(Role::Validator, "succeeded", 14, 16),
+            false,
+            1,
+            15,
+        ));
+        assert_eq!(derive_stage(&p), Some(Stage::ValidationFailed));
+        p.attempts.pop();
+        p.attempts.push(with_verdict(
+            ended(Role::Validator, "succeeded", 14, 16),
+            true,
+            1,
+            15,
+        ));
+        assert_eq!(derive_stage(&p), Some(Stage::Ready));
+        p.head_moved.push(17);
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingReview));
+        p.head_moved.clear();
+        p.attempts.push(running(Role::Builder, 18));
+        assert_eq!(derive_stage(&p), Some(Stage::Building));
+        p.attempts.pop();
+        p.attempts.push(ended(Role::Builder, "succeeded", 18, 19));
+        assert_eq!(
+            derive_stage(&p),
+            Some(Stage::AwaitingReview),
+            "a fix after a failed gate is reviewed again"
+        );
+    }
+
+    #[test]
+    fn round_limit_and_override() {
+        let mut p = approved();
+        for i in 0..MAX_FAILED_ROUNDS as i64 {
+            let s = 20 + i * 10;
+            p.attempts.push(with_verdict(
+                ended(Role::Reviewer, "succeeded", s, s + 2),
+                false,
+                1,
+                s + 1,
+            ));
+            p.attempts
+                .push(ended(Role::Builder, "succeeded", s + 3, s + 4));
+        }
+        assert_eq!(p.failed_rounds(), MAX_FAILED_ROUNDS);
+        assert_eq!(derive_stage(&p), Some(Stage::StuckRoundLimit));
+        p.last_override = Some(100);
+        assert_eq!(p.failed_rounds(), 0);
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingReview));
+    }
+
+    #[test]
+    fn failed_rounds_count_only_the_approved_plan() {
+        let mut p = approved();
+        for i in 0..MAX_FAILED_ROUNDS as i64 {
+            p.attempts.push(with_verdict(
+                ended(Role::Reviewer, "succeeded", 20 + i, 21 + i),
+                false,
+                1,
+                21 + i,
+            ));
+        }
+        p.plans.push(plan(2, 50, Some((true, 51))));
+        assert_eq!(p.failed_rounds(), 0);
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingBuild));
+    }
+
+    #[test]
+    fn no_verdict_limit() {
+        let mut p = approved();
+        for i in 0..MAX_NO_VERDICT as i64 {
+            p.attempts
+                .push(ended(Role::Reviewer, "failed", 20 + 2 * i, 21 + 2 * i));
+        }
+        assert_eq!(derive_stage(&p), Some(Stage::StuckNoVerdict));
+        p.last_override = Some(23);
+        assert_eq!(derive_stage(&p), Some(Stage::ReviewIncomplete));
+    }
+
+    const PLAN: &str = "# Plan\n\nIntro.\n\n## Design\n\n1. not a step\n\n## VALIDATION — commands\n\nRun from the root.\n\n1. `cargo test` passes.\n2. Clippy:\n   ```sh\n   cargo clippy -- -D warnings\n   1. not an item\n   ```\n   a. sub-point\n   - nested bullet\n3. Last step\n\n### Notes inside\n\n- still a step\n\n## After\n\n- not a step\n";
+
+    #[test]
+    fn validation_section_is_parsed() {
+        let steps = validation_steps(PLAN).unwrap();
+        assert_eq!(steps.len(), 4, "{steps:#?}");
+        assert_eq!(steps[0], "`cargo test` passes.");
+        assert!(steps[1].contains("cargo clippy") && steps[1].contains("1. not an item"));
+        assert!(steps[1].contains("- nested bullet"));
+        assert!(steps[2].starts_with("Last step"));
+        assert!(
+            steps[2].contains("### Notes inside"),
+            "a deeper heading stays inside"
+        );
+        assert_eq!(steps[3], "still a step");
+    }
+
+    #[test]
+    fn validation_heading_variants() {
+        let s = validation_steps("### validation\n- a\n* b\n+ c\n1) d\n").unwrap();
+        assert_eq!(s, ["a", "b", "c", "d"]);
+        assert!(validation_steps("## Validations\n- a\n").is_err());
+        assert!(validation_steps("## Plan\n- a\n").is_err());
+        assert!(
+            validation_steps("```\n## VALIDATION\n- a\n```\n")
+                .unwrap_err()
+                .to_string()
+                .contains("no VALIDATION")
+        );
+        assert!(
+            validation_steps("## VALIDATION\nnothing listed\n## Next\n- a\n")
+                .unwrap_err()
+                .to_string()
+                .contains("no steps")
+        );
+        let many: String = (1..=MAX_STEPS + 1).map(|i| format!("{i}. s\n")).collect();
+        assert!(validation_steps(&format!("## VALIDATION\n{many}")).is_err());
+        let ok: String = (1..=MAX_STEPS).map(|i| format!("{i}. s\n")).collect();
+        assert_eq!(
+            validation_steps(&format!("## VALIDATION\n{ok}"))
+                .unwrap()
+                .len(),
+            MAX_STEPS
+        );
+    }
+
+    #[test]
+    fn review_reports() {
+        let r = parse_review(r#"{"findings":[]}"#).unwrap();
+        assert!(r.pass());
+        let r = parse_review(
+            r#"{"findings":[{"severity":"minor","area":"code","location":"a.rs:1","summary":"nit"},
+                            {"severity":"blocking","area":"plan","location":"-","summary":"missed step","detail":"d"}]}"#,
+        )
+        .unwrap();
+        assert!(!r.pass());
+        assert_eq!(r.blocking(), 1);
+        for bad in [
+            r#"{"findings":[{"severity":"major","area":"code","location":"-","summary":"x"}]}"#,
+            r#"{"findings":[{"severity":"minor","area":"code","location":"-","summary":" "}]}"#,
+            r#"{"findings":[],"verdict":"pass"}"#,
+            r#"{"verdict":"pass"}"#,
+            "pass",
+        ] {
+            assert!(parse_review(bad).is_err(), "{bad}");
+        }
+        let long = format!(
+            r#"{{"findings":[{{"severity":"minor","area":"code","location":"-","summary":"{}"}}]}}"#,
+            "x".repeat(MAX_SUMMARY_CHARS + 1)
+        );
+        assert!(parse_review(&long).is_err());
+        assert!(parse_review(&" ".repeat(MAX_REPORT_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn validation_reports_cover_every_step_once() {
+        let ok = parse_validation(
+            r#"{"steps":[{"step":2,"result":"pass","evidence":"ok"},{"step":1,"result":"fail","evidence":"boom"}]}"#,
+            2,
+        )
+        .unwrap();
+        assert!(!ok.pass());
+        assert_eq!(ok.failed(), 1);
+        assert_eq!(ok.steps[0].step, 1, "sorted by step");
+        for (bad, why) in [
+            (
+                r#"{"steps":[{"step":1,"result":"pass","evidence":""}]}"#,
+                "no result for step(s) 2",
+            ),
+            (
+                r#"{"steps":[{"step":1,"result":"pass","evidence":""},{"step":1,"result":"pass","evidence":""},{"step":2,"result":"pass","evidence":""}]}"#,
+                "twice",
+            ),
+            (
+                r#"{"steps":[{"step":3,"result":"pass","evidence":""}]}"#,
+                "not one of",
+            ),
+            (
+                r#"{"steps":[{"step":0,"result":"pass","evidence":""}]}"#,
+                "not one of",
+            ),
+            (
+                r#"{"steps":[{"step":1,"result":"skipped","evidence":""}]}"#,
+                "not a validation report",
+            ),
+        ] {
+            let e = parse_validation(bad, 2).unwrap_err().to_string();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        let big = format!(
+            r#"{{"steps":[{{"step":1,"result":"pass","evidence":"{}"}}]}}"#,
+            "x".repeat(MAX_EVIDENCE_BYTES + 1)
+        );
+        assert!(parse_validation(&big, 1).is_err());
+    }
+}

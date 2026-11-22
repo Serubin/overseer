@@ -111,6 +111,7 @@ except to add a `Superseded by` line.
 - **Why:** User's choice. Until now a finished worker dropped its task back to `todo`.
   Nothing beyond the status is built yet; a verifier step is still being discussed with the
   user.
+- **Superseded by:** D-14 (adds `ready` to the status set).
 
 ## D-10: Review flow: a verifier worker decides `ready`
 
@@ -127,6 +128,8 @@ except to add a `Superseded by` line.
 - **Why:** User-approved.
 - **Status:** Planned for Phase 3; only `review` exists today. `ready` and `sr task verify`
   are not built.
+- **Superseded by:** D-14 (plan approval before the build, a separate validation gate after
+  review, `sr task advance` instead of `sr task verify` or automatic starts).
 
 ## D-11: Acting on another workspace's task needs `--confirm-workspace`
 
@@ -329,3 +332,59 @@ except to add a `Superseded by` line.
   would break git spr and stacked branches, whose remote names differ, and sr cannot tell
   such a branch from an unlisted shared one. Once T-50's `ready` status exists, `ready`
   tasks become candidates too; whichever of T-49 and T-50 merges second wires it in.
+
+## D-14: Plan, review and validation-gate pipeline for build and debug tasks
+
+- **Date:** 2026-11-22
+- **Decision:** Build and debug tasks run plan → build → review → validation gate → ready;
+  misc tasks keep the single-worker flow. Supersedes D-10 and adds `ready` to D-9's status
+  set.
+  - **Roles.** Each `attempt` has a role: builder, reviewer or validator. The builder starts
+    with `--keep-open` and a plan-first spec; follow-ups (the build after a late approval,
+    review findings, failed validation steps) go to its terminal with `--terminal`, or to a
+    fresh builder when Orca refuses that terminal. Reviewers and validators always start
+    fresh with `--agent` and never edit code.
+  - **Plan.** The builder stores its plan with `sr plan submit`: an append-only `plan` row
+    (revision, text, sha256, and the steps parsed from its `## VALIDATION` section) and an
+    open `plan_approval` wait. It then asks through Orca. The coordinator shows the user a
+    summary (design, risks, every VALIDATION step, revision and sha) and the full text on
+    request, and records the decision with `sr plan approve|request-changes T-n --rev N --sha
+    <hex>`: the latest revision only, at least 12 hex characters of its sha256, refused with
+    `SR_TASK` set or from a task worktree. `sr` relays the decision as the answer to the
+    builder's open question; the builder must see the approval in `sr plan status` before it
+    builds. A new revision voids an approval.
+  - **Advance.** `sr task advance T-n` takes the one next step the derived stage calls for:
+    start the build, start a reviewer (clean tree required; the spec names base and head
+    SHAs), send findings to the builder, or start the validator (clean tree and `HEAD` equal
+    to the reviewed commit). `sr` never starts workers during ingest, since every command
+    ingests; the coordinator runs `advance` when Orca wakes it.
+  - **Verdicts.** `sr review submit` and `sr validate submit --dispatch <id> --file <json>`
+    take structured JSON, validated by `sr`: findings with severity `blocking|minor` (any
+    blocking fails), or one pass/fail result per VALIDATION step (all must pass). They go into
+    an append-only `verdict` row with the commit judged. A verdict is rejected when the
+    worktree's `HEAD` moved or a tracked file changed since the worker started.
+  - **Stage.** Derived like the status, from plans, decisions, attempts, verdicts and events:
+    `planning`, `plan_approval`, `plan_changes`, `awaiting_build`, `building`,
+    `awaiting_review`, `reviewing`, `review_failed`, `review_incomplete`,
+    `awaiting_validation`, `validating`, `validation_failed`, `validation_incomplete`,
+    `ready`, and `stuck_*`. Review and gate stages are status `review`; `ready` is the new
+    status `ready`; `stuck_*` is `needs_attention`. A failed validation goes back through
+    review before the gate. A commit after the gate passed (`head_moved`, checked by `sr task
+    show` and `advance`) returns the task to review.
+  - **Limits.** Three failed rounds (review and gate failures) against one approved plan, or
+    three reviewer or validator attempts in a row that end without a verdict, make the task
+    `needs_attention`. `sr task advance --allow-another-round` records the user's choice to
+    continue (`round_limit_override`). A failed reviewer or validator never makes the task
+    `failed`, and only builder attempts count toward the retry breaker.
+  - **Injection.** Brief, plan, findings and steps each go into their own delimited block
+    with its own nonce, absent from every input, below the fixed constraints. The reviewer
+    runs `git diff` itself rather than reading a diff from the spec.
+- **Why:** User-decided flow (T-50 brief): the user approves a scoped plan before any code is
+  written, a fresh reviewer checks the work against the brief and plan until it is clean, and
+  a separate validator runs the plan's own checks before the push question.
+- **Trade-off accepted:** `sr` cannot authenticate its caller. Any process running as the
+  user can run `sr plan approve` from the coordinator directory or pass another worker's
+  `--dispatch`; the checks stop role confusion and prompt-injected mistakes, not a worker set
+  on forging an approval (the same limit as D-12). A kept-open builder terminal counts as a
+  live worker for cleanup until T-49's settled-worker release lands. Plan and verdict text is
+  stored in full in SQLite; the UI shows only the stage.

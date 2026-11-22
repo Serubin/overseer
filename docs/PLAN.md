@@ -55,12 +55,15 @@ SQLite, WAL, `busy_timeout`, global at `~/.local/share/overseer/sr.db`.
 | `question` | structured: stake, options with consequences, recommendation, cost of waiting, technical |
 | `decision` | phase 3; tree per task, append-only, supersedes rather than edits |
 | `edge` | phase 2; task blocks task |
-| `plan` | phase 3; execution plan, verification plan, approval, verification result |
+| `plan` | build/debug plan revisions: text, sha256, VALIDATION steps (D-14) |
+| `plan_decision` | the user's approve / changes-requested per revision |
+| `verdict` | reviewer findings or validator step results, with the commit judged |
 
 Event tables are append-only, enforced by triggers. Status is derived: `done`/`canceled` from
 events; `needs_attention` on escalation or a tripped retry breaker; `failed` on a reported
 failure; `waiting` while any wait is open; `in_progress` while a worker runs; `review` when
-the latest attempt succeeded (D-9); else `todo`.
+the latest attempt succeeded (D-9) or a build/debug task is in review or its validation gate;
+`ready` when the gate passed (D-14); else `todo`.
 
 ## Security
 
@@ -86,22 +89,14 @@ the latest attempt succeeded (D-9); else `todo`.
    `sr answer`, `sr note`, coordinator skill, worker spec template, read-only UI.
 2. **Workgraph.** Blocking edges with cycle detection, automatic dependency waits,
    `sr ready`, `sr graph`, UI DAG, overlap warnings from each task's touched paths.
-3. **Kinds, decisions, done.** Build tasks need an approved execution and verification plan
-   before start and are done on merge. Debug and misc are done on proposal plus optional user
+3. **Kinds, decisions, done.** Build and debug tasks build only from a user-approved plan
+   (D-14). Build tasks are done on merge. Debug and misc are done on proposal plus optional user
    confirmation. `sr decision add`, `sr decisions T-n`.
-   Review flow (D-10):
-   - A successful `worker_done` puts the task in `review` (D-9).
-   - A verifier starts in the same worktree, via `sr task verify T-n` or automatically on
-     entering `review`. It is a second worker with fresh context and may be another agent,
-     such as Codex. Its spec carries the task's execution plan, verification plan and the diff
-     against base. It does not edit code, and it reports a structured verdict through
-     `worker_done`.
-   - Pass: derived status `ready`. Fail: the findings go to the builder as an Orca follow-up
-     (`send`) and the task returns to `in_progress`. After N failed rounds it becomes
-     `needs_attention`.
-   - At `ready`, the coordinator asks the user whether to push and open the PR (the CLAUDE.md
-     gate).
-   - Debug and misc tasks get a lighter check against the brief.
+   Pipeline (D-14, superseding D-10's review flow): the builder plans first and stores a
+   plan with a VALIDATION section; the user approves that exact revision through the
+   coordinator; the builder builds; a fresh reviewer reviews until clean; a fresh validator
+   runs every VALIDATION step; a pass makes the task `ready` and the coordinator asks about
+   push and PR. `sr task advance` takes each step. Three failed rounds need the user.
 4. **Freshness and cleanup.** `sr sync` reports behind/ahead for every active worktree and
    non-main coordinator workspace, rebases only idle clean conflict-free worktrees, otherwise
    messages the worker or asks the user. Runs on coordinator wake and on an Orca automation.
