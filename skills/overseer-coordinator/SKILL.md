@@ -117,8 +117,12 @@ Each `sr` command you run in this workspace also checks up to two `review` tasks
 done-when rule, and closes any that meet it: a `done` event whose reason starts `auto:`, then
 cleanup, with the lines printed to stderr. So a task you are about to report on may already
 be `done`; `sr task show` has the reason and the cleanup steps. Tasks waiting on you, failed
-tasks, and tasks whose branch has no commits are never closed this way. A check that fails
-(network, `gh`) is a warning and a `done_check` event, never a failed command.
+tasks, and tasks whose branch has no commits of its own are never closed this way, whatever
+the rule; a task begun before done-when existed counts as having commits only while its tip
+is not already on its base, so close a merged one with `sr task done`. A check that fails
+(network, `gh`) is a warning and a `done_check` event, never a failed command. A worker's
+`sr` command never closes tasks, even from the repo root, because Orca's terminal
+environment names its worktree.
 
 ## Tasks in other workspaces
 

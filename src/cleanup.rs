@@ -30,7 +30,7 @@ pub struct Options {
     pub worker_ended: bool,
     /// The workspace a rerun must confirm, when the task is in another one (D-11).
     pub rerun_workspace: Option<String>,
-    /// Bounds every network call; set for automatic closes so a slow remote cannot hang a command.
+    /// Bounds every network and Orca call; set for automatic closes so nothing hangs a command.
     pub deadline: Option<Instant>,
     /// Print step lines to stderr, so a command's own stdout (JSON, say) stays clean.
     pub to_stderr: bool,
@@ -93,6 +93,7 @@ struct TaskRow {
     repo_path: String,
     remote: Option<String>,
     done_when: Option<String>,
+    shared: Vec<String>,
     configs: Vec<String>,
 }
 
@@ -118,6 +119,7 @@ fn load(conn: &Connection, id: i64) -> Result<TaskRow> {
         .prepare("SELECT path FROM workspace_claude_config WHERE workspace_id = ?1 ORDER BY path")?
         .query_map(params![ws_id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    let shared = shared_branches(conn, id)?;
     Ok(TaskRow {
         worktree,
         branch,
@@ -125,13 +127,41 @@ fn load(conn: &Connection, id: i64) -> Result<TaskRow> {
         repo_path,
         remote,
         done_when,
+        shared,
         configs,
     })
+}
+
+/// Branches of the task's repo that are never this task's own: the trunk, every task base,
+/// every workspace's branch and every other task's branch.
+pub(crate) fn shared_branches(conn: &Connection, id: i64) -> Result<Vec<String>> {
+    let names = conn
+        .prepare(
+            "WITH me AS (SELECT w.repo_id FROM task t JOIN workspace w ON w.id = t.workspace_id
+                         WHERE t.id = ?1),
+                  ws AS (SELECT w.* FROM workspace w JOIN me ON w.repo_id = me.repo_id),
+                  ts AS (SELECT t.* FROM task t JOIN ws ON ws.id = t.workspace_id)
+             SELECT r.default_base FROM repo r JOIN me ON r.id = me.repo_id
+             UNION SELECT base FROM ts WHERE base IS NOT NULL
+             UNION SELECT branch FROM ts WHERE branch IS NOT NULL AND id != ?1
+             UNION SELECT branch FROM ws WHERE branch IS NOT NULL",
+        )?
+        .query_map(params![id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(names
+        .into_iter()
+        .map(|b| b.strip_prefix("refs/heads/").map_or(b.clone(), str::to_owned))
+        .collect())
 }
 
 /// Runs every cleanup step for a task that has just been closed. Never fails the close:
 /// each step's result, including failures, is recorded as a `cleanup_*` event.
 pub fn run(conn: &Connection, orca: &Orca, id: i64, opts: &Options) {
+    run_with(conn, orca, id, opts, None);
+}
+
+/// `run`, testing tips with `gate` when given, so fetches it already made are not repeated.
+pub fn run_with(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<Gate>) {
     let step = Step {
         conn,
         task_id: id,
@@ -194,10 +224,10 @@ pub fn run(conn: &Connection, orca: &Orca, id: i64, opts: &Options) {
         return;
     };
     let repo = Path::new(&t.repo_path);
-    let gate = if opts.keep_worktree {
-        Err("--keep-worktree".to_owned())
-    } else {
-        gate_for(repo, &t, opts.deadline)
+    let gate = match gate {
+        _ if opts.keep_worktree => Err("--keep-worktree".to_owned()),
+        Some(g) => Ok(g),
+        None => gate_for(repo, &t, opts.deadline),
     };
 
     let (outcome, detail) = if opts.keep_worktree {
@@ -293,14 +323,7 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
             reported.push((*aid, dispatch.clone(), facts.outcome.clone().unwrap_or_default()));
             continue;
         }
-        match unreported(
-            orca,
-            id,
-            dispatch,
-            terminal.as_deref(),
-            opts.worker_ended,
-            opts.rerun_workspace.as_deref(),
-        ) {
+        match unreported(orca, id, dispatch, terminal.as_deref(), opts) {
             Ok(note) => gone.push((*aid, note)),
             Err(why) => running.push(why),
         }
@@ -311,7 +334,7 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
     let (mut released, mut failed) = (Vec::new(), Vec::new());
     let mut held = Vec::new();
     for (aid, dispatch, outcome) in &reported {
-        match release_reported(orca, id, dispatch, outcome) {
+        match release_reported(orca, id, dispatch, outcome, opts.deadline) {
             Ok(note) => {
                 store::add_event(conn, id, Some(*aid), "worker_released", "sr", Some(&note), None)?;
                 released.push(dispatch.clone());
@@ -343,13 +366,16 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
         if already || gone.iter().any(|g| g.0 == aid) || reported.iter().any(|r| r.0 == aid) {
             continue;
         }
-        let res = orca.run([
-            "orchestration",
-            "worker-release",
-            "--dispatch",
-            dispatch.as_str(),
-            "--json",
-        ]);
+        let res = orca.run_by(
+            [
+                "orchestration",
+                "worker-release",
+                "--dispatch",
+                dispatch.as_str(),
+                "--json",
+            ],
+            opts.deadline,
+        );
         let note = match &res {
             Ok(_) => {
                 released.push(dispatch.clone());
@@ -378,20 +404,29 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
 /// Releases a worker that reported `outcome` but whose terminal may be live. Only Orca answering
 /// `released` or `already_released` ends it; `retained`, `release_pending` and anything else keep
 /// it blocking. `Err` says why and how to unblock.
-fn release_reported(orca: &Orca, id: i64, dispatch: &str, outcome: &str) -> Result<String, String> {
+fn release_reported(
+    orca: &Orca,
+    id: i64,
+    dispatch: &str,
+    outcome: &str,
+    deadline: Option<Instant>,
+) -> Result<String, String> {
     let held = |what: String| {
         format!(
             "worker {dispatch} reported {outcome} but {what}; close its terminal or wait for \
              Orca's auto-release, then rerun `sr task cleanup T-{id}`"
         )
     };
-    let res = orca.json([
-        "orchestration",
-        "worker-release",
-        "--dispatch",
-        dispatch,
-        "--json",
-    ]);
+    let res = orca.json_by(
+        [
+            "orchestration",
+            "worker-release",
+            "--dispatch",
+            dispatch,
+            "--json",
+        ],
+        deadline,
+    );
     let v = res.map_err(|e| held(format!("worker-release failed: {e:#}")))?;
     let state = v.get("state").and_then(serde_json::Value::as_str);
     match state {
@@ -421,17 +456,20 @@ fn unreported(
     id: i64,
     dispatch: &str,
     terminal: Option<&str>,
-    worker_ended: bool,
-    rerun_workspace: Option<&str>,
+    opts: &Options,
 ) -> Result<String, String> {
+    let (worker_ended, rerun_workspace) = (opts.worker_ended, opts.rerun_workspace.as_deref());
     let still = format!("worker {dispatch} may still be running");
-    match orca.run([
-        "orchestration",
-        "worker-show",
-        "--dispatch",
-        dispatch,
-        "--json",
-    ]) {
+    match orca.run_by(
+        [
+            "orchestration",
+            "worker-show",
+            "--dispatch",
+            dispatch,
+            "--json",
+        ],
+        opts.deadline,
+    ) {
         Ok(_) => return Err(format!("worker {dispatch} is still running; stop it first")),
         Err(e) if orca::failure_code(&e) == Some("dispatch_not_found") => {}
         Err(e) => {
@@ -455,7 +493,7 @@ fn unreported(
         };
     };
     let close = format!("`orca terminal close --terminal {t}`");
-    match orca.run(["terminal", "show", "--terminal", t, "--json"]) {
+    match orca.run_by(["terminal", "show", "--terminal", t, "--json"], opts.deadline) {
         Ok(_) => Err(format!(
             "{still}: Orca no longer reports it but its terminal {t} is open; close it with \
              {close}, then {rerun}"
@@ -497,6 +535,7 @@ fn gate_for(repo: &Path, t: &TaskRow, deadline: Option<Instant>) -> Result<Gate,
         &t.trunk,
         t.remote.is_some(),
         branch,
+        t.shared.clone(),
         deadline,
     ))
 }

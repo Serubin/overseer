@@ -100,9 +100,14 @@ rerun with `--workspace path:/abs/path`. Other options:
 `--done-when` says when a task's work is done, which decides what cleanup may remove and
 when sr closes a task on its own (D-13):
 
-- `pushed`: the task branch's tip is on its branch on origin (its upstream if that is on
-  origin, else `sr/t-<n>`).
-- `pr`: pushed, and `gh` finds an open or merged PR from that branch in the same repo.
+- `pushed`: the task branch's tip is on its branch on origin: its upstream if that is on
+  origin and is not a shared branch (the trunk, origin's HEAD, any task's base, any
+  workspace's branch or another task's branch), else `sr/t-<n>`. Tasks started before
+  done-when existed track `origin/<base>`, so for them this is `sr/t-<n>`.
+- `pr`: pushed, and `gh` finds an open or merged PR from that branch in origin's repo. sr
+  passes `gh --repo <host>/<owner>/<repo>` from origin's URL (https, ssh or `git@host:`
+  form, before or after `insteadOf`), so a fork's `upstream` remote is never queried; when
+  origin's URL names no such repo the check is unknown and the work is kept.
 - `merged`: the work has landed on the base.
 
 Work that has landed on the base also counts for `pushed` and `pr`. A repo with no origin
@@ -235,14 +240,36 @@ once you know the worker is gone.
 
 ### Automatic done
 
-Every `sr` command run as the coordinator (from the coordinator workspace, not from a task
-worktree or with `SR_TASK` set; never `sr ui`) checks up to two of the workspace's `review`
-tasks against the rule, once Orca's state has been read. A task whose branch meets it is
-marked done with an `auto:` reason and cleaned up as above; the lines go to stderr. A task
-whose branch has no commits of its own is never closed this way. Each task is checked at
-most every 2 minutes (5 after a failed check), network calls share a 4 second budget, and a
+Every `sr` command run as the coordinator checks up to two of the workspace's open `review`
+tasks against the rule, once Orca's state has been read; `sr ui` never does. A task whose
+branch meets it is marked done with an `auto:` reason and cleaned up as above; the lines go
+to stderr. Each task is checked at most every 2 minutes (5 after a failed check), and a
 check that fails is recorded as a `done_check` event and warned about, never failing the
 command.
+
+Only a branch with commits of its own is a candidate, under every rule: its tip differs
+from the commit the task started at, or, for a task started before done-when existed (no
+recorded start), its tip is on neither its base nor the trunk as last fetched. So an
+untouched branch is never closed this way, and such an old task whose branch was merged
+without a squash is left for `sr task done`.
+
+One budget per command, 4 seconds by default (`SR_DETECT_BUDGET_MS`), covers every network
+and Orca call that detection and its automatic cleanups make: fetches, `gh`, and Orca's
+`worker-show`, `terminal show` and `worker-release`. Each call is killed when the budget
+runs out, and the cleanup reuses the probe's fetches and PR lookup instead of repeating
+them. Local git work (the ancestry and landed tests, removing the worktree) is not bounded,
+so a command can run past the budget by that much. If the budget runs out mid-cleanup, the
+steps left are recorded as skipped and `sr task cleanup T-n` finishes them. A fetch killed
+at the deadline has the ref lock files it created removed; lock files that existed before it
+started are left alone.
+
+"Run as the coordinator" means none of these hold: `SR_TASK` is set; the current directory
+is inside a task worktree; Orca's terminal environment names a task, through
+`ORCA_WORKTREE_ID` (a task worktree) or `ORCA_TERMINAL_HANDLE` (a worker's terminal, as Orca
+reported it). Orca exports both to every terminal it opens, so a worker that `cd`s to the
+repo root is still recognized. `SR_TASK` is only a line in the worker's spec; Orca's
+`worker-start` has no way to set a worker's environment. A worker that clears its
+environment (`env -i`) and leaves its worktree is not recognized.
 
 The landed test trusts the repo's object store. Someone who can write the repo's `.git` (a
 worker can) can forge "landed"; that is out of scope (D-12).
@@ -294,5 +321,5 @@ explicit `--port` fails if that port is taken.
 | `SR_ORCA_WAIT_MS` | how long `sr init` and `sr task start` wait for Orca to see a worktree, in ms (default 15000) |
 | `SR_GH` | the `gh` binary to run |
 | `SR_DETECT_MAX` | tasks automatic done detection checks per command (default 2; 0 turns it off) |
-| `SR_DETECT_BUDGET_MS` | network time budget for those checks per command, in ms (default 4000) |
+| `SR_DETECT_BUDGET_MS` | network and Orca time for those checks and their automatic cleanups, per command, in ms (default 4000) |
 | `SR_DETECT_TTL_SECS` | how long a check result is reused, in seconds (default 120, 300 after a failure) |

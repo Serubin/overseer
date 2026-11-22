@@ -273,18 +273,29 @@ except to add a `Superseded by` line.
   unset: cleanup then releases terminals but keeps the worktree, branch and trust, and says
   how to set it.
   - **Removal test.** Cleanup's worktree and branch steps test the rule; every other D-12
-    rule stays. The remote branch is the branch's upstream when it is on origin, else
-    `origin/sr/t-<n>`, fetched with an explicit refspec first. Origin lacking the branch
+    rule stays. The remote branch is the branch's upstream when it is on origin and not a
+    shared branch (the trunk, origin's HEAD, a task base, a workspace's or another task's
+    branch), else `origin/sr/t-<n>`, fetched with an explicit refspec first. Tasks started
+    before this tracked `origin/<base>`; taking that as their remote branch made an
+    untouched branch look pushed. Origin lacking the branch
     means not pushed; any other fetch failure keeps the work. Ancestry runs in D-12's scratch
     repo, so replace refs and grafts cannot fake it. Only the local branch is deleted, by the
     same compare-and-swap; the remote branch is never touched. The PR's URL goes in
-    `task.pr_url`.
+    `task.pr_url`. `gh` is pointed at origin with `--repo <host>/<owner>/<repo>` from
+    origin's URL, so a fork's `upstream` remote is never queried; an origin URL that names
+    no such repo makes `pr` unknown.
   - **Automatic done.** After a successful ingest, a command run as the coordinator (not
-    from a task worktree, not with `SR_TASK`, never `sr ui`) checks up to 2 `review` tasks of
-    its workspace whose branch has commits of its own (`task.start_sha`, recorded at start,
-    differs from the tip; pre-existing tasks are skipped for `merged`). A probe is cached
-    for 120 s, 300 s after an unknown result. Network calls share a 4 s budget and are
-    killed past it. A task that meets the rule gets a `done` event from `sr` whose body
+    from a task worktree, not with `SR_TASK`, not in a terminal whose `ORCA_WORKTREE_ID` or
+    `ORCA_TERMINAL_HANDLE` names a task, never `sr ui`) checks up to 2 open `review` tasks
+    of its workspace whose branch has commits of its own, under every rule: the tip differs
+    from `task.start_sha` (recorded at start), or, with no `start_sha` (tasks started
+    before this), the tip is on neither the task's base nor the trunk as last fetched. A
+    probe is cached for 120 s, 300 s after an unknown result. One budget per command
+    (default 4 s) bounds every network and Orca call that detection and its automatic
+    cleanups make (fetches, `gh`, `worker-show`, `terminal show`, `worker-release`); each is
+    killed when it runs out, and the cleanup reuses the probe's fetches and PR lookup. Local
+    git work is not bounded. A fetch killed at the deadline has the ref locks it created
+    removed. A task that meets the rule gets a `done` event from `sr` whose body
     starts `auto:`, then cleanup. Results that change are recorded as `done_check` events;
     detection never fails the command. `sr task done|cancel|cleanup` skip their own task.
   - **Reported workers.** At close, a worker whose outcome is recorded and that Orca still
@@ -300,5 +311,8 @@ except to add a `Superseded by` line.
   says it was automatic. Releasing a reported worker closes its terminal, so work typed
   into it by hand after `worker_done` is lost, the same as Orca's own auto-release. Under
   `pushed` a worktree goes while its PR may still get review comments; the branch stays on
-  origin. Once T-50's `ready` status exists, `ready` tasks become candidates too; whichever
+  origin. Orca cannot set a worker's environment, so `SR_TASK` is only in the spec; a
+  worker that clears Orca's terminal variables and leaves its worktree runs detection as
+  the coordinator would. An upstream set by hand to a shared branch sr has never recorded
+  is still taken as the task's remote branch. Once T-50's `ready` status exists, `ready` tasks become candidates too; whichever
   of T-49 and T-50 merges second wires it in.

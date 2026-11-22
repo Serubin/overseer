@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use crate::cleanup::{self, raw_commit};
+use crate::cleanup::{self, Scratch, raw_commit};
 use crate::done::{self, DoneWhen, Gate, Verdict};
 use crate::orca::Orca;
 use crate::status::{self, Status};
@@ -15,7 +15,7 @@ use crate::store;
 pub struct Limits {
     /// Tasks probed per command.
     pub max: usize,
-    /// Total network time per command, and again for each automatic cleanup.
+    /// Network and Orca time per command, shared by every probe and automatic cleanup.
     pub budget: Duration,
     pub ttl_checked: Duration,
     pub ttl_unknown: Duration,
@@ -89,7 +89,7 @@ fn try_run(
         return Ok(());
     };
     let dw = DoneWhen::parse(dw)?;
-    let candidates = candidates(conn, &repo, dw, ws_id, exclude, limits)?;
+    let candidates = candidates(conn, &repo, ws_id, exclude, limits)?;
     let deadline = Instant::now() + limits.budget;
     for c in candidates {
         if Instant::now() >= deadline {
@@ -101,6 +101,7 @@ fn try_run(
             &repo.trunk,
             repo.has_remote,
             &c.branch,
+            cleanup::shared_branches(conn, c.id)?,
             Some(deadline),
         );
         let verdict = gate
@@ -110,7 +111,7 @@ fn try_run(
         if let Verdict::Met(detail) = &verdict
             && close(conn, c.id, detail, dw, gate.pr_url().as_deref())?
         {
-            cleanup::run(
+            cleanup::run_with(
                 conn,
                 orca,
                 c.id,
@@ -119,38 +120,37 @@ fn try_run(
                     orca_state_fresh: true,
                     worker_ended: false,
                     rerun_workspace: None,
-                    deadline: Some(Instant::now() + limits.budget),
+                    deadline: Some(deadline),
                     to_stderr: true,
                 },
+                Some(gate),
             );
         }
     }
     Ok(())
 }
 
-/// `review` tasks with a branch of their own, due for a probe, never-probed and oldest first.
-fn candidates(
-    conn: &Connection,
-    repo: &Repo,
-    dw: DoneWhen,
-    ws_id: i64,
-    exclude: Option<i64>,
-    limits: &Limits,
-) -> Result<Vec<Candidate>> {
-    type Row = (
-        i64,
-        String,
-        Option<String>,
-        Option<f64>,
-        Option<String>,
-        Option<String>,
-    );
-    let rows: Vec<Row> = conn
+type Row = (
+    i64,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<f64>,
+    Option<String>,
+    Option<String>,
+);
+
+/// Open tasks with a branch, never-probed and oldest probe first. Closed tasks never get a
+/// probe row, so without the filter every historical task would sort first.
+fn open_rows(conn: &Connection, ws_id: i64) -> Result<Vec<Row>> {
+    Ok(conn
         .prepare(
-            "SELECT t.id, t.branch, t.start_sha,
+            "SELECT t.id, t.branch, t.start_sha, t.base,
                     (julianday('now') - julianday(p.checked_at)) * 86400.0, p.outcome, p.detail
              FROM task t LEFT JOIN done_probe p ON p.task_id = t.id
              WHERE t.workspace_id = ?1 AND t.branch IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM task_event e
+                               WHERE e.task_id = t.id AND e.kind IN ('done', 'canceled'))
              ORDER BY p.checked_at IS NOT NULL, p.checked_at, t.id",
         )?
         .query_map(params![ws_id], |r| {
@@ -161,11 +161,22 @@ fn candidates(
                 r.get(3)?,
                 r.get(4)?,
                 r.get(5)?,
+                r.get(6)?,
             ))
         })?
-        .collect::<rusqlite::Result<_>>()?;
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// `review` tasks with commits of their own, due for a probe, never-probed and oldest first.
+fn candidates(
+    conn: &Connection,
+    repo: &Repo,
+    ws_id: i64,
+    exclude: Option<i64>,
+    limits: &Limits,
+) -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
-    for (id, branch, start_sha, age, outcome, detail) in rows {
+    for (id, branch, start_sha, base, age, outcome, detail) in open_rows(conn, ws_id)? {
         if out.len() >= limits.max {
             break;
         }
@@ -188,11 +199,13 @@ fn candidates(
         let Ok(tip) = raw_commit(Path::new(&repo.path), &format!("refs/heads/{branch}")) else {
             continue;
         };
-        // An untouched branch is an ancestor of the trunk; it must not read as merged work.
-        match start_sha.as_deref() {
-            Some(s) if s == tip => continue,
-            None if dw == DoneWhen::Merged => continue,
-            _ => {}
+        // An untouched branch is an ancestor of the trunk; it must not read as finished work.
+        let own = match start_sha.as_deref() {
+            Some(s) => s != tip,
+            None => has_own_commits(repo, base.as_deref(), &tip).unwrap_or(false),
+        };
+        if !own {
+            continue;
         }
         out.push(Candidate {
             id,
@@ -202,6 +215,26 @@ fn candidates(
         });
     }
     Ok(out)
+}
+
+/// For a task with no recorded start (begun before D-13): whether `tip` is provably not on
+/// its base or the trunk as last fetched, so it carries commits of its own. Reads no network.
+fn has_own_commits(repo: &Repo, base: Option<&str>, tip: &str) -> Result<bool> {
+    let path = Path::new(&repo.path);
+    let tip = raw_commit(path, tip)?;
+    let scratch = Scratch::new(path)?;
+    for b in [Some(repo.trunk.as_str()), base].into_iter().flatten() {
+        for r in [format!("refs/remotes/origin/{b}"), format!("refs/heads/{b}")] {
+            let Ok(sha) = raw_commit(path, &r) else {
+                continue;
+            };
+            let (code, _) = scratch.git(&["merge-base", "--is-ancestor", &tip, &sha], &[0, 1])?;
+            if code == 0 {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Upserts the probe; records a `done_check` event only when the result changed.
@@ -257,17 +290,48 @@ fn close(
 }
 
 /// The workspace whose tasks detection may close: the acting one, and only when the command
-/// runs as the coordinator. A worker (`SR_TASK`, or a cwd inside a task worktree) gets none.
+/// runs as the coordinator. A worker gets none: `SR_TASK` set, a cwd inside a task worktree,
+/// or Orca's terminal environment (`ORCA_WORKTREE_ID`, `ORCA_TERMINAL_HANDLE`) naming a task's
+/// worktree or worker terminal, which survives a `cd` out of the worktree.
 pub fn acting_workspace(conn: &Connection, ws: Option<i64>, cwd_top: &str) -> Result<Option<i64>> {
-    if std::env::var("SR_TASK").is_ok_and(|t| !t.is_empty()) {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    if var("SR_TASK").is_some() {
         return Ok(None);
     }
+    let orca_wt = var("ORCA_WORKTREE_ID").map(|v| match v.split_once("::") {
+        Some((_, path)) => path.to_owned(),
+        None => v,
+    });
     let in_task: Option<i64> = conn
         .query_row(
-            "SELECT id FROM task WHERE worktree = ?1",
-            params![cwd_top],
+            "SELECT id FROM task WHERE worktree IN (?1, ?2)
+             UNION SELECT task_id FROM attempt WHERE terminal = ?3
+             LIMIT 1",
+            params![cwd_top, orca_wt, var("ORCA_TERMINAL_HANDLE")],
             |r| r.get(0),
         )
         .optional()?;
     Ok(if in_task.is_some() { None } else { ws })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_tasks_are_not_probe_rows() {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');
+             INSERT INTO task(workspace_id, title, kind, branch) VALUES
+               (1, 'open', 'misc', 'sr/t-1'), (1, 'done', 'misc', 'sr/t-2'),
+               (1, 'canceled', 'misc', 'sr/t-3'), (1, 'no branch', 'misc', NULL);",
+        )
+        .unwrap();
+        store::add_event(&conn, 2, None, "done", "test", None, None).unwrap();
+        store::add_event(&conn, 3, None, "canceled", "test", None, None).unwrap();
+        let ids: Vec<i64> = open_rows(&conn, 1).unwrap().iter().map(|r| r.0).collect();
+        assert_eq!(ids, [1]);
+    }
 }

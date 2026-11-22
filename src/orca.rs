@@ -51,6 +51,15 @@ impl Orca {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        self.run_raw_by(args, None)
+    }
+
+    /// `run_raw`, killed at `deadline` when one is given.
+    pub fn run_raw_by<I, S>(&self, args: I, deadline: Option<Instant>) -> Result<RawOutput>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let args: Vec<_> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
         let label = args
             .iter()
@@ -58,10 +67,13 @@ impl Orca {
             .map(|a| a.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join(" ");
-        let out = Command::new(&self.bin)
-            .args(&args)
-            .output()
-            .with_context(|| format!("running {} {label}", self.bin.display()))?;
+        let mut cmd = Command::new(&self.bin);
+        cmd.args(&args);
+        let out = match deadline {
+            None => cmd.output().map_err(anyhow::Error::from),
+            Some(_) => crate::git::output_by(&mut cmd, deadline),
+        }
+        .with_context(|| format!("running {} {label}", self.bin.display()))?;
         Ok(RawOutput {
             label,
             status: out.status,
@@ -76,7 +88,16 @@ impl Orca {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let out = self.run_raw(args)?;
+        self.run_by(args, None)
+    }
+
+    /// `run`, killed at `deadline` when one is given.
+    pub fn run_by<I, S>(&self, args: I, deadline: Option<Instant>) -> Result<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let out = self.run_raw_by(args, deadline)?;
         if !out.status.success() {
             return Err(OrcaFailure {
                 code: error_code(&out.stdout),
@@ -93,7 +114,16 @@ impl Orca {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let out = self.run(args)?;
+        self.json_by(args, None)
+    }
+
+    /// `json`, killed at `deadline` when one is given.
+    pub fn json_by<I, S>(&self, args: I, deadline: Option<Instant>) -> Result<Value>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let out = self.run_by(args, deadline)?;
         let docs = json_stream(&out)?;
         let doc = docs.into_iter().next().context("orca printed no JSON")?;
         envelope_result(doc)
