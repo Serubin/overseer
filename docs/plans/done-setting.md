@@ -378,3 +378,37 @@ Each item was reproduced first; the regression test named fails on T-49's code.
   a GitHub-shaped URL rewritten to the local bare repo. Tests:
   `done::tests::gh_repo_comes_from_origins_url`,
   `pr_lookup_names_origin_even_with_an_upstream_remote`.
+
+### T-58: second T-53 review follow-up
+
+Items 1, 2 and 4 were reproduced on T-53's code first: item 1 by its own lock test, which
+asserted the removal; items 2 and 4 by the tests named, which fail against the old logic.
+
+- **Lock files.** After a deadline kill, `fetch_by` removed any `<ref>.lock` that appeared
+  while its fetch ran, which could be a concurrent `git fetch`'s or another `sr` command's
+  live lock (T-53's own test asserted the removal). `output_by` now sends the process group
+  SIGTERM, waits up to 500 ms (`git::GRACE`) for the whole group to exit (git removes its
+  lock files on SIGTERM), then SIGKILLs what is left and fails with `git::TimedOut`. sr never
+  removes a lock file. Only when SIGKILL was needed does `fetch_by` warn about each lock for
+  its refs that appeared during the fetch, as possibly stale. Tests:
+  `git::tests::output_by_lets_the_child_clean_up_on_sigterm`,
+  `git::tests::locks_are_never_removed_and_reported_only_after_sigkill`.
+- **ssh host aliases.** `git@github-work:acme/w.git` became `--repo=github-work/acme/w`, so
+  `pr` was always unknown for alias users. Candidates are now the configured URL, its
+  `insteadOf` rewrite, and for ssh URLs the `hostname` that `ssh -G <host>` resolves (`$SR_SSH`
+  overrides the binary for tests). One distinct candidate is used as before with no extra
+  call; when they disagree, the first whose host is in `gh auth status --json hosts` wins,
+  and none makes `pr` unknown. A literal host gh knows is tried before its resolved one, so
+  `Host github.com / HostName ssh.github.com` keeps working. Limit: an ssh config given only
+  through `GIT_SSH_COMMAND`/`core.sshCommand` (`-F`) is not consulted. Test:
+  `pr_lookup_resolves_an_ssh_host_alias_only_to_a_host_gh_knows`.
+- **Upstream on an unlisted shared branch** (review nit): not changed, by the user's
+  decision. Any upstream on origin that is not a known shared branch still counts, because
+  git spr and stacked branches push under names other than `sr/t-<n>` and sr cannot tell
+  such a branch from an unlisted shared one like `origin/develop`. T-53's exclusions and the
+  `start_sha` guard stay. Recorded in D-13 and the README;
+  `done::tests::upstream_on_origin_names_the_remote_branch` is unchanged.
+- **`ORCA_WORKTREE_ID`** was matched to `task.worktree` as an exact string, so `/tmp` vs
+  `/private/tmp` or a symlinked path missed a worker. Both sides (and the cwd's toplevel) are
+  now canonicalized before comparing (`detect::worker_task`). Test:
+  `detect::tests::worker_worktree_matches_through_symlinks_and_tmp_aliases`.

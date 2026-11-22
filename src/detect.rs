@@ -302,16 +302,36 @@ pub fn acting_workspace(conn: &Connection, ws: Option<i64>, cwd_top: &str) -> Re
         Some((_, path)) => path.to_owned(),
         None => v,
     });
-    let in_task: Option<i64> = conn
+    let handle = var("ORCA_TERMINAL_HANDLE");
+    let worker = worker_task(conn, cwd_top, orca_wt.as_deref(), handle.as_deref())?;
+    Ok(if worker.is_some() { None } else { ws })
+}
+
+/// The task whose worktree is `cwd_top` or `orca_wt`, or whose attempt ran in terminal `handle`.
+/// Paths compare canonicalized, so `/tmp` and `/private/tmp` or a symlinked path still match.
+fn worker_task(
+    conn: &Connection,
+    cwd_top: &str,
+    orca_wt: Option<&str>,
+    handle: Option<&str>,
+) -> Result<Option<i64>> {
+    let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+    let here: Vec<std::path::PathBuf> = std::iter::once(cwd_top).chain(orca_wt).map(canon).collect();
+    let mut stmt = conn.prepare("SELECT id, worktree FROM task WHERE worktree IS NOT NULL")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (id, wt) = row?;
+        if here.contains(&canon(&wt)) {
+            return Ok(Some(id));
+        }
+    }
+    Ok(conn
         .query_row(
-            "SELECT id FROM task WHERE worktree IN (?1, ?2)
-             UNION SELECT task_id FROM attempt WHERE terminal = ?3
-             LIMIT 1",
-            params![cwd_top, orca_wt, var("ORCA_TERMINAL_HANDLE")],
+            "SELECT task_id FROM attempt WHERE terminal = ?1 LIMIT 1",
+            params![handle],
             |r| r.get(0),
         )
-        .optional()?;
-    Ok(if in_task.is_some() { None } else { ws })
+        .optional()?)
 }
 
 #[cfg(test)]
@@ -333,5 +353,38 @@ mod tests {
         store::add_event(&conn, 3, None, "canceled", "test", None, None).unwrap();
         let ids: Vec<i64> = open_rows(&conn, 1).unwrap().iter().map(|r| r.0).collect();
         assert_eq!(ids, [1]);
+    }
+
+    #[test]
+    fn worker_worktree_matches_through_symlinks_and_tmp_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap().join("wt");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO task(workspace_id, title, kind, branch, worktree)
+             VALUES (1, 't', 'misc', 'sr/t-1', ?1)",
+            params![link.to_str().unwrap()],
+        )
+        .unwrap();
+        let real = real.to_str().unwrap();
+        assert_eq!(worker_task(&conn, "/r", Some(real), None).unwrap(), Some(1));
+        assert_eq!(worker_task(&conn, real, None, None).unwrap(), Some(1));
+        assert_eq!(worker_task(&conn, "/r", Some("/elsewhere"), None).unwrap(), None);
+        if std::fs::canonicalize("/tmp").is_ok_and(|p| p != std::path::Path::new("/tmp")) {
+            let tmp = tempfile::tempdir_in("/tmp").unwrap();
+            let alias = tmp.path().to_str().unwrap();
+            let canonical = std::fs::canonicalize(alias).unwrap();
+            conn.execute("UPDATE task SET worktree = ?1", params![alias]).unwrap();
+            let canonical = canonical.to_str().unwrap();
+            assert_eq!(worker_task(&conn, "/r", Some(canonical), None).unwrap(), Some(1));
+        }
     }
 }

@@ -95,8 +95,9 @@ pub fn ref_exists(dir: &Path, r: &str) -> bool {
     .is_ok()
 }
 
-/// Runs `cmd` to completion, or kills its process group at `deadline` and fails. Without a
-/// deadline it is `Command::output`. Stdin is closed either way, so nothing waits on a prompt.
+/// Runs `cmd` to completion, or stops its process group at `deadline` and fails with
+/// [`TimedOut`]: SIGTERM, then SIGKILL for whatever outlives [`GRACE`]. Without a deadline it
+/// is `Command::output`. Stdin is closed either way, so nothing waits on a prompt.
 pub fn output_by(cmd: &mut Command, deadline: Option<Instant>) -> Result<Output> {
     cmd.stdin(Stdio::null());
     let Some(deadline) = deadline else {
@@ -120,14 +121,8 @@ pub fn output_by(cmd: &mut Command, deadline: Option<Instant>) -> Result<Output>
             });
         }
         if Instant::now() >= deadline {
-            // Children such as ssh share the group and would otherwise keep the pipes open.
-            let _ = Command::new("kill")
-                .args(["-KILL", &format!("-{}", child.id())])
-                .stderr(Stdio::null())
-                .status();
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("timed out (sr gives network checks a fixed time budget)");
+            let forced = stop_group(&mut child);
+            return Err(TimedOut { forced }.into());
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -135,6 +130,59 @@ pub fn output_by(cmd: &mut Command, deadline: Option<Instant>) -> Result<Output>
 
 /// How long output may keep draining after the child exits, within the deadline.
 const DRAIN: Duration = Duration::from_millis(250);
+
+/// How long a timed-out process group has after SIGTERM before SIGKILL; git removes its own
+/// lock files on SIGTERM.
+pub const GRACE: Duration = Duration::from_millis(500);
+
+/// `output_by` hit its deadline. `forced` when something in the group needed SIGKILL, so it
+/// may have left a lock file behind.
+#[derive(Debug)]
+pub struct TimedOut {
+    pub forced: bool,
+}
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("timed out (sr gives network checks a fixed time budget)")
+    }
+}
+
+impl std::error::Error for TimedOut {}
+
+/// Sends the child's process group SIGTERM, waits up to [`GRACE`] for the whole group to
+/// exit, then SIGKILLs what is left. Returns whether SIGKILL was needed.
+fn stop_group(child: &mut std::process::Child) -> bool {
+    let group = format!("-{}", child.id());
+    // Children such as ssh share the group and would otherwise keep the pipes open.
+    let signal = |sig: &str| {
+        Command::new("kill")
+            .args([sig, "--", &group])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    signal("-TERM");
+    let until = Instant::now() + GRACE;
+    let mut reaped = false;
+    let forced = loop {
+        reaped = reaped || matches!(child.try_wait(), Ok(Some(_)));
+        // The group id stays reserved while any member lives, so `kill -0` cannot hit a stranger.
+        if reaped && !signal("-0") {
+            break false;
+        }
+        if Instant::now() >= until {
+            break true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    if forced {
+        signal("-KILL");
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    forced
+}
 
 /// A pipe read on its own thread into a shared buffer, so a reader blocked by a pipe that
 /// never closes can be abandoned with what it has read so far.
@@ -166,8 +214,9 @@ impl Pipe {
     }
 }
 
-/// `git fetch` (`args`) under `deadline`. A fetch killed at the deadline can leave a
-/// `<ref>.lock` behind; those for `refs` that did not exist before the fetch are removed.
+/// `git fetch` (`args`) under `deadline`. sr never removes a lock file: a fetch stopped at the
+/// deadline gets SIGTERM first so git removes its own. When SIGKILL was needed, each lock for
+/// `refs` that did not exist before the fetch is reported as possibly stale.
 pub fn fetch_by(
     dir: &Path,
     args: &[&str],
@@ -177,7 +226,15 @@ pub fn fetch_by(
     let Some(common) = deadline.and_then(|_| common_dir(dir)) else {
         return run_by(dir, args, deadline);
     };
-    without_new_locks(&common, refs, || run_by(dir, args, deadline))
+    let (res, stale) = reporting_new_locks(&common, refs, || run_by(dir, args, deadline));
+    for lock in stale {
+        eprintln!(
+            "sr: warning: {} may be stale (sr had to kill a git fetch); remove it if no git process is using {}",
+            lock.display(),
+            dir.display()
+        );
+    }
+    res
 }
 
 fn common_dir(dir: &Path) -> Option<PathBuf> {
@@ -188,22 +245,30 @@ fn common_dir(dir: &Path) -> Option<PathBuf> {
     .map(PathBuf::from)
 }
 
-/// Runs `f`; if it fails, removes each `<ref>.lock` under `git_dir` that appeared while it ran.
-fn without_new_locks<T>(git_dir: &Path, refs: &[&str], f: impl FnOnce() -> Result<T>) -> Result<T> {
+/// Runs `f`; if it was killed past its grace period, returns each `<ref>.lock` under `git_dir`
+/// that appeared while it ran. Nothing is removed: another git process may own the lock.
+fn reporting_new_locks<T>(
+    git_dir: &Path,
+    refs: &[&str],
+    f: impl FnOnce() -> Result<T>,
+) -> (Result<T>, Vec<PathBuf>) {
     let fresh: Vec<PathBuf> = refs
         .iter()
         .map(|r| git_dir.join(format!("{r}.lock")))
         .filter(|p| !p.exists())
         .collect();
     let res = f();
-    if res.is_err() {
-        for lock in fresh.iter().filter(|p| p.exists()) {
-            if let Err(e) = std::fs::remove_file(lock) {
-                eprintln!("sr: warning: could not remove {}: {e}", lock.display());
-            }
-        }
-    }
-    res
+    let forced = res
+        .as_ref()
+        .err()
+        .and_then(|e| e.chain().find_map(|c| c.downcast_ref::<TimedOut>()))
+        .is_some_and(|t| t.forced);
+    let stale = if forced {
+        fresh.into_iter().filter(|p| p.exists()).collect()
+    } else {
+        Vec::new()
+    };
+    (res, stale)
 }
 
 /// `git <args>` in `dir` under `deadline`; with one, prompts are disabled (`GIT_TERMINAL_PROMPT=0`,
@@ -258,30 +323,56 @@ mod tests {
     }
 
     #[test]
-    fn only_locks_that_appeared_during_a_failed_fetch_are_removed() {
+    fn output_by_lets_the_child_clean_up_on_sigterm() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("main.lock");
+        let script = format!(
+            "trap 'rm -f {0}; exit 143' TERM; : > {0}; sleep 5 & wait",
+            lock.display()
+        );
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script]);
+        let t = Instant::now();
+        let err = output_by(&mut cmd, Some(t + Duration::from_millis(300))).unwrap_err();
+        let timed_out = err.downcast_ref::<TimedOut>().expect("a TimedOut");
+        assert!(!timed_out.forced, "the child exited within the grace period");
+        assert!(!lock.exists(), "the child's own handler removed its lock");
+
+        let script = format!("trap '' TERM; : > {}; sleep 5", lock.display());
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script]);
+        let t = Instant::now();
+        let err = output_by(&mut cmd, Some(t + Duration::from_millis(300))).unwrap_err();
+        assert!(err.downcast_ref::<TimedOut>().expect("a TimedOut").forced);
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        assert!(lock.exists(), "sr does not remove a lock");
+    }
+
+    #[test]
+    fn locks_are_never_removed_and_reported_only_after_sigkill() {
         let dir = tempfile::tempdir().unwrap();
         let refs = dir.path().join("refs/remotes/origin");
-        std::fs::create_dir_all(&refs).unwrap();
+        std::fs::create_dir_all(refs.join("sr")).unwrap();
         let old = refs.join("main.lock");
         let new = refs.join("sr/t-1.lock");
         std::fs::write(&old, "").unwrap();
         let names = ["refs/remotes/origin/main", "refs/remotes/origin/sr/t-1"];
-        let res: Result<()> = without_new_locks(dir.path(), &names, || {
-            std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        for forced in [false, true] {
+            // Another process (a user's `git fetch`) takes the lock while sr's fetch runs.
+            let (res, stale): (Result<()>, _) = reporting_new_locks(dir.path(), &names, || {
+                std::fs::write(&new, "").unwrap();
+                Err(anyhow::Error::from(TimedOut { forced }).context("running git fetch"))
+            });
+            assert!(res.is_err());
+            assert!(old.exists() && new.exists(), "forced={forced}: a lock was removed");
+            let want: &[PathBuf] = if forced { std::slice::from_ref(&new) } else { &[] };
+            assert_eq!(stale, want, "forced={forced}");
+            std::fs::remove_file(&new).unwrap();
+        }
+        let (res, stale): (Result<()>, _) = reporting_new_locks(dir.path(), &names, || {
             std::fs::write(&new, "").unwrap();
-            bail!("timed out")
+            bail!("couldn't find remote ref")
         });
-        assert!(res.is_err());
-        assert!(old.exists(), "a lock held before the fetch is someone else's");
-        assert!(!new.exists());
-
-        std::fs::write(&new, "").unwrap();
-        std::fs::remove_file(&new).unwrap();
-        let ok = without_new_locks(dir.path(), &names[1..], || {
-            std::fs::write(&new, "").unwrap();
-            Ok(())
-        });
-        assert!(ok.is_ok());
-        assert!(new.exists(), "a successful fetch's files are not touched");
+        assert!(res.is_err() && stale.is_empty() && new.exists());
     }
 }

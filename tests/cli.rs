@@ -62,11 +62,23 @@ esac
 "#;
 
 /// `gh pr list` prints `$FAKE_DIR/prs.json`; `gh_sleep` makes it hang; no file fails.
+/// `gh auth status` is logged in to `github.example`, or the hosts in `gh_hosts.json`.
 const FAKE_GH: &str = r#"#!/bin/sh
 printf 'gh %s\n' "$*" >> "$FAKE_DIR/gh.log"
+if [ "$1 $2" = "auth status" ]; then
+  if [ -f "$FAKE_DIR/gh_hosts.json" ]; then cat "$FAKE_DIR/gh_hosts.json"; else echo '{"hosts":{"github.example":[]}}'; fi
+  exit 0
+fi
 if [ -f "$FAKE_DIR/gh_sleep" ]; then sleep "$(cat "$FAKE_DIR/gh_sleep")"; fi
 if [ -f "$FAKE_DIR/prs.json" ]; then cat "$FAKE_DIR/prs.json"; exit 0; fi
 echo "fake gh: not authenticated" >&2; exit 4
+"#;
+
+/// `ssh -G <host>` resolves `<host>` to `$FAKE_DIR/ssh_hostname` if set, else to itself.
+const FAKE_SSH: &str = r#"#!/bin/sh
+[ "$1" = "-G" ] || { echo "fake ssh: unexpected: $*" >&2; exit 2; }
+if [ -f "$FAKE_DIR/ssh_hostname" ]; then echo "hostname $(cat "$FAKE_DIR/ssh_hostname")"; else echo "hostname $2"; fi
+echo "port 22"
 "#;
 
 const GH_ORIGIN: &str = "https://github.example/acme/widgets.git";
@@ -152,7 +164,7 @@ fn setup(with_remote: bool) -> Env {
         git(&repo, &["fetch", "-q", "origin"]);
         git(&repo, &["remote", "set-head", "origin", "main"]);
     }
-    for (name, script) in [("orca", FAKE_ORCA), ("gh", FAKE_GH)] {
+    for (name, script) in [("orca", FAKE_ORCA), ("gh", FAKE_GH), ("ssh", FAKE_SSH)] {
         let bin = root.join(name);
         fs::write(&bin, script).unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -187,6 +199,7 @@ impl Env {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("SR_ORCA_WAIT_MS", "3000")
             .env("SR_GH", self.root.join("gh"))
+            .env("SR_SSH", self.root.join("ssh"))
             .env("SR_DETECT_MAX", "0")
             .env_remove("SR_TASK")
             .env_remove("SR_WORKSPACE")
@@ -2393,6 +2406,7 @@ fn ui_never_runs_detection() {
         .env("FAKE_WS", &env.repo)
         .env("HOME", env.root.join("home"))
         .env("SR_GH", env.root.join("gh"))
+        .env("SR_SSH", env.root.join("ssh"))
         .env("SR_DETECT_MAX", "2")
         .env_remove("SR_TASK")
         .env_remove("SR_WORKSPACE")
@@ -2474,6 +2488,38 @@ fn pr_lookup_names_origin_even_with_an_upstream_remote() {
     let w = step(&env, "worktree");
     assert!(w.contains("does not name a host/owner/repo"), "{w}");
     assert_eq!(env.gh_calls(), 0);
+}
+
+#[test]
+fn pr_lookup_resolves_an_ssh_host_alias_only_to_a_host_gh_knows() {
+    let alias = "git@gh-work:acme/widgets.git";
+    let with_alias = |resolves_to: Option<&str>| {
+        let env = setup(true);
+        let wt = settled_task_as(&env, "pr");
+        env.push_branch(&wt);
+        let origin = env.root.join("origin.git");
+        git(&env.repo, &["remote", "set-url", "origin", alias]);
+        git(&env.repo, &["config", &format!("url.{}.insteadOf", origin.display()), alias]);
+        if let Some(h) = resolves_to {
+            fs::write(env.root.join("ssh_hostname"), h).unwrap();
+        }
+        env.set_prs(json!([]));
+        env.sr(&["task", "done", "T-1"]);
+        env
+    };
+    let env = with_alias(Some("github.example"));
+    let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
+    assert!(log.contains("--repo=github.example/acme/widgets "), "{log}");
+
+    let env = with_alias(Some("unknown.example"));
+    let w = step(&env, "worktree");
+    assert!(w.contains("gh is logged in to none of origin's hosts"), "{w}");
+    let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
+    assert!(!log.contains("pr list"), "{log}");
+
+    let env = with_alias(None);
+    let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
+    assert!(log.contains("--repo=gh-work/acme/widgets ") && !log.contains("auth"), "{log}");
 }
 
 #[test]
