@@ -282,8 +282,9 @@ except to add a `Superseded by` line.
     repo, so replace refs and grafts cannot fake it. Only the local branch is deleted, by the
     same compare-and-swap; the remote branch is never touched. The PR's URL goes in
     `task.pr_url`. `gh` is pointed at origin with `--repo <host>/<owner>/<repo>` from
-    origin's URL, so a fork's `upstream` remote is never queried; an origin URL that names
-    no such repo makes `pr` unknown.
+    origin's URL, so a fork's `upstream` remote is never queried; an ssh host alias is
+    resolved with `ssh -G` and, when the URL's forms disagree, only a host `gh auth status`
+    knows is used. An origin URL that names no such repo, or none gh knows, makes `pr` unknown.
   - **Automatic done.** After a successful ingest, a command run as the coordinator (not
     from a task worktree, not with `SR_TASK`, not in a terminal whose `ORCA_WORKTREE_ID` or
     `ORCA_TERMINAL_HANDLE` names a task, never `sr ui`) checks up to 2 open `review` tasks
@@ -293,9 +294,9 @@ except to add a `Superseded by` line.
     probe is cached for 120 s, 300 s after an unknown result. One budget per command
     (default 4 s) bounds every network and Orca call that detection and its automatic
     cleanups make (fetches, `gh`, `worker-show`, `terminal show`, `worker-release`); each is
-    killed when it runs out, and the cleanup reuses the probe's fetches and PR lookup. Local
-    git work is not bounded. A fetch killed at the deadline has the ref locks it created
-    removed. A task that meets the rule gets a `done` event from `sr` whose body
+    stopped when it runs out (SIGTERM, then SIGKILL after 500 ms), and the cleanup reuses the probe's fetches and PR lookup. Local
+    git work is not bounded. sr never removes a ref lock: git removes its own on SIGTERM,
+    and after a SIGKILL sr only warns about locks that appeared during the fetch. A task that meets the rule gets a `done` event from `sr` whose body
     starts `auto:`, then cleanup. Results that change are recorded as `done_check` events;
     detection never fails the command. `sr task done|cancel|cleanup` skip their own task.
   - **Reported workers.** At close, a worker whose outcome is recorded and that Orca still
@@ -314,5 +315,7 @@ except to add a `Superseded by` line.
   origin. Orca cannot set a worker's environment, so `SR_TASK` is only in the spec; a
   worker that clears Orca's terminal variables and leaves its worktree runs detection as
   the coordinator would. An upstream set by hand to a shared branch sr has never recorded
-  is still taken as the task's remote branch. Once T-50's `ready` status exists, `ready` tasks become candidates too; whichever
+  (say `origin/develop`) is still taken as the task's remote branch: requiring `sr/t-<n>`
+  would break git spr and stacked branches, whose remote names differ, and sr cannot tell
+  such a branch from an unlisted shared one. Once T-50's `ready` status exists, `ready` tasks become candidates too; whichever
   of T-49 and T-50 merges second wires it in.

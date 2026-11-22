@@ -306,11 +306,8 @@ fn find_pr(repo: &Path, head: &str, deadline: Option<Instant>) -> Result<Option<
 }
 
 fn lookup_pr(repo: &Path, head: &str, deadline: Option<Instant>) -> Result<Option<String>> {
-    let Some(gh_repo) = origin_gh_repo(repo) else {
-        bail!("origin's URL does not name a host/owner/repo, so gh cannot be pointed at it");
-    };
-    let bin = std::env::var_os("SR_GH").unwrap_or_else(|| "gh".into());
-    let mut cmd = Command::new(bin);
+    let gh_repo = origin_gh_repo(repo, deadline)?;
+    let mut cmd = Command::new(gh_bin());
     cmd.current_dir(repo).env("GH_PROMPT_DISABLED", "1").args([
         "pr",
         "list",
@@ -346,21 +343,109 @@ fn lookup_pr(repo: &Path, head: &str, deadline: Option<Instant>) -> Result<Optio
         .map(str::to_owned))
 }
 
-/// Origin as `host/owner/repo` for `gh --repo`, so gh never picks another remote such as a
-/// fork's `upstream`. Tries the configured URL, then the one `insteadOf` rewrites it to.
-fn origin_gh_repo(repo: &Path) -> Option<String> {
-    let raw = git::run(repo, &["config", "--get", "remote.origin.url"]).ok();
-    raw.as_deref()
-        .and_then(parse_gh_repo)
-        .or_else(|| git::origin_url(repo).as_deref().and_then(parse_gh_repo))
+fn gh_bin() -> std::ffi::OsString {
+    std::env::var_os("SR_GH").unwrap_or_else(|| "gh".into())
 }
 
-/// `host/owner/repo` from an https, ssh or scp-style URL; `None` for anything else.
-fn parse_gh_repo(url: &str) -> Option<String> {
-    let (authority, path) = match url.split_once("://") {
-        Some(("https" | "http" | "ssh" | "git", rest)) => rest.split_once('/')?,
+/// Origin as `host/owner/repo` for `gh --repo`, so gh never picks another remote such as a
+/// fork's `upstream`. Candidates, in order: origin's configured URL, the URL `insteadOf`
+/// rewrites it to, and for an ssh URL the `HostName` ssh resolves its host alias to. A single
+/// candidate is used as is; when they disagree, the first host gh is logged in to wins.
+fn origin_gh_repo(repo: &Path, deadline: Option<Instant>) -> Result<String> {
+    let raw = git::run(repo, &["config", "--get", "remote.origin.url"]).ok();
+    let mut cands: Vec<GhRepo> = Vec::new();
+    for url in [raw, git::origin_url(repo)].into_iter().flatten() {
+        let Some(r) = parse_gh_repo(&url) else { continue };
+        let alias = r.ssh.then(|| ssh_hostname(&r.host, deadline)).flatten();
+        let resolved = alias.map(|host| GhRepo { host, ..r.clone() });
+        for c in std::iter::once(r).chain(resolved) {
+            if !cands.contains(&c) {
+                cands.push(c);
+            }
+        }
+    }
+    match cands.as_slice() {
+        [] => bail!("origin's URL does not name a host/owner/repo, so gh cannot be pointed at it"),
+        [only] => return Ok(only.to_string()),
+        _ => {}
+    }
+    let known = gh_hosts(deadline)?;
+    let listed = cands.iter().map(GhRepo::to_string).collect::<Vec<_>>().join(", ");
+    cands
+        .into_iter()
+        .find(|c| known.contains(&c.host))
+        .map(|c| c.to_string())
+        .with_context(|| format!("gh is logged in to none of origin's hosts ({listed})"))
+}
+
+/// The `HostName` ssh would connect to for `host`, when it differs (`ssh -G`, `$SR_SSH`).
+fn ssh_hostname(host: &str, deadline: Option<Instant>) -> Option<String> {
+    let bin = std::env::var_os("SR_SSH").unwrap_or_else(|| "ssh".into());
+    let mut cmd = Command::new(bin);
+    cmd.args(["-G", host]);
+    let out = git::output_by(&mut cmd, deadline).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("hostname "))
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| h != &host.to_ascii_lowercase() && is_word(h))
+}
+
+/// The hosts gh is logged in to (`gh auth status --json hosts`).
+fn gh_hosts(deadline: Option<Instant>) -> Result<Vec<String>> {
+    let mut cmd = Command::new(gh_bin());
+    cmd.env("GH_PROMPT_DISABLED", "1")
+        .args(["auth", "status", "--json", "hosts", "--no-refresh"]);
+    let out = git::output_by(&mut cmd, deadline).context("running gh auth status")?;
+    if !out.status.success() {
+        bail!(
+            "gh auth status failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).context("parsing gh auth status output")?;
+    let hosts = v
+        .get("hosts")
+        .and_then(Value::as_object)
+        .context("gh auth status printed no hosts")?;
+    Ok(hosts.keys().map(|h| h.to_ascii_lowercase()).collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GhRepo {
+    host: String,
+    owner: String,
+    name: String,
+    ssh: bool,
+}
+
+impl std::fmt::Display for GhRepo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}/{}", self.host, self.owner, self.name)
+    }
+}
+
+fn is_word(w: &str) -> bool {
+    !w.is_empty()
+        && !w.starts_with(['-', '.'])
+        && w.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+/// Host, owner and repo from an https, ssh or scp-style URL; `None` for anything else.
+fn parse_gh_repo(url: &str) -> Option<GhRepo> {
+    let (authority, path, ssh) = match url.split_once("://") {
+        Some((scheme @ ("https" | "http" | "ssh" | "git"), rest)) => {
+            let (a, p) = rest.split_once('/')?;
+            (a, p, scheme == "ssh")
+        }
         Some(_) => return None,
-        None => url.split_once(':')?,
+        None => {
+            let (a, p) = url.split_once(':')?;
+            (a, p, true)
+        }
     };
     let host = authority.rsplit('@').next()?;
     let host = if url.contains("://") {
@@ -371,12 +456,12 @@ fn parse_gh_repo(url: &str) -> Option<String> {
     let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     let (owner, name) = path.split_once('/')?;
-    let word = |w: &str| {
-        !w.is_empty()
-            && !w.starts_with(['-', '.'])
-            && w.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
-    };
-    (word(host) && word(owner) && word(name)).then(|| format!("{host}/{owner}/{name}"))
+    (is_word(host) && is_word(owner) && is_word(name)).then(|| GhRepo {
+        host: host.to_ascii_lowercase(),
+        owner: owner.to_owned(),
+        name: name.to_owned(),
+        ssh,
+    })
 }
 
 #[cfg(test)]
@@ -515,7 +600,7 @@ mod tests {
             ("https://github.com/acme/widgets/extra", None),
             ("git@github.com:-x/widgets", None),
         ] {
-            assert_eq!(parse_gh_repo(url).as_deref(), want, "{url}");
+            assert_eq!(parse_gh_repo(url).map(|r| r.to_string()).as_deref(), want, "{url}");
         }
     }
 
