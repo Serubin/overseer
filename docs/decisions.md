@@ -46,6 +46,8 @@ except to add a `Superseded by` line.
   done when the worker proposes it and, where needed, the user confirms. On done, the worktree
   is removed and terminals released, but only if the work has landed and the tree is clean.
 - **Why:** User's definition.
+- **Superseded by:** D-13 (done is a per-repo `done_when` rule, `pushed`, `pr` or `merged`,
+  for every kind).
 
 ## D-5: Topology: coordinator workspace, task worktrees in `.claude/worktrees`
 
@@ -255,3 +257,48 @@ except to add a `Superseded by` line.
   rename is still overwritten without notice; closing that needs an exchange-rename
   (`renamex_np(RENAME_SWAP)`, `renameat2(RENAME_EXCHANGE)`), which needs platform FFI sr does
   not have. The window is one syscall, and Claude rewrites its own state on its next save.
+- **Superseded by:** D-13 in part: steps 2 and 3 test the repo's `done_when` rule instead of
+  landed only, and step 1 releases a worker that reported `worker_done` even while its
+  terminal is live. Every other rule here stands.
+
+## D-13: Per-repo "done when", automatic done, releasing reported workers
+
+- **Date:** 2026-11-22
+- **Decision:** Each repo stores `done_when`: `pushed` (the task branch's tip equals or is an
+  ancestor of its branch on origin), `pr` (pushed, and `gh` reports a same-repo PR from that
+  branch that is open or merged), or `merged` (landed on the trunk, D-12's content test).
+  Landed on the trunk also satisfies `pushed` and `pr`. `sr init --done-when` sets it and is
+  required while it is unset; `sr repo set --done-when` changes it without rerunning init.
+  `pushed` and `pr` are refused for a repo with no origin. Repos registered before this start
+  unset: cleanup then releases terminals but keeps the worktree, branch and trust, and says
+  how to set it.
+  - **Removal test.** Cleanup's worktree and branch steps test the rule; every other D-12
+    rule stays. The remote branch is the branch's upstream when it is on origin, else
+    `origin/sr/t-<n>`, fetched with an explicit refspec first. Origin lacking the branch
+    means not pushed; any other fetch failure keeps the work. Ancestry runs in D-12's scratch
+    repo, so replace refs and grafts cannot fake it. Only the local branch is deleted, by the
+    same compare-and-swap; the remote branch is never touched. The PR's URL goes in
+    `task.pr_url`.
+  - **Automatic done.** After a successful ingest, a command run as the coordinator (not
+    from a task worktree, not with `SR_TASK`, never `sr ui`) checks up to 2 `review` tasks of
+    its workspace whose branch has commits of its own (`task.start_sha`, recorded at start,
+    differs from the tip; pre-existing tasks are skipped for `merged`). A probe is cached
+    for 120 s, 300 s after an unknown result. Network calls share a 4 s budget and are
+    killed past it. A task that meets the rule gets a `done` event from `sr` whose body
+    starts `auto:`, then cleanup. Results that change are recorded as `done_check` events;
+    detection never fails the command. `sr task done|cancel|cleanup` skip their own task.
+  - **Reported workers.** At close, a worker whose outcome is recorded and that Orca still
+    reports settled (`succeeded` or `failed`) is released with `worker-release` even while
+    live. It stops blocking only when Orca answers `released` or `already_released`;
+    `retained`, `release_pending` and errors keep blocking. A live worker without a reported
+    outcome, or one Orca shows working again, blocks as before.
+- **Why:** Cleanup only removed landed work, so pushed branches with open PRs stayed forever,
+  and it ran only from `sr task done`, which blocked on any live terminal, including workers
+  that had already reported. T-19, T-25 and T-29 each needed a manual `sr task cleanup`.
+- **Trade-off accepted:** Auto-close skips the coordinator's look at the result; it only
+  takes `review` tasks, never ones waiting on a question or escalation, and the `done` event
+  says it was automatic. Releasing a reported worker closes its terminal, so work typed
+  into it by hand after `worker_done` is lost, the same as Orca's own auto-release. Under
+  `pushed` a worktree goes while its PR may still get review comments; the branch stays on
+  origin. Once T-50's `ready` status exists, `ready` tasks become candidates too; whichever
+  of T-49 and T-50 merges second wires it in.

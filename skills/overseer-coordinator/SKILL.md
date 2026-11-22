@@ -40,8 +40,14 @@ yourself and you do not manage worktrees or workers by hand.
 Run in the coordinator workspace (the Orca workspace whose only chat is you):
 
 ```sh
-sr init
+sr init --done-when pushed|pr|merged
 ```
+
+`--done-when` is the repo's rule for when a task's work is done (D-13): `pushed` (the task
+branch is on origin), `pr` (pushed, and an open or merged PR from it, found with `gh`), or
+`merged` (landed on the base). It is required the first time; if the user has not said which,
+ask them through the dialog, naming the three choices. A repo with no origin can only use
+`merged`. Change it later with `sr repo set --done-when ...`; `sr repo show` prints it.
 
 It resolves the workspace with `orca worktree show --worktree path:<git toplevel>`, waiting
 briefly for Orca to discover a new worktree and failing if Orca never does. It records the
@@ -79,12 +85,18 @@ Orca, and starts the worker. Starting again after a failed attempt, including a 
 retries the same Orca task with `--retry-of`; pass `--fresh` to start a new Orca task from the current brief instead.
 Several workers may run in one task worktree.
 
-`sr task done` and `sr task cancel` close the task, then clean up (D-12): they release the
-task's settled worker terminals, and remove the worktree, delete `sr/t-<n>` and drop the
-worktree's trust entries only when the tree is clean and its work has landed on the repo's
-base from `sr init`, whatever `--base` the task was started from (rebase and squash merges
-count; content only in a merge commit, or reverted on the base, does not). A worker whose terminal is still live, even after `worker_done`, or whose liveness
-Orca has not reported, stops all cleanup; so does an Orca worker list sr could not read. A
+`sr task done` and `sr task cancel` close the task, then clean up (D-12, D-13): they release
+the task's settled worker terminals, and remove the worktree, delete the local `sr/t-<n>` and
+drop the worktree's trust entries only when the tree is clean and its work meets the repo's
+done-when rule. For `pushed` and `pr` the tip must be on the task's branch on origin; the
+remote branch is never deleted. Work that landed on the repo's base from `sr init` always
+counts, whatever `--base` the task was started from (rebase and squash merges count; content
+only in a merge commit, or reverted on the base, does not). While the rule is unset, cleanup
+keeps the work and says to run `sr repo set --done-when`. A worker that sent `worker_done` is
+released even if its terminal is still live, and stops blocking once Orca confirms the
+release; if Orca keeps the terminal (`retained`, `release_pending`), the event says so. Any
+other worker whose terminal is still live, or whose liveness Orca has not reported, stops all
+cleanup; so does an Orca worker list sr could not read. A
 worker Orca no longer reports at all also stops cleanup, because Orca forgetting a dispatch, or
 not finding its terminal, does not prove it ended. Check that it has (close a leftover terminal
 with the `orca terminal close --terminal <handle>` the event gives), then rerun with
@@ -93,11 +105,20 @@ with the `orca terminal close --terminal <handle>` the event gives), then rerun 
 worktree is also kept when it holds ignored files other than ignored build directories
 (an ignored `.env` or notes file, even inside a tracked `build/`), or a nested git repo under
 any ignored path (such as `build/_deps/foo`), and the worktree and branch
-are kept when fetching the base fails. The branch is kept while any worktree is rebasing it,
+are kept when fetching what the rule needs fails or `gh` cannot be asked. The branch is kept while any worktree is rebasing it,
 including as an `--update-refs` target, or when that cannot be checked. `--keep-worktree` keeps the worktree, branch and trust but
 still releases terminals. Each step appears in `sr task show` as a `cleanup_*` event with the
 reason anything was kept; once you have dealt with the reason, rerun it with
 `sr task cleanup T-3`.
+
+### Tasks that close themselves
+
+Each `sr` command you run in this workspace also checks up to two `review` tasks against the
+done-when rule, and closes any that meet it: a `done` event whose reason starts `auto:`, then
+cleanup, with the lines printed to stderr. So a task you are about to report on may already
+be `done`; `sr task show` has the reason and the cleanup steps. Tasks waiting on you, failed
+tasks, and tasks whose branch has no commits are never closed this way. A check that fails
+(network, `gh`) is a warning and a `done_check` event, never a failed command.
 
 ## Tasks in other workspaces
 
@@ -130,7 +151,7 @@ Status is derived, never set by hand:
 | `waiting` | an open wait; `user_input` means a question is waiting for an answer |
 | `needs_attention` | an escalation is unanswered, Orca flagged a live worker, or 3 attempts failed in a row |
 | `failed` | the last attempt failed and none is running |
-| `done` / `canceled` | you closed it |
+| `done` / `canceled` | you closed it, or sr closed a `review` task that met the done-when rule (`auto:`) |
 
 The NEED column in `sr task list` counts what is waiting on a person.
 
