@@ -350,7 +350,8 @@ except to add a `Superseded by` line.
     summary (design, risks, every VALIDATION step, revision and sha) and the full text on
     request, and records the decision with `sr plan approve|request-changes T-n --rev N --sha
     <hex>`: the latest revision only, at least 12 hex characters of its sha256, refused with
-    `SR_TASK` set or from a task worktree. `sr` relays the decision as the answer to the
+    `SR_TASK` set, from a task worktree, when `ORCA_WORKTREE_ID` (resolved through symlinks)
+    names a task worktree, or when `ORCA_TERMINAL_HANDLE` is a terminal any attempt ran in. `sr` relays the decision as the answer to the
     builder's open question; the builder must see the approval in `sr plan status` before it
     builds. A new revision voids an approval.
   - **Advance.** `sr task advance T-n` takes the one next step the derived stage calls for:
@@ -362,7 +363,10 @@ except to add a `Superseded by` line.
     take structured JSON, validated by `sr`: findings with severity `blocking|minor` (any
     blocking fails), or one pass/fail result per VALIDATION step (all must pass). They go into
     an append-only `verdict` row with the commit judged. A verdict is rejected when the
-    worktree's `HEAD` moved or a tracked file changed since the worker started.
+    worktree's `HEAD` moved or a tracked file changed since the worker started
+    (`verdict_rejected`); that attempt has then ended without a verdict, so it cannot submit
+    again, and `advance` reruns the role fresh. Untracked files no ignore rule covers do not
+    reject a verdict; each is listed (up to 20) in the verdict event.
   - **Stage.** Derived like the status, from plans, decisions, attempts, verdicts and events:
     `planning`, `plan_approval`, `plan_changes`, `awaiting_build`, `building`,
     `awaiting_review`, `reviewing`, `review_failed`, `review_incomplete`,
@@ -385,6 +389,10 @@ except to add a `Superseded by` line.
 - **Trade-off accepted:** `sr` cannot authenticate its caller. Any process running as the
   user can run `sr plan approve` from the coordinator directory or pass another worker's
   `--dispatch`; the checks stop role confusion and prompt-injected mistakes, not a worker set
-  on forging an approval (the same limit as D-12). A kept-open builder terminal counts as a
+  on forging an approval (the same limit as D-12). The same holds for files a reviewer or
+  validator creates without committing: a planted untracked file (a `conftest.py`, say) can
+  change what the gate's steps do, and `sr` only lists such files in the verdict event for the
+  coordinator to see; rejecting them would also reject ordinary test output, and a worker
+  subverting the gate can delete the file before it submits. A kept-open builder terminal counts as a
   live worker for cleanup until T-49's settled-worker release lands. Plan and verdict text is
   stored in full in SQLite; the UI shows only the stage.

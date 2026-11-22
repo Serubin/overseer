@@ -349,6 +349,39 @@ then, the report says so: the branch must not be installed until it is rebased, 
 Automatic advancing on ingest; a different agent per role by default (the `--agent` flag
 allows Codex); UI display of plan or findings text; `done` on merge (D-4, unchanged).
 
+## Implementation notes
+
+T-59 fixes from the T-50 review. Items 1–4 and 6–8 each have a test that fails without the fix.
+
+1. **Rejected verdict ends the attempt** (§4 Verdicts). `sr review|validate submit` now refuses
+   any dispatch with a `verdict_rejected` event, so a worker cannot undo its change and
+   resubmit. Test: `build_task_runs_plan_review_and_validation_to_ready` step g resubmits after
+   the reset and is refused; the stage becomes `review_incomplete` and `advance` starts a fresh
+   reviewer.
+2. **Worker context for `approve`/`request-changes`** (§4 Plan). Besides `SR_TASK` and the cwd,
+   `sr` refuses when `ORCA_WORKTREE_ID` (`<repo id>::<path>`, compared after resolving
+   symlinks) names a task worktree, or `ORCA_TERMINAL_HANDLE` is any attempt's recorded
+   terminal. The coordinator's worktree id is the repo root and passes. The check is
+   `flow::worker_context_at(conn, cwd_top)`, shaped so the rebase can fold T-49's
+   `detect::acting_workspace` worker test into it. Test: step c, via the real path and a
+   symlink to the task worktree, the builder's terminal, and a passing coordinator env.
+3. **Follow-up spec** (§5). `builder_followup.md` now says never to run `sr plan approve` or
+   `request-changes`, as the plan and build specs do. Test: `builder_build_and_followup_specs`.
+4. **`plan_changes` status** (§2). With the builder ended (succeeded), status is now
+   `in_progress` instead of falling through to `review`; an open wait still gives `waiting`
+   and a failed builder still gives `failed`. Test: `pipeline_stages_map_onto_statuses`.
+5. **Migration position.** `db.rs` order is left for the rebase. The only code that assumed
+   0005's position, `pipeline_migration_keeps_waits_and_their_triggers`, now finds 0005 by
+   content rather than taking the last migration.
+6. **Relay fallback hint.** The `sr answer Q-n …` hint printed when the relay fails now
+   shell-quotes the text. Test: `flow::tests::shell_quote_survives_quotes_and_metacharacters`.
+7. **Lane order** (§7). `Ready` renders after `Review`. Test: `ready_lane_and_stage_chips`.
+8. **Untracked files at submit.** Chose to list, not reject: each untracked, non-ignored file
+   (per file, not per directory, up to 20) is named in the verdict event, and D-14 records
+   the limit. Rejecting would fail validators whose steps write ordinary test output, and a
+   worker subverting the gate can delete a planted file before submitting, so rejection would
+   not close the hole. Test: step h plants `planted/conftest.py` and checks the event.
+
 ## VALIDATION
 
 All commands run from the worktree root.

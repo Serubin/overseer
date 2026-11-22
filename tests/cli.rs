@@ -2905,6 +2905,20 @@ fn build_task_runs_plan_review_and_validation_to_ready() {
     assert!(
         refused(&env.sr_in(&env.repo, &approve, &[("SR_TASK", "T-1")])).contains("SR_TASK=T-1")
     );
+    let link = env.root.join("wt-link");
+    std::os::unix::fs::symlink(&p.wt, &link).unwrap();
+    for wt in [&p.wt, &link] {
+        let id = format!("0f3bc2e6::{}", wt.display());
+        assert!(
+            refused(&env.sr_in(&env.repo, &approve, &[("ORCA_WORKTREE_ID", &id)]))
+                .contains("ORCA_WORKTREE_ID names"),
+            "a worker that cd's to the repo root is still a worker"
+        );
+    }
+    assert!(
+        refused(&env.sr_in(&env.repo, &approve, &[("ORCA_TERMINAL_HANDLE", "term_b")]))
+            .contains("worker terminal of T-1")
+    );
     assert!(
         env.sr_err(&["plan", "approve", "T-1", "--rev", "2", "--sha", &sha[..12]])
             .contains("not the latest")
@@ -2925,7 +2939,15 @@ fn build_task_runs_plan_review_and_validation_to_ready() {
         env.sr_err(&["plan", "approve", "T-1", "--rev", "1", "--sha", &sha[..8]])
             .contains("at least 12")
     );
-    let out = env.sr(&approve);
+    let coord_wt = format!("0f3bc2e6::{}", env.repo.display());
+    let out = ok(&env.sr_in(
+        &env.repo,
+        &approve,
+        &[
+            ("ORCA_WORKTREE_ID", coord_wt.as_str()),
+            ("ORCA_TERMINAL_HANDLE", "term_coordinator"),
+        ],
+    ));
     assert!(out.contains("answer to Q-1"), "{out}");
     assert!(env.log().contains(&format!(
         "orchestration reply --id {q} --body Plan revision 1 (sha256 {}) approved by the user.",
@@ -3020,24 +3042,45 @@ fn build_task_runs_plan_review_and_validation_to_ready() {
     assert!(refused(&p.submit("review", "ctx_fake5", CLEAN)).contains("verdict rejected"));
     assert!(db_events(&env, "verdict_rejected")[0].contains("HEAD moved"));
     git(&p.wt, &["reset", "-q", "--hard", "HEAD~1"]);
-    ok(&p.submit("review", "ctx_fake5", CLEAN));
+    assert!(
+        refused(&p.submit("review", "ctx_fake5", CLEAN)).contains("had a verdict rejected"),
+        "a rejected attempt cannot resubmit"
+    );
     p.done("ctx_fake5", "succeeded", false);
+    assert_eq!(p.stage(), "review_incomplete");
+    env.sr(&["task", "advance", "T-1"]);
+    let rv = starts(&env).last().unwrap().clone();
+    assert!(
+        rv.contains("--agent claude") && !rv.contains("--terminal"),
+        "{rv}"
+    );
+    p.live("ctx_fake6", "term_r2b");
+    ok(&p.submit("review", "ctx_fake6", CLEAN));
+    p.done("ctx_fake6", "succeeded", false);
     assert_eq!(p.stage(), "awaiting_validation");
 
     // h. the validation gate.
     env.sr(&["task", "advance", "T-1"]);
-    let spec = fs::read_to_string(env.root.join("spec6.md")).unwrap();
+    let spec = fs::read_to_string(env.root.join("spec7.md")).unwrap();
     assert!(
         spec.contains("1. `cargo test` passes.\n2. The CLI prints help."),
         "{spec}"
     );
     assert!(spec.contains("exactly the 2 numbered steps"));
-    p.live("ctx_fake6", "term_v1");
+    p.live("ctx_fake7", "term_v1");
     assert_eq!(p.stage(), "validating");
     let one = r#"{"steps":[{"step":1,"result":"pass","evidence":"ok"}]}"#;
-    assert!(refused(&p.submit("validate", "ctx_fake6", one)).contains("no result for step(s) 2"));
-    ok(&p.submit("validate", "ctx_fake6", r#"{"steps":[{"step":1,"result":"pass","evidence":"ok"},{"step":2,"result":"fail","evidence":"STEP2-BOOM"}]}"#));
-    p.done("ctx_fake6", "succeeded", false);
+    assert!(refused(&p.submit("validate", "ctx_fake7", one)).contains("no result for step(s) 2"));
+    fs::create_dir(p.wt.join("planted")).unwrap();
+    fs::write(p.wt.join("planted/conftest.py"), "x").unwrap();
+    ok(&p.submit("validate", "ctx_fake7", r#"{"steps":[{"step":1,"result":"pass","evidence":"ok"},{"step":2,"result":"fail","evidence":"STEP2-BOOM"}]}"#));
+    let ev = &db_events(&env, "validation_verdict")[0];
+    assert!(
+        ev.contains(r#"untracked files not ignored: "planted/conftest.py""#),
+        "{ev}"
+    );
+    fs::remove_dir_all(p.wt.join("planted")).unwrap();
+    p.done("ctx_fake7", "succeeded", false);
     let t = env.task("T-1");
     assert_eq!(t["pipeline"]["stage"], "validation_failed");
     assert_eq!(t["pipeline"]["failed_rounds"], 2);
@@ -3058,28 +3101,28 @@ fn build_task_runs_plan_review_and_validation_to_ready() {
         s[n - 1]
     );
     assert!(
-        fs::read_to_string(env.root.join("spec7.md"))
+        fs::read_to_string(env.root.join("spec8.md"))
             .unwrap()
             .contains("STEP2-BOOM")
     );
     assert_eq!(db_events(&env, "terminal_reuse_failed").len(), 1);
-    p.live("ctx_fake7", "term_b2");
+    p.live("ctx_fake8", "term_b2");
     p.commit("three.rs");
-    p.done("ctx_fake7", "succeeded", true);
+    p.done("ctx_fake8", "succeeded", true);
     assert_eq!(p.stage(), "awaiting_review");
     env.sr(&["task", "advance", "T-1"]);
     assert!(
-        fs::read_to_string(env.root.join("spec8.md"))
+        fs::read_to_string(env.root.join("spec9.md"))
             .unwrap()
             .contains("review, round 3")
     );
-    p.live("ctx_fake8", "term_r3");
-    ok(&p.submit("review", "ctx_fake8", CLEAN));
-    p.done("ctx_fake8", "succeeded", false);
-    env.sr(&["task", "advance", "T-1"]);
-    p.live("ctx_fake9", "term_v2");
-    ok(&p.submit("validate", "ctx_fake9", r#"{"steps":[{"step":2,"result":"pass","evidence":"ok"},{"step":1,"result":"pass","evidence":"ok"}]}"#));
+    p.live("ctx_fake9", "term_r3");
+    ok(&p.submit("review", "ctx_fake9", CLEAN));
     p.done("ctx_fake9", "succeeded", false);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake10", "term_v2");
+    ok(&p.submit("validate", "ctx_fake10", r#"{"steps":[{"step":2,"result":"pass","evidence":"ok"},{"step":1,"result":"pass","evidence":"ok"}]}"#));
+    p.done("ctx_fake10", "succeeded", false);
 
     // h/k. ready, shown, counted as needing the user.
     let t = env.task("T-1");
