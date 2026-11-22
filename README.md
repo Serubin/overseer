@@ -189,12 +189,65 @@ sr task list                 # this workspace; --all for every workspace, --json
 sr task show T-1             # brief, worker state, questions, recent events; --json
 ```
 
-Status is derived, never set by hand: `todo`, `in_progress`, `review`, `waiting`,
-`needs_attention`, `failed`, `done`, `canceled`. The skill has the
+Status is derived, never set by hand: `todo`, `in_progress`, `review`, `ready`, `waiting`,
+`needs_attention`, `failed`, `done`, `canceled`. Build and debug tasks also show a pipeline
+stage (see [Build and debug pipeline](#build-and-debug-pipeline)). The skill has the
 [table of meanings](skills/overseer-coordinator/SKILL.md#status).
 
 Notes: `sr note T-1 "text"` adds a coordinator note. Workers run `sr note "text"` inside their
 worktree, where the task comes from `SR_TASK` or the path.
+
+### Build and debug pipeline
+
+Build and debug tasks run plan → build → review → validation gate (D-14). `misc` tasks keep
+the plain flow above. Every step is a worker in the task worktree, started by `sr`, and every
+state change goes through `sr`.
+
+1. **Plan.** `sr task start T-1` starts the builder with `--keep-open` and a plan-first spec.
+   The builder writes a plan ending in a `## VALIDATION` section that lists the exact commands
+   and checks that must pass, stores it with `sr plan submit --file plan.md`, asks through
+   Orca, and stops. The task is `waiting` on `plan_approval`.
+2. **Approve.** The coordinator shows the user a summary (`sr plan show T-1 --summary`: the
+   revision, sha256 and every VALIDATION step), and the full text on request, then records
+   the user's decision:
+
+   ```sh
+   sr plan approve T-1 --rev 1 --sha 3f2a9c0b71d4
+   sr plan request-changes T-1 --rev 1 --sha 3f2a9c0b71d4 "Add a fuzz test"
+   ```
+
+   `--rev` must be the latest revision and `--sha` at least 12 hex characters of its sha256,
+   so the decision covers exactly the text the user saw. Both are refused from a task worktree
+   or with `SR_TASK` set: a worker never decides its own plan. `sr` relays the decision as the
+   answer to the builder's question; the builder confirms with `sr plan status` before it
+   builds. A new revision voids an earlier approval and needs its own.
+3. **Build.** The builder implements the approved plan, commits, and sends `worker_done`.
+4. **Review.** `sr task advance T-1` checks the worktree is clean and starts a fresh reviewer
+   on the commits from the trunk to `HEAD`. The reviewer never edits code. It submits JSON
+   findings with `sr review submit --dispatch <id> --file findings.json`; any `blocking`
+   finding fails the review. On a fail, the next `sr task advance` sends the findings to the
+   builder's terminal (or a fresh builder if that terminal is gone), and the cycle repeats.
+5. **Validation gate.** Once a review passes, `sr task advance` starts a fresh validator at the
+   reviewed commit. It runs every VALIDATION step and submits one result per step with
+   `sr validate submit`. All must pass. A failure goes back to the builder, and review runs
+   again before the gate.
+6. **Ready.** A passed gate makes the task `ready`. Ask the user about push and PR. A commit
+   after the gate (seen by `sr task show` or `sr task advance`) sends the task back to review.
+
+`sr task advance T-1` always does the one next step, or says what the task waits for;
+`sr task show T-1` prints the stage, the next action, the plan, the failed-round count and the
+latest findings and step results. `sr` never starts a worker on its own.
+
+A verdict is rejected when the worktree's `HEAD` or a tracked file changed under the reviewer
+or validator. Three failed rounds (reviews and gates) against one approved plan, or three
+reviewers or validators in a row that end without a verdict, make the task
+`needs_attention`; after the user decides, `sr task advance T-1 --allow-another-round`
+records that and continues.
+
+Plans, findings and step results are untrusted text: each goes into worker specs inside its
+own delimited block below the fixed constraints, and the reviewer reads the diff itself
+rather than from the spec. `sr` cannot authenticate who runs it, so these checks stop role
+confusion and prompt injection, not a worker set on forging an approval.
 
 ### Close a task
 

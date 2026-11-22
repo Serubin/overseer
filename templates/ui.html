@@ -37,6 +37,7 @@
         <div class="card-head"><span class="id">{{ t.id }}</span> <span class="kind">{{ t.kind }}</span>
           {% if t.needs_you > 0 %}<span class="badge needs">needs you</span>{% endif %}</div>
         <div class="title">{{ t.title }}</div>
+        {% match t.stage %}{% when Some with (s) %}<div class="chips"><span class="chip chip-stage chip-stage-{{ s }}">{{ t.stage_label.as_deref().unwrap_or("") }}</span></div>{% when None %}{% endmatch %}
         {% if !t.waits.is_empty() %}<div class="chips">{% for w in t.waits %}<span class="chip chip-{{ w }}">{{ w }}</span>{% endfor %}</div>{% endif %}
         {% match t.last_worker %}{% when Some with (w) %}
         <div class="worker">{{ w.agent.as_deref().unwrap_or("worker") }} · {{ w.dispatch_id }} · {{ w.state.as_deref().unwrap_or("starting") }}{% if t.running_workers > 1 %} · {{ t.running_workers }} running{% endif %}</div>

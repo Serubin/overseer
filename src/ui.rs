@@ -118,6 +118,7 @@ fn label(s: Status) -> &'static str {
         Status::Waiting => "Waiting",
         Status::InProgress => "In progress",
         Status::Review => "Review",
+        Status::Ready => "Ready",
         Status::Todo => "To do",
         Status::Failed => "Failed",
         Status::Done => "Done",
@@ -283,6 +284,7 @@ pub fn serve(ctx: &mut Ctx, port: Option<u16>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::Stage;
     use crate::view::WorkerRow;
 
     const TOK: &str = "abc123";
@@ -450,7 +452,35 @@ mod tests {
                 started_at: "now".into(),
             }),
             closed_event_id: None,
+            stage: None,
+            stage_label: None,
         }
+    }
+
+    #[test]
+    fn ready_lane_and_stage_chips() {
+        let mut ready = row("T-5", Status::Ready, "<script>x</script> ready", 1);
+        ready.stage = Some(Stage::Ready);
+        ready.stage_label = Some(Stage::Ready.label().into());
+        let mut reviewing = row("T-6", Status::Review, "in review", 0);
+        reviewing.stage = Some(Stage::Reviewing);
+        reviewing.stage_label = Some(Stage::Reviewing.label().into());
+        let html = render(vec![ready, reviewing], GroupBy::Repo, TOK, "now".into()).unwrap();
+        assert!(html.contains("lane lane-ready"), "{html}");
+        assert!(html.contains(">Ready <span"), "{html}");
+        assert!(
+            html.contains(r#"chip-stage chip-stage-ready">ready</span>"#),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"chip-stage-reviewing">reviewing</span>"#),
+            "{html}"
+        );
+        assert!(html.contains("needs you"));
+        assert!(!html.contains("<script>x"));
+        let ready_at = html.find("lane lane-ready").unwrap();
+        let review_at = html.find("lane lane-review").unwrap();
+        assert!(ready_at < review_at, "Ready comes before Review");
     }
 
     #[test]

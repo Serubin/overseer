@@ -12,6 +12,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0002_failed_start.sql"),
     include_str!("migrations/0003_attempt_terminal.sql"),
     include_str!("migrations/0004_done_when.sql"),
+    include_str!("migrations/0005_pipeline.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -230,6 +231,132 @@ mod tests {
                 .is_err()
         );
         assert!(conn.execute("DELETE FROM question", []).is_err());
+    }
+
+    #[test]
+    fn pipeline_migration_keeps_waits_and_their_triggers() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure(&conn).unwrap();
+        let before = MIGRATIONS.len() - 1;
+        for sql in &MIGRATIONS[..before] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", before as i64)
+            .unwrap();
+        let ev = seed(&conn);
+        conn.execute(
+            "INSERT INTO wait(task_id, kind, reason, opened_event_id) VALUES (1, 'external', 'ci', ?1)",
+            [ev],
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let (kind, reason): (String, String) = conn
+            .query_row("SELECT kind, reason FROM wait WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((kind.as_str(), reason.as_str()), ("external", "ci"));
+        assert!(conn.execute("DELETE FROM wait", []).is_err());
+        assert!(
+            conn.execute("UPDATE wait SET kind = 'dependency'", [])
+                .is_err()
+        );
+        conn.execute(
+            "INSERT INTO wait(task_id, kind, opened_event_id) VALUES (1, 'plan_approval', ?1)",
+            [ev],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO wait(task_id, kind, opened_event_id) VALUES (1, 'bogus', ?1)",
+                [ev],
+            )
+            .is_err()
+        );
+        let open: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'wait_open'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(open, 1);
+    }
+
+    #[test]
+    fn plans_decisions_and_verdicts_are_append_only() {
+        let conn = open_memory().unwrap();
+        let ev = seed(&conn);
+        conn.execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id, role) VALUES (1, 'ctx_r', 'reviewer')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO plan(task_id, revision, body, sha256, steps, event_id)
+             VALUES (1, 1, 'p', 'abc', '[]', ?1)",
+            [ev],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO plan(task_id, revision, body, sha256, steps, event_id)
+                 VALUES (1, 1, 'p2', 'def', '[]', ?1)",
+                [ev],
+            )
+            .is_err(),
+            "one row per revision"
+        );
+        conn.execute(
+            "INSERT INTO plan_decision(plan_id, decision, actor, event_id)
+             VALUES (1, 'approved', 'coordinator', ?1)",
+            [ev],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO plan_decision(plan_id, decision, actor, event_id)
+                 VALUES (1, 'changes_requested', 'coordinator', ?1)",
+                [ev],
+            )
+            .is_err(),
+            "one decision per revision"
+        );
+        conn.execute(
+            "INSERT INTO verdict(task_id, attempt_id, role, plan_id, result, head_sha, body, event_id)
+             VALUES (1, 1, 'reviewer', 1, 'pass', 'h', '{}', ?1)",
+            [ev],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO verdict(task_id, attempt_id, role, plan_id, result, head_sha, body, event_id)
+                 VALUES (1, 1, 'reviewer', 1, 'fail', 'h', '{}', ?1)",
+                [ev],
+            )
+            .is_err(),
+            "one verdict per attempt"
+        );
+        for sql in [
+            "UPDATE plan SET body = 'x'",
+            "DELETE FROM plan",
+            "UPDATE plan_decision SET decision = 'changes_requested'",
+            "DELETE FROM plan_decision",
+            "UPDATE verdict SET result = 'fail'",
+            "DELETE FROM verdict",
+        ] {
+            let err = conn.execute(sql, []).unwrap_err().to_string();
+            assert!(err.contains("append-only"), "{sql}: {err}");
+        }
+        for sql in [
+            "UPDATE attempt SET role = 'validator'",
+            "UPDATE attempt SET role = NULL",
+            "UPDATE attempt SET plan_id = 1",
+            "UPDATE attempt SET head_sha = 'h2'",
+            "UPDATE attempt SET base_sha = 'b2'",
+        ] {
+            assert!(conn.execute(sql, []).is_err(), "{sql}");
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
+use crate::pipeline::Stage;
 use crate::status::{self, Status};
 
 #[derive(Debug, Clone, Serialize)]
@@ -20,7 +21,11 @@ pub struct TaskRow {
     pub pr_url: Option<String>,
     /// Open wait kinds, one entry per wait.
     pub waits: Vec<String>,
-    /// Open user_input waits plus unanswered escalations.
+    /// Build and debug pipeline stage (D-14).
+    pub stage: Option<Stage>,
+    pub stage_label: Option<String>,
+    /// Open user_input waits, unanswered escalations, a plan awaiting approval that no
+    /// question already counts, and a ready task's push decision.
     pub needs_you: usize,
     pub running_workers: usize,
     pub last_worker: Option<WorkerRow>,
@@ -61,11 +66,13 @@ pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow
     base.into_iter()
         .map(|(id, title, kind, repo, workspace, worktree, branch, pr_url)| {
             let facts = status::load_facts(conn, id)?;
-            let open_user_input = facts
-                .open_wait_kinds
-                .iter()
-                .filter(|k| *k == "user_input")
-                .count();
+            let count = |kind: &str| facts.open_wait_kinds.iter().filter(|k| *k == kind).count();
+            let open_user_input = count("user_input");
+            let plan_approval = if open_user_input == 0 {
+                count("plan_approval")
+            } else {
+                0
+            };
             let running_workers = facts.attempts.iter().filter(|a| a.is_running()).count();
             let status = status::derive(&facts);
             let closed_event_id = facts
@@ -81,7 +88,12 @@ pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow
                 worktree,
                 branch,
                 pr_url,
-                needs_you: open_user_input + facts.open_escalations,
+                needs_you: open_user_input
+                    + plan_approval
+                    + facts.open_escalations
+                    + usize::from(status == Status::Ready),
+                stage: facts.stage,
+                stage_label: facts.stage.map(|s| s.label().to_owned()),
                 waits: facts.open_wait_kinds,
                 running_workers,
                 last_worker: last_worker(conn, id)?,

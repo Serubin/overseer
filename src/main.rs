@@ -7,8 +7,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use sr::app::{self, Ctx, InitArgs, StartArgs};
-use sr::db;
 use sr::done::DoneWhen;
+use sr::flow::{self, AdvanceArgs};
+use sr::{db, pipeline::Role};
 
 #[derive(Parser)]
 #[command(
@@ -52,6 +53,16 @@ enum Cmd {
     /// Manage tasks.
     #[command(subcommand)]
     Task(TaskCmd),
+    /// Plans of build and debug tasks: workers submit them, the coordinator records the
+    /// user's decision.
+    #[command(subcommand)]
+    Plan(PlanCmd),
+    /// Reviewer workers: submit a review verdict.
+    #[command(subcommand)]
+    Review(ReviewCmd),
+    /// Validator workers: submit the validation gate's results.
+    #[command(subcommand)]
+    Validate(ValidateCmd),
     /// Answer a worker's question (or escalation) and reply through Orca.
     Answer {
         /// Question id, Q-n.
@@ -151,6 +162,93 @@ impl Kind {
 }
 
 #[derive(Subcommand)]
+enum PlanCmd {
+    /// Worker: store a new plan revision for this task (from SR_TASK or the worktree). The plan
+    /// needs a VALIDATION section listing the exact commands and checks that must pass.
+    Submit {
+        /// The plan file, or `-` for stdin.
+        #[arg(long, value_name = "PATH")]
+        file: PathBuf,
+    },
+    /// Print the latest plan revision, its sha256 and the user's decision.
+    Status {
+        /// Task id; default: SR_TASK or the enclosing task worktree.
+        task: Option<String>,
+    },
+    /// Print a plan: revision, sha256, decision, VALIDATION steps and full text.
+    Show {
+        /// Task id; default: SR_TASK or the enclosing task worktree.
+        task: Option<String>,
+        /// Revision to show (default: the latest).
+        #[arg(long)]
+        rev: Option<i64>,
+        /// Leave out the full text.
+        #[arg(long)]
+        summary: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Coordinator: record that the user approved the latest revision, and relay it to the
+    /// builder. Refused from a task worktree or with SR_TASK set.
+    Approve {
+        task: String,
+        /// The revision the user approved; must be the latest.
+        #[arg(long)]
+        rev: i64,
+        /// At least 12 hex characters of the sha256 the user was shown.
+        #[arg(long)]
+        sha: String,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
+    },
+    /// Coordinator: record that the user wants changes to the latest revision, and relay them.
+    RequestChanges {
+        task: String,
+        #[arg(long)]
+        rev: i64,
+        /// At least 12 hex characters of the sha256 the user was shown.
+        #[arg(long)]
+        sha: String,
+        /// The changes the user asked for.
+        changes: String,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReviewCmd {
+    /// Reviewer: record the verdict. JSON: {"findings":[{"severity":"blocking|minor",
+    /// "area":"code|plan|brief","location":"path:line","summary":"...","detail":"..."}]};
+    /// any blocking finding fails the review. Rejected if HEAD or a tracked file changed.
+    Submit {
+        /// Your dispatch id, from the Orca preamble.
+        #[arg(long)]
+        dispatch: String,
+        /// The JSON report, or `-` for stdin.
+        #[arg(long, value_name = "PATH")]
+        file: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum ValidateCmd {
+    /// Validator: record each step's result. JSON: {"steps":[{"step":1,"result":"pass|fail",
+    /// "evidence":"..."}]}, one entry per VALIDATION step of the approved plan; the gate passes
+    /// only if all pass. Rejected if HEAD or a tracked file changed.
+    Submit {
+        /// Your dispatch id, from the Orca preamble.
+        #[arg(long)]
+        dispatch: String,
+        /// The JSON report, or `-` for stdin.
+        #[arg(long, value_name = "PATH")]
+        file: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum TaskCmd {
     /// Add a task to the current workspace; prints its id.
     Add {
@@ -193,6 +291,20 @@ enum TaskCmd {
         /// Start a new Orca task even if the last attempt failed (no --retry-of).
         #[arg(long)]
         fresh: bool,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
+    },
+    /// Take the next step of a build or debug task's pipeline: start the build of an approved
+    /// plan, a fresh reviewer, the findings follow-up to the builder, or the validation gate.
+    Advance {
+        task: String,
+        /// Agent for a new reviewer, validator or builder terminal.
+        #[arg(long, default_value = "claude")]
+        agent: String,
+        /// The user allowed another round after the failed-round or no-verdict limit.
+        #[arg(long)]
+        allow_another_round: bool,
         /// Required to act on a task in another workspace: that workspace's path or Orca id.
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
@@ -343,6 +455,20 @@ fn run(cli: Cli) -> Result<()> {
                 worker_ended,
                 confirm_workspace.as_deref(),
             ),
+            TaskCmd::Advance {
+                task,
+                agent,
+                allow_another_round,
+                confirm_workspace,
+            } => flow::task_advance(
+                &mut ctx,
+                &task,
+                AdvanceArgs {
+                    agent: &agent,
+                    allow_another_round,
+                    confirm: confirm_workspace.as_deref(),
+                },
+            ),
             TaskCmd::Cleanup {
                 task,
                 keep_worktree,
@@ -356,6 +482,51 @@ fn run(cli: Cli) -> Result<()> {
                 confirm_workspace.as_deref(),
             ),
         },
+        Cmd::Plan(p) => match p {
+            PlanCmd::Submit { file } => flow::plan_submit(&mut ctx, &file),
+            PlanCmd::Status { task } => flow::plan_status(&mut ctx, task.as_deref()),
+            PlanCmd::Show {
+                task,
+                rev,
+                summary,
+                json,
+            } => flow::plan_show(&mut ctx, task.as_deref(), rev, summary, json),
+            PlanCmd::Approve {
+                task,
+                rev,
+                sha,
+                confirm_workspace,
+            } => flow::plan_decide(
+                &mut ctx,
+                &task,
+                rev,
+                &sha,
+                true,
+                None,
+                confirm_workspace.as_deref(),
+            ),
+            PlanCmd::RequestChanges {
+                task,
+                rev,
+                sha,
+                changes,
+                confirm_workspace,
+            } => flow::plan_decide(
+                &mut ctx,
+                &task,
+                rev,
+                &sha,
+                false,
+                Some(&changes),
+                confirm_workspace.as_deref(),
+            ),
+        },
+        Cmd::Review(ReviewCmd::Submit { dispatch, file }) => {
+            flow::verdict_submit(&mut ctx, Role::Reviewer, &dispatch, &file)
+        }
+        Cmd::Validate(ValidateCmd::Submit { dispatch, file }) => {
+            flow::verdict_submit(&mut ctx, Role::Validator, &dispatch, &file)
+        }
         Cmd::Answer {
             question,
             text,

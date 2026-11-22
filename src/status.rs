@@ -6,6 +6,8 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
+use crate::pipeline::{self, Role, Stage};
+
 /// Consecutive failed attempts that trip the retry breaker.
 pub const RETRY_BREAKER: usize = 3;
 
@@ -16,6 +18,7 @@ pub enum Status {
     Waiting,
     InProgress,
     Review,
+    Ready,
     NeedsAttention,
     Failed,
     Done,
@@ -23,9 +26,10 @@ pub enum Status {
 }
 
 impl Status {
-    pub const ALL: [Status; 8] = [
+    pub const ALL: [Status; 9] = [
         Status::NeedsAttention,
         Status::Waiting,
+        Status::Ready,
         Status::Review,
         Status::InProgress,
         Status::Todo,
@@ -40,6 +44,7 @@ impl Status {
             Status::Waiting => "waiting",
             Status::InProgress => "in_progress",
             Status::Review => "review",
+            Status::Ready => "ready",
             Status::NeedsAttention => "needs_attention",
             Status::Failed => "failed",
             Status::Done => "done",
@@ -60,6 +65,7 @@ pub struct AttemptFacts {
     pub orca_state: Option<String>,
     pub liveness: Option<String>,
     pub attention: Vec<String>,
+    pub role: Role,
 }
 
 impl AttemptFacts {
@@ -70,6 +76,7 @@ impl AttemptFacts {
             orca_state: r.get(at + 1)?,
             liveness: r.get(at + 2)?,
             attention: Vec::new(),
+            role: Role::Builder,
         })
     }
 
@@ -133,6 +140,8 @@ pub struct TaskFacts {
     pub open_escalations: usize,
     /// Oldest first.
     pub attempts: Vec<AttemptFacts>,
+    /// Build and debug tasks only (D-14).
+    pub stage: Option<Stage>,
 }
 
 pub fn derive(f: &TaskFacts) -> Status {
@@ -145,23 +154,45 @@ pub fn derive(f: &TaskFacts) -> Status {
     let trailing_failures = f
         .attempts
         .iter()
+        .filter(|a| a.role == Role::Builder)
         .rev()
         .take_while(|a| a.is_failed())
         .count();
     if f.open_escalations > 0
         || trailing_failures >= RETRY_BREAKER
         || running.iter().any(|a| a.flagged_failure())
+        || f.stage.is_some_and(Stage::is_stuck)
     {
         return Status::NeedsAttention;
     }
-    if running.is_empty() && f.attempts.last().is_some_and(|a| a.is_failed()) {
+    if running.is_empty()
+        && f.attempts
+            .last()
+            .is_some_and(|a| a.role == Role::Builder && a.is_failed())
+    {
         return Status::Failed;
     }
     if !f.open_wait_kinds.is_empty() {
         return Status::Waiting;
     }
-    if !running.is_empty() {
+    if running.iter().any(|a| a.role == Role::Builder) {
         return Status::InProgress;
+    }
+    if !running.is_empty() {
+        return Status::Review;
+    }
+    match f.stage {
+        Some(Stage::Ready) => return Status::Ready,
+        Some(Stage::AwaitingBuild) => return Status::Todo,
+        Some(
+            Stage::AwaitingReview
+            | Stage::ReviewFailed
+            | Stage::ReviewIncomplete
+            | Stage::AwaitingValidation
+            | Stage::ValidationFailed
+            | Stage::ValidationIncomplete,
+        ) => return Status::Review,
+        _ => {}
     }
     if f.attempts.last().is_some_and(|a| a.is_succeeded()) {
         return Status::Review;
@@ -200,28 +231,42 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
         |r| r.get(0),
     )?;
     let open_escalations = open_escalations as usize;
-    let mut stmt = conn.prepare_cached(
-        "SELECT outcome, orca_state, liveness, attention FROM attempt WHERE task_id = ?1 ORDER BY id",
+    let kind: String = conn.query_row(
+        "SELECT kind FROM task WHERE id = ?1",
+        params![task_id],
+        |r| r.get(0),
     )?;
-    let attempts = stmt
-        .query_map(params![task_id], |r| {
-            let attention: Option<String> = r.get(3)?;
-            Ok(AttemptFacts {
-                outcome: r.get(0)?,
-                orca_state: r.get(1)?,
-                liveness: r.get(2)?,
-                attention: attention
-                    .and_then(|a| serde_json::from_str(&a).ok())
-                    .unwrap_or_default(),
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let (attempts, stage) = if pipeline::is_pipeline_kind(&kind) {
+        let p = pipeline::load(conn, task_id)?;
+        let stage = pipeline::derive_stage(&p);
+        (p.attempts.into_iter().map(|a| a.facts).collect(), stage)
+    } else {
+        let mut stmt = conn.prepare_cached(
+            "SELECT outcome, orca_state, liveness, attention FROM attempt WHERE task_id = ?1 ORDER BY id",
+        )?;
+        let attempts = stmt
+            .query_map(params![task_id], |r| {
+                let attention: Option<String> = r.get(3)?;
+                Ok(AttemptFacts {
+                    outcome: r.get(0)?,
+                    orca_state: r.get(1)?,
+                    liveness: r.get(2)?,
+                    attention: attention
+                        .and_then(|a| serde_json::from_str(&a).ok())
+                        .unwrap_or_default(),
+                    role: Role::Builder,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        (attempts, None)
+    };
     Ok(TaskFacts {
         terminal,
         terminal_event_id,
         open_wait_kinds,
         open_escalations,
         attempts,
+        stage,
     })
 }
 
@@ -380,6 +425,80 @@ mod tests {
         a.liveness = None;
         assert!(a.may_be_live(), "unknown liveness counts as live");
         assert!(running().may_be_live());
+    }
+
+    fn as_role(mut a: AttemptFacts, role: Role) -> AttemptFacts {
+        a.role = role;
+        a
+    }
+
+    #[test]
+    fn pipeline_stages_map_onto_statuses() {
+        let f = |stage, attempts: Vec<AttemptFacts>| TaskFacts {
+            stage: Some(stage),
+            attempts,
+            ..Default::default()
+        };
+        let built = vec![ended("succeeded")];
+        assert_eq!(
+            derive(&f(Stage::Planning, vec![running()])),
+            Status::InProgress
+        );
+        assert_eq!(
+            derive(&f(Stage::Building, vec![running()])),
+            Status::InProgress
+        );
+        assert_eq!(
+            derive(&f(Stage::AwaitingBuild, built.clone())),
+            Status::Todo
+        );
+        for s in [
+            Stage::AwaitingReview,
+            Stage::ReviewFailed,
+            Stage::ReviewIncomplete,
+            Stage::AwaitingValidation,
+            Stage::ValidationFailed,
+            Stage::ValidationIncomplete,
+        ] {
+            assert_eq!(derive(&f(s, built.clone())), Status::Review, "{s}");
+        }
+        for (s, role) in [
+            (Stage::Reviewing, Role::Reviewer),
+            (Stage::Validating, Role::Validator),
+        ] {
+            let a = vec![ended("succeeded"), as_role(running(), role)];
+            assert_eq!(derive(&f(s, a)), Status::Review, "{s}");
+        }
+        assert_eq!(derive(&f(Stage::Ready, built.clone())), Status::Ready);
+        for s in [
+            Stage::StuckNoPlan,
+            Stage::StuckRoundLimit,
+            Stage::StuckNoVerdict,
+        ] {
+            assert_eq!(derive(&f(s, built.clone())), Status::NeedsAttention, "{s}");
+        }
+        let mut waiting = f(Stage::PlanApproval, vec![running()]);
+        waiting.open_wait_kinds = vec!["plan_approval".into()];
+        assert_eq!(derive(&waiting), Status::Waiting);
+    }
+
+    #[test]
+    fn failed_reviewers_neither_fail_the_task_nor_trip_the_builder_breaker() {
+        let f = TaskFacts {
+            stage: Some(Stage::ReviewIncomplete),
+            attempts: vec![
+                ended("succeeded"),
+                as_role(ended("failed"), Role::Reviewer),
+                as_role(ended("failed"), Role::Reviewer),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(derive(&f), Status::Review);
+        let f = TaskFacts {
+            attempts: vec![ended("failed"); RETRY_BREAKER],
+            ..Default::default()
+        };
+        assert_eq!(derive(&f), Status::NeedsAttention, "builders still trip it");
     }
 
     #[test]
