@@ -1,6 +1,6 @@
 # T-49: per-repo "done when", automatic done detection, releasing reported workers
 
-Status: proposed, awaiting approval. Nothing here is built yet.
+Status: approved by the user via the coordinator.
 
 ## Problem
 
@@ -194,6 +194,8 @@ delete worktrees) or `sr init` / `sr repo set`.
   tasks), `merged` is not auto-detected; `pushed`/`pr` still are, since a remote branch is
   a deliberate push. Status `failed`, `waiting`, `needs_attention`, `in_progress` and `todo`
   are left to the coordinator.
+  Once T-50's `ready` status (review plus a passed validation gate) exists, `ready` tasks are
+  candidates too; whichever of T-49 and T-50 merges second wires that in.
 - **Bounded:** at most 2 tasks per command, oldest probe first (never-probed first); a task
   is re-probed only after its TTL: 120 s after `met`/`unmet`, 300 s after `unknown`.
   Overrides for tests: `SR_DETECT_TTL_SECS`, `SR_DETECT_MAX`.
