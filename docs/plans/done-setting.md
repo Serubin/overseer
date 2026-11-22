@@ -328,3 +328,53 @@ Where the build differs from the text above, and why:
   elapsed time, so a repeated timeout is the same `done_check` and is not recorded twice.
 - `sr task start` now creates the worktree from the resolved start commit (`start_sha`)
   rather than the ref name, so the recorded sha is exactly what the branch started at.
+
+### T-53 review follow-up
+
+Each item was reproduced first; the regression test named fails on T-49's code.
+
+- **Old tasks' upstream.** Tasks started before this change were created with
+  `git worktree add -b sr/t-N … origin/<base>`, so their upstream is `origin/<base>`, and
+  `pushed` took the trunk as the task's remote branch: an untouched branch auto-closed with
+  "its work is on origin/main", and a push to `origin/sr/t-N` was never seen. An upstream is
+  now ignored when it names a shared branch: the trunk, origin's HEAD, any task's base, any
+  workspace's branch or another task's branch (`cleanup::shared_branches`); the gate then
+  uses `origin/sr/t-N`. Detection now skips a NULL-`start_sha` task under every rule unless
+  its tip is on neither its base nor the trunk as last fetched (local refs, no network; the
+  ancestry runs in `Scratch`). Tests: `done::tests::upstream_on_the_trunk_or_a_shared_branch_is_not_the_remote_branch`,
+  `old_task_tracking_the_trunk_is_judged_by_its_own_remote_branch`.
+- **One budget.** Detection made one deadline for probes and a fresh one for each automatic
+  cleanup, whose gate fetched again, and `worker-release` had no deadline. Now one deadline
+  per command covers probes and cleanups; the cleanup takes the probe's `Gate`
+  (`cleanup::run_with`), so its fetches and PR lookup are not repeated; and every Orca call
+  in the terminals step (`worker-show`, `terminal show`, `worker-release`) runs under it
+  (`Orca::run_by`/`json_by`). Local git work stays unbounded and the docs say so. If the
+  budget runs out during cleanup, the terminals step blocks and `sr task cleanup` finishes.
+  Test: `auto_close_reuses_its_lookups_and_one_budget_covers_the_release`.
+- **Closed tasks** are excluded in the candidate query (`detect::open_rows`), so
+  `task_status` no longer runs for every historical task. Test:
+  `detect::tests::closed_tasks_are_not_probe_rows`.
+- **Worker signal.** Orca's `worker-start` cannot set a worker's environment, but Orca
+  exports `ORCA_WORKTREE_ID` (`<repo>::<path>`) and `ORCA_TERMINAL_HANDLE` to every terminal
+  it opens. Detection treats the command as a worker's when the path is a task worktree or
+  the handle is an attempt's recorded terminal, which survives a `cd`. Limit (README, D-13):
+  a worker that clears its environment and leaves its worktree is not recognized. Test:
+  added cases in `auto_detect_runs_only_as_the_coordinator_with_fresh_orca_state`.
+- **Bounded output drain.** After the child exits, its output readers get at most 250 ms
+  (never past the deadline) and the output read so far is returned, so a grandchild holding
+  the pipes (an ssh ControlPersist master) cannot hang the command. A fetch killed at the
+  deadline has `<ref>.lock` removed only for the refs it was updating and only when the lock
+  did not exist before it started (`git::fetch_by`). Tests:
+  `git::tests::output_by_does_not_wait_on_a_grandchild_holding_the_pipes`,
+  `git::tests::only_locks_that_appeared_during_a_failed_fetch_are_removed`.
+- **Tests per the plan.** The skip test now uses a `waiting` task (a live worker with an open
+  question; a settled worker's question closes its wait, so `waiting` needs a live one) and
+  keeps the failed case; `ui_never_runs_detection` serves one page with detection enabled
+  and checks no probe ran; the old-task test covers NULL `start_sha` with upstream
+  `origin/main` under `pushed`.
+- **PR lookup on forks.** `gh pr list` now gets `--repo=<host>/<owner>/<repo>` parsed from
+  origin's configured URL (else its `insteadOf`-rewritten one); an origin that names no such
+  repo makes `pr` unknown rather than letting `gh` choose a remote. Test fixtures give origin
+  a GitHub-shaped URL rewritten to the local bare repo. Tests:
+  `done::tests::gh_repo_comes_from_origins_url`,
+  `pr_lookup_names_origin_even_with_an_upstream_remote`.

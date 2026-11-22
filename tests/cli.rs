@@ -27,6 +27,7 @@ case "$1 $2" in
   "repo set"|"orchestration reply")
     echo '{"ok":true,"result":{}}' ;;
   "orchestration worker-release")
+    if [ -f "$FAKE_DIR/release_sleep" ]; then sleep "$(cat "$FAKE_DIR/release_sleep")"; fi
     printf '{"ok":true,"result":{"dispatchId":"%s","state":"%s"}}\n' "$4" "$(cat "$FAKE_DIR/release_state" 2>/dev/null || echo released)" ;;
   "orchestration run-create")
     echo '{"ok":true,"result":{"run":{"id":"run_fake","objective":"x"}}}' ;;
@@ -67,6 +68,8 @@ if [ -f "$FAKE_DIR/gh_sleep" ]; then sleep "$(cat "$FAKE_DIR/gh_sleep")"; fi
 if [ -f "$FAKE_DIR/prs.json" ]; then cat "$FAKE_DIR/prs.json"; exit 0; fi
 echo "fake gh: not authenticated" >&2; exit 4
 "#;
+
+const GH_ORIGIN: &str = "https://github.example/acme/widgets.git";
 
 struct Env {
     _tmp: tempfile::TempDir,
@@ -136,9 +139,15 @@ fn setup(with_remote: bool) -> Env {
                 origin.to_str().unwrap(),
             ],
         );
+        // A GitHub-shaped origin (for `gh --repo`) that git rewrites to the local bare repo.
+        git(&repo, &["remote", "add", "origin", GH_ORIGIN]);
         git(
             &repo,
-            &["remote", "add", "origin", origin.to_str().unwrap()],
+            &[
+                "config",
+                &format!("url.{}.insteadOf", origin.to_str().unwrap()),
+                GH_ORIGIN,
+            ],
         );
         git(&repo, &["fetch", "-q", "origin"]);
         git(&repo, &["remote", "set-head", "origin", "main"]);
@@ -180,7 +189,9 @@ impl Env {
             .env("SR_GH", self.root.join("gh"))
             .env("SR_DETECT_MAX", "0")
             .env_remove("SR_TASK")
-            .env_remove("SR_WORKSPACE");
+            .env_remove("SR_WORKSPACE")
+            .env_remove("ORCA_WORKTREE_ID")
+            .env_remove("ORCA_TERMINAL_HANDLE");
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -2302,10 +2313,167 @@ fn auto_detect_skips_untouched_and_non_review_tasks() {
     let wt = settled_task_as(&env, "pushed");
     env.push_branch(&wt);
     env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "ready", "liveness": "live"}]));
+    env.set_inbox(json!([question("q_1", "ctx_fake1", "Which base?")]));
+    ok(&env.sr_detect(&["task", "list"], &[]));
+    assert_eq!(env.task("T-1")["task"]["status"], "waiting");
+    assert!(wt.is_dir());
+    assert!(events_of(&env, "T-1", "done_check").is_empty());
+
+    let env = setup(true);
+    let wt = settled_task_as(&env, "pushed");
+    env.push_branch(&wt);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
                             "state": "failed", "liveness": "exited"}]));
     ok(&env.sr_detect(&["task", "list"], &[]));
     assert_eq!(env.task("T-1")["task"]["status"], "failed");
     assert!(wt.is_dir());
+}
+
+/// Makes T-1 look like a task started before D-13: no `start_sha`, tracking `origin/main`.
+fn make_old_task(env: &Env) {
+    db(env)
+        .execute("UPDATE task SET start_sha = NULL WHERE id = 1", [])
+        .unwrap();
+    git(
+        &env.repo,
+        &["branch", "-q", "--set-upstream-to", "origin/main", "sr/t-1"],
+    );
+}
+
+#[test]
+fn old_task_tracking_the_trunk_is_judged_by_its_own_remote_branch() {
+    let env = setup(true);
+    env.init_as("pushed");
+    env.sr(&["task", "add", "Nothing done"]);
+    env.sr(&["task", "start", "T-1"]);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "succeeded", "liveness": "exited"}]));
+    make_old_task(&env);
+    ok(&env.sr_detect(&["task", "list"], &[]));
+    assert_eq!(env.task("T-1")["task"]["status"], "review", "untouched old task");
+    assert!(events_of(&env, "T-1", "done").is_empty());
+
+    let env = setup(true);
+    let wt = settled_task_as(&env, "pushed");
+    make_old_task(&env);
+    ok(&env.sr_detect(&["task", "list"], &[]));
+    assert_eq!(env.task("T-1")["task"]["status"], "review");
+    let checks = events_of(&env, "T-1", "done_check");
+    assert!(
+        checks.len() == 1 && checks[0].contains("origin has no branch sr/t-1"),
+        "the trunk is not its remote branch: {checks:?}"
+    );
+
+    env.push_branch(&wt);
+    ok(&env.sr_detect(&["task", "list"], &[("SR_DETECT_TTL_SECS", "0")]));
+    let done = events_of(&env, "T-1", "done");
+    assert_eq!(done, ["auto: its work is on origin/sr/t-1 (done when pushed)"]);
+    assert!(!wt.exists(), "{}", step(&env, "worktree"));
+}
+
+#[test]
+fn ui_never_runs_detection() {
+    use std::io::{BufRead, Read, Write};
+    let env = setup(true);
+    let wt = settled_task_as(&env, "pushed");
+    env.push_branch(&wt);
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sr"));
+    cmd.current_dir(&env.repo)
+        .args(["ui", "--port", &port])
+        .env("SR_DB", &env.db)
+        .env("SR_ORCA", env.root.join("orca"))
+        .env("FAKE_DIR", &env.root)
+        .env("FAKE_WS", &env.repo)
+        .env("HOME", env.root.join("home"))
+        .env("SR_GH", env.root.join("gh"))
+        .env("SR_DETECT_MAX", "2")
+        .env_remove("SR_TASK")
+        .env_remove("SR_WORKSPACE")
+        .env_remove("ORCA_WORKTREE_ID")
+        .env_remove("ORCA_TERMINAL_HANDLE")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().unwrap();
+    let mut first = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let path = &first[first.find("/?t=").expect(&first)..].trim().to_owned();
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
+    write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert!(env.log().contains("worker-list"), "the page ingested");
+    assert_eq!(env.task("T-1")["task"]["status"], "review");
+    let probes: i64 = db(&env)
+        .query_row("SELECT count(*) FROM done_probe", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(probes, 0);
+    assert!(wt.is_dir());
+}
+
+#[test]
+fn auto_close_reuses_its_lookups_and_one_budget_covers_the_release() {
+    let env = setup(true);
+    let wt = settled_task_as(&env, "pr");
+    env.push_branch(&wt);
+    env.set_prs(json!([{"number": 7, "state": "OPEN", "url": "https://example.invalid/pr/7",
+                        "isCrossRepository": false}]));
+    ok(&env.sr_detect(&["task", "list"], &[]));
+    assert_eq!(env.task("T-1")["task"]["status"], "done");
+    assert_eq!(env.gh_calls(), 1, "cleanup reuses the probe's PR lookup");
+    assert!(!wt.exists());
+
+    let env = setup(true);
+    let wt = reported_live_task(&env);
+    git(&wt, &["push", "-q", "origin", "sr/t-1"]);
+    db(&env).execute("UPDATE repo SET done_when = 'pushed'", []).unwrap();
+    fs::write(env.root.join("release_sleep"), "10").unwrap();
+    let t = std::time::Instant::now();
+    let out = env.sr_detect(&["task", "list"], &[("SR_DETECT_BUDGET_MS", "1500")]);
+    ok(&out);
+    assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+    assert_eq!(env.task("T-1")["task"]["status"], "done");
+    let term = step(&env, "terminals");
+    assert!(term.starts_with("skipped: ") && term.contains("timed out"), "{term}");
+    assert!(wt.is_dir());
+
+    fs::remove_file(env.root.join("release_sleep")).unwrap();
+    env.sr(&["task", "cleanup", "T-1"]);
+    assert!(!wt.exists(), "{:?}", steps(&env, "worktree"));
+}
+
+#[test]
+fn pr_lookup_names_origin_even_with_an_upstream_remote() {
+    let env = setup(true);
+    let wt = settled_task_as(&env, "pr");
+    env.push_branch(&wt);
+    git(&env.repo, &["remote", "add", "upstream", "https://github.example/parent/widgets.git"]);
+    env.set_prs(json!([]));
+    env.sr(&["task", "done", "T-1"]);
+    let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
+    assert!(log.contains("--repo=github.example/acme/widgets "), "{log}");
+
+    let env = setup(true);
+    let wt = settled_task_as(&env, "pr");
+    env.push_branch(&wt);
+    let origin = env.root.join("origin.git");
+    git(&env.repo, &["remote", "set-url", "origin", origin.to_str().unwrap()]);
+    env.set_prs(json!([]));
+    env.sr(&["task", "done", "T-1"]);
+    let w = step(&env, "worktree");
+    assert!(w.contains("does not name a host/owner/repo"), "{w}");
+    assert_eq!(env.gh_calls(), 0);
 }
 
 #[test]
@@ -2319,13 +2487,26 @@ fn auto_detect_runs_only_as_the_coordinator_with_fresh_orca_state() {
     ok(&env.sr_in(&wt, &["note", "pushed it"], &detect));
     let with_task = [("SR_DETECT_MAX", "2"), ("SR_TASK", "T-1")];
     ok(&env.sr_in(&env.repo, &["task", "list"], &with_task));
+    // A worker that has cd'd to the repo root is still known by Orca's terminal environment.
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "succeeded", "liveness": "exited", "terminal": "term_w1"}]));
+    let orca_wt = format!("repo1::{}", wt.display());
+    let in_orca_wt = [("SR_DETECT_MAX", "2"), ("ORCA_WORKTREE_ID", orca_wt.as_str())];
+    ok(&env.sr_in(&env.repo, &["task", "list"], &in_orca_wt));
+    let in_worker_term = [("SR_DETECT_MAX", "2"), ("ORCA_TERMINAL_HANDLE", "term_w1")];
+    ok(&env.sr_in(&env.repo, &["task", "list"], &in_worker_term));
     fs::write(env.root.join("fail_workers"), "").unwrap();
     ok(&env.sr_detect(&["task", "list"], &[]));
     fs::remove_file(env.root.join("fail_workers")).unwrap();
     assert_eq!(env.task("T-1")["task"]["status"], "review");
     assert!(wt.is_dir());
 
-    ok(&env.sr_detect(&["task", "list"], &[]));
+    let coordinator = format!("repo1::{repo}");
+    let coordinator_term = [
+        ("ORCA_TERMINAL_HANDLE", "term_coord"),
+        ("ORCA_WORKTREE_ID", coordinator.as_str()),
+    ];
+    ok(&env.sr_detect(&["task", "list"], &coordinator_term));
     assert_eq!(env.task("T-1")["task"]["status"], "done");
 }
 

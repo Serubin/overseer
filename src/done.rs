@@ -86,6 +86,7 @@ pub struct Gate {
     trunk: String,
     has_remote: bool,
     branch: String,
+    shared: Vec<String>,
     deadline: Option<Instant>,
     trunk_ref: OnceCell<Result<String, String>>,
     remote_ref: OnceCell<Result<Option<(String, String)>, String>>,
@@ -93,12 +94,15 @@ pub struct Gate {
 }
 
 impl Gate {
+    /// `shared` names branches that are never a task's own remote branch (the trunk is always
+    /// one), so an upstream on one of them is ignored.
     pub fn new(
         repo: &Path,
         done_when: DoneWhen,
         trunk: &str,
         has_remote: bool,
         branch: &str,
+        shared: Vec<String>,
         deadline: Option<Instant>,
     ) -> Self {
         Gate {
@@ -107,6 +111,7 @@ impl Gate {
             trunk: trunk.to_owned(),
             has_remote,
             branch: branch.to_owned(),
+            shared,
             deadline,
             trunk_ref: OnceCell::new(),
             remote_ref: OnceCell::new(),
@@ -210,9 +215,11 @@ impl Gate {
             if !self.has_remote {
                 return Ok(format!("refs/heads/{}", self.trunk));
             }
-            match git::run_by(
+            let tracking = format!("refs/remotes/origin/{}", self.trunk);
+            match git::fetch_by(
                 &self.repo,
                 &["fetch", "--quiet", "origin", &self.trunk],
+                &[&tracking],
                 self.deadline,
             ) {
                 Ok((true, _, _)) => Ok(format!("refs/remotes/origin/{}", self.trunk)),
@@ -229,6 +236,8 @@ impl Gate {
     }
 
     /// The task branch's upstream on origin, else `sr/t-<n>`; must be a valid branch name.
+    /// Tasks started before D-13 track `origin/<base>`, so an upstream on the trunk, origin's
+    /// HEAD or any other shared branch is not the task's and is ignored.
     fn remote_branch_name(&self) -> Result<String, String> {
         let get = |k: &str| {
             git::run(
@@ -242,6 +251,7 @@ impl Gate {
             (Some("origin"), Some(m)) => m
                 .strip_prefix("refs/heads/")
                 .map(str::to_owned)
+                .filter(|rb| !self.is_shared(rb))
                 .unwrap_or_else(|| self.branch.clone()),
             _ => self.branch.clone(),
         };
@@ -254,15 +264,27 @@ impl Gate {
         }
     }
 
+    fn is_shared(&self, rb: &str) -> bool {
+        if rb == self.trunk || self.shared.iter().any(|s| s == rb) {
+            return true;
+        }
+        git::run(
+            &self.repo,
+            &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+        )
+        .is_ok_and(|h| h.strip_prefix("refs/remotes/origin/") == Some(rb))
+    }
+
     /// Fetches the remote branch; `Ok(None)` when origin does not have it.
     fn remote_ref(&self) -> &Result<Option<(String, String)>, String> {
         self.remote_ref.get_or_init(|| {
             let rb = self.remote_branch_name()?;
             let full = format!("refs/remotes/origin/{rb}");
             let spec = format!("+refs/heads/{rb}:{full}");
-            match git::run_by(
+            match git::fetch_by(
                 &self.repo,
                 &["fetch", "--quiet", "--no-tags", "origin", &spec],
+                &[&full],
                 self.deadline,
             ) {
                 Ok((true, _, _)) => Ok(Some((rb, full))),
@@ -284,11 +306,15 @@ fn find_pr(repo: &Path, head: &str, deadline: Option<Instant>) -> Result<Option<
 }
 
 fn lookup_pr(repo: &Path, head: &str, deadline: Option<Instant>) -> Result<Option<String>> {
+    let Some(gh_repo) = origin_gh_repo(repo) else {
+        bail!("origin's URL does not name a host/owner/repo, so gh cannot be pointed at it");
+    };
     let bin = std::env::var_os("SR_GH").unwrap_or_else(|| "gh".into());
     let mut cmd = Command::new(bin);
     cmd.current_dir(repo).env("GH_PROMPT_DISABLED", "1").args([
         "pr",
         "list",
+        &format!("--repo={gh_repo}"),
         "--head",
         head,
         "--state",
@@ -318,6 +344,39 @@ fn lookup_pr(repo: &Path, head: &str, deadline: Option<Instant>) -> Result<Optio
         })
         .and_then(|p| p.get("url").and_then(Value::as_str))
         .map(str::to_owned))
+}
+
+/// Origin as `host/owner/repo` for `gh --repo`, so gh never picks another remote such as a
+/// fork's `upstream`. Tries the configured URL, then the one `insteadOf` rewrites it to.
+fn origin_gh_repo(repo: &Path) -> Option<String> {
+    let raw = git::run(repo, &["config", "--get", "remote.origin.url"]).ok();
+    raw.as_deref()
+        .and_then(parse_gh_repo)
+        .or_else(|| git::origin_url(repo).as_deref().and_then(parse_gh_repo))
+}
+
+/// `host/owner/repo` from an https, ssh or scp-style URL; `None` for anything else.
+fn parse_gh_repo(url: &str) -> Option<String> {
+    let (authority, path) = match url.split_once("://") {
+        Some(("https" | "http" | "ssh" | "git", rest)) => rest.split_once('/')?,
+        Some(_) => return None,
+        None => url.split_once(':')?,
+    };
+    let host = authority.rsplit('@').next()?;
+    let host = if url.contains("://") {
+        host.split(':').next()?
+    } else {
+        host
+    };
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, name) = path.split_once('/')?;
+    let word = |w: &str| {
+        !w.is_empty()
+            && !w.starts_with(['-', '.'])
+            && w.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    };
+    (word(host) && word(owner) && word(name)).then(|| format!("{host}/{owner}/{name}"))
 }
 
 #[cfg(test)]
@@ -366,7 +425,7 @@ mod tests {
     }
 
     fn gate(repo: &Path) -> Gate {
-        Gate::new(repo, DoneWhen::Pushed, "main", true, "sr/t-1", None)
+        Gate::new(repo, DoneWhen::Pushed, "main", true, "sr/t-1", Vec::new(), None)
     }
 
     #[test]
@@ -410,6 +469,54 @@ mod tests {
         let tip = git_in(&repo, &["rev-parse", "sr/t-1"]);
         let v = gate(&repo).check(&tip).unwrap();
         assert_eq!(v, Verdict::Met("its work is on origin/spr/main/abc".into()));
+    }
+
+    #[test]
+    fn upstream_on_the_trunk_or_a_shared_branch_is_not_the_remote_branch() {
+        let (_d, repo) = with_origin();
+        git_in(&repo, &["push", "-q", "origin", "main:release"]);
+        let tip = git_in(&repo, &["rev-parse", "sr/t-1~1"]);
+        git_in(&repo, &["branch", "-q", "-f", "sr/t-1", &tip]);
+        for up in ["origin/main", "origin/release"] {
+            git_in(&repo, &["branch", "-q", "--set-upstream-to", up, "sr/t-1"]);
+            let shared = vec!["release".to_owned()];
+            let g = Gate::new(&repo, DoneWhen::Pushed, "main", true, "sr/t-1", shared, None);
+            let v = g.check(&tip).unwrap();
+            assert!(
+                matches!(&v, Verdict::Met(d) if d == "its work is on origin/main"),
+                "{up}: only the landed fallback may pass an untouched branch: {v:?}"
+            );
+            let g = Gate::new(&repo, DoneWhen::Pushed, "main", true, "sr/t-1", vec![], None);
+            let v = g.on_remote(&tip).unwrap();
+            if up == "origin/main" {
+                assert!(
+                    matches!(&v, Verdict::Unmet(d) if d.contains("origin has no branch sr/t-1")),
+                    "the trunk is always shared: {v:?}"
+                );
+            } else {
+                assert_eq!(v, Verdict::Met("its work is on origin/release".into()), "unlisted");
+            }
+        }
+        git_in(&repo, &["push", "-q", "origin", "sr/t-1"]);
+        git_in(&repo, &["branch", "-q", "--set-upstream-to", "origin/main", "sr/t-1"]);
+        let v = gate(&repo).on_remote(&tip).unwrap();
+        assert_eq!(v, Verdict::Met("its work is on origin/sr/t-1".into()));
+    }
+
+    #[test]
+    fn gh_repo_comes_from_origins_url() {
+        for (url, want) in [
+            ("git@github.com:acme/widgets.git", Some("github.com/acme/widgets")),
+            ("https://github.com/acme/widgets", Some("github.com/acme/widgets")),
+            ("https://u@ghe.example:8443/acme/widgets.git/", Some("ghe.example/acme/widgets")),
+            ("ssh://git@github.com:22/acme/widgets.git", Some("github.com/acme/widgets")),
+            ("/srv/git/widgets.git", None),
+            ("file:///srv/acme/widgets.git", None),
+            ("https://github.com/acme/widgets/extra", None),
+            ("git@github.com:-x/widgets", None),
+        ] {
+            assert_eq!(parse_gh_repo(url).as_deref(), want, "{url}");
+        }
     }
 
     #[test]
