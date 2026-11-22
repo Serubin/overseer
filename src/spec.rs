@@ -416,6 +416,7 @@ mod tests {
         let out = render_builder_followup(&task(), &plan(), false, HOSTILE).unwrap();
         check_blocks(&out, &["SR-PLAN", "SR-FINDINGS"]);
         assert!(out.contains("fix review findings"));
+        assert!(out.contains("Never run\n   `sr plan approve` or `sr plan request-changes`"));
         assert!(!out.contains("validation gate runs again"));
         let out = render_builder_followup(&task(), &plan(), true, HOSTILE).unwrap();
         assert!(out.contains("validation gate runs again"));

@@ -217,8 +217,9 @@ state change goes through `sr`.
    ```
 
    `--rev` must be the latest revision and `--sha` at least 12 hex characters of its sha256,
-   so the decision covers exactly the text the user saw. Both are refused from a task worktree
-   or with `SR_TASK` set: a worker never decides its own plan. `sr` relays the decision as the
+   so the decision covers exactly the text the user saw. Both are refused from a task worktree,
+   with `SR_TASK` set, when Orca's `ORCA_WORKTREE_ID` names a task worktree, or when
+   `ORCA_TERMINAL_HANDLE` is a terminal a worker ran in: a worker never decides its own plan. `sr` relays the decision as the
    answer to the builder's question; the builder confirms with `sr plan status` before it
    builds. A new revision voids an earlier approval and needs its own.
 3. **Build.** The builder implements the approved plan, commits, and sends `worker_done`.
@@ -239,7 +240,9 @@ state change goes through `sr`.
 latest findings and step results. `sr` never starts a worker on its own.
 
 A verdict is rejected when the worktree's `HEAD` or a tracked file changed under the reviewer
-or validator. Three failed rounds (reviews and gates) against one approved plan, or three
+or validator; that attempt then ends without a verdict and cannot submit again, and the next
+`sr task advance` starts a fresh one. Untracked files that no ignore rule covers are listed in
+the verdict event but do not reject it. Three failed rounds (reviews and gates) against one approved plan, or three
 reviewers or validators in a row that end without a verdict, make the task
 `needs_attention`; after the user decides, `sr task advance T-1 --allow-another-round`
 records that and continues.

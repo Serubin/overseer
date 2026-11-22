@@ -237,7 +237,10 @@ mod tests {
     fn pipeline_migration_keeps_waits_and_their_triggers() {
         let conn = Connection::open_in_memory().unwrap();
         configure(&conn).unwrap();
-        let before = MIGRATIONS.len() - 1;
+        let before = MIGRATIONS
+            .iter()
+            .position(|m| *m == include_str!("migrations/0005_pipeline.sql"))
+            .unwrap();
         for sql in &MIGRATIONS[..before] {
             conn.execute_batch(sql).unwrap();
         }

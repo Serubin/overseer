@@ -480,7 +480,7 @@ mod tests {
         assert!(!html.contains("<script>x"));
         let ready_at = html.find("lane lane-ready").unwrap();
         let review_at = html.find("lane lane-review").unwrap();
-        assert!(ready_at < review_at, "Ready comes before Review");
+        assert!(review_at < ready_at, "Ready comes after Review");
     }
 
     #[test]

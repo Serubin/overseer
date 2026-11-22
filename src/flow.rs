@@ -193,20 +193,57 @@ fn require_open(conn: &Connection, t: &TaskRow) -> Result<()> {
 
 /// Why the caller looks like a worker, if it does.
 fn worker_context(conn: &Connection) -> Result<Option<String>> {
-    if let Ok(t) = std::env::var("SR_TASK")
-        && !t.is_empty()
-    {
+    worker_context_at(conn, &app::cwd_top()?)
+}
+
+/// Why a command run from `cwd_top` looks like a worker: `SR_TASK`, a cwd or Orca worktree
+/// (`$ORCA_WORKTREE_ID`) that is a task worktree, or an Orca terminal an attempt ran in.
+pub(crate) fn worker_context_at(conn: &Connection, cwd_top: &str) -> Result<Option<String>> {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    if let Some(t) = env("SR_TASK") {
         return Ok(Some(format!("SR_TASK={t} is set")));
     }
-    let top = app::cwd_top()?;
-    let task: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM task WHERE worktree = ?1",
-            params![top],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(task.map(|t| format!("{top} is the worktree of T-{t}")))
+    if let Some(t) = task_at_worktree(conn, cwd_top)? {
+        return Ok(Some(format!("{cwd_top} is the worktree of T-{t}")));
+    }
+    if let Some(id) = env("ORCA_WORKTREE_ID") {
+        let path = id.split_once("::").map_or(id.as_str(), |(_, p)| p);
+        if let Some(t) = task_at_worktree(conn, path)? {
+            return Ok(Some(format!(
+                "ORCA_WORKTREE_ID names {path}, the worktree of T-{t}"
+            )));
+        }
+    }
+    if let Some(term) = env("ORCA_TERMINAL_HANDLE") {
+        let task: Option<i64> = conn
+            .query_row(
+                "SELECT task_id FROM attempt WHERE terminal = ?1 LIMIT 1",
+                params![term],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(t) = task {
+            return Ok(Some(format!(
+                "ORCA_TERMINAL_HANDLE={term} is a worker terminal of T-{t}"
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// The task whose worktree is `path`, compared after resolving symlinks on both sides.
+fn task_at_worktree(conn: &Connection, path: &str) -> Result<Option<i64>> {
+    let real = |p: &str| std::fs::canonicalize(p).ok();
+    let want = real(path);
+    let mut stmt =
+        conn.prepare_cached("SELECT id, worktree FROM task WHERE worktree IS NOT NULL")?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .find(|(_, wt)| wt == path || (want.is_some() && real(wt) == want))
+        .map(|(id, _)| id))
 }
 
 fn read_input(path: &Path, limit: usize, what: &str) -> Result<String> {
@@ -235,6 +272,19 @@ fn changes(worktree: &str) -> Result<(Vec<String>, Vec<String>)> {
         .map(str::to_owned)
         .partition(|l| l.starts_with("??"));
     Ok((tracked, untracked))
+}
+
+/// Every untracked path no ignore rule covers, one per file rather than per directory.
+fn untracked_files(worktree: &str) -> Result<Vec<String>> {
+    let out = git::run(
+        Path::new(worktree),
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?;
+    Ok(out
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 fn require_clean(t: &TaskRow, worktree: &str, before: &str) -> Result<()> {
@@ -560,7 +610,8 @@ pub fn plan_decide(
                 Err(e) => {
                     eprintln!(
                         "sr: warning: the decision is recorded, but relaying it to the builder \
-                         failed: {e:#}\nRelay it with: sr answer Q-{qid} '{text}'"
+                         failed: {e:#}\nRelay it with: sr answer Q-{qid} {}",
+                        shell_quote(&text)
                     );
                 }
             }
@@ -1122,6 +1173,18 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
     if exists {
         bail!("dispatch {dispatch} already submitted its verdict");
     }
+    let rejected: bool = ctx.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_event WHERE attempt_id = ?1 AND kind = 'verdict_rejected')",
+        params![aid],
+        |r| r.get(0),
+    )?;
+    if rejected {
+        bail!(
+            "dispatch {dispatch} had a verdict rejected, so this {what} attempt has ended without \
+             a verdict; report with worker_done and `sr task advance` starts a fresh {}",
+            role.as_str()
+        );
+    }
     let (plan_id, head_sha) = plan_id
         .zip(head_sha)
         .context("internal: this attempt has no plan or commit to judge")?;
@@ -1156,7 +1219,7 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
     };
     let worktree = t.worktree()?;
     let now = head(worktree)?;
-    let (tracked, untracked) = changes(worktree)?;
+    let (tracked, _) = changes(worktree)?;
     if now != head_sha || !tracked.is_empty() {
         let mut why = Vec::new();
         if now != head_sha {
@@ -1176,13 +1239,27 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
             None,
         )?;
         bail!(
-            "verdict rejected: {why}. A {} never changes the code; this {what} round does not count",
+            "verdict rejected: {why}. A {} never changes the code; this {what} attempt has ended \
+             without a verdict, so report with worker_done",
             role.as_str()
         );
     }
     let mut summary = summary;
+    let untracked = untracked_files(worktree)?;
     if !untracked.is_empty() {
-        summary.push_str(&format!(" (untracked files present: {})", untracked.len()));
+        const SHOWN: usize = 20;
+        let mut list: Vec<String> = untracked
+            .iter()
+            .take(SHOWN)
+            .map(|p| format!("{p:?}"))
+            .collect();
+        if untracked.len() > SHOWN {
+            list.push(format!("and {} more", untracked.len() - SHOWN));
+        }
+        summary.push_str(&format!(
+            " (untracked files not ignored: {})",
+            list.join(", ")
+        ));
     }
     let tx = ctx.conn.transaction()?;
     let ev = store::add_event(
@@ -1417,4 +1494,24 @@ pub fn print_pipeline(v: &PipelineView) {
 
 fn short(sha: &str) -> &str {
     &sha[..12.min(sha.len())]
+}
+
+/// `s` as one POSIX shell word.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shell_quote;
+
+    #[test]
+    fn shell_quote_survives_quotes_and_metacharacters() {
+        let text = "don't; $(echo injected) `id` \"x\"\nline 2 \\ '";
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("printf %s {}", shell_quote(text))])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), text);
+    }
 }

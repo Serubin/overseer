@@ -29,8 +29,8 @@ impl Status {
     pub const ALL: [Status; 9] = [
         Status::NeedsAttention,
         Status::Waiting,
-        Status::Ready,
         Status::Review,
+        Status::Ready,
         Status::InProgress,
         Status::Todo,
         Status::Failed,
@@ -184,6 +184,7 @@ pub fn derive(f: &TaskFacts) -> Status {
     match f.stage {
         Some(Stage::Ready) => return Status::Ready,
         Some(Stage::AwaitingBuild) => return Status::Todo,
+        Some(Stage::PlanChanges) => return Status::InProgress,
         Some(
             Stage::AwaitingReview
             | Stage::ReviewFailed
@@ -477,6 +478,20 @@ mod tests {
         ] {
             assert_eq!(derive(&f(s, built.clone())), Status::NeedsAttention, "{s}");
         }
+        for a in [vec![running()], built.clone(), vec![ended("failed")]] {
+            assert_eq!(
+                derive(&f(Stage::PlanChanges, a.clone())),
+                if a[0].is_failed() {
+                    Status::Failed
+                } else {
+                    Status::InProgress
+                },
+                "plan_changes with {a:?}"
+            );
+        }
+        let mut asked = f(Stage::PlanChanges, vec![running()]);
+        asked.open_wait_kinds = vec!["user_input".into()];
+        assert_eq!(derive(&asked), Status::Waiting);
         let mut waiting = f(Stage::PlanApproval, vec![running()]);
         waiting.open_wait_kinds = vec!["plan_approval".into()];
         assert_eq!(derive(&waiting), Status::Waiting);
