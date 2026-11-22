@@ -1,10 +1,12 @@
-//! Cleanup after `sr task done|cancel` (D-4, D-12): terminals, worktree, branch, trust.
+//! Cleanup after `sr task done|cancel` (D-12, D-13): terminals, worktree, branch, trust.
 
 use std::path::Path;
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
 
+use crate::done::{self, DoneWhen, Gate, Verdict};
 use crate::orca::Orca;
 use crate::status::AttemptFacts;
 use crate::{git, orca, store, trust};
@@ -28,6 +30,10 @@ pub struct Options {
     pub worker_ended: bool,
     /// The workspace a rerun must confirm, when the task is in another one (D-11).
     pub rerun_workspace: Option<String>,
+    /// Bounds every network call; set for automatic closes so a slow remote cannot hang a command.
+    pub deadline: Option<Instant>,
+    /// Print step lines to stderr, so a command's own stdout (JSON, say) stays clean.
+    pub to_stderr: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +56,7 @@ impl Outcome {
 struct Step<'a> {
     conn: &'a Connection,
     task_id: i64,
+    to_stderr: bool,
 }
 
 impl Step<'_> {
@@ -71,6 +78,8 @@ impl Step<'_> {
         let line = format!("cleanup  {step:<9} {body}");
         if outcome == Outcome::Failed {
             eprintln!("sr: warning: {line}");
+        } else if self.to_stderr {
+            eprintln!("{line}");
         } else {
             println!("{line}");
         }
@@ -83,12 +92,13 @@ struct TaskRow {
     trunk: String,
     repo_path: String,
     remote: Option<String>,
+    done_when: Option<String>,
     configs: Vec<String>,
 }
 
 fn load(conn: &Connection, id: i64) -> Result<TaskRow> {
-    let (worktree, branch, trunk, repo_path, remote, ws_id) = conn.query_row(
-        "SELECT t.worktree, t.branch, r.default_base, r.path, r.remote, w.id
+    let (worktree, branch, trunk, repo_path, remote, done_when, ws_id) = conn.query_row(
+        "SELECT t.worktree, t.branch, r.default_base, r.path, r.remote, r.done_when, w.id
          FROM task t JOIN workspace w ON w.id = t.workspace_id JOIN repo r ON r.id = w.repo_id
          WHERE t.id = ?1",
         params![id],
@@ -99,7 +109,8 @@ fn load(conn: &Connection, id: i64) -> Result<TaskRow> {
                 r.get(2)?,
                 r.get(3)?,
                 r.get(4)?,
-                r.get::<_, i64>(5)?,
+                r.get(5)?,
+                r.get::<_, i64>(6)?,
             ))
         },
     )?;
@@ -113,6 +124,7 @@ fn load(conn: &Connection, id: i64) -> Result<TaskRow> {
         trunk,
         repo_path,
         remote,
+        done_when,
         configs,
     })
 }
@@ -120,7 +132,11 @@ fn load(conn: &Connection, id: i64) -> Result<TaskRow> {
 /// Runs every cleanup step for a task that has just been closed. Never fails the close:
 /// each step's result, including failures, is recorded as a `cleanup_*` event.
 pub fn run(conn: &Connection, orca: &Orca, id: i64, opts: &Options) {
-    let step = Step { conn, task_id: id };
+    let step = Step {
+        conn,
+        task_id: id,
+        to_stderr: opts.to_stderr,
+    };
     let t = match load(conn, id) {
         Ok(t) => t,
         Err(e) => {
@@ -178,10 +194,10 @@ pub fn run(conn: &Connection, orca: &Orca, id: i64, opts: &Options) {
         return;
     };
     let repo = Path::new(&t.repo_path);
-    let base = if opts.keep_worktree {
+    let gate = if opts.keep_worktree {
         Err("--keep-worktree".to_owned())
     } else {
-        trunk_ref(repo, &t)
+        gate_for(repo, &t, opts.deadline)
     };
 
     let (outcome, detail) = if opts.keep_worktree {
@@ -189,9 +205,9 @@ pub fn run(conn: &Connection, orca: &Orca, id: i64, opts: &Options) {
     } else if !Path::new(&worktree).exists() {
         (Outcome::Skipped, format!("{worktree} is already gone"))
     } else {
-        match &base {
+        match &gate {
             Err(why) => (Outcome::Skipped, format!("kept {worktree}: {why}")),
-            Ok(base) => match remove_worktree(repo, &worktree, base) {
+            Ok(gate) => match remove_worktree(repo, &worktree, gate) {
                 Ok(Ok(d)) => (Outcome::Taken, d),
                 Ok(Err(why)) => (Outcome::Skipped, format!("kept {worktree}: {why}")),
                 Err(e) => (Outcome::Failed, format!("kept {worktree}: {e:#}")),
@@ -201,18 +217,26 @@ pub fn run(conn: &Connection, orca: &Orca, id: i64, opts: &Options) {
     step.record("worktree", outcome, &detail);
     let worktree_gone = !Path::new(&worktree).exists();
 
-    let (outcome, detail) = match (&t.branch, &base, worktree_gone) {
+    let (outcome, detail) = match (&t.branch, &gate, worktree_gone) {
         (None, _, _) => (Outcome::Skipped, "the task has no branch".to_owned()),
         (Some(_), _, _) if opts.keep_worktree => (Outcome::Skipped, "--keep-worktree".to_owned()),
         (Some(b), Err(why), _) => (Outcome::Skipped, format!("kept {b}: {why}")),
         (Some(b), Ok(_), false) => (Outcome::Skipped, format!("kept {b}: its worktree remains")),
-        (Some(b), Ok(base), true) => match delete_branch(repo, b, base) {
+        (Some(b), Ok(gate), true) => match delete_branch(repo, b, gate) {
             Ok(Ok(d)) => (Outcome::Taken, d),
             Ok(Err(why)) => (Outcome::Skipped, format!("kept {b}: {why}")),
             Err(e) => (Outcome::Failed, format!("kept {b}: {e:#}")),
         },
     };
     step.record("branch", outcome, &detail);
+    if let Some(url) = gate.as_ref().ok().and_then(Gate::pr_url)
+        && let Err(e) = conn.execute(
+            "UPDATE task SET pr_url = ?2 WHERE id = ?1",
+            params![id, url],
+        )
+    {
+        eprintln!("sr: warning: could not record the PR of T-{id}: {e:#}");
+    }
 
     let (outcome, detail) = if opts.keep_worktree {
         (
@@ -260,9 +284,13 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
         })?
         .collect::<rusqlite::Result<_>>()?;
     // A start Orca reported failed never ran the task, so its leftover terminal is releasable.
-    let (mut running, mut gone) = (Vec::new(), Vec::new());
+    let (mut running, mut gone, mut reported) = (Vec::new(), Vec::new(), Vec::new());
     for (aid, dispatch, facts, already, start_failed, terminal) in &attempts {
         if *already || *start_failed || !facts.may_be_live() {
+            continue;
+        }
+        if facts.reported() {
+            reported.push((*aid, dispatch.clone(), facts.outcome.clone().unwrap_or_default()));
             continue;
         }
         match unreported(
@@ -281,6 +309,22 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
         return Ok(Released::Running(running));
     }
     let (mut released, mut failed) = (Vec::new(), Vec::new());
+    let mut held = Vec::new();
+    for (aid, dispatch, outcome) in &reported {
+        match release_reported(orca, id, dispatch, outcome) {
+            Ok(note) => {
+                store::add_event(conn, id, Some(*aid), "worker_released", "sr", Some(&note), None)?;
+                released.push(dispatch.clone());
+            }
+            Err(why) => held.push(why),
+        }
+    }
+    if !held.is_empty() {
+        if !released.is_empty() {
+            held.push(format!("released {}", released.join(", ")));
+        }
+        return Ok(Released::Running(held));
+    }
     for (aid, note) in &gone {
         let confirmed = format!("{note}; the coordinator confirmed it ended (--worker-ended)");
         for (kind, actor, body) in [
@@ -296,7 +340,7 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
         released.push(confirmed);
     }
     for (aid, dispatch, _, already, _, _) in attempts {
-        if already || gone.iter().any(|g| g.0 == aid) {
+        if already || gone.iter().any(|g| g.0 == aid) || reported.iter().any(|r| r.0 == aid) {
             continue;
         }
         let res = orca.run([
@@ -329,6 +373,43 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
         }
     }
     Ok(Released::Done { released, failed })
+}
+
+/// Releases a worker that reported `outcome` but whose terminal may be live. Only Orca answering
+/// `released` or `already_released` ends it; `retained`, `release_pending` and anything else keep
+/// it blocking. `Err` says why and how to unblock.
+fn release_reported(orca: &Orca, id: i64, dispatch: &str, outcome: &str) -> Result<String, String> {
+    let held = |what: String| {
+        format!(
+            "worker {dispatch} reported {outcome} but {what}; close its terminal or wait for \
+             Orca's auto-release, then rerun `sr task cleanup T-{id}`"
+        )
+    };
+    let res = orca.json([
+        "orchestration",
+        "worker-release",
+        "--dispatch",
+        dispatch,
+        "--json",
+    ]);
+    let v = res.map_err(|e| held(format!("worker-release failed: {e:#}")))?;
+    let state = v.get("state").and_then(serde_json::Value::as_str);
+    match state {
+        Some(s @ ("released" | "already_released")) => Ok(format!(
+            "released the terminal of {dispatch} ({s}) after it reported {outcome}"
+        )),
+        other => {
+            let reason = v
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .map(|r| format!(": {r}"))
+                .unwrap_or_default();
+            Err(held(format!(
+                "Orca did not release its terminal ({}{reason})",
+                other.unwrap_or("no release state")
+            )))
+        }
+    }
 }
 
 /// Whether a worker Orca last saw live may be treated as ended. Orca forgetting its dispatch
@@ -399,23 +480,29 @@ fn unreported(
     }
 }
 
-/// The repo's trunk (not the task's start base): `origin/<trunk>` freshly fetched with a remote.
-/// `Err(why)` when the fetch failed, since a stale `origin/<trunk>` cannot prove anything.
-fn trunk_ref(repo: &Path, t: &TaskRow) -> Result<String, String> {
-    if t.remote.is_none() {
-        return Ok(format!("refs/heads/{}", t.trunk));
-    }
-    match git::run(repo, &["fetch", "--quiet", "origin", &t.trunk]) {
-        Ok(_) => Ok(format!("refs/remotes/origin/{}", t.trunk)),
-        Err(e) => Err(format!(
-            "could not fetch origin/{}, so landed cannot be judged: {e:#}",
-            t.trunk
-        )),
-    }
+/// The gate for the repo's done-when rule; `Err(why)` when the rule is unset or unusable.
+fn gate_for(repo: &Path, t: &TaskRow, deadline: Option<Instant>) -> Result<Gate, String> {
+    let Some(dw) = t.done_when.as_deref() else {
+        return Err(format!(
+            "done-when is not set for {}; {}",
+            t.repo_path,
+            done::SET_HINT
+        ));
+    };
+    let dw = DoneWhen::parse(dw).map_err(|e| format!("{e:#}"))?;
+    let branch = t.branch.as_deref().unwrap_or_default();
+    Ok(Gate::new(
+        repo,
+        dw,
+        &t.trunk,
+        t.remote.is_some(),
+        branch,
+        deadline,
+    ))
 }
 
 /// `origin/main` for `refs/remotes/origin/main`, `main` for `refs/heads/main`.
-fn short_ref(full: &str) -> &str {
+pub(crate) fn short_ref(full: &str) -> &str {
     full.trim_start_matches("refs/remotes/")
         .trim_start_matches("refs/heads/")
 }
@@ -470,7 +557,7 @@ pub fn unlanded(repo: &Path, base: &str, tip: &str) -> Result<Option<String>> {
 }
 
 /// The object id `rev` names, read without replace refs; grafts never change a ref's value.
-fn raw_commit(repo: &Path, rev: &str) -> Result<String> {
+pub(crate) fn raw_commit(repo: &Path, rev: &str) -> Result<String> {
     git::run(
         repo,
         &[
@@ -497,12 +584,12 @@ fn supports_isolated_merge(version: &str) -> bool {
 /// A fresh bare repo borrowing `repo`'s objects through alternates: no refs, replace refs,
 /// grafts, shallow file, commit-graph, config, merge driver or attribute (`.gitattributes`,
 /// `info/attributes`, global or system) of `repo` applies, but its objects are trusted as stored.
-struct Scratch {
+pub(crate) struct Scratch {
     dir: tempfile::TempDir,
 }
 
 impl Scratch {
-    fn new(repo: &Path) -> Result<Self> {
+    pub(crate) fn new(repo: &Path) -> Result<Self> {
         let objects = git::run(
             repo,
             &[
@@ -534,7 +621,7 @@ impl Scratch {
     }
 
     /// Runs git in the scratch repo; an exit code outside `ok` is an error.
-    fn git(&self, args: &[&str], ok: &[i32]) -> Result<(i32, String)> {
+    pub(crate) fn git(&self, args: &[&str], ok: &[i32]) -> Result<(i32, String)> {
         let out = clean_git_env(std::process::Command::new("git"))
             .arg("-C")
             .arg(self.dir.path())
@@ -707,8 +794,17 @@ fn list_some(paths: &[String]) -> String {
     s
 }
 
-/// Removes a clean, landed worktree. `Ok(Err(why))` means it was kept on purpose.
-fn remove_worktree(repo: &Path, worktree: &str, base: &str) -> Result<Result<String, String>> {
+/// Why a tip does not meet the gate, or `None` with the detail when it does.
+fn gate_says(gate: &Gate, tip: &str) -> Result<Result<String, String>> {
+    let rule = gate.done_when().as_str();
+    Ok(match gate.check(tip)? {
+        Verdict::Met(d) => Ok(d),
+        Verdict::Unmet(d) | Verdict::Unknown(d) => Err(format!("{d} (done when {rule})")),
+    })
+}
+
+/// Removes a clean worktree whose work meets the gate. `Ok(Err(why))` means it was kept on purpose.
+fn remove_worktree(repo: &Path, worktree: &str, gate: &Gate) -> Result<Result<String, String>> {
     let wt = Path::new(worktree);
     let dirty = git::run(wt, &["status", "--porcelain=v1", "--untracked-files=all"])?;
     if !dirty.is_empty() {
@@ -727,9 +823,10 @@ fn remove_worktree(repo: &Path, worktree: &str, base: &str) -> Result<Result<Str
         }
     }
     let head = raw_commit(wt, "HEAD")?;
-    if let Some(why) = unlanded(repo, base, &head)? {
-        return Ok(Err(why));
-    }
+    let met = match gate_says(gate, &head)? {
+        Ok(d) => d,
+        Err(why) => return Ok(Err(why)),
+    };
     let status = git::run(
         wt,
         &[
@@ -770,7 +867,7 @@ fn remove_worktree(repo: &Path, worktree: &str, base: &str) -> Result<Result<Str
     }
     git::run(repo, &["worktree", "remove", worktree])
         .context("git worktree remove (without --force)")?;
-    let mut detail = format!("removed {worktree}; its work is on {}", short_ref(base));
+    let mut detail = format!("removed {worktree}; {met}");
     if !output.is_empty() {
         detail.push_str(&format!("; build output deleted: {}", list_some(&output)));
     }
@@ -856,8 +953,8 @@ fn unreadable(path: &Path, e: &std::io::Error) -> String {
     )
 }
 
-/// Deletes a landed branch that no worktree has checked out or is rebasing.
-fn delete_branch(repo: &Path, branch: &str, base: &str) -> Result<Result<String, String>> {
+/// Deletes a branch whose tip meets the gate and that no worktree has checked out or is rebasing.
+fn delete_branch(repo: &Path, branch: &str, gate: &Gate) -> Result<Result<String, String>> {
     let full = format!("refs/heads/{branch}");
     if !git::ref_exists(repo, &full) {
         return Ok(Err("it no longer exists".into()));
@@ -872,7 +969,7 @@ fn delete_branch(repo: &Path, branch: &str, base: &str) -> Result<Result<String,
         return Ok(Err(why));
     }
     let sha = raw_commit(repo, &full)?;
-    if let Some(why) = unlanded(repo, base, &sha)? {
+    if let Err(why) = gate_says(gate, &sha)? {
         return Ok(Err(why));
     }
     delete_if_at(repo, branch, &sha)

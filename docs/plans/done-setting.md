@@ -304,3 +304,27 @@ All must pass before reporting:
    asked before implementing that part.
 
 Out of scope: pushing, PR creation, remote-branch deletion, verifier flow (D-10), the UI.
+
+## Implementation notes
+
+Where the build differs from the text above, and why:
+
+- **Reported means settled too.** A worker counts as reported only while its outcome is
+  recorded *and* Orca's state is `succeeded` or `failed`. `attempt.outcome` never clears, so
+  outcome alone would let sr release a worker Orca shows working again (state `ready`) after
+  a follow-up. Such a worker blocks as before.
+- **Release state.** `worker-release --json` prints `{"result": {"dispatchId", "state",
+  "reason", ...}}`, with `state` one of `released`, `already_released`, `retained`,
+  `release_pending`, `release_unknown` (read from Orca's bundled CLI,
+  `worker-release-agent-view.js`). Parsing is as in section 5.
+- **Init check order.** `sr init` reads the workspace with the read-only `orca worktree
+  show` first (the repo path comes from it), then refuses a missing `--done-when` before any
+  Orca call that changes state (`repo set`, `run-create`).
+- **Cleanup after a failed trunk fetch.** The gate fetches lazily, so with `merged` the
+  branch step now reports "its worktree remains" rather than repeating the fetch error the
+  worktree step already recorded.
+- **`pr_url`** is stored by cleanup as well as by detection, and `sr task show` prints it.
+- **Timeouts** read `timed out (sr gives network checks a fixed time budget)`, without the
+  elapsed time, so a repeated timeout is the same `done_check` and is not recorded twice.
+- `sr task start` now creates the worktree from the resolved start commit (`start_sha`)
+  rather than the ref name, so the recorded sha is exactly what the branch started at.

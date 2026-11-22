@@ -9,7 +9,8 @@ use serde_json::Value;
 
 use crate::orca::{self, Orca};
 use crate::status::{self, Status};
-use crate::{cleanup, db, git, ingest, spec, store, trust, view};
+use crate::done::{self, DoneWhen};
+use crate::{cleanup, db, detect, git, ingest, spec, store, trust, view};
 
 pub struct Ctx {
     pub conn: Connection,
@@ -43,6 +44,20 @@ impl Ctx {
         }
     }
 
+    /// Ingests, then runs automatic done detection (D-13) for the acting workspace, skipping
+    /// `exclude`. Returns whether Orca's state was read; stale state never closes a task.
+    pub fn sync(&mut self, exclude: Option<i64>) -> bool {
+        let fresh = self.try_ingest();
+        if fresh {
+            match detection_workspace(&self.conn) {
+                Ok(Some(ws)) => detect::run(&mut self.conn, &self.orca, ws, exclude),
+                Ok(None) => {}
+                Err(e) => eprintln!("sr: warning: automatic done detection skipped: {e:#}"),
+            }
+        }
+        fresh
+    }
+
     fn data_dir(&self) -> PathBuf {
         self.db_path
             .parent()
@@ -61,6 +76,7 @@ pub struct InitArgs {
     pub claude_configs: Vec<PathBuf>,
     pub base: Option<String>,
     pub objective: Option<String>,
+    pub done_when: Option<DoneWhen>,
 }
 
 pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
@@ -90,6 +106,25 @@ pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
 
     let repo_path = git::repo_root(Path::new(&ws_path))?;
     let remote = git::origin_url(Path::new(&repo_path));
+    let stored: Option<String> = ctx
+        .conn
+        .query_row(
+            "SELECT done_when FROM repo WHERE path = ?1",
+            params![repo_path],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let done_when = match (args.done_when, stored.as_deref()) {
+        (Some(d), _) => d,
+        (None, Some(s)) => DoneWhen::parse(s)?,
+        (None, None) => bail!(
+            "{repo_path} has no done-when setting; pass --done-when pushed|pr|merged (pushed: \
+             the task branch is on origin; pr: a PR is open or merged for it; merged: it landed \
+             on the base)"
+        ),
+    };
+    done::check_remote(done_when, &repo_path, remote.as_deref())?;
     let base = match args.base {
         Some(b) => b,
         None => git::default_base(Path::new(&repo_path)).unwrap_or_else(|| "main".into()),
@@ -155,10 +190,12 @@ pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
 
     let tx = ctx.conn.transaction()?;
     tx.execute(
-        "INSERT INTO repo(orca_repo_id, path, remote, default_base) VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO repo(orca_repo_id, path, remote, default_base, done_when)
+         VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(path) DO UPDATE SET orca_repo_id = excluded.orca_repo_id,
-           remote = excluded.remote, default_base = excluded.default_base",
-        params![orca_repo_id, repo_path, remote, base],
+           remote = excluded.remote, default_base = excluded.default_base,
+           done_when = excluded.done_when",
+        params![orca_repo_id, repo_path, remote, base, done_when.as_str()],
     )?;
     let repo_id: i64 = tx.query_row(
         "SELECT id FROM repo WHERE path = ?1",
@@ -199,6 +236,7 @@ pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
         "repo       {repo_path} (base {base}{})",
         remote.map(|r| format!(", origin {r}")).unwrap_or_default()
     );
+    println!("done when  {}", done_when.as_str());
     println!("orca run   {run_id}");
     if configs.is_empty() {
         println!(
@@ -239,6 +277,71 @@ fn show_toplevel(orca: &Orca, sel: &str) -> Result<Value> {
             e.context(format!("resolving {sel} in Orca"))
         }
     })
+}
+
+// ---- repo settings ----------------------------------------------------------------------
+
+struct RepoRow {
+    id: i64,
+    path: String,
+    remote: Option<String>,
+    base: String,
+    done_when: Option<String>,
+}
+
+fn repo_of_workspace(conn: &Connection, ws: i64) -> Result<RepoRow> {
+    Ok(conn.query_row(
+        "SELECT r.id, r.path, r.remote, r.default_base, r.done_when
+         FROM workspace w JOIN repo r ON r.id = w.repo_id WHERE w.id = ?1",
+        params![ws],
+        |r| {
+            Ok(RepoRow {
+                id: r.get(0)?,
+                path: r.get(1)?,
+                remote: r.get(2)?,
+                base: r.get(3)?,
+                done_when: r.get(4)?,
+            })
+        },
+    )?)
+}
+
+/// `sr repo set --done-when`: changes only the setting, with no Orca calls.
+pub fn repo_set(ctx: &mut Ctx, workspace: Option<&str>, done_when: DoneWhen) -> Result<()> {
+    let ws = resolve_workspace(&ctx.conn, workspace)?;
+    let r = repo_of_workspace(&ctx.conn, ws)?;
+    done::check_remote(done_when, &r.path, r.remote.as_deref())?;
+    ctx.conn.execute(
+        "UPDATE repo SET done_when = ?2 WHERE id = ?1",
+        params![r.id, done_when.as_str()],
+    )?;
+    println!(
+        "{}: done when {} -> {}",
+        r.path,
+        r.done_when.as_deref().unwrap_or("unset"),
+        done_when.as_str()
+    );
+    Ok(())
+}
+
+pub fn repo_show(ctx: &mut Ctx, workspace: Option<&str>, json: bool) -> Result<()> {
+    let ws = resolve_workspace(&ctx.conn, workspace)?;
+    let r = repo_of_workspace(&ctx.conn, ws)?;
+    if json {
+        let v = serde_json::json!({
+            "path": r.path, "origin": r.remote, "base": r.base, "done_when": r.done_when,
+        });
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    println!("repo       {}", r.path);
+    println!("origin     {}", r.remote.as_deref().unwrap_or("none"));
+    println!("base       {}", r.base);
+    match r.done_when.as_deref() {
+        Some(d) => println!("done when  {d}"),
+        None => println!("done when  unset; {}", done::SET_HINT),
+    }
+    Ok(())
 }
 
 // ---- workspace / task resolution ---------------------------------------------------------
@@ -332,6 +435,12 @@ fn current_workspace(conn: &Connection) -> Result<Option<WorkspaceRef>> {
         _ => workspace_at(conn, &cwd_top()?)?,
     };
     id.map(|id| workspace_ref(conn, id)).transpose()
+}
+
+/// The workspace automatic done detection may act on: the acting one, run as coordinator.
+fn detection_workspace(conn: &Connection) -> Result<Option<i64>> {
+    let ws = current_workspace(conn)?.map(|w| w.id);
+    detect::acting_workspace(conn, ws, &cwd_top()?)
 }
 
 fn task_title_and_workspace(conn: &Connection, task_id: i64) -> Result<(String, WorkspaceRef)> {
@@ -467,7 +576,7 @@ pub fn task_add(
     kind: &str,
     brief: &str,
 ) -> Result<()> {
-    ctx.ingest();
+    ctx.sync(None);
     if title.trim().is_empty() {
         bail!("title is empty");
     }
@@ -493,7 +602,7 @@ pub fn task_add(
 }
 
 pub fn task_list(ctx: &mut Ctx, workspace: Option<&str>, all: bool, json: bool) -> Result<()> {
-    ctx.ingest();
+    ctx.sync(None);
     let ws = if all {
         None
     } else {
@@ -540,7 +649,7 @@ pub fn task_list(ctx: &mut Ctx, workspace: Option<&str>, all: bool, json: bool) 
 }
 
 pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
-    ctx.ingest();
+    ctx.sync(None);
     let id = store::parse_task_id(task)?;
     require_task(&ctx.conn, id)?;
     let row = view::tasks(&ctx.conn, None)?
@@ -582,6 +691,9 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     println!("workspace  {target}");
     if let Some(w) = &row.worktree {
         println!("worktree   {w} ({})", row.branch.as_deref().unwrap_or("-"));
+    }
+    if let Some(u) = &row.pr_url {
+        println!("pr         {u}");
     }
     if !row.waits.is_empty() {
         println!("waiting on {}", row.waits.join(", "));
@@ -640,8 +752,8 @@ pub fn task_finish(
     worker_ended: bool,
     confirm: Option<&str>,
 ) -> Result<()> {
-    let fresh = ctx.try_ingest();
     let id = store::parse_task_id(task)?;
+    let fresh = ctx.sync(Some(id));
     require_task(&ctx.conn, id)?;
     let action = if kind == "done" {
         "task done"
@@ -674,6 +786,8 @@ pub fn task_finish(
             orca_state_fresh: fresh,
             worker_ended,
             rerun_workspace,
+            deadline: None,
+            to_stderr: false,
         },
     );
     Ok(())
@@ -687,8 +801,8 @@ pub fn task_cleanup(
     worker_ended: bool,
     confirm: Option<&str>,
 ) -> Result<()> {
-    let fresh = ctx.try_ingest();
     let id = store::parse_task_id(task)?;
+    let fresh = ctx.sync(Some(id));
     require_task(&ctx.conn, id)?;
     let cross = check_workspace(
         &ctx.conn,
@@ -714,6 +828,8 @@ pub fn task_cleanup(
             orca_state_fresh: fresh,
             worker_ended,
             rerun_workspace,
+            deadline: None,
+            to_stderr: false,
         },
     );
     Ok(())
@@ -743,7 +859,7 @@ struct StartRow {
 }
 
 pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
-    ctx.ingest();
+    ctx.sync(None);
     let id = store::parse_task_id(task)?;
     require_task(&ctx.conn, id)?;
     let cross = check_workspace(
@@ -1050,6 +1166,10 @@ fn create_worktree(
         base.to_owned()
     };
     let wt = worktree.to_string_lossy().into_owned();
+    let start_sha = git::run(
+        repo,
+        &["rev-parse", "--verify", &format!("{start_ref}^{{commit}}")],
+    )?;
     git::run(
         repo,
         &[
@@ -1059,13 +1179,13 @@ fn create_worktree(
             "-b",
             &branch,
             &wt,
-            &start_ref,
+            &start_sha,
         ],
     )?;
     let tx = ctx.conn.unchecked_transaction()?;
     tx.execute(
-        "UPDATE task SET worktree = ?2, branch = ?3, base = ?4 WHERE id = ?1",
-        params![id, wt, branch, base],
+        "UPDATE task SET worktree = ?2, branch = ?3, base = ?4, start_sha = ?5 WHERE id = ?1",
+        params![id, wt, branch, base, start_sha],
     )?;
     store::add_event(
         &tx,
@@ -1147,7 +1267,7 @@ fn write_spec(data_dir: &Path, task_ref: &str, spec: &str) -> Result<PathBuf> {
 // ---- answer / note ------------------------------------------------------------------------
 
 pub fn answer(ctx: &mut Ctx, question: &str, text: &str, confirm: Option<&str>) -> Result<()> {
-    ctx.ingest();
+    ctx.sync(None);
     let qid = store::parse_question_id(question)?;
     let row: Option<(i64, String, Option<String>, Option<String>)> = ctx
         .conn
@@ -1208,7 +1328,7 @@ pub fn answer(ctx: &mut Ctx, question: &str, text: &str, confirm: Option<&str>) 
 }
 
 pub fn note(ctx: &mut Ctx, task: Option<&str>, text: &str, confirm: Option<&str>) -> Result<()> {
-    ctx.ingest();
+    ctx.sync(None);
     if text.trim().is_empty() {
         bail!("note is empty");
     }
@@ -1238,7 +1358,7 @@ pub fn questions(
     all: bool,
     json: bool,
 ) -> Result<()> {
-    ctx.ingest();
+    ctx.sync(None);
     let ws = if all_workspaces {
         None
     } else {

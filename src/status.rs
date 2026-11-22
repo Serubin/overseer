@@ -87,6 +87,13 @@ impl AttemptFacts {
         self.liveness.as_deref() != Some("exited")
     }
 
+    /// Whether the worker reported an outcome and Orca still has it settled, so its terminal
+    /// may be released at close even while live (D-13). A worker working again is not settled.
+    pub fn reported(&self) -> bool {
+        self.outcome.is_some()
+            && matches!(self.orca_state.as_deref(), Some("succeeded" | "failed"))
+    }
+
     /// An ended attempt that did not report success counts as failed.
     pub fn is_failed(&self) -> bool {
         if self.is_running() {
@@ -373,6 +380,18 @@ mod tests {
         a.liveness = None;
         assert!(a.may_be_live(), "unknown liveness counts as live");
         assert!(running().may_be_live());
+    }
+
+    #[test]
+    fn reported_needs_an_outcome_and_a_settled_orca_state() {
+        let mut a = ended("succeeded");
+        a.liveness = Some("live".into());
+        assert!(a.reported());
+        a.orca_state = Some("ready".into());
+        assert!(!a.reported(), "working again after worker_done");
+        a.orca_state = None;
+        assert!(!a.reported());
+        assert!(!running().reported());
     }
 
     #[test]

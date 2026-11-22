@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use sr::app::{self, Ctx, InitArgs, StartArgs};
 use sr::db;
+use sr::done::DoneWhen;
 
 #[derive(Parser)]
 #[command(
@@ -40,7 +41,14 @@ enum Cmd {
         /// Objective for the Orca run.
         #[arg(long)]
         objective: Option<String>,
+        /// When a task's work is done, so cleanup may remove it and sr may close it on its own.
+        /// Required the first time; a rerun without it keeps the stored value.
+        #[arg(long, value_enum)]
+        done_when: Option<DoneWhenArg>,
     },
+    /// Show or change the current workspace's repo settings.
+    #[command(subcommand)]
+    Repo(RepoCmd),
     /// Manage tasks.
     #[command(subcommand)]
     Task(TaskCmd),
@@ -82,6 +90,46 @@ enum Cmd {
         /// with a warning when 7575 is in use. The page's browser-side state is kept per port.
         #[arg(long)]
         port: Option<u16>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DoneWhenArg {
+    /// The task branch's tip is on its branch on origin.
+    Pushed,
+    /// Pushed, and a PR from that branch is open or merged (checked with `gh`).
+    Pr,
+    /// The work has landed on the repo's base.
+    Merged,
+}
+
+impl From<DoneWhenArg> for DoneWhen {
+    fn from(d: DoneWhenArg) -> Self {
+        match d {
+            DoneWhenArg::Pushed => DoneWhen::Pushed,
+            DoneWhenArg::Pr => DoneWhen::Pr,
+            DoneWhenArg::Merged => DoneWhen::Merged,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum RepoCmd {
+    /// Change a repo setting without rerunning `sr init`.
+    Set {
+        /// When a task's work is done; pushed and pr need an origin remote.
+        #[arg(long, value_enum)]
+        done_when: DoneWhenArg,
+        /// Workspace path or Orca id [env: SR_WORKSPACE]
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
+    },
+    /// Show the repo's path, origin, base and done-when setting.
+    Show {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
     },
 }
 
@@ -149,8 +197,8 @@ enum TaskCmd {
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
     },
-    /// Mark a task done, release its settled workers, and remove its worktree, branch and trust
-    /// if the work has landed on the repo's base and the worktree is clean.
+    /// Mark a task done, release its settled and reported workers, and remove its worktree,
+    /// branch and trust if the work meets the repo's done-when rule and the worktree is clean.
     Done {
         task: String,
         #[arg(long)]
@@ -165,8 +213,8 @@ enum TaskCmd {
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
     },
-    /// Cancel a task, release its settled workers, and remove its worktree, branch and trust
-    /// if the work has landed on the repo's base and the worktree is clean.
+    /// Cancel a task, release its settled and reported workers, and remove its worktree,
+    /// branch and trust if the work meets the repo's done-when rule and the worktree is clean.
     Cancel {
         task: String,
         #[arg(long)]
@@ -208,6 +256,7 @@ fn run(cli: Cli) -> Result<()> {
             claude_configs,
             base,
             objective,
+            done_when,
         } => app::init(
             &mut ctx,
             InitArgs {
@@ -215,8 +264,16 @@ fn run(cli: Cli) -> Result<()> {
                 claude_configs,
                 base,
                 objective,
+                done_when: done_when.map(Into::into),
             },
         ),
+        Cmd::Repo(r) => match r {
+            RepoCmd::Set {
+                done_when,
+                workspace,
+            } => app::repo_set(&mut ctx, workspace.as_deref(), done_when.into()),
+            RepoCmd::Show { json, workspace } => app::repo_show(&mut ctx, workspace.as_deref(), json),
+        },
         Cmd::Task(t) => match t {
             TaskCmd::Add {
                 title,

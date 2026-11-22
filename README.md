@@ -27,7 +27,8 @@ coordinator session picks up edits to the repo copy:
 ln -s "$PWD/skills/overseer-coordinator" ~/.claude/skills/overseer-coordinator
 ```
 
-`sr` also needs `orca` and `git` on `PATH`.
+`sr` also needs `orca` and `git` on `PATH`, and `gh` (signed in) for a repo whose done-when
+rule is `pr`.
 
 ## Orca setup
 
@@ -77,10 +78,11 @@ coordinator.
 ### Register the workspace
 
 ```sh
-sr init
+sr init --done-when pr       # or pushed, or merged
 ```
 
-It prints the workspace, repo, base branch, Orca run and one `trust` line per Claude config.
+It prints the workspace, repo, base branch, done-when rule, Orca run and one `trust` line per
+Claude config.
 The workspace comes from `orca worktree show --worktree path:<git toplevel of the current
 directory>`. While Orca reports no worktree at that path, `sr init` retries for up to
 `SR_ORCA_WAIT_MS`, so a just-created worktree has time to appear; any other Orca error fails at
@@ -93,6 +95,23 @@ rerun with `--workspace path:/abs/path`. Other options:
 | `--claude-config <path>` (repeatable) | every `~/.claude-*/.claude.json` |
 | `--base <branch>` | origin's `HEAD`, else `main` or `master` |
 | `--objective <text>` | `Overseer coordinator for <workspace path>` |
+| `--done-when pushed\|pr\|merged` | required while the repo has none; a rerun without it keeps the stored rule |
+
+`--done-when` says when a task's work is done, which decides what cleanup may remove and
+when sr closes a task on its own (D-13):
+
+- `pushed`: the task branch's tip is on its branch on origin (its upstream if that is on
+  origin, else `sr/t-<n>`).
+- `pr`: pushed, and `gh` finds an open or merged PR from that branch in the same repo.
+- `merged`: the work has landed on the base.
+
+Work that has landed on the base also counts for `pushed` and `pr`. A repo with no origin
+can only use `merged`. To change the rule later without rerunning init:
+
+```sh
+sr repo set --done-when merged
+sr repo show                 # path, origin, base, done-when; --json
+```
 
 ### Add a task
 
@@ -171,27 +190,31 @@ sr task cleanup T-1          # retry cleanup on a done or canceled task
 Both close the task first, then clean up after it (D-12). Cleanup never stops the task from
 closing. The steps run in order:
 
-1. **Terminals:** release every worker attempt not already released. If a worker may still
-   be running, or Orca's worker list cannot be read, nothing else runs.
+1. **Terminals:** release every worker attempt not already released. A worker that reported
+   `worker_done` is released even while its terminal is live, and counts as ended once Orca
+   answers `released`. If any other worker may still be running, Orca keeps a reported
+   worker's terminal (`retained`, `release_pending`), or Orca's worker list cannot be read,
+   nothing else runs.
 2. **Worktree:** `git worktree remove` without `--force`.
 3. **Branch:** delete `sr/t-<n>` once its worktree is gone.
 4. **Trust:** drop the worktree's trust entries from each recorded `.claude.json`.
 
-Only work that has landed is removed. "Landed" is a content test against `origin/<base>`
+Only work that meets the repo's done-when rule is removed. For `pushed` and `pr` the task's
+remote branch is fetched first, and the tip must equal it or be one of its ancestors; the
+remote branch itself is never deleted. "Landed" is a content test against `origin/<base>`
 (fetched first) or the local `<base>`, so rebase and squash merges count; content that only a
 merge commit carries, or that the base reverted, does not. The worktree and branch are kept
 when:
 
-- the tip has not landed;
+- the tip does not meet the rule, or the rule is not set for the repo;
 - the tree has uncommitted or untracked paths, or a rebase, merge, cherry-pick, revert or
   bisect in progress;
 - it holds ignored files other than build output (`target/`, `node_modules/`, `.DS_Store`
   and the like): an ignored `.env` or notes file keeps it;
 - a nested or bare git repo sits under an ignored path (a `build/_deps/<dep>` checkout, say);
-- any worker may still be running, including one that sent `worker_done` while its terminal
-  is still live;
+- any worker that has not reported `worker_done` may still be running;
 - Orca's worker list cannot be read;
-- fetching `origin/<base>` fails.
+- fetching the branch the rule needs fails, or `gh` cannot be asked about PRs.
 
 The branch is also kept while another worktree has it checked out or is rebasing it.
 `--keep-worktree` (on done, cancel and cleanup) skips steps 2 to 4 and still releases
@@ -209,6 +232,17 @@ overrides only two cases: a terminal Orca answers as `terminal_handle_stale`, an
 with no recorded terminal. A terminal Orca still finds open, or any other Orca error, keeps
 blocking. Each override is recorded as a `worker_ended_confirmed` event; pass the flag only
 once you know the worker is gone.
+
+### Automatic done
+
+Every `sr` command run as the coordinator (from the coordinator workspace, not from a task
+worktree or with `SR_TASK` set; never `sr ui`) checks up to two of the workspace's `review`
+tasks against the rule, once Orca's state has been read. A task whose branch meets it is
+marked done with an `auto:` reason and cleaned up as above; the lines go to stderr. A task
+whose branch has no commits of its own is never closed this way. Each task is checked at
+most every 2 minutes (5 after a failed check), network calls share a 4 second budget, and a
+check that fails is recorded as a `done_check` event and warned about, never failing the
+command.
 
 The landed test trusts the repo's object store. Someone who can write the repo's `.git` (a
 worker can) can forge "landed"; that is out of scope (D-12).
@@ -258,3 +292,7 @@ explicit `--port` fails if that port is taken.
 | `SR_WORKSPACE` | workspace path or Orca id for `sr task add`, `sr task list` and `sr questions`; also the current workspace for the cross-workspace check (an unknown value is an error) |
 | `SR_ORCA` | the `orca` binary to run |
 | `SR_ORCA_WAIT_MS` | how long `sr init` and `sr task start` wait for Orca to see a worktree, in ms (default 15000) |
+| `SR_GH` | the `gh` binary to run |
+| `SR_DETECT_MAX` | tasks automatic done detection checks per command (default 2; 0 turns it off) |
+| `SR_DETECT_BUDGET_MS` | network time budget for those checks per command, in ms (default 4000) |
+| `SR_DETECT_TTL_SECS` | how long a check result is reused, in seconds (default 120, 300 after a failure) |

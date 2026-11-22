@@ -11,6 +11,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0001_init.sql"),
     include_str!("migrations/0002_failed_start.sql"),
     include_str!("migrations/0003_attempt_terminal.sql"),
+    include_str!("migrations/0004_done_when.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -120,6 +121,30 @@ mod tests {
             .pragma_query_value(None, "journal_mode", |r| r.get(0))
             .unwrap();
         assert_eq!(mode, "wal");
+    }
+
+    #[test]
+    fn done_when_applies_on_a_0003_db_and_rejects_other_values() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure(&conn).unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(3).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as i64)
+                .unwrap();
+        }
+        seed(&conn);
+        migrate(&conn).unwrap();
+        let unset: Option<String> = conn
+            .query_row("SELECT done_when FROM repo WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(unset, None);
+        for ok in ["pushed", "pr", "merged"] {
+            conn.execute("UPDATE repo SET done_when = ?1", [ok]).unwrap();
+        }
+        assert!(
+            conn.execute("UPDATE repo SET done_when = 'landed'", [])
+                .is_err()
+        );
     }
 
     #[test]

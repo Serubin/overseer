@@ -33,7 +33,9 @@ Repo
   retries).
 - **`sr`:** tasks, kinds, dependencies, waits, plans, decisions, notes.
 - Every `sr` command first ingests `orca orchestration inbox --json` and `worker-list --json`,
-  idempotently, keyed by Orca message and dispatch ids. `sr` never calls `check`.
+  idempotently, keyed by Orca message and dispatch ids. `sr` never calls `check`. Run as
+  the coordinator, a command then closes `review` tasks that meet the repo's `done_when`
+  rule and cleans them up (D-13).
 - Workers follow CLAUDE.md unchanged and write only notes and decisions through `sr`. They
   find their task from `SR_TASK=T-n` in the spec.
 
@@ -43,9 +45,10 @@ SQLite, WAL, `busy_timeout`, global at `~/.local/share/overseer/sr.db`.
 
 | Table | Contents |
 |---|---|
-| `repo` | id, path, remote, default base |
+| `repo` | id, path, remote, default base, `done_when` (D-13) |
 | `workspace` | Orca id (`<repo-id>::<path>`), repo, path, branch, Orca run id |
-| `task` | `T-n`, workspace, `parent_id` (cross-repo, unused), title, kind, brief, worktree, branch, PR url |
+| `task` | `T-n`, workspace, `parent_id` (cross-repo, unused), title, kind, brief, worktree, branch, `start_sha`, PR url |
+| `done_probe` | latest automatic done check per task; a throttle cache (D-13) |
 | `attempt` | task, Orca dispatch id, Orca task id, `retry_of`, outcome |
 | `task_event` | append-only lifecycle log with actor |
 | `wait` | opened/closed by events; kind `dependency`, `user_input`, `external` |

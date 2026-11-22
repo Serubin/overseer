@@ -3,6 +3,8 @@
 pub mod app;
 pub mod cleanup;
 pub mod db;
+pub mod detect;
+pub mod done;
 pub mod git;
 pub mod ingest;
 pub mod orca;

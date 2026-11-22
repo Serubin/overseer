@@ -1,0 +1,471 @@
+//! When a task's work counts as done (D-13): the repo's `done_when` rule and the gate that tests it.
+
+use std::cell::OnceCell;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+
+use crate::cleanup::{Scratch, raw_commit, short_ref, unlanded};
+use crate::git;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoneWhen {
+    Pushed,
+    Pr,
+    Merged,
+}
+
+/// How to set the rule, for messages that find it unset.
+pub const SET_HINT: &str = "set it with `sr repo set --done-when pushed|pr|merged`";
+
+impl DoneWhen {
+    pub fn parse(s: &str) -> Result<Self> {
+        Ok(match s {
+            "pushed" => DoneWhen::Pushed,
+            "pr" => DoneWhen::Pr,
+            "merged" => DoneWhen::Merged,
+            _ => bail!("unknown done-when {s:?}; want pushed, pr or merged"),
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DoneWhen::Pushed => "pushed",
+            DoneWhen::Pr => "pr",
+            DoneWhen::Merged => "merged",
+        }
+    }
+
+    pub fn needs_remote(self) -> bool {
+        self != DoneWhen::Merged
+    }
+}
+
+/// Fails for `pushed` and `pr` on a repo with no origin: nothing would hold the work.
+pub fn check_remote(dw: DoneWhen, repo: &str, remote: Option<&str>) -> Result<()> {
+    if dw.needs_remote() && remote.is_none() {
+        bail!(
+            "{repo} has no origin remote, so done-when {} cannot be checked; use --done-when merged",
+            dw.as_str()
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Met(String),
+    Unmet(String),
+    Unknown(String),
+}
+
+impl Verdict {
+    pub fn outcome(&self) -> &'static str {
+        match self {
+            Verdict::Met(_) => "met",
+            Verdict::Unmet(_) => "unmet",
+            Verdict::Unknown(_) => "unknown",
+        }
+    }
+
+    pub fn detail(&self) -> &str {
+        match self {
+            Verdict::Met(d) | Verdict::Unmet(d) | Verdict::Unknown(d) => d,
+        }
+    }
+}
+
+/// Tests tips of one task branch against the repo's rule. Each network lookup (trunk fetch,
+/// remote branch fetch, PR list) runs at most once per gate, and only when a check needs it.
+pub struct Gate {
+    repo: PathBuf,
+    done_when: DoneWhen,
+    trunk: String,
+    has_remote: bool,
+    branch: String,
+    deadline: Option<Instant>,
+    trunk_ref: OnceCell<Result<String, String>>,
+    remote_ref: OnceCell<Result<Option<(String, String)>, String>>,
+    pr: OnceCell<Result<Option<String>, String>>,
+}
+
+impl Gate {
+    pub fn new(
+        repo: &Path,
+        done_when: DoneWhen,
+        trunk: &str,
+        has_remote: bool,
+        branch: &str,
+        deadline: Option<Instant>,
+    ) -> Self {
+        Gate {
+            repo: repo.to_owned(),
+            done_when,
+            trunk: trunk.to_owned(),
+            has_remote,
+            branch: branch.to_owned(),
+            deadline,
+            trunk_ref: OnceCell::new(),
+            remote_ref: OnceCell::new(),
+            pr: OnceCell::new(),
+        }
+    }
+
+    pub fn done_when(&self) -> DoneWhen {
+        self.done_when
+    }
+
+    /// The PR URL the `pr` rule found, if it looked one up and found one.
+    pub fn pr_url(&self) -> Option<String> {
+        self.pr
+            .get()
+            .and_then(|r| r.as_ref().ok().cloned().flatten())
+    }
+
+    /// Whether `tip` meets the rule. Landing on the trunk always counts; for `pushed` and
+    /// `pr` it is only a fallback, so its errors cannot turn a remote verdict into a failure.
+    pub fn check(&self, tip: &str) -> Result<Verdict> {
+        let primary = match self.done_when {
+            DoneWhen::Merged => return self.landed(tip),
+            DoneWhen::Pushed => self.on_remote(tip)?,
+            DoneWhen::Pr => match self.on_remote(tip)? {
+                Verdict::Met(d) => self.with_pr(d),
+                v => v,
+            },
+        };
+        if matches!(primary, Verdict::Met(_)) {
+            return Ok(primary);
+        }
+        match self.landed(tip) {
+            Ok(v @ Verdict::Met(_)) => Ok(v),
+            _ => Ok(primary),
+        }
+    }
+
+    fn landed(&self, tip: &str) -> Result<Verdict> {
+        let base = match self.trunk_ref() {
+            Ok(b) => b,
+            Err(why) => return Ok(Verdict::Unknown(why.clone())),
+        };
+        Ok(match unlanded(&self.repo, base, tip)? {
+            None => Verdict::Met(format!("its work is on {}", short_ref(base))),
+            Some(why) => Verdict::Unmet(why),
+        })
+    }
+
+    fn on_remote(&self, tip: &str) -> Result<Verdict> {
+        let rule = self.done_when.as_str();
+        if !self.has_remote {
+            return Ok(Verdict::Unknown(format!(
+                "the repo has no origin remote, so done-when {rule} cannot be checked"
+            )));
+        }
+        let (rb, full) = match self.remote_ref() {
+            Err(why) => return Ok(Verdict::Unknown(why.clone())),
+            Ok(None) => {
+                return Ok(Verdict::Unmet(format!(
+                    "origin has no branch {}, so it is not pushed",
+                    self.remote_branch_name()
+                        .unwrap_or_else(|_| self.branch.clone())
+                )));
+            }
+            Ok(Some(r)) => r,
+        };
+        let tip_sha = raw_commit(&self.repo, tip)?;
+        let remote_sha = raw_commit(&self.repo, full)?;
+        let scratch = Scratch::new(&self.repo)?;
+        let (code, _) = scratch.git(
+            &["merge-base", "--is-ancestor", &tip_sha, &remote_sha],
+            &[0, 1],
+        )?;
+        let short = &tip_sha[..tip_sha.len().min(10)];
+        Ok(if code == 0 {
+            Verdict::Met(format!("its work is on origin/{rb}"))
+        } else {
+            Verdict::Unmet(format!("{short} is not on origin/{rb}"))
+        })
+    }
+
+    fn with_pr(&self, pushed: String) -> Verdict {
+        let rb = match self.remote_ref() {
+            Ok(Some((rb, _))) => rb.clone(),
+            _ => self.branch.clone(),
+        };
+        match self
+            .pr
+            .get_or_init(|| find_pr(&self.repo, &rb, self.deadline))
+        {
+            Ok(Some(url)) => Verdict::Met(format!("{pushed} and PR {url} is open or merged")),
+            Ok(None) => Verdict::Unmet(format!("no open or merged PR from {rb}")),
+            Err(why) => Verdict::Unknown(why.clone()),
+        }
+    }
+
+    /// The repo's trunk: `origin/<trunk>` freshly fetched with a remote, else the local branch.
+    fn trunk_ref(&self) -> &Result<String, String> {
+        self.trunk_ref.get_or_init(|| {
+            if !self.has_remote {
+                return Ok(format!("refs/heads/{}", self.trunk));
+            }
+            match git::run_by(
+                &self.repo,
+                &["fetch", "--quiet", "origin", &self.trunk],
+                self.deadline,
+            ) {
+                Ok((true, _, _)) => Ok(format!("refs/remotes/origin/{}", self.trunk)),
+                Ok((false, _, e)) => Err(format!(
+                    "could not fetch origin/{}, so landed cannot be judged: {e}",
+                    self.trunk
+                )),
+                Err(e) => Err(format!(
+                    "could not fetch origin/{}, so landed cannot be judged: {e:#}",
+                    self.trunk
+                )),
+            }
+        })
+    }
+
+    /// The task branch's upstream on origin, else `sr/t-<n>`; must be a valid branch name.
+    fn remote_branch_name(&self) -> Result<String, String> {
+        let get = |k: &str| {
+            git::run(
+                &self.repo,
+                &["config", "--get", &format!("branch.{}.{k}", self.branch)],
+            )
+            .ok()
+            .filter(|s| !s.is_empty())
+        };
+        let rb = match (get("remote").as_deref(), get("merge")) {
+            (Some("origin"), Some(m)) => m
+                .strip_prefix("refs/heads/")
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.branch.clone()),
+            _ => self.branch.clone(),
+        };
+        match git::run_status(
+            &self.repo,
+            &["check-ref-format", &format!("refs/heads/{rb}")],
+        ) {
+            Ok((true, _)) => Ok(rb),
+            _ => Err(format!("{rb:?} is not a valid branch name")),
+        }
+    }
+
+    /// Fetches the remote branch; `Ok(None)` when origin does not have it.
+    fn remote_ref(&self) -> &Result<Option<(String, String)>, String> {
+        self.remote_ref.get_or_init(|| {
+            let rb = self.remote_branch_name()?;
+            let full = format!("refs/remotes/origin/{rb}");
+            let spec = format!("+refs/heads/{rb}:{full}");
+            match git::run_by(
+                &self.repo,
+                &["fetch", "--quiet", "--no-tags", "origin", &spec],
+                self.deadline,
+            ) {
+                Ok((true, _, _)) => Ok(Some((rb, full))),
+                Ok((false, _, e)) if e.contains("couldn't find remote ref") => Ok(None),
+                Ok((false, _, e)) => Err(format!(
+                    "could not fetch origin/{rb}, so pushed cannot be judged: {e}"
+                )),
+                Err(e) => Err(format!(
+                    "could not fetch origin/{rb}, so pushed cannot be judged: {e:#}"
+                )),
+            }
+        })
+    }
+}
+
+/// The URL of a same-repo PR from `head` that is open or merged, via `gh` (`$SR_GH`).
+fn find_pr(repo: &Path, head: &str, deadline: Option<Instant>) -> Result<Option<String>, String> {
+    lookup_pr(repo, head, deadline).map_err(|e| format!("could not look up PRs with gh: {e:#}"))
+}
+
+fn lookup_pr(repo: &Path, head: &str, deadline: Option<Instant>) -> Result<Option<String>> {
+    let bin = std::env::var_os("SR_GH").unwrap_or_else(|| "gh".into());
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(repo).env("GH_PROMPT_DISABLED", "1").args([
+        "pr",
+        "list",
+        "--head",
+        head,
+        "--state",
+        "all",
+        "--json",
+        "number,state,url,isCrossRepository",
+        "--limit",
+        "20",
+    ]);
+    let out = git::output_by(&mut cmd, deadline).context("running gh pr list")?;
+    if !out.status.success() {
+        bail!(
+            "gh pr list failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let prs: Value = serde_json::from_slice(&out.stdout).context("parsing gh pr list output")?;
+    let prs = prs.as_array().context("gh pr list did not print a list")?;
+    Ok(prs
+        .iter()
+        .find(|p| {
+            p.get("isCrossRepository").and_then(Value::as_bool) == Some(false)
+                && matches!(
+                    p.get("state").and_then(Value::as_str),
+                    Some("OPEN" | "MERGED")
+                )
+        })
+        .and_then(|p| p.get("url").and_then(Value::as_str))
+        .map(str::to_owned))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// A repo with a bare origin and branch `sr/t-1` one commit ahead of main, unpushed.
+    fn with_origin() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let origin = root.join("origin.git");
+        git_in(root, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        git_in(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git_in(&repo, &["push", "-q", "origin", "main"]);
+        git_in(&repo, &["checkout", "-q", "-b", "sr/t-1"]);
+        std::fs::write(repo.join("f"), "x\n").unwrap();
+        git_in(&repo, &["add", "f"]);
+        git_in(&repo, &["commit", "-q", "-m", "work"]);
+        git_in(&repo, &["checkout", "-q", "main"]);
+        (dir, repo)
+    }
+
+    fn gate(repo: &Path) -> Gate {
+        Gate::new(repo, DoneWhen::Pushed, "main", true, "sr/t-1", None)
+    }
+
+    #[test]
+    fn pushed_needs_the_tip_on_the_remote_branch() {
+        let (_d, repo) = with_origin();
+        let tip = git_in(&repo, &["rev-parse", "sr/t-1"]);
+        let v = gate(&repo).check(&tip).unwrap();
+        assert!(
+            matches!(&v, Verdict::Unmet(d) if d.contains("origin has no branch sr/t-1")),
+            "{v:?}"
+        );
+
+        git_in(&repo, &["push", "-q", "origin", "sr/t-1"]);
+        let v = gate(&repo).check(&tip).unwrap();
+        assert_eq!(v, Verdict::Met("its work is on origin/sr/t-1".into()));
+
+        let parent = git_in(&repo, &["rev-parse", "sr/t-1~1"]);
+        assert!(
+            matches!(gate(&repo).check(&parent).unwrap(), Verdict::Met(_)),
+            "ancestor counts"
+        );
+
+        git_in(&repo, &["checkout", "-q", "sr/t-1"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "ahead"]);
+        git_in(&repo, &["checkout", "-q", "main"]);
+        let ahead = git_in(&repo, &["rev-parse", "sr/t-1"]);
+        let v = gate(&repo).check(&ahead).unwrap();
+        assert!(
+            matches!(&v, Verdict::Unmet(d) if d.contains("is not on origin/sr/t-1")),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn upstream_on_origin_names_the_remote_branch() {
+        let (_d, repo) = with_origin();
+        git_in(
+            &repo,
+            &["push", "-q", "-u", "origin", "sr/t-1:spr/main/abc"],
+        );
+        let tip = git_in(&repo, &["rev-parse", "sr/t-1"]);
+        let v = gate(&repo).check(&tip).unwrap();
+        assert_eq!(v, Verdict::Met("its work is on origin/spr/main/abc".into()));
+    }
+
+    #[test]
+    fn unreachable_origin_is_unknown() {
+        let (_d, repo) = with_origin();
+        git_in(
+            &repo,
+            &["remote", "set-url", "origin", "/nonexistent/origin.git"],
+        );
+        let tip = git_in(&repo, &["rev-parse", "sr/t-1"]);
+        let v = gate(&repo).check(&tip).unwrap();
+        assert!(
+            matches!(&v, Verdict::Unknown(d) if d.contains("could not fetch")),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn replace_refs_and_grafts_do_not_make_the_tip_pushed() {
+        let (_d, repo) = with_origin();
+        let main = git_in(&repo, &["rev-parse", "main"]);
+        git_in(&repo, &["push", "-q", "origin", "main:sr/t-1"]);
+        let tip = git_in(&repo, &["rev-parse", "sr/t-1"]);
+        let tree = git_in(&repo, &["rev-parse", "main^{tree}"]);
+        let fake = git_in(&repo, &["commit-tree", &tree, "-p", &tip, "-m", "fake"]);
+        git_in(&repo, &["replace", &main, &fake]);
+        let v = gate(&repo).check(&tip).unwrap();
+        assert!(matches!(v, Verdict::Unmet(_)), "replace ref: {v:?}");
+        git_in(&repo, &["replace", "-d", &main]);
+        std::fs::write(repo.join(".git/info/grafts"), format!("{main} {tip}\n")).unwrap();
+        let v = gate(&repo).check(&tip).unwrap();
+        assert!(matches!(v, Verdict::Unmet(_)), "graft: {v:?}");
+    }
+
+    #[test]
+    fn landed_work_counts_when_the_remote_branch_is_gone() {
+        let (_d, repo) = with_origin();
+        git_in(&repo, &["merge", "-q", "--squash", "sr/t-1"]);
+        git_in(&repo, &["commit", "-q", "-m", "squashed"]);
+        git_in(&repo, &["push", "-q", "origin", "main"]);
+        let tip = git_in(&repo, &["rev-parse", "sr/t-1"]);
+        let v = gate(&repo).check(&tip).unwrap();
+        assert_eq!(v, Verdict::Met("its work is on origin/main".into()));
+    }
+
+    #[test]
+    fn done_when_parses_and_needs_a_remote_for_pushed_and_pr() {
+        for s in ["pushed", "pr", "merged"] {
+            assert_eq!(DoneWhen::parse(s).unwrap().as_str(), s);
+        }
+        assert!(DoneWhen::parse("landed").is_err());
+        assert!(check_remote(DoneWhen::Merged, "/r", None).is_ok());
+        for dw in [DoneWhen::Pushed, DoneWhen::Pr] {
+            let e = check_remote(dw, "/r", None).unwrap_err().to_string();
+            assert!(e.contains("no origin remote"), "{e}");
+            assert!(check_remote(dw, "/r", Some("git@x:y")).is_ok());
+        }
+    }
+}

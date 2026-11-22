@@ -16,6 +16,8 @@ pub struct TaskRow {
     pub workspace: String,
     pub worktree: Option<String>,
     pub branch: Option<String>,
+    /// The PR the `pr` done-when rule found for the branch (D-13).
+    pub pr_url: Option<String>,
     /// Open wait kinds, one entry per wait.
     pub waits: Vec<String>,
     /// Open user_input waits plus unanswered escalations.
@@ -38,7 +40,7 @@ pub struct WorkerRow {
 
 pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow>> {
     let mut stmt = conn.prepare(
-        "SELECT t.id, t.title, t.kind, r.path, w.path, t.worktree, t.branch
+        "SELECT t.id, t.title, t.kind, r.path, w.path, t.worktree, t.branch, t.pr_url
          FROM task t JOIN workspace w ON w.id = t.workspace_id JOIN repo r ON r.id = w.repo_id
          WHERE ?1 IS NULL OR t.workspace_id = ?1 ORDER BY t.id",
     )?;
@@ -52,11 +54,12 @@ pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow
                 r.get::<_, String>(4)?,
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     base.into_iter()
-        .map(|(id, title, kind, repo, workspace, worktree, branch)| {
+        .map(|(id, title, kind, repo, workspace, worktree, branch, pr_url)| {
             let facts = status::load_facts(conn, id)?;
             let open_user_input = facts
                 .open_wait_kinds
@@ -77,6 +80,7 @@ pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow
                 workspace,
                 worktree,
                 branch,
+                pr_url,
                 needs_you: open_user_input + facts.open_escalations,
                 waits: facts.open_wait_kinds,
                 running_workers,

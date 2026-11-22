@@ -433,6 +433,7 @@ mod tests {
             workspace: "/r".into(),
             worktree: None,
             branch: None,
+            pr_url: None,
             waits: if needs > 0 {
                 vec!["user_input".into()]
             } else {
