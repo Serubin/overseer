@@ -1,5 +1,8 @@
 # Plan: plan → review → validation-gate pipeline for build and debug tasks
 
+Status: approved by the user on 2026-11-22, with the numbering (§9a) and plan-display (§9)
+changes applied.
+
 Task T-50. Implements PLAN.md Phase 3's review flow (D-10), adjusted by the user's decisions in
 the T-50 brief. `misc` tasks keep today's flow unchanged.
 
@@ -65,7 +68,7 @@ unanswered escalations, and `ready` (the user owes a push/PR decision).
 
 `misc` tasks: no stage; `derive()` behaves exactly as today (`review` on success).
 
-## 3. Schema: migration `0004_pipeline.sql`
+## 3. Schema: migration `0005_pipeline.sql`
 
 All new tables append-only by trigger, like the existing event tables.
 
@@ -136,7 +139,9 @@ Worker-side commands resolve the task from `SR_TASK` or the enclosing worktree, 
 ```
 sr plan submit --file <path|->          worker: store a new plan revision; prints "T-n plan r<N> sha <12 hex>"
 sr plan status                          worker: prints the current revision and its decision
-sr plan show T-n [--rev N] [--json]     anyone: full plan text, revision, sha256, steps, decision
+sr plan show T-n [--rev N] [--summary] [--json]
+                                        anyone: plan text (or, with --summary, only revision,
+                                        sha256, decision and steps), revision, sha256, steps
 sr plan approve T-n --rev N --sha <hex> coordinator: record approval, relay it to the builder
 sr plan request-changes T-n --rev N --sha <hex> <text>
                                         coordinator: record changes requested, relay them
@@ -284,8 +289,9 @@ refused. Steps are stored as JSON on the plan row and numbered from 1.
 
 ## 7. Storage and display
 
-- Plans: `plan` rows (full text, sha256, steps). Shown by `sr plan show`; the coordinator
-  shows that output to the user verbatim before asking for approval.
+- Plans: `plan` rows (full text, sha256, steps). Shown by `sr plan show` (full text) and
+  `sr plan show --summary` (revision, sha, and the VALIDATION steps in full); the coordinator
+  shows the user a short summary before asking for approval (§9).
 - Decisions: `plan_decision` rows plus events.
 - Verdicts: `verdict` rows (structured JSON), plus a one-line event (`review_verdict: fail, 2
   blocking, 1 minor`).
@@ -310,22 +316,33 @@ approved plan).
 
 ## 9. Docs to update
 
-- `docs/decisions.md`: **D-13** (pipeline: roles, stages, `ready`, plan approval relay,
+- `docs/decisions.md`: **D-14** (pipeline: roles, stages, `ready`, plan approval relay,
   verdict JSON, round limits, injection measures, `advance` instead of automatic starts — sr
-  never starts workers from ingest, since every command ingests). Append `Superseded by: D-13`
+  never starts workers from ingest, since every command ingests). Append `Superseded by: D-14`
   to D-10 and D-9's status-set note where it is replaced.
-- `docs/PLAN.md`: Phase 3 review flow rewritten to point at D-13; `plan` row in the data-model
+- `docs/PLAN.md`: Phase 3 review flow rewritten to point at D-14; `plan` row in the data-model
   table updated.
 - `README.md`: new "Build and debug pipeline" section with the commands.
 - `--help`: doc comments on every new command and flag.
 - `skills/overseer-coordinator/SKILL.md`: the pipeline, and how the coordinator relays plan
-  approval: on the builder's question, run `sr plan show T-n`, show the full plan text and its
-  sha to the user verbatim, ask approve / request changes through AskUserQuestion, then run
-  `sr plan approve T-n --rev N --sha <sha>` or `request-changes` — never `sr answer` for a plan
-  question, never approve without the user having seen that exact revision. On each
+  approval: on the builder's question, run `sr plan show T-n`, and show the user a short
+  summary of the plan — its design, its risks, and the VALIDATION steps listed in full — with
+  the revision and sha; show the full text whenever the user asks. Ask approve / request
+  changes through AskUserQuestion, then run `sr plan approve T-n --rev N --sha <sha>` or
+  `request-changes` — never `sr answer` for a plan question. Approval is for that exact
+  revision and sha; a new revision needs a new summary and a new approval. On each
   `worker_done` for a build/debug task: show results, run `sr task advance T-n`. At `ready`:
   show the verdicts and ask about push/PR (existing gate). At `needs_attention` for the round
   limit: show the findings history and ask.
+
+## 9a. Coordination with T-49
+
+T-49 (per-repo done-when rule) takes D-13 and migration 0004, so this task uses D-14 and
+0005. Migrations are positional in `db.rs`, so 0005 must follow T-49's 0004. When T-49 lands
+on main before this task finishes, rebase onto main, keep both features, put 0005 after 0004,
+and make T-49's done auto-detection treat `ready` as a candidate. If T-49 has not landed by
+then, the report says so: the branch must not be installed until it is rebased, since its
+0005 would otherwise run as schema version 4.
 
 ## 10. Out of scope
 
@@ -343,7 +360,7 @@ All commands run from the worktree root.
    passes.
 4. `PATH=/opt/homebrew/opt/rust/bin:$PATH /opt/homebrew/opt/rust/bin/cargo-fmt fmt --check`
    prints nothing.
-5. DB unit tests (`src/db.rs`): migration 0004 applies on a DB at version 3 holding rows in
+5. DB unit tests (`src/db.rs`): migration 0005 applies on a DB at the previous version holding rows in
    `wait`, keeping those rows and the `wait` triggers; `plan`, `plan_decision` and `verdict`
    reject UPDATE and DELETE; a second decision for one revision is rejected; `attempt.role`,
    `plan_id`, `head_sha` cannot change once set.
@@ -390,6 +407,6 @@ All commands run from the worktree root.
       `sr validate submit --help` describe the new commands.
 10. UI test (`src/ui.rs`): a `ready` task renders in a Ready lane with "needs you"; a stage
     chip renders; plan/finding text containing `<script>` never appears unescaped.
-11. Docs check: `docs/decisions.md` has D-13 and D-10 carries `Superseded by: D-13`;
+11. Docs check: `docs/decisions.md` has D-14 and D-10 carries `Superseded by: D-14`;
     README, `docs/PLAN.md` Phase 3 and `skills/overseer-coordinator/SKILL.md` describe the
     pipeline and the plan-approval relay (manual read).
