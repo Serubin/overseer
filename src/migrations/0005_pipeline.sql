@@ -1,5 +1,12 @@
 -- Plan, review and validation-gate pipeline for build and debug tasks (D-14).
 
+-- Build and debug tasks from before the pipeline keep the pre-pipeline flow for good.
+ALTER TABLE task ADD COLUMN legacy INTEGER NOT NULL DEFAULT 0 CHECK (legacy IN (0, 1));
+UPDATE task SET legacy = 1 WHERE kind IN ('build', 'debug');
+CREATE TRIGGER task_legacy_fixed BEFORE UPDATE ON task
+WHEN NEW.legacy IS NOT OLD.legacy
+BEGIN SELECT RAISE(ABORT, 'task.legacy is fixed at migration'); END;
+
 -- NULL role is a builder; reviewers and validators record the commit range they judge.
 ALTER TABLE attempt ADD COLUMN role TEXT CHECK (role IN ('builder', 'reviewer', 'validator'));
 ALTER TABLE attempt ADD COLUMN plan_id INTEGER REFERENCES plan(id);

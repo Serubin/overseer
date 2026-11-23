@@ -3467,6 +3467,85 @@ fn auto_detect_closes_a_pushed_ready_task() {
         ["auto: its work is on origin/sr/t-1 (done when pushed)"]
     );
     assert!(!p.wt.exists(), "{}", step(&env, "worktree"));
+    assert_eq!(p.stage(), "-", "a closed task shows no stage");
+    assert!(
+        env.task("T-1")["pipeline"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("is done")
+    );
+}
+
+/// Marks T-n as a build/debug task from before migration 0005, as the migration would.
+fn make_legacy(env: &Env, task: &str) {
+    let n: i64 = task.trim_start_matches("T-").parse().unwrap();
+    let conn = rusqlite::Connection::open(&env.db).unwrap();
+    let trigger: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name = 'task_legacy_fixed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    conn.execute_batch("DROP TRIGGER task_legacy_fixed")
+        .unwrap();
+    conn.execute("UPDATE task SET legacy = 1 WHERE id = ?1", [n])
+        .unwrap();
+    conn.execute_batch(&trigger).unwrap();
+}
+
+#[test]
+fn legacy_build_task_keeps_the_old_flow_and_auto_closes() {
+    let env = setup(true);
+    env.init_as("pushed");
+    env.sr(&[
+        "task",
+        "add",
+        "Old build",
+        "--kind",
+        "build",
+        "--brief",
+        "Do it.",
+    ]);
+    make_legacy(&env, "T-1");
+    let mut p = Pipe::new(&env, "T-1");
+
+    env.sr(&["task", "start", "T-1"]);
+    let s = starts(&env);
+    assert!(!s[0].contains("--keep-open"), "{}", s[0]);
+    let spec = fs::read_to_string(env.root.join("spec1.md")).unwrap();
+    assert!(!spec.contains("sr plan submit"), "{spec}");
+    p.live("ctx_fake1", "term_b");
+    let t = env.task("T-1");
+    assert_eq!(t["task"]["status"], "in_progress");
+    assert!(t["pipeline"].is_null(), "{t}");
+
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, PLAN_MD).unwrap();
+    let why = refused(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    assert!(
+        why.contains("created before the plan, review and validation pipeline"),
+        "{why}"
+    );
+
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", false);
+    let t = env.task("T-1");
+    assert_eq!(t["task"]["status"], "review");
+    assert!(t["pipeline"].is_null(), "{t}");
+    let why = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(why.contains("keeps the old flow"), "{why}");
+    let list = env.sr(&["task", "list"]);
+    let row = list.lines().find(|l| l.starts_with("T-1 ")).unwrap();
+    assert!(!row.contains("stuck") && row.contains("review"), "{row}");
+
+    env.push_branch(&p.wt);
+    ok(&env.sr_detect(&["task", "list"], &[("SR_DETECT_TTL_SECS", "0")]));
+    let done = events_of(&env, "T-1", "done");
+    assert_eq!(
+        done,
+        ["auto: its work is on origin/sr/t-1 (done when pushed)"]
+    );
 }
 
 #[test]

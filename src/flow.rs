@@ -28,6 +28,8 @@ pub(crate) struct TaskRow {
     pub task_ref: String,
     pub title: String,
     pub kind: String,
+    /// Build or debug task from before the pipeline (migration 0005); it keeps the old flow.
+    pub legacy: bool,
     pub brief: String,
     pub worktree: Option<String>,
     pub branch: Option<String>,
@@ -39,7 +41,7 @@ pub(crate) struct TaskRow {
 pub(crate) fn load_task(conn: &Connection, id: i64) -> Result<TaskRow> {
     Ok(conn.query_row(
         "SELECT t.title, t.kind, t.brief, t.worktree, t.branch, w.orca_run_id, r.remote,
-                r.default_base
+                r.default_base, t.legacy
          FROM task t JOIN workspace w ON w.id = t.workspace_id JOIN repo r ON r.id = w.repo_id
          WHERE t.id = ?1",
         params![id],
@@ -55,12 +57,17 @@ pub(crate) fn load_task(conn: &Connection, id: i64) -> Result<TaskRow> {
                 run_id: r.get(5)?,
                 remote: r.get(6)?,
                 default_base: r.get(7)?,
+                legacy: r.get(8)?,
             })
         },
     )?)
 }
 
 impl TaskRow {
+    pub(crate) fn uses_pipeline(&self) -> bool {
+        pipeline::uses_pipeline(&self.kind, self.legacy)
+    }
+
     fn worktree(&self) -> Result<&str> {
         self.worktree
             .as_deref()
@@ -174,6 +181,15 @@ fn approved_plan(conn: &Connection, task_id: i64) -> Result<PlanRow> {
 }
 
 fn require_pipeline(t: &TaskRow) -> Result<()> {
+    if t.legacy {
+        bail!(
+            "{} is a {} task created before the plan, review and validation pipeline was \
+             installed; it keeps the old flow (`sr task start` to start or retry it, \
+             `sr task done` to close it)",
+            t.task_ref,
+            t.kind
+        );
+    }
     if !pipeline::is_pipeline_kind(&t.kind) {
         bail!(
             "{} is a {} task; only build and debug tasks have the plan, review and validation pipeline",
@@ -1475,19 +1491,23 @@ fn next_action(
     })
 }
 
-/// The pipeline block of `sr task show`; `None` for misc tasks. Records `head_moved` first.
+/// The pipeline block of `sr task show`; `None` for misc and legacy tasks. Records
+/// `head_moved` first.
 pub fn pipeline_view(conn: &Connection, id: i64) -> Result<Option<PipelineView>> {
     let t = load_task(conn, id)?;
-    if !pipeline::is_pipeline_kind(&t.kind) {
+    if !t.uses_pipeline() {
         return Ok(None);
     }
-    if let Err(e) = check_ready_head(conn, id) {
+    let st = status::task_status(conn, id)?;
+    let closed = matches!(st, Status::Done | Status::Canceled);
+    if !closed && let Err(e) = check_ready_head(conn, id) {
         eprintln!("sr: warning: could not check {}'s HEAD: {e:#}", t.task_ref);
     }
     let facts = pipeline::load(conn, id)?;
-    let stage = pipeline::derive_stage(&facts);
+    let stage = (!closed).then(|| pipeline::derive_stage(&facts)).flatten();
     let next = match stage {
         Some(s) => next_action(conn, &t, &facts, s)?,
+        None if closed => format!("none; {} is {st}", t.task_ref),
         None => format!(
             "`sr task start {}` starts or retries the builder",
             t.task_ref
@@ -1700,6 +1720,7 @@ mod tests {
         std::fs::write(wt.join("notes/conftest.py"), "x").unwrap();
         std::fs::write(wt.join("target/debug/out"), "x").unwrap();
         std::fs::write(wt.join("loose.txt"), "x").unwrap();
+        std::fs::write(wt.join("notes/tsconfig.tsbuildinfo"), "x").unwrap();
         let summary = submit(&mut conn, wt, &head).unwrap();
         assert!(
             summary.ends_with(
