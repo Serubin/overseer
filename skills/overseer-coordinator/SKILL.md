@@ -114,15 +114,15 @@ reason anything was kept; once you have dealt with the reason, rerun it with
 
 ### Tasks that close themselves
 
-Each `sr` command you run in this workspace also checks up to two `review` tasks against the
-done-when rule, and closes any that meet it: a `done` event whose reason starts `auto:`, then
-cleanup, with the lines printed to stderr. So a task you are about to report on may already
-be `done`; `sr task show` has the reason and the cleanup steps. Tasks waiting on you, failed
-tasks, and tasks whose branch has no commits of its own are never closed this way, whatever
-the rule; a task begun before done-when existed counts as having commits only while its tip
-is not already on its base, so close a merged one with `sr task done`. A check that fails
-(network, `gh`) is a warning and a `done_check` event, never a failed command. A worker's
-`sr` command never closes tasks, even from the repo root, because Orca's terminal
+Each `sr` command you run in this workspace also checks up to two `review` or `ready` tasks
+against the done-when rule, and closes any that meet it: a `done` event whose reason starts
+`auto:`, then cleanup, with the lines printed to stderr. So a task you are about to report on
+may already be `done`; `sr task show` has the reason and the cleanup steps. Tasks waiting on
+you, failed tasks, and tasks whose branch has no commits of its own are never closed this
+way, whatever the rule; a task begun before done-when existed counts as having commits only
+while its tip is not already on its base, so close a merged one with `sr task done`. A check
+that fails (network, `gh`) is a warning and a `done_check` event, never a failed command. A
+worker's `sr` command never closes tasks, even from the repo root, because Orca's terminal
 environment names its worktree.
 
 ## Build and debug pipeline
@@ -200,7 +200,7 @@ Status is derived, never set by hand:
 | `waiting` | an open wait; `user_input` means a question is waiting for an answer, `plan_approval` a plan waiting for the user |
 | `needs_attention` | an escalation is unanswered, Orca flagged a live worker, 3 builder attempts failed in a row, or a pipeline limit tripped (see the stage) |
 | `failed` | the last attempt failed and none is running |
-| `done` / `canceled` | you closed it, or sr closed a `review` task that met the done-when rule (`auto:`) |
+| `done` / `canceled` | you closed it, or sr closed a `review` or `ready` task that met the done-when rule (`auto:`) |
 
 The NEED column in `sr task list` counts what is waiting on a person, including a plan to
 approve and a `ready` task's push decision. The STAGE column shows a build or debug task's

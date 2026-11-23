@@ -64,42 +64,45 @@ pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     base.into_iter()
-        .map(|(id, title, kind, repo, workspace, worktree, branch, pr_url)| {
-            let facts = status::load_facts(conn, id)?;
-            let count = |kind: &str| facts.open_wait_kinds.iter().filter(|k| *k == kind).count();
-            let open_user_input = count("user_input");
-            let plan_approval = if open_user_input == 0 {
-                count("plan_approval")
-            } else {
-                0
-            };
-            let running_workers = facts.attempts.iter().filter(|a| a.is_running()).count();
-            let status = status::derive(&facts);
-            let closed_event_id = facts
-                .terminal_event_id
-                .filter(|_| matches!(status, Status::Done | Status::Canceled));
-            Ok(TaskRow {
-                id: format!("T-{id}"),
-                title,
-                kind,
-                status,
-                repo,
-                workspace,
-                worktree,
-                branch,
-                pr_url,
-                needs_you: open_user_input
-                    + plan_approval
-                    + facts.open_escalations
-                    + usize::from(status == Status::Ready),
-                stage: facts.stage,
-                stage_label: facts.stage.map(|s| s.label().to_owned()),
-                waits: facts.open_wait_kinds,
-                running_workers,
-                last_worker: last_worker(conn, id)?,
-                closed_event_id,
-            })
-        })
+        .map(
+            |(id, title, kind, repo, workspace, worktree, branch, pr_url)| {
+                let facts = status::load_facts(conn, id)?;
+                let count =
+                    |kind: &str| facts.open_wait_kinds.iter().filter(|k| *k == kind).count();
+                let open_user_input = count("user_input");
+                let plan_approval = if open_user_input == 0 {
+                    count("plan_approval")
+                } else {
+                    0
+                };
+                let running_workers = facts.attempts.iter().filter(|a| a.is_running()).count();
+                let status = status::derive(&facts);
+                let closed_event_id = facts
+                    .terminal_event_id
+                    .filter(|_| matches!(status, Status::Done | Status::Canceled));
+                Ok(TaskRow {
+                    id: format!("T-{id}"),
+                    title,
+                    kind,
+                    status,
+                    repo,
+                    workspace,
+                    worktree,
+                    branch,
+                    pr_url,
+                    needs_you: open_user_input
+                        + plan_approval
+                        + facts.open_escalations
+                        + usize::from(status == Status::Ready),
+                    stage: facts.stage,
+                    stage_label: facts.stage.map(|s| s.label().to_owned()),
+                    waits: facts.open_wait_kinds,
+                    running_workers,
+                    last_worker: last_worker(conn, id)?,
+                    closed_event_id,
+                })
+            },
+        )
         .collect()
 }
 

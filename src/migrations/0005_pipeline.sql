@@ -5,6 +5,8 @@ ALTER TABLE attempt ADD COLUMN role TEXT CHECK (role IN ('builder', 'reviewer', 
 ALTER TABLE attempt ADD COLUMN plan_id INTEGER REFERENCES plan(id);
 ALTER TABLE attempt ADD COLUMN base_sha TEXT;
 ALTER TABLE attempt ADD COLUMN head_sha TEXT;
+-- JSON list of loose untracked files at a reviewer's or validator's start (flow::loose_files).
+ALTER TABLE attempt ADD COLUMN untracked_at_start TEXT;
 
 DROP TRIGGER attempt_identity_fixed;
 CREATE TRIGGER attempt_identity_fixed BEFORE UPDATE ON attempt
@@ -19,6 +21,7 @@ WHEN NEW.id IS NOT OLD.id
   OR NEW.plan_id IS NOT OLD.plan_id
   OR NEW.base_sha IS NOT OLD.base_sha
   OR NEW.head_sha IS NOT OLD.head_sha
+  OR NEW.untracked_at_start IS NOT OLD.untracked_at_start
   OR (OLD.orca_task_id IS NOT NULL AND NEW.orca_task_id IS NOT OLD.orca_task_id)
   OR (OLD.outcome IS NOT NULL AND NEW.outcome IS NOT OLD.outcome)
 BEGIN SELECT RAISE(ABORT, 'attempt identity and outcome are append-only'); END;

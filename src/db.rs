@@ -140,7 +140,8 @@ mod tests {
             .unwrap();
         assert_eq!(unset, None);
         for ok in ["pushed", "pr", "merged"] {
-            conn.execute("UPDATE repo SET done_when = ?1", [ok]).unwrap();
+            conn.execute("UPDATE repo SET done_when = ?1", [ok])
+                .unwrap();
         }
         assert!(
             conn.execute("UPDATE repo SET done_when = 'landed'", [])
@@ -231,6 +232,42 @@ mod tests {
                 .is_err()
         );
         assert!(conn.execute("DELETE FROM question", []).is_err());
+    }
+
+    #[test]
+    fn pipeline_migration_follows_done_when_on_a_version_4_db() {
+        assert_eq!(MIGRATIONS[3], include_str!("migrations/0004_done_when.sql"));
+        assert_eq!(MIGRATIONS[4], include_str!("migrations/0005_pipeline.sql"));
+        let conn = Connection::open_in_memory().unwrap();
+        configure(&conn).unwrap();
+        for sql in &MIGRATIONS[..4] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 4).unwrap();
+        seed(&conn);
+        conn.execute_batch(
+            "UPDATE repo SET done_when = 'pushed';
+             UPDATE task SET start_sha = 'abc';
+             INSERT INTO done_probe(task_id, checked_at, outcome, detail)
+               VALUES (1, '2026-11-22T00:00:00Z', 'unmet', 'd');
+             INSERT INTO attempt(task_id, orca_dispatch_id, outcome)
+               VALUES (1, 'ctx_1', 'succeeded');",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let v: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 5);
+        let row: (String, String, String, Option<String>) = conn
+            .query_row(
+                "SELECT r.done_when, t.start_sha, p.outcome, a.role
+                 FROM repo r, task t, done_probe p, attempt a",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("pushed".into(), "abc".into(), "unmet".into(), None));
     }
 
     #[test]
@@ -357,6 +394,7 @@ mod tests {
             "UPDATE attempt SET plan_id = 1",
             "UPDATE attempt SET head_sha = 'h2'",
             "UPDATE attempt SET base_sha = 'b2'",
+            "UPDATE attempt SET untracked_at_start = '[\"x\"]'",
         ] {
             assert!(conn.execute(sql, []).is_err(), "{sql}");
         }

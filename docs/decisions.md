@@ -298,12 +298,12 @@ except to add a `Superseded by` line.
     through `GIT_SSH_COMMAND` or `core.sshCommand` (`-F`) is not consulted.
   - **Automatic done.** After a successful ingest, a command run as the coordinator (not
     from a task worktree, not with `SR_TASK`, not in a terminal whose `ORCA_WORKTREE_ID` or
-    `ORCA_TERMINAL_HANDLE` names a task, never `sr ui`) checks up to 2 open `review` tasks
-    of its workspace whose branch has commits of its own, under every rule: the tip differs
-    from `task.start_sha` (recorded at start), or, with no `start_sha` (tasks started
-    before this), the tip is on neither the task's base nor the trunk as last fetched. A
-    probe is cached for 120 s, 300 s after an unknown result. One budget per command
-    (default 4 s) bounds every network and Orca call that detection and its automatic
+    `ORCA_TERMINAL_HANDLE` names a task, never `sr ui`) checks up to 2 open `review` or
+    `ready` tasks of its workspace whose branch has commits of its own, under every rule:
+    the tip differs from `task.start_sha` (recorded at start), or, with no `start_sha` (tasks
+    started before this), the tip is on neither the task's base nor the trunk as last
+    fetched. A probe is cached for 120 s, 300 s after an unknown result. One budget per
+    command (default 4 s) bounds every network and Orca call that detection and its automatic
     cleanups make (fetches, `gh`, `worker-show`, `terminal show`, `worker-release`); each is
     stopped when it runs out (SIGTERM, then SIGKILL after 500 ms), and the cleanup reuses
     the probe's fetches and PR lookup. Local git work is not bounded. sr never removes a ref
@@ -321,17 +321,18 @@ except to add a `Superseded by` line.
   and it ran only from `sr task done`, which blocked on any live terminal, including workers
   that had already reported. T-19, T-25 and T-29 each needed a manual `sr task cleanup`.
 - **Trade-off accepted:** Auto-close skips the coordinator's look at the result; it only
-  takes `review` tasks, never ones waiting on a question or escalation, and the `done` event
-  says it was automatic. Releasing a reported worker closes its terminal, so work typed
-  into it by hand after `worker_done` is lost, the same as Orca's own auto-release. Under
+  takes `review` and `ready` tasks, never ones waiting on a question or escalation, and the
+  `done` event says it was automatic. Releasing a reported worker closes its terminal, so
+  work typed into it by hand after `worker_done` is lost, the same as Orca's own
+  auto-release. Under
   `pushed` a worktree goes while its PR may still get review comments; the branch stays on
   origin. Orca cannot set a worker's environment, so `SR_TASK` is only in the spec; a
   worker that clears Orca's terminal variables and leaves its worktree runs detection as
   the coordinator would. An upstream set by hand to a shared branch sr has never recorded
   (say `origin/develop`) is still taken as the task's remote branch: requiring `sr/t-<n>`
   would break git spr and stacked branches, whose remote names differ, and sr cannot tell
-  such a branch from an unlisted shared one. Once T-50's `ready` status exists, `ready`
-  tasks become candidates too; whichever of T-49 and T-50 merges second wires it in.
+  such a branch from an unlisted shared one. D-14's `ready` tasks are candidates exactly
+  like `review` tasks.
 
 ## D-14: Plan, review and validation-gate pipeline for build and debug tasks
 
@@ -351,9 +352,10 @@ except to add a `Superseded by` line.
     request, and records the decision with `sr plan approve|request-changes T-n --rev N --sha
     <hex>`: the latest revision only, at least 12 hex characters of its sha256, refused with
     `SR_TASK` set, from a task worktree, when `ORCA_WORKTREE_ID` (resolved through symlinks)
-    names a task worktree, or when `ORCA_TERMINAL_HANDLE` is a terminal any attempt ran in. `sr` relays the decision as the answer to the
-    builder's open question; the builder must see the approval in `sr plan status` before it
-    builds. A new revision voids an approval.
+    names a task worktree, or when `ORCA_TERMINAL_HANDLE` is a terminal any attempt ran in;
+    automatic done (D-13) uses the same worker test. `sr` relays the decision as the answer
+    to the builder's open question; the builder must see the approval in `sr plan status`
+    before it builds. A new revision voids an approval.
   - **Advance.** `sr task advance T-n` takes the one next step the derived stage calls for:
     start the build, start a reviewer (clean tree required; the spec names base and head
     SHAs), send findings to the builder, or start the validator (clean tree and `HEAD` equal
@@ -365,14 +367,21 @@ except to add a `Superseded by` line.
     an append-only `verdict` row with the commit judged. A verdict is rejected when the
     worktree's `HEAD` moved or a tracked file changed since the worker started
     (`verdict_rejected`); that attempt has then ended without a verdict, so it cannot submit
-    again, and `advance` reruns the role fresh. Untracked files no ignore rule covers do not
-    reject a verdict; each is listed (up to 20) in the verdict event.
+    again, and `advance` reruns the role fresh. The attempt checks, the worktree checks and
+    the insert share one `BEGIN IMMEDIATE` transaction, so a racing submit for the same
+    dispatch sees the other's verdict or rejection. A step's side effect on a tracked file
+    counts as a change; the validator spec has the validator fail that step and restore just
+    those files before submitting. Untracked files do not reject a verdict; those new since
+    the attempt started (`attempt.untracked_at_start`, recorded at start) are listed (up to
+    20) in the verdict event: unignored ones, and ignored ones outside cleanup's build output
+    (D-12).
   - **Stage.** Derived like the status, from plans, decisions, attempts, verdicts and events:
     `planning`, `plan_approval`, `plan_changes`, `awaiting_build`, `building`,
     `awaiting_review`, `reviewing`, `review_failed`, `review_incomplete`,
     `awaiting_validation`, `validating`, `validation_failed`, `validation_incomplete`,
     `ready`, and `stuck_*`. Review and gate stages are status `review`; `ready` is the new
-    status `ready`; `stuck_*` is `needs_attention`. A failed validation goes back through
+    status `ready`; `stuck_*` is `needs_attention`; `plan_changes` with no builder running
+    is `todo`, like `awaiting_build`. A failed validation goes back through
     review before the gate. A commit after the gate passed (`head_moved`, checked by `sr task
     show` and `advance`) returns the task to review.
   - **Limits.** Three failed rounds (review and gate failures) against one approved plan, or
@@ -391,8 +400,10 @@ except to add a `Superseded by` line.
   `--dispatch`; the checks stop role confusion and prompt-injected mistakes, not a worker set
   on forging an approval (the same limit as D-12). The same holds for files a reviewer or
   validator creates without committing: a planted untracked file (a `conftest.py`, say) can
-  change what the gate's steps do, and `sr` only lists such files in the verdict event for the
-  coordinator to see; rejecting them would also reject ordinary test output, and a worker
-  subverting the gate can delete the file before it submits. A kept-open builder terminal counts as a
-  live worker for cleanup until T-49's settled-worker release lands. Plan and verdict text is
-  stored in full in SQLite; the UI shows only the stage.
+  change what the gate's steps do, and `sr` only lists such files in the verdict event for
+  the coordinator to see; rejecting them would also reject ordinary test output, and a
+  worker subverting the gate can delete the file before it submits. Files under ignored
+  build output (`target/`, `build/`, ...) are not listed, so a file planted there goes
+  unseen, and a file present at the start is not listed even if a step changes it. The
+  same tripwire limit applies to the restore a validator may run after a step's side effect.
+  Plan and verdict text is stored in full in SQLite; the UI shows only the stage.

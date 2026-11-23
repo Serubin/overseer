@@ -217,11 +217,13 @@ state change goes through `sr`.
    ```
 
    `--rev` must be the latest revision and `--sha` at least 12 hex characters of its sha256,
-   so the decision covers exactly the text the user saw. Both are refused from a task worktree,
-   with `SR_TASK` set, when Orca's `ORCA_WORKTREE_ID` names a task worktree, or when
-   `ORCA_TERMINAL_HANDLE` is a terminal a worker ran in: a worker never decides its own plan. `sr` relays the decision as the
-   answer to the builder's question; the builder confirms with `sr plan status` before it
-   builds. A new revision voids an earlier approval and needs its own.
+   so the decision covers exactly the text the user saw. Both are refused from a task
+   worktree, with `SR_TASK` set, when Orca's `ORCA_WORKTREE_ID` names a task worktree, or
+   when `ORCA_TERMINAL_HANDLE` is a terminal a worker ran in: a worker never decides its own
+   plan. `sr` relays the decision as the answer to the builder's question; the builder
+   confirms with `sr plan status` before it builds. A new revision voids an earlier approval
+   and needs its own. Changes requested after the builder ended leave the task `todo`;
+   `sr task start T-1` restarts the builder to revise the plan.
 3. **Build.** The builder implements the approved plan, commits, and sends `worker_done`.
 4. **Review.** `sr task advance T-1` checks the worktree is clean and starts a fresh reviewer
    on the commits from the trunk to `HEAD`. The reviewer never edits code. It submits JSON
@@ -239,11 +241,16 @@ state change goes through `sr`.
 `sr task show T-1` prints the stage, the next action, the plan, the failed-round count and the
 latest findings and step results. `sr` never starts a worker on its own.
 
-A verdict is rejected when the worktree's `HEAD` or a tracked file changed under the reviewer
-or validator; that attempt then ends without a verdict and cannot submit again, and the next
-`sr task advance` starts a fresh one. Untracked files that no ignore rule covers are listed in
-the verdict event but do not reject it. Three failed rounds (reviews and gates) against one approved plan, or three
-reviewers or validators in a row that end without a verdict, make the task
+A verdict is rejected when the worktree's `HEAD` or a tracked file changed under the
+reviewer or validator, including a step's own side effect such as a rewritten `Cargo.lock`;
+that attempt then ends without a verdict and cannot submit again, and the next
+`sr task advance` starts a fresh one. The validator spec says so, and has the validator check
+`git status` after each step, fail a step that changed tracked files, and restore just those
+files, so a side effect becomes a failed step rather than a lost attempt. Untracked files
+that appeared since the reviewer or validator started are listed in the verdict event but do
+not reject it: unignored ones, and ignored ones outside build output (a `conftest.py` in an
+ignored `notes/`, say). Three failed rounds (reviews and gates) against one approved plan, or
+three reviewers or validators in a row that end without a verdict, make the task
 `needs_attention`; after the user decides, `sr task advance T-1 --allow-another-round`
 records that and continues.
 
@@ -309,11 +316,11 @@ once you know the worker is gone.
 ### Automatic done
 
 Every `sr` command run as the coordinator checks up to two of the workspace's open `review`
-tasks against the rule, once Orca's state has been read; `sr ui` never does. A task whose
-branch meets it is marked done with an `auto:` reason and cleaned up as above; the lines go
-to stderr. Each task is checked at most every 2 minutes (5 after a failed check), and a
-check that fails is recorded as a `done_check` event and warned about, never failing the
-command.
+or `ready` tasks against the rule, once Orca's state has been read; `sr ui` never does. A
+task whose branch meets it is marked done with an `auto:` reason and cleaned up as above; the
+lines go to stderr. Each task is checked at most every 2 minutes (5 after a failed check),
+and a check that fails is recorded as a `done_check` event and warned about, never failing
+the command.
 
 Only a branch with commits of its own is a candidate, under every rule: its tip differs
 from the commit the task started at, or, for a task started before done-when existed (no

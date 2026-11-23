@@ -17,3 +17,4 @@ pub mod store;
 pub mod trust;
 pub mod ui;
 pub mod view;
+pub mod worker;

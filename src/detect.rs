@@ -1,16 +1,18 @@
-//! Automatic done detection (D-13): closes `review` tasks whose branch meets the repo's rule.
+//! Automatic done detection (D-13): closes `review` and `ready` tasks whose branch meets the
+//! repo's rule.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::cleanup::{self, Scratch, raw_commit};
 use crate::done::{self, DoneWhen, Gate, Verdict};
 use crate::orca::Orca;
 use crate::status::{self, Status};
 use crate::store;
+use crate::worker;
 
 pub struct Limits {
     /// Tasks probed per command.
@@ -167,7 +169,7 @@ fn open_rows(conn: &Connection, ws_id: i64) -> Result<Vec<Row>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-/// `review` tasks with commits of their own, due for a probe, never-probed and oldest first.
+/// `review` and `ready` tasks with commits of their own, due for a probe, never-probed and oldest first.
 fn candidates(
     conn: &Connection,
     repo: &Repo,
@@ -193,7 +195,7 @@ fn candidates(
                 continue;
             }
         }
-        if status::task_status(conn, id)? != Status::Review {
+        if !is_candidate(status::task_status(conn, id)?) {
             continue;
         }
         let Ok(tip) = raw_commit(Path::new(&repo.path), &format!("refs/heads/{branch}")) else {
@@ -217,6 +219,12 @@ fn candidates(
     Ok(out)
 }
 
+/// A worker reported success and nothing waits on the user: `review`, or `ready` after the
+/// pipeline's review and validation gate (D-14).
+fn is_candidate(st: Status) -> bool {
+    matches!(st, Status::Review | Status::Ready)
+}
+
 /// For a task with no recorded start (begun before D-13): whether `tip` is provably not on
 /// its base or the trunk as last fetched, so it carries commits of its own. Reads no network.
 fn has_own_commits(repo: &Repo, base: Option<&str>, tip: &str) -> Result<bool> {
@@ -224,7 +232,10 @@ fn has_own_commits(repo: &Repo, base: Option<&str>, tip: &str) -> Result<bool> {
     let tip = raw_commit(path, tip)?;
     let scratch = Scratch::new(path)?;
     for b in [Some(repo.trunk.as_str()), base].into_iter().flatten() {
-        for r in [format!("refs/remotes/origin/{b}"), format!("refs/heads/{b}")] {
+        for r in [
+            format!("refs/remotes/origin/{b}"),
+            format!("refs/heads/{b}"),
+        ] {
             let Ok(sha) = raw_commit(path, &r) else {
                 continue;
             };
@@ -264,7 +275,7 @@ fn record_probe(conn: &Connection, c: &Candidate, v: &Verdict, dw: DoneWhen) -> 
     Ok(())
 }
 
-/// Closes the task as done unless another command already moved it out of `review`.
+/// Closes the task as done unless another command already moved it out of `review` or `ready`.
 fn close(
     conn: &mut Connection,
     id: i64,
@@ -273,7 +284,7 @@ fn close(
     pr_url: Option<&str>,
 ) -> Result<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if status::task_status(&tx, id)? != Status::Review {
+    if !is_candidate(status::task_status(&tx, id)?) {
         return Ok(false);
     }
     let body = format!("auto: {detail} (done when {})", dw.as_str());
@@ -290,48 +301,13 @@ fn close(
 }
 
 /// The workspace whose tasks detection may close: the acting one, and only when the command
-/// runs as the coordinator. A worker gets none: `SR_TASK` set, a cwd inside a task worktree,
-/// or Orca's terminal environment (`ORCA_WORKTREE_ID`, `ORCA_TERMINAL_HANDLE`) naming a task's
-/// worktree or worker terminal, which survives a `cd` out of the worktree.
+/// runs as the coordinator. A worker (see [`worker::context_at`]) gets none.
 pub fn acting_workspace(conn: &Connection, ws: Option<i64>, cwd_top: &str) -> Result<Option<i64>> {
-    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    if var("SR_TASK").is_some() {
-        return Ok(None);
-    }
-    let orca_wt = var("ORCA_WORKTREE_ID").map(|v| match v.split_once("::") {
-        Some((_, path)) => path.to_owned(),
-        None => v,
-    });
-    let handle = var("ORCA_TERMINAL_HANDLE");
-    let worker = worker_task(conn, cwd_top, orca_wt.as_deref(), handle.as_deref())?;
-    Ok(if worker.is_some() { None } else { ws })
-}
-
-/// The task whose worktree is `cwd_top` or `orca_wt`, or whose attempt ran in terminal `handle`.
-/// Paths compare canonicalized, so `/tmp` and `/private/tmp` or a symlinked path still match.
-fn worker_task(
-    conn: &Connection,
-    cwd_top: &str,
-    orca_wt: Option<&str>,
-    handle: Option<&str>,
-) -> Result<Option<i64>> {
-    let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
-    let here: Vec<std::path::PathBuf> = std::iter::once(cwd_top).chain(orca_wt).map(canon).collect();
-    let mut stmt = conn.prepare("SELECT id, worktree FROM task WHERE worktree IS NOT NULL")?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-    for row in rows {
-        let (id, wt) = row?;
-        if here.contains(&canon(&wt)) {
-            return Ok(Some(id));
-        }
-    }
-    Ok(conn
-        .query_row(
-            "SELECT task_id FROM attempt WHERE terminal = ?1 LIMIT 1",
-            params![handle],
-            |r| r.get(0),
-        )
-        .optional()?)
+    Ok(if worker::context_at(conn, cwd_top)?.is_some() {
+        None
+    } else {
+        ws
+    })
 }
 
 #[cfg(test)]
@@ -353,38 +329,5 @@ mod tests {
         store::add_event(&conn, 3, None, "canceled", "test", None, None).unwrap();
         let ids: Vec<i64> = open_rows(&conn, 1).unwrap().iter().map(|r| r.0).collect();
         assert_eq!(ids, [1]);
-    }
-
-    #[test]
-    fn worker_worktree_matches_through_symlinks_and_tmp_aliases() {
-        let dir = tempfile::tempdir().unwrap();
-        let real = std::fs::canonicalize(dir.path()).unwrap().join("wt");
-        std::fs::create_dir(&real).unwrap();
-        let link = dir.path().join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        let conn = crate::db::open_memory().unwrap();
-        conn.execute_batch(
-            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
-             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');",
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO task(workspace_id, title, kind, branch, worktree)
-             VALUES (1, 't', 'misc', 'sr/t-1', ?1)",
-            params![link.to_str().unwrap()],
-        )
-        .unwrap();
-        let real = real.to_str().unwrap();
-        assert_eq!(worker_task(&conn, "/r", Some(real), None).unwrap(), Some(1));
-        assert_eq!(worker_task(&conn, real, None, None).unwrap(), Some(1));
-        assert_eq!(worker_task(&conn, "/r", Some("/elsewhere"), None).unwrap(), None);
-        if std::fs::canonicalize("/tmp").is_ok_and(|p| p != std::path::Path::new("/tmp")) {
-            let tmp = tempfile::tempdir_in("/tmp").unwrap();
-            let alias = tmp.path().to_str().unwrap();
-            let canonical = std::fs::canonicalize(alias).unwrap();
-            conn.execute("UPDATE task SET worktree = ?1", params![alias]).unwrap();
-            let canonical = canonical.to_str().unwrap();
-            assert_eq!(worker_task(&conn, "/r", Some(canonical), None).unwrap(), Some(1));
-        }
     }
 }

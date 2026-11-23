@@ -116,7 +116,8 @@ pub fn output_by(cmd: &mut Command, deadline: Option<Instant>) -> Result<Output>
     loop {
         if let Some(status) = child.try_wait()? {
             // A grandchild (an ssh ControlPersist master) may hold the pipes open long after exit.
-            let until = Instant::now() + DRAIN.min(deadline.saturating_duration_since(Instant::now()));
+            let until =
+                Instant::now() + DRAIN.min(deadline.saturating_duration_since(Instant::now()));
             return Ok(Output {
                 status,
                 stdout: out.take_by(until),
@@ -203,7 +204,10 @@ impl Pipe {
             if let Some(mut r) = r {
                 let mut chunk = [0u8; 8192];
                 while let Ok(n @ 1..) = r.read(&mut chunk) {
-                    shared.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]);
+                    shared
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend_from_slice(&chunk[..n]);
                 }
             }
             let _ = tx.send(());
@@ -212,7 +216,9 @@ impl Pipe {
     }
 
     fn take_by(&self, until: Instant) -> Vec<u8> {
-        let _ = self.done.recv_timeout(until.saturating_duration_since(Instant::now()));
+        let _ = self
+            .done
+            .recv_timeout(until.saturating_duration_since(Instant::now()));
         std::mem::take(&mut *self.buf.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
@@ -276,7 +282,11 @@ fn reporting_new_locks<T>(
 
 /// `git <args>` in `dir` under `deadline`; with one, prompts are disabled (`GIT_TERMINAL_PROMPT=0`,
 /// and ssh in batch mode unless the user set `GIT_SSH_COMMAND`). Returns success, stdout, stderr.
-pub fn run_by(dir: &Path, args: &[&str], deadline: Option<Instant>) -> Result<(bool, String, String)> {
+pub fn run_by(
+    dir: &Path,
+    args: &[&str],
+    deadline: Option<Instant>,
+) -> Result<(bool, String, String)> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args);
     if deadline.is_some() {
@@ -285,8 +295,8 @@ pub fn run_by(dir: &Path, args: &[&str], deadline: Option<Instant>) -> Result<(b
             cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
         }
     }
-    let out = output_by(&mut cmd, deadline)
-        .with_context(|| format!("running git {}", args.join(" ")))?;
+    let out =
+        output_by(&mut cmd, deadline).with_context(|| format!("running git {}", args.join(" ")))?;
     Ok((
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).trim().to_owned(),
@@ -349,7 +359,10 @@ mod tests {
         let t = Instant::now();
         let err = output_by(&mut cmd, Some(t + Duration::from_millis(300))).unwrap_err();
         let timed_out = err.downcast_ref::<TimedOut>().expect("a TimedOut");
-        assert!(!timed_out.forced, "the child exited within the grace period");
+        assert!(
+            !timed_out.forced,
+            "the child exited within the grace period"
+        );
         assert!(!lock.exists(), "the child's own handler removed its lock");
 
         let script = format!("trap '' TERM; : > {}; sleep 5", lock.display());
@@ -378,8 +391,15 @@ mod tests {
                 Err(anyhow::Error::from(TimedOut { forced }).context("running git fetch"))
             });
             assert!(res.is_err());
-            assert!(old.exists() && new.exists(), "forced={forced}: a lock was removed");
-            let want: &[PathBuf] = if forced { std::slice::from_ref(&new) } else { &[] };
+            assert!(
+                old.exists() && new.exists(),
+                "forced={forced}: a lock was removed"
+            );
+            let want: &[PathBuf] = if forced {
+                std::slice::from_ref(&new)
+            } else {
+                &[]
+            };
             assert_eq!(stale, want, "forced={forced}");
             std::fs::remove_file(&new).unwrap();
         }

@@ -442,6 +442,9 @@ mod tests {
         assert!(out.contains("1. cargo test\n2. x"));
         assert!(out.contains("exactly the 2 numbered steps"));
         assert!(out.contains("sr validate submit --dispatch"));
+        assert!(out.contains("ends this attempt for good"));
+        assert!(out.contains("rewriting `Cargo.lock`"));
+        assert!(out.contains("git status --porcelain --untracked-files=no"));
     }
 
     #[test]

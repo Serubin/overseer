@@ -7,10 +7,10 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
+use crate::done::{self, DoneWhen};
 use crate::orca::{self, Orca};
 use crate::pipeline::{self, Role};
 use crate::status::{self, Status};
-use crate::done::{self, DoneWhen};
 use crate::{cleanup, db, detect, flow, git, ingest, spec, store, trust, view};
 
 pub struct Ctx {
@@ -1086,6 +1086,7 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
             plan_id: None,
             base_sha: None,
             head_sha: None,
+            untracked_at_start: None,
         },
     )?;
     println!("{task_ref} {}", started.what);
@@ -1114,6 +1115,8 @@ pub(crate) struct Dispatch<'a> {
     pub plan_id: Option<i64>,
     pub base_sha: Option<&'a str>,
     pub head_sha: Option<&'a str>,
+    /// JSON list of loose untracked files when a reviewer or validator starts.
+    pub untracked_at_start: Option<&'a str>,
 }
 
 pub(crate) struct Started {
@@ -1180,8 +1183,8 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
     tx.execute(
         "INSERT INTO attempt(task_id, orca_dispatch_id, orca_task_id, retry_of, agent, spec_path,
                              orca_state, outcome, failed_stage, last_error, role, plan_id,
-                             base_sha, head_sha)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                             base_sha, head_sha, untracked_at_start)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             d.task_id,
             ws.dispatch_id,
@@ -1197,6 +1200,7 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
             d.plan_id,
             d.base_sha,
             d.head_sha,
+            d.untracked_at_start,
         ],
     )?;
     let aid = tx.last_insert_rowid();

@@ -150,7 +150,10 @@ pub(crate) fn shared_branches(conn: &Connection, id: i64) -> Result<Vec<String>>
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(names
         .into_iter()
-        .map(|b| b.strip_prefix("refs/heads/").map_or(b.clone(), str::to_owned))
+        .map(|b| {
+            b.strip_prefix("refs/heads/")
+                .map_or(b.clone(), str::to_owned)
+        })
         .collect())
 }
 
@@ -320,7 +323,11 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
             continue;
         }
         if facts.reported() {
-            reported.push((*aid, dispatch.clone(), facts.outcome.clone().unwrap_or_default()));
+            reported.push((
+                *aid,
+                dispatch.clone(),
+                facts.outcome.clone().unwrap_or_default(),
+            ));
             continue;
         }
         match unreported(orca, id, dispatch, terminal.as_deref(), opts) {
@@ -336,7 +343,15 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
     for (aid, dispatch, outcome) in &reported {
         match release_reported(orca, id, dispatch, outcome, opts.deadline) {
             Ok(note) => {
-                store::add_event(conn, id, Some(*aid), "worker_released", "sr", Some(&note), None)?;
+                store::add_event(
+                    conn,
+                    id,
+                    Some(*aid),
+                    "worker_released",
+                    "sr",
+                    Some(&note),
+                    None,
+                )?;
                 released.push(dispatch.clone());
             }
             Err(why) => held.push(why),
@@ -493,7 +508,10 @@ fn unreported(
         };
     };
     let close = format!("`orca terminal close --terminal {t}`");
-    match orca.run_by(["terminal", "show", "--terminal", t, "--json"], opts.deadline) {
+    match orca.run_by(
+        ["terminal", "show", "--terminal", t, "--json"],
+        opts.deadline,
+    ) {
         Ok(_) => Err(format!(
             "{still}: Orca no longer reports it but its terminal {t} is open; close it with \
              {close}, then {rerun}"
@@ -739,7 +757,7 @@ const IGNORED_JUNK: [&str; 1] = [".DS_Store"];
 /// Whether an ignored entry from `git status --ignored=matching` is build output: a junk file,
 /// or anything under an allowlisted directory that an ignore rule matches itself and that holds
 /// no tracked file. A directory whose files merely match a rule like `*.local` is not one.
-fn is_build_output(wt: &Path, entry: &str) -> Result<bool> {
+pub(crate) fn is_build_output(wt: &Path, entry: &str) -> Result<bool> {
     let name = entry.rsplit('/').next().unwrap_or_default();
     if !entry.ends_with('/') && IGNORED_JUNK.contains(&name) {
         return Ok(true);
