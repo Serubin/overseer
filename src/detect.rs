@@ -115,7 +115,8 @@ fn try_run(
         if let Verdict::Met(detail) = &verdict
             && let Some(validated) = close(conn, &repo, &c, detail, dw, gate.pr_url().as_deref())?
         {
-            cleanup::run_with(
+            // Failed steps are already warned about; an automatic close never fails a command.
+            let _ = cleanup::run_with(
                 conn,
                 orca,
                 c.id,

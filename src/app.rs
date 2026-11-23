@@ -794,7 +794,8 @@ pub fn task_finish(
     record_cross(&ctx.conn, id, "coordinator", cross)?;
     store::add_event(&ctx.conn, id, None, kind, "coordinator", reason, None)?;
     outln!("T-{id} {kind}");
-    cleanup::run(
+    let confirm = rerun_flag(&rerun_workspace);
+    let report = cleanup::run(
         &ctx.conn,
         &ctx.orca,
         id,
@@ -808,7 +809,21 @@ pub fn task_finish(
             expect_tip: None,
         },
     );
+    if !report.failed.is_empty() {
+        bail!(
+            "T-{id} is {kind}, but cleanup failed at {}; fix the cause, then run \
+             `sr task cleanup T-{id}{confirm}`",
+            report.failed.join(", ")
+        );
+    }
     Ok(())
+}
+
+/// The `--confirm-workspace` a rerun hint needs, if any.
+fn rerun_flag(rerun_workspace: &Option<String>) -> String {
+    rerun_workspace
+        .as_deref()
+        .map_or_else(String::new, |w| format!(" --confirm-workspace {w}"))
 }
 
 /// Reruns cleanup for a closed task, e.g. after a skip; same steps and events as close.
@@ -837,7 +852,8 @@ pub fn task_cleanup(
     }
     let rerun_workspace = rerun_workspace(&ctx.conn, id, &cross)?;
     record_cross(&ctx.conn, id, "coordinator", cross)?;
-    cleanup::run(
+    let confirm = rerun_flag(&rerun_workspace);
+    let report = cleanup::run(
         &ctx.conn,
         &ctx.orca,
         id,
@@ -851,6 +867,12 @@ pub fn task_cleanup(
             expect_tip: None,
         },
     );
+    if !report.failed.is_empty() {
+        bail!(
+            "cleanup of T-{id} failed at {}; fix the cause, then run `sr task cleanup T-{id}{confirm}`",
+            report.failed.join(", ")
+        );
+    }
     Ok(())
 }
 

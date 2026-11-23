@@ -305,11 +305,29 @@ Each step is recorded on the task as a `cleanup_<step>` event whose body starts 
 have dealt with the reason, rerun `sr task cleanup T-1`. It runs the same steps and refuses a
 task that is still open.
 
+`skipped` means sr chose to keep something: one of the reasons above, `--keep-worktree`, or
+nothing left to do. It is not an error, and `done`, `cancel` and `cleanup` still exit 0.
+`failed` means a step tried and errored (Orca would not release a terminal, git could not
+remove the worktree, a Claude config could not be rewritten). Every step still runs and is
+recorded, then the command exits 1 naming the failed steps. The task stays closed: fix the
+cause and run `sr task cleanup T-1`, not `done` or `cancel` again. An automatic close only
+warns about a failed step.
+
 A reader that goes away never stops a command: a closed pipe (`sr task cancel T-1 | head
--1`) is ignored. Any other stdout write error, such as a full disk under a redirect, makes the
-command exit 1 once it has finished, with `` sr: `sr task cancel` completed; only its output
-was lost `` on stderr. The command did run: check `sr task show T-1` instead of rerunning
-`done` or `cancel`. Stderr write errors of any kind are ignored.
+-1`) is ignored. Any other stdout write error, such as a full disk under a redirect, makes
+every command exit 1 once it has finished; stderr says which kind it was:
+
+- A command that changes state (`init`, `repo set`, `task add`, `start`, `advance`, `done`,
+  `cancel`, `cleanup`, `plan submit`, `plan approve`, `plan request-changes`,
+  `review submit`, `validate submit`, `answer`, `note`) prints
+  `` sr: `sr task cancel` completed; only its output was lost ``. It did run: check
+  `sr task show T-1` instead of running it again.
+- A read-only command (`task list`, `task show`, `plan status`, `plan show`, `questions`,
+  `repo show`, `ui`) prints `` sr: `sr task list` lost its output ``, and is safe to run
+  again. An automatic done it made on the way is not repeated.
+
+A command that failed reports its own error instead, never "completed". Stderr write errors
+of any kind are ignored.
 
 A worker Orca no longer reports blocks cleanup, because Orca forgetting a dispatch does not
 prove the worker ended. Check that it has (close a leftover terminal with the `orca terminal
@@ -407,4 +425,4 @@ explicit `--port` fails if that port is taken.
 | `SR_DETECT_MAX` | tasks automatic done detection checks per command (default 2; 0 turns it off) |
 | `SR_DETECT_BUDGET_MS` | network and Orca time for those checks and their automatic cleanups, per command, in ms (default 4000) |
 | `SR_DETECT_TTL_SECS` | how long a check result is reused, in seconds (default 120, 300 after a failure) |
-| `SR_PANIC_LOG` | file each panic message is appended to as well as stderr, for when stderr is closed |
+| `SR_PANIC_LOG` | debugging: file each panic message is appended to (never truncated) as well as stderr, for when stderr is closed; the tests use it |

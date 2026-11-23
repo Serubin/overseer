@@ -356,6 +356,36 @@ enum TaskCmd {
     },
 }
 
+impl Cmd {
+    /// Whether the command changes state, so rerunning it to recover lost output is unsafe.
+    fn changes_state(&self) -> bool {
+        match self {
+            Cmd::Init { .. } | Cmd::Answer { .. } | Cmd::Note { .. } => true,
+            Cmd::Repo(RepoCmd::Set { .. }) => true,
+            Cmd::Repo(RepoCmd::Show { .. }) => false,
+            Cmd::Task(t) => match t {
+                TaskCmd::Add { .. }
+                | TaskCmd::Start { .. }
+                | TaskCmd::Done { .. }
+                | TaskCmd::Cancel { .. }
+                | TaskCmd::Cleanup { .. }
+                | TaskCmd::Advance { .. } => true,
+                TaskCmd::List { .. } | TaskCmd::Show { .. } => false,
+            },
+            Cmd::Plan(p) => match p {
+                PlanCmd::Submit { .. }
+                | PlanCmd::Approve { .. }
+                | PlanCmd::RequestChanges { .. } => true,
+                PlanCmd::Status { .. } | PlanCmd::Show { .. } => false,
+            },
+            Cmd::Review(ReviewCmd::Submit { .. }) | Cmd::Validate(ValidateCmd::Submit { .. }) => {
+                true
+            }
+            Cmd::Questions { .. } | Cmd::Ui { .. } => false,
+        }
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
     let db_path = match cli.db {
         Some(p) => p,
@@ -567,6 +597,7 @@ fn main() -> ExitCode {
     sr::out::log_panics();
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let changes_state = cli.cmd.changes_state();
     let res = run(cli);
     match (res, sr::out::finish()) {
         (Err(e), _) => {
@@ -575,10 +606,17 @@ fn main() -> ExitCode {
         }
         (Ok(()), Some(e)) => {
             let name = command_name(&matches);
-            errln!(
-                "sr: `{name}` completed; only its output was lost (writing to stdout failed: \
-                 {e}), so do not run it again to recover the output"
-            );
+            if changes_state {
+                errln!(
+                    "sr: `{name}` completed; only its output was lost (writing to stdout \
+                     failed: {e}), so do not run it again to recover the output"
+                );
+            } else {
+                errln!(
+                    "sr: `{name}` lost its output (writing to stdout failed: {e}); it changes \
+                     nothing, so it is safe to run again"
+                );
+            }
             ExitCode::FAILURE
         }
         (Ok(()), None) => ExitCode::SUCCESS,
