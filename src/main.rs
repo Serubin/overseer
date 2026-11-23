@@ -384,7 +384,9 @@ fn run(cli: Cli) -> Result<()> {
                 done_when,
                 workspace,
             } => app::repo_set(&mut ctx, workspace.as_deref(), done_when.into()),
-            RepoCmd::Show { json, workspace } => app::repo_show(&mut ctx, workspace.as_deref(), json),
+            RepoCmd::Show { json, workspace } => {
+                app::repo_show(&mut ctx, workspace.as_deref(), json)
+            }
         },
         Cmd::Task(t) => match t {
             TaskCmd::Add {

@@ -1,9 +1,10 @@
 //! Build and debug pipeline commands: plans, `sr task advance` and verdicts (D-14).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -16,7 +17,7 @@ use crate::pipeline::{
     ValidationReport,
 };
 use crate::status::{self, Status};
-use crate::{git, sha256, spec, store};
+use crate::{cleanup, git, sha256, spec, store, worker};
 
 const SHA_PREFIX_MIN: usize = 12;
 
@@ -193,57 +194,7 @@ fn require_open(conn: &Connection, t: &TaskRow) -> Result<()> {
 
 /// Why the caller looks like a worker, if it does.
 fn worker_context(conn: &Connection) -> Result<Option<String>> {
-    worker_context_at(conn, &app::cwd_top()?)
-}
-
-/// Why a command run from `cwd_top` looks like a worker: `SR_TASK`, a cwd or Orca worktree
-/// (`$ORCA_WORKTREE_ID`) that is a task worktree, or an Orca terminal an attempt ran in.
-pub(crate) fn worker_context_at(conn: &Connection, cwd_top: &str) -> Result<Option<String>> {
-    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    if let Some(t) = env("SR_TASK") {
-        return Ok(Some(format!("SR_TASK={t} is set")));
-    }
-    if let Some(t) = task_at_worktree(conn, cwd_top)? {
-        return Ok(Some(format!("{cwd_top} is the worktree of T-{t}")));
-    }
-    if let Some(id) = env("ORCA_WORKTREE_ID") {
-        let path = id.split_once("::").map_or(id.as_str(), |(_, p)| p);
-        if let Some(t) = task_at_worktree(conn, path)? {
-            return Ok(Some(format!(
-                "ORCA_WORKTREE_ID names {path}, the worktree of T-{t}"
-            )));
-        }
-    }
-    if let Some(term) = env("ORCA_TERMINAL_HANDLE") {
-        let task: Option<i64> = conn
-            .query_row(
-                "SELECT task_id FROM attempt WHERE terminal = ?1 LIMIT 1",
-                params![term],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(t) = task {
-            return Ok(Some(format!(
-                "ORCA_TERMINAL_HANDLE={term} is a worker terminal of T-{t}"
-            )));
-        }
-    }
-    Ok(None)
-}
-
-/// The task whose worktree is `path`, compared after resolving symlinks on both sides.
-fn task_at_worktree(conn: &Connection, path: &str) -> Result<Option<i64>> {
-    let real = |p: &str| std::fs::canonicalize(p).ok();
-    let want = real(path);
-    let mut stmt =
-        conn.prepare_cached("SELECT id, worktree FROM task WHERE worktree IS NOT NULL")?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows
-        .into_iter()
-        .find(|(_, wt)| wt == path || (want.is_some() && real(wt) == want))
-        .map(|(id, _)| id))
+    worker::context_at(conn, &app::cwd_top()?)
 }
 
 fn read_input(path: &Path, limit: usize, what: &str) -> Result<String> {
@@ -274,17 +225,65 @@ fn changes(worktree: &str) -> Result<(Vec<String>, Vec<String>)> {
     Ok((tracked, untracked))
 }
 
-/// Every untracked path no ignore rule covers, one per file rather than per directory.
-fn untracked_files(worktree: &str) -> Result<Vec<String>> {
-    let out = git::run(
-        Path::new(worktree),
+/// Untracked files a validation step could pick up, one per file: those no ignore rule
+/// covers, and ignored ones outside build output (as cleanup defines it), such as a
+/// `conftest.py` in an ignored `notes/`.
+fn loose_files(worktree: &str) -> Result<BTreeSet<String>> {
+    let wt = Path::new(worktree);
+    let split = |out: String| -> Vec<String> {
+        out.split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let mut out: BTreeSet<String> = split(git::run(
+        wt,
         &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?)
+    .into_iter()
+    .collect();
+    let status = git::run(
+        wt,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--ignored=matching",
+            "--untracked-files=normal",
+        ],
     )?;
-    Ok(out
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned)
-        .collect())
+    for entry in status.split('\0').filter_map(|l| l.strip_prefix("!! ")) {
+        if cleanup::is_build_output(wt, entry)? {
+            continue;
+        }
+        if !entry.ends_with('/') {
+            out.insert(entry.to_owned());
+            continue;
+        }
+        let files = git::run(
+            wt,
+            &[
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+                "--",
+                entry,
+            ],
+        )?;
+        for f in split(files) {
+            if !cleanup::is_build_output(wt, &f)? {
+                out.insert(f);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// [`loose_files`] as recorded on a reviewer or validator attempt at its start.
+fn loose_snapshot(worktree: &str) -> Result<String> {
+    Ok(serde_json::to_string(&loose_files(worktree)?)?)
 }
 
 fn require_clean(t: &TaskRow, worktree: &str, before: &str) -> Result<()> {
@@ -843,6 +842,7 @@ fn start_builder(
         plan_id: Some(plan.id),
         base_sha: None,
         head_sha: None,
+        untracked_at_start: None,
     };
     let mut how = "a fresh builder".to_owned();
     let started = match terminal.as_deref() {
@@ -909,6 +909,7 @@ fn start_reviewer(ctx: &mut Ctx, t: &TaskRow, facts: &PipelineFacts, agent: &str
     let worktree = t.worktree()?.to_owned();
     let run_id = t.run_id()?.to_owned();
     require_clean(t, &worktree, "review")?;
+    let loose = loose_snapshot(&worktree)?;
     let plan = approved_plan(&ctx.conn, t.id)?;
     let head = head(&worktree)?;
     let base = trunk_base(t, &worktree)?;
@@ -932,6 +933,7 @@ fn start_reviewer(ctx: &mut Ctx, t: &TaskRow, facts: &PipelineFacts, agent: &str
             plan_id: Some(plan.id),
             base_sha: Some(&base),
             head_sha: Some(&head),
+            untracked_at_start: Some(&loose),
         },
     )?;
     println!(
@@ -947,6 +949,7 @@ fn start_validator(ctx: &mut Ctx, t: &TaskRow, facts: &PipelineFacts, agent: &st
     let worktree = t.worktree()?.to_owned();
     let run_id = t.run_id()?.to_owned();
     require_clean(t, &worktree, "validation")?;
+    let loose = loose_snapshot(&worktree)?;
     let plan = approved_plan(&ctx.conn, t.id)?;
     let reviewed = facts
         .attempts
@@ -999,6 +1002,7 @@ fn start_validator(ctx: &mut Ctx, t: &TaskRow, facts: &PipelineFacts, agent: &st
             plan_id: Some(plan.id),
             base_sha: None,
             head_sha: Some(&head),
+            untracked_at_start: Some(&loose),
         },
     )?;
     println!(
@@ -1144,11 +1148,7 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
             "no sr attempt has dispatch {dispatch}; pass the dispatch id from your Orca preamble"
         );
     };
-    let what = if role == Role::Reviewer {
-        "review"
-    } else {
-        "validation"
-    };
+    let what = role_what(role);
     if Role::parse(arole.as_deref()) != role {
         bail!(
             "dispatch {dispatch} is a {}, not a {}; only the {} may submit a {what} verdict",
@@ -1165,26 +1165,7 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
     if !facts.is_running() {
         bail!("dispatch {dispatch} has already ended; submit the verdict before worker_done");
     }
-    let exists: bool = ctx.conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM verdict WHERE attempt_id = ?1)",
-        params![aid],
-        |r| r.get(0),
-    )?;
-    if exists {
-        bail!("dispatch {dispatch} already submitted its verdict");
-    }
-    let rejected: bool = ctx.conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM task_event WHERE attempt_id = ?1 AND kind = 'verdict_rejected')",
-        params![aid],
-        |r| r.get(0),
-    )?;
-    if rejected {
-        bail!(
-            "dispatch {dispatch} had a verdict rejected, so this {what} attempt has ended without \
-             a verdict; report with worker_done and `sr task advance` starts a fresh {}",
-            role.as_str()
-        );
-    }
+    attempt_open_for_verdict(&ctx.conn, aid, dispatch, role)?;
     let (plan_id, head_sha) = plan_id
         .zip(head_sha)
         .context("internal: this attempt has no plan or commit to judge")?;
@@ -1217,56 +1198,148 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
         );
         (r.pass(), s, serde_json::to_string(&r)?)
     };
-    let worktree = t.worktree()?;
-    let now = head(worktree)?;
-    let (tracked, _) = changes(worktree)?;
-    if now != head_sha || !tracked.is_empty() {
+    let summary = record_verdict(
+        &mut ctx.conn,
+        &Submission {
+            task_id,
+            attempt_id: aid,
+            dispatch,
+            role,
+            plan_id,
+            head_sha: &head_sha,
+            worktree: t.worktree()?,
+            pass,
+            summary,
+            body: &body,
+        },
+    )?;
+    println!("{} {what} verdict recorded: {summary}", t.task_ref);
+    println!("Now report with `orca orchestration send --type worker_done`.");
+    Ok(())
+}
+
+/// Refuses a verdict for an attempt that already has one or had one rejected: a rejected
+/// attempt ends without a verdict, so undoing the change and resubmitting cannot pass.
+fn attempt_open_for_verdict(conn: &Connection, aid: i64, dispatch: &str, role: Role) -> Result<()> {
+    let (exists, rejected): (bool, bool) = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM verdict WHERE attempt_id = ?1),
+                EXISTS(SELECT 1 FROM task_event WHERE attempt_id = ?1 AND kind = 'verdict_rejected')",
+        params![aid],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if exists {
+        bail!("dispatch {dispatch} already submitted its verdict");
+    }
+    if rejected {
+        bail!(
+            "dispatch {dispatch} had a verdict rejected, so this {} attempt has ended without \
+             a verdict; report with worker_done and `sr task advance` starts a fresh {}",
+            role_what(role),
+            role.as_str()
+        );
+    }
+    Ok(())
+}
+
+fn role_what(role: Role) -> &'static str {
+    if role == Role::Reviewer {
+        "review"
+    } else {
+        "validation"
+    }
+}
+
+struct Submission<'a> {
+    task_id: i64,
+    attempt_id: i64,
+    dispatch: &'a str,
+    role: Role,
+    plan_id: i64,
+    head_sha: &'a str,
+    worktree: &'a str,
+    pass: bool,
+    summary: String,
+    body: &'a str,
+}
+
+/// Records the verdict, or rejects it when the worktree moved off the judged commit. The
+/// attempt and worktree checks run under the write lock, so a racing submit for the same
+/// attempt sees this one's verdict or rejection. Returns the recorded summary.
+fn record_verdict(conn: &mut Connection, v: &Submission) -> Result<String> {
+    let what = role_what(v.role);
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    attempt_open_for_verdict(&tx, v.attempt_id, v.dispatch, v.role)?;
+    let current = approved_plan(&tx, v.task_id)?;
+    if current.id != v.plan_id {
+        bail!(
+            "T-{} plan changed since this {what} started (now r{}); this verdict is void",
+            v.task_id,
+            current.revision
+        );
+    }
+    let now = head(v.worktree)?;
+    let (tracked, _) = changes(v.worktree)?;
+    if now != v.head_sha || !tracked.is_empty() {
         let mut why = Vec::new();
-        if now != head_sha {
-            why.push(format!("HEAD moved from {head_sha} to {now}"));
+        if now != v.head_sha {
+            why.push(format!("HEAD moved from {} to {now}", v.head_sha));
         }
         if !tracked.is_empty() {
             why.push(format!("tracked files changed: {}", tracked.join("; ")));
         }
         let why = why.join("; ");
         store::add_event(
-            &ctx.conn,
-            task_id,
-            Some(aid),
+            &tx,
+            v.task_id,
+            Some(v.attempt_id),
             "verdict_rejected",
             "sr",
-            Some(&format!("{what} verdict from {dispatch} rejected: {why}")),
+            Some(&format!(
+                "{what} verdict from {} rejected: {why}",
+                v.dispatch
+            )),
             None,
         )?;
+        tx.commit()?;
         bail!(
-            "verdict rejected: {why}. A {} never changes the code; this {what} attempt has ended \
-             without a verdict, so report with worker_done",
-            role.as_str()
+            "verdict rejected: {why}. A {} never changes the code, and a step that changes a \
+             tracked file counts; this {what} attempt has ended without a verdict, so report \
+             with worker_done",
+            v.role.as_str()
         );
     }
-    let mut summary = summary;
-    let untracked = untracked_files(worktree)?;
-    if !untracked.is_empty() {
+    let at_start: Option<String> = tx.query_row(
+        "SELECT untracked_at_start FROM attempt WHERE id = ?1",
+        params![v.attempt_id],
+        |r| r.get(0),
+    )?;
+    let at_start: BTreeSet<String> = match at_start {
+        Some(json) => {
+            serde_json::from_str(&json).context("reading the attempt's untracked files")?
+        }
+        None => BTreeSet::new(),
+    };
+    let new: Vec<String> = loose_files(v.worktree)?
+        .into_iter()
+        .filter(|p| !at_start.contains(p))
+        .collect();
+    let mut summary = v.summary.clone();
+    if !new.is_empty() {
         const SHOWN: usize = 20;
-        let mut list: Vec<String> = untracked
-            .iter()
-            .take(SHOWN)
-            .map(|p| format!("{p:?}"))
-            .collect();
-        if untracked.len() > SHOWN {
-            list.push(format!("and {} more", untracked.len() - SHOWN));
+        let mut list: Vec<String> = new.iter().take(SHOWN).map(|p| format!("{p:?}")).collect();
+        if new.len() > SHOWN {
+            list.push(format!("and {} more", new.len() - SHOWN));
         }
         summary.push_str(&format!(
-            " (untracked files not ignored: {})",
+            " (untracked files new since the {what} started: {})",
             list.join(", ")
         ));
     }
-    let tx = ctx.conn.transaction()?;
     let ev = store::add_event(
         &tx,
-        task_id,
-        Some(aid),
-        if role == Role::Reviewer {
+        v.task_id,
+        Some(v.attempt_id),
+        if v.role == Role::Reviewer {
             "review_verdict"
         } else {
             "validation_verdict"
@@ -1279,20 +1352,18 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
         "INSERT INTO verdict(task_id, attempt_id, role, plan_id, result, head_sha, body, event_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
-            task_id,
-            aid,
-            role.as_str(),
-            plan_id,
-            if pass { "pass" } else { "fail" },
-            head_sha,
-            body,
+            v.task_id,
+            v.attempt_id,
+            v.role.as_str(),
+            v.plan_id,
+            if v.pass { "pass" } else { "fail" },
+            v.head_sha,
+            v.body,
             ev
         ],
     )?;
     tx.commit()?;
-    println!("{} {what} verdict recorded: {summary}", t.task_ref);
-    println!("Now report with `orca orchestration send --type worker_done`.");
-    Ok(())
+    Ok(summary)
 }
 
 // ---- show ---------------------------------------------------------------------------------
@@ -1503,7 +1574,153 @@ fn shell_quote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::shell_quote;
+    use super::*;
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// A build task whose worktree is a fresh repo, with an approved plan and a running
+    /// validator at HEAD. Returns the connection, the worktree and HEAD.
+    fn validating(at_start: &[&str]) -> (Connection, tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path();
+        git_in(wt, &["init", "-q"]);
+        std::fs::write(wt.join(".gitignore"), "notes/\ntarget/\n").unwrap();
+        git_in(wt, &["add", ".gitignore"]);
+        git_in(wt, &["commit", "-q", "-m", "init"]);
+        let head = git_in(wt, &["rev-parse", "HEAD"]);
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO task(workspace_id, title, kind, branch, worktree)
+             VALUES (1, 't', 'build', 'sr/t-1', ?1)",
+            params![wt.to_str().unwrap()],
+        )
+        .unwrap();
+        let ev = store::add_event(&conn, 1, None, "plan_submitted", "t", None, None).unwrap();
+        conn.execute(
+            "INSERT INTO plan(task_id, revision, body, sha256, steps, event_id)
+             VALUES (1, 1, 'b', 's', '[\"a\"]', ?1)",
+            params![ev],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO plan_decision(plan_id, decision, actor, event_id)
+             VALUES (1, 'approved', 'coordinator', ?1)",
+            params![ev],
+        )
+        .unwrap();
+        let json = serde_json::to_string(at_start).unwrap();
+        conn.execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id, role, plan_id, head_sha,
+                                 untracked_at_start)
+             VALUES (1, 'ctx_v', 'validator', 1, ?1, ?2)",
+            params![head, json],
+        )
+        .unwrap();
+        (conn, dir, head)
+    }
+
+    fn submit(conn: &mut Connection, wt: &Path, head: &str) -> Result<String> {
+        record_verdict(
+            conn,
+            &Submission {
+                task_id: 1,
+                attempt_id: 1,
+                dispatch: "ctx_v",
+                role: Role::Validator,
+                plan_id: 1,
+                head_sha: head,
+                worktree: wt.to_str().unwrap(),
+                pass: true,
+                summary: "pass: 0 of 1 steps failed".into(),
+                body: "{}",
+            },
+        )
+    }
+
+    fn verdicts(conn: &Connection) -> i64 {
+        conn.query_row("SELECT count(*) FROM verdict", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_rejection_recorded_after_the_early_checks_still_ends_the_attempt() {
+        let (mut conn, dir, head) = validating(&[]);
+        // A racing submit's rejection lands between this submit's early checks and its insert.
+        store::add_event(&conn, 1, Some(1), "verdict_rejected", "sr", None, None).unwrap();
+        let err = submit(&mut conn, dir.path(), &head).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("had a verdict rejected"),
+            "{err:#}"
+        );
+        assert_eq!(verdicts(&conn), 0);
+    }
+
+    #[test]
+    fn a_second_verdict_for_the_attempt_is_refused_under_the_lock() {
+        let (mut conn, dir, head) = validating(&[]);
+        submit(&mut conn, dir.path(), &head).unwrap();
+        let err = submit(&mut conn, dir.path(), &head).unwrap_err();
+        assert!(format!("{err:#}").contains("already submitted"), "{err:#}");
+        assert_eq!(verdicts(&conn), 1);
+    }
+
+    #[test]
+    fn untracked_list_names_new_ignored_files_but_not_old_ones_or_build_output() {
+        let (mut conn, dir, head) = validating(&["notes/old.txt"]);
+        let wt = dir.path();
+        std::fs::create_dir_all(wt.join("notes")).unwrap();
+        std::fs::create_dir_all(wt.join("target/debug")).unwrap();
+        std::fs::write(wt.join("notes/old.txt"), "x").unwrap();
+        std::fs::write(wt.join("notes/conftest.py"), "x").unwrap();
+        std::fs::write(wt.join("target/debug/out"), "x").unwrap();
+        std::fs::write(wt.join("loose.txt"), "x").unwrap();
+        let summary = submit(&mut conn, wt, &head).unwrap();
+        assert!(
+            summary.ends_with(
+                r#"(untracked files new since the validation started: "loose.txt", "notes/conftest.py")"#
+            ),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn loose_snapshot_records_ignored_files_outside_build_output() {
+        let (_conn, dir, _) = validating(&[]);
+        let wt = dir.path();
+        std::fs::create_dir_all(wt.join("notes/deep")).unwrap();
+        std::fs::create_dir_all(wt.join("target")).unwrap();
+        std::fs::write(wt.join("notes/deep/a.py"), "x").unwrap();
+        std::fs::write(wt.join("target/b"), "x").unwrap();
+        let got: Vec<String> =
+            serde_json::from_str(&loose_snapshot(wt.to_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(got, ["notes/deep/a.py"]);
+    }
 
     #[test]
     fn shell_quote_survives_quotes_and_metacharacters() {

@@ -78,7 +78,9 @@ ALTER TABLE attempt ADD COLUMN role TEXT
 ALTER TABLE attempt ADD COLUMN plan_id INTEGER REFERENCES plan(id);
 ALTER TABLE attempt ADD COLUMN base_sha TEXT;   -- reviewer/validator: commit range under review
 ALTER TABLE attempt ADD COLUMN head_sha TEXT;
--- attempt_identity_fixed is recreated to also freeze role, plan_id, base_sha, head_sha.
+ALTER TABLE attempt ADD COLUMN untracked_at_start TEXT;  -- reviewer/validator: loose files at start
+-- attempt_identity_fixed is recreated to also freeze role, plan_id, base_sha, head_sha and
+-- untracked_at_start.
 
 CREATE TABLE plan (
     id            INTEGER PRIMARY KEY,
@@ -363,7 +365,7 @@ T-59 fixes from the T-50 review. Items 1–4 and 6–8 each have a test that fai
    symlinks) names a task worktree, or `ORCA_TERMINAL_HANDLE` is any attempt's recorded
    terminal. The coordinator's worktree id is the repo root and passes. The check is
    `flow::worker_context_at(conn, cwd_top)`, shaped so the rebase can fold T-49's
-   `detect::acting_workspace` worker test into it. Test: step c, via the real path and a
+   `detect::acting_workspace` worker test into it (done in T-61, item 10). Test: step c, via the real path and a
    symlink to the task worktree, the builder's terminal, and a passing coordinator env.
 3. **Follow-up spec** (§5). `builder_followup.md` now says never to run `sr plan approve` or
    `request-changes`, as the plan and build specs do. Test: `builder_build_and_followup_specs`.
@@ -382,6 +384,35 @@ T-59 fixes from the T-50 review. Items 1–4 and 6–8 each have a test that fai
    worker subverting the gate can delete a planted file before submitting, so rejection would
    not close the hole. Test: step h plants `planted/conftest.py` and checks the event.
 
+T-61, after rebasing onto T-49's done-when work (migration 0004, D-13). Each item has a test
+that fails without it.
+
+9. **Migration order.** 0005 follows 0004 in `db.rs`. Test:
+   `db::tests::pipeline_migration_follows_done_when_on_a_version_4_db` migrates a version-4
+   DB holding `done_when`, `start_sha` and `done_probe` rows to 5 and keeps them.
+10. **One worker test.** `worker::context_at` replaces `flow::worker_context_at` and
+    `detect::worker_task`; plan approve/request-changes refuse when it names a reason, and
+    automatic done skips the command. Tests: step c, and
+    `worker::tests::worker_worktree_matches_through_symlinks_and_tmp_aliases`.
+11. **`ready` is a done-detection candidate**, like `review`. Test:
+    `auto_detect_closes_a_pushed_ready_task`.
+12. **Verdict race.** The verdict/rejection checks, the worktree checks and the insert share
+    one `BEGIN IMMEDIATE` transaction. Tests:
+    `flow::tests::a_rejection_recorded_after_the_early_checks_still_ends_the_attempt`,
+    `a_second_verdict_for_the_attempt_is_refused_under_the_lock`.
+13. **`plan_changes` with the builder ended is `todo`**, so `sr task start` is the visible
+    next step. Tests: `pipeline_stages_map_onto_statuses`,
+    `plan_changes_with_the_builder_ended_is_todo`.
+14. **Tracked side effects.** Chose to keep rejecting any tracked change at submit (the gate
+    judges exactly `HEAD`) and to make the validator spec say a rejection ends the attempt
+    for good, check `git status` after each step, fail a step that changed tracked files,
+    and restore just those files. A rewritten `Cargo.lock` becomes a failed step with
+    evidence instead of a lost attempt. Test: `validator_spec_lists_every_step`.
+15. **Untracked list.** Ignored files outside cleanup's build output are listed too, and
+    files present when the reviewer or validator started (`attempt.untracked_at_start`, a
+    column added to 0005) are left out. Tests: `flow::tests::untracked_list_names_new_ignored_files_but_not_old_ones_or_build_output`,
+    `loose_snapshot_records_ignored_files_outside_build_output`.
+
 ## VALIDATION
 
 All commands run from the worktree root.
@@ -396,7 +427,8 @@ All commands run from the worktree root.
 5. DB unit tests (`src/db.rs`): migration 0005 applies on a DB at the previous version holding rows in
    `wait`, keeping those rows and the `wait` triggers; `plan`, `plan_decision` and `verdict`
    reject UPDATE and DELETE; a second decision for one revision is rejected; `attempt.role`,
-   `plan_id`, `head_sha` cannot change once set.
+   `plan_id`, `head_sha`, `untracked_at_start` cannot change once set; 0005 applies after
+   0004 on a version-4 DB.
 6. Stage/status unit tests (`src/status.rs`): one test per stage row in §2's table; round
    limit trips at 3 and `round_limit_override` clears it; a builder attempt after a passing
    validation leaves `ready`; `head_moved` leaves `ready`; misc tasks derive exactly as before

@@ -491,7 +491,9 @@ fn full_task_lifecycle_against_fake_orca() {
 fn start_without_remote_uses_local_base_and_refuses_untrusted_root() {
     let env = setup(false);
     env.sr(&[
-        "init", "--done-when", "merged",
+        "init",
+        "--done-when",
+        "merged",
         "--claude-config",
         env.cfg_untrusted.to_str().unwrap(),
     ]);
@@ -512,7 +514,13 @@ fn start_without_remote_uses_local_base_and_refuses_untrusted_root() {
         git(&env.repo, &["rev-parse", "main"])
     );
 
-    env.sr(&["init", "--done-when", "merged", "--claude-config", env.cfg_trusted.to_str().unwrap()]);
+    env.sr(&[
+        "init",
+        "--done-when",
+        "merged",
+        "--claude-config",
+        env.cfg_trusted.to_str().unwrap(),
+    ]);
     env.sr(&["task", "start", "T-1"]);
     assert_eq!(
         env.log().matches("orchestration run-create").count(),
@@ -577,7 +585,9 @@ fn failed_start_is_recorded_released_and_retried() {
 fn init_trusts_root_everywhere_and_reports_workspace() {
     let env = setup(false);
     let out = env.sr(&[
-        "init", "--done-when", "merged",
+        "init",
+        "--done-when",
+        "merged",
         "--claude-config",
         env.cfg_trusted.to_str().unwrap(),
         "--claude-config",
@@ -597,7 +607,13 @@ fn init_trusts_root_everywhere_and_reports_workspace() {
         true
     );
 
-    let out = env.sr(&["init", "--done-when", "merged", "--workspace", &format!("path:{repo}")]);
+    let out = env.sr(&[
+        "init",
+        "--done-when",
+        "merged",
+        "--workspace",
+        &format!("path:{repo}"),
+    ]);
     assert!(out.contains("workspace"), "{out}");
     assert!(!out.contains("pass --workspace"), "{out}");
     assert!(
@@ -717,7 +733,13 @@ fn start_fails_at_once_on_other_orca_errors() {
 #[test]
 fn every_failed_start_step_records_an_event() {
     let env = setup(false);
-    env.sr(&["init", "--done-when", "merged", "--claude-config", env.cfg_trusted.to_str().unwrap()]);
+    env.sr(&[
+        "init",
+        "--done-when",
+        "merged",
+        "--claude-config",
+        env.cfg_trusted.to_str().unwrap(),
+    ]);
     env.sr(&["task", "add", "Trust revoked"]);
     write_cfg(&env.cfg_trusted, None);
     env.sr_err(&["task", "start", "T-1"]);
@@ -749,7 +771,11 @@ fn init_resolves_the_exact_toplevel_and_waits_for_orca() {
     let wt = nested_worktree(&env);
     fs::write(env.root.join("fail_show"), "2").unwrap();
     let cfg = env.cfg_trusted.to_str().unwrap();
-    let out = env.sr_in(&wt.join("sub"), &["init", "--done-when", "merged", "--claude-config", cfg], &[]);
+    let out = env.sr_in(
+        &wt.join("sub"),
+        &["init", "--done-when", "merged", "--claude-config", cfg],
+        &[],
+    );
     assert!(
         out.status.success(),
         "{}",
@@ -824,7 +850,9 @@ fn init_workspace_flag_bypasses_toplevel_resolution() {
     let out = env.sr_in(
         &wt,
         &[
-            "init", "--done-when", "merged",
+            "init",
+            "--done-when",
+            "merged",
             "--workspace",
             &format!("path:{repo}"),
             "--claude-config",
@@ -875,7 +903,11 @@ fn two_workspaces() -> (Env, PathBuf) {
     write_cfg(&env.cfg_trusted, Some(other.to_str().unwrap()));
     let ws = [("FAKE_WS", other.to_str().unwrap()), ("FAKE_REPO", "repo2")];
     let cfg = env.cfg_trusted.to_str().unwrap();
-    ok(&env.sr_in(&other, &["init", "--done-when", "merged", "--claude-config", cfg], &ws));
+    ok(&env.sr_in(
+        &other,
+        &["init", "--done-when", "merged", "--claude-config", cfg],
+        &ws,
+    ));
     assert_eq!(
         ok(&env.sr_in(&other, &["task", "add", "Other repo task"], &ws)).trim(),
         "T-2"
@@ -1754,11 +1786,17 @@ fn reported_worker_with_a_live_terminal_is_released_and_cleanup_proceeds() {
     let env = setup(false);
     let wt = reported_live_task(&env);
     env.sr(&["task", "done", "T-1"]);
-    assert_eq!(env.log().matches("worker-release --dispatch ctx_fake1").count(), 1);
+    assert_eq!(
+        env.log()
+            .matches("worker-release --dispatch ctx_fake1")
+            .count(),
+        1
+    );
     let t = step(&env, "terminals");
     assert!(t.starts_with("taken: released ctx_fake1"), "{t}");
     assert!(
-        events_of(&env, "T-1", "worker_released")[0].contains("(released) after it reported succeeded")
+        events_of(&env, "T-1", "worker_released")[0]
+            .contains("(released) after it reported succeeded")
     );
     assert!(!wt.exists(), "{}", step(&env, "worktree"));
     assert!(!branch_exists(&env, "sr/t-1"));
@@ -1774,8 +1812,14 @@ fn reported_worker_orca_does_not_release_keeps_blocking() {
         assert!(wt.is_dir(), "{state}");
         assert!(branch_exists(&env, "sr/t-1"));
         let t = step(&env, "terminals");
-        assert!(t.starts_with("skipped: worker ctx_fake1 reported succeeded"), "{t}");
-        assert!(t.contains(&format!("did not release its terminal ({state})")), "{t}");
+        assert!(
+            t.starts_with("skipped: worker ctx_fake1 reported succeeded"),
+            "{t}"
+        );
+        assert!(
+            t.contains(&format!("did not release its terminal ({state})")),
+            "{t}"
+        );
         assert!(events_of(&env, "T-1", "worker_released").is_empty());
         for s in ["worktree", "branch", "trust"] {
             assert!(step(&env, s).starts_with("skipped"), "{s}");
@@ -2119,7 +2163,10 @@ fn init_requires_done_when_and_keeps_it() {
     let err = refused(&env.sr_in(&env.repo, &["init", "--claude-config", cfg], &[]));
     assert!(err.contains("has no done-when setting"), "{err}");
     assert!(err.contains("--done-when pushed|pr|merged"), "{err}");
-    assert!(!env.log().contains("repo set"), "no Orca changes before the check");
+    assert!(
+        !env.log().contains("repo set"),
+        "no Orca changes before the check"
+    );
 
     let err = refused(&env.sr_in(
         &env.repo,
@@ -2184,7 +2231,10 @@ fn pushed_branch_is_cleaned_up_without_merging() {
     assert!(w.contains("its work is on origin/sr/t-1"), "{w}");
     assert!(!wt.exists());
     assert!(!branch_exists(&env, "sr/t-1"));
-    assert!(env.origin_has("sr/t-1"), "the remote branch is never touched");
+    assert!(
+        env.origin_has("sr/t-1"),
+        "the remote branch is never touched"
+    );
     assert_untrusted(&env, &wt);
 }
 
@@ -2196,7 +2246,10 @@ fn unpushed_commit_keeps_the_work_when_done_when_pushed() {
     git(&wt, &["commit", "-q", "--allow-empty", "-m", "later"]);
     env.sr(&["task", "done", "T-1"]);
     let w = step(&env, "worktree");
-    assert!(w.contains("is not on origin/sr/t-1 (done when pushed)"), "{w}");
+    assert!(
+        w.contains("is not on origin/sr/t-1 (done when pushed)"),
+        "{w}"
+    );
     assert!(wt.is_dir());
     assert!(branch_exists(&env, "sr/t-1"));
 }
@@ -2216,7 +2269,10 @@ fn unreachable_origin_keeps_the_work_when_done_when_pushed() {
     let env = setup(true);
     let wt = settled_task_as(&env, "pushed");
     env.push_branch(&wt);
-    git(&env.repo, &["remote", "set-url", "origin", "/nonexistent/origin.git"]);
+    git(
+        &env.repo,
+        &["remote", "set-url", "origin", "/nonexistent/origin.git"],
+    );
     env.sr(&["task", "done", "T-1"]);
     let w = step(&env, "worktree");
     assert!(w.contains("could not fetch origin/sr/t-1"), "{w}");
@@ -2257,9 +2313,15 @@ fn pr_rule_needs_a_same_repo_open_or_merged_pr() {
     env.set_prs(open);
     env.sr(&["task", "done", "T-1"]);
     let w = step(&env, "worktree");
-    assert!(w.contains("PR https://example.invalid/pr/7 is open or merged"), "{w}");
+    assert!(
+        w.contains("PR https://example.invalid/pr/7 is open or merged"),
+        "{w}"
+    );
     assert!(!wt.exists());
-    assert_eq!(env.task("T-1")["task"]["pr_url"], "https://example.invalid/pr/7");
+    assert_eq!(
+        env.task("T-1")["task"]["pr_url"],
+        "https://example.invalid/pr/7"
+    );
     assert!(env.gh_calls() >= 1);
 }
 
@@ -2310,7 +2372,10 @@ fn auto_detect_throttles_and_records_only_changes() {
     assert_eq!(env.gh_calls(), 2);
     let checks = events_of(&env, "T-1", "done_check");
     assert_eq!(checks.len(), 1, "{checks:?}");
-    assert!(checks[0].starts_with("unmet: no open or merged PR"), "{checks:?}");
+    assert!(
+        checks[0].starts_with("unmet: no open or merged PR"),
+        "{checks:?}"
+    );
     assert_eq!(env.task("T-1")["task"]["status"], "review");
     assert!(wt.is_dir());
 }
@@ -2327,13 +2392,23 @@ fn auto_detect_gives_up_on_a_slow_gh_without_failing_the_command() {
         let t = std::time::Instant::now();
         let out = env.sr_detect(&["task", "list"], &slow);
         ok(&out);
-        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            t.elapsed()
+        );
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("could not check whether it is done"), "{stderr}");
+        assert!(
+            stderr.contains("could not check whether it is done"),
+            "{stderr}"
+        );
     }
     let checks = events_of(&env, "T-1", "done_check");
     assert_eq!(checks.len(), 1, "{checks:?}");
-    assert!(checks[0].starts_with("unknown: ") && checks[0].contains("timed out"), "{checks:?}");
+    assert!(
+        checks[0].starts_with("unknown: ") && checks[0].contains("timed out"),
+        "{checks:?}"
+    );
     assert_eq!(env.task("T-1")["task"]["status"], "review");
 }
 
@@ -2346,7 +2421,11 @@ fn auto_detect_skips_untouched_and_non_review_tasks() {
     env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
                             "state": "succeeded", "liveness": "exited"}]));
     ok(&env.sr_detect(&["task", "list"], &[]));
-    assert_eq!(env.task("T-1")["task"]["status"], "review", "tip == start_sha");
+    assert_eq!(
+        env.task("T-1")["task"]["status"],
+        "review",
+        "tip == start_sha"
+    );
 
     let env = setup(true);
     let wt = settled_task_as(&env, "pushed");
@@ -2390,7 +2469,11 @@ fn old_task_tracking_the_trunk_is_judged_by_its_own_remote_branch() {
                             "state": "succeeded", "liveness": "exited"}]));
     make_old_task(&env);
     ok(&env.sr_detect(&["task", "list"], &[]));
-    assert_eq!(env.task("T-1")["task"]["status"], "review", "untouched old task");
+    assert_eq!(
+        env.task("T-1")["task"]["status"],
+        "review",
+        "untouched old task"
+    );
     assert!(events_of(&env, "T-1", "done").is_empty());
 
     let env = setup(true);
@@ -2407,7 +2490,10 @@ fn old_task_tracking_the_trunk_is_judged_by_its_own_remote_branch() {
     env.push_branch(&wt);
     ok(&env.sr_detect(&["task", "list"], &[("SR_DETECT_TTL_SECS", "0")]));
     let done = events_of(&env, "T-1", "done");
-    assert_eq!(done, ["auto: its work is on origin/sr/t-1 (done when pushed)"]);
+    assert_eq!(
+        done,
+        ["auto: its work is on origin/sr/t-1 (done when pushed)"]
+    );
     assert!(!wt.exists(), "{}", step(&env, "worktree"));
 }
 
@@ -2448,7 +2534,11 @@ fn ui_never_runs_detection() {
         .unwrap();
     let path = &first[first.find("/?t=").expect(&first)..].trim().to_owned();
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
-    write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").unwrap();
+    write!(
+        s,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
     let mut resp = String::new();
     s.read_to_string(&mut resp).unwrap();
     child.kill().unwrap();
@@ -2468,8 +2558,10 @@ fn auto_close_reuses_its_lookups_and_one_budget_covers_the_release() {
     let env = setup(true);
     let wt = settled_task_as(&env, "pr");
     env.push_branch(&wt);
-    env.set_prs(json!([{"number": 7, "state": "OPEN", "url": "https://example.invalid/pr/7",
-                        "isCrossRepository": false}]));
+    env.set_prs(
+        json!([{"number": 7, "state": "OPEN", "url": "https://example.invalid/pr/7",
+                        "isCrossRepository": false}]),
+    );
     ok(&env.sr_detect(&["task", "list"], &[]));
     assert_eq!(env.task("T-1")["task"]["status"], "done");
     assert_eq!(env.gh_calls(), 1, "cleanup reuses the probe's PR lookup");
@@ -2478,15 +2570,24 @@ fn auto_close_reuses_its_lookups_and_one_budget_covers_the_release() {
     let env = setup(true);
     let wt = reported_live_task(&env);
     git(&wt, &["push", "-q", "origin", "sr/t-1"]);
-    db(&env).execute("UPDATE repo SET done_when = 'pushed'", []).unwrap();
+    db(&env)
+        .execute("UPDATE repo SET done_when = 'pushed'", [])
+        .unwrap();
     fs::write(env.root.join("release_sleep"), "10").unwrap();
     let t = std::time::Instant::now();
     let out = env.sr_detect(&["task", "list"], &[("SR_DETECT_BUDGET_MS", "1500")]);
     ok(&out);
-    assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        t.elapsed()
+    );
     assert_eq!(env.task("T-1")["task"]["status"], "done");
     let term = step(&env, "terminals");
-    assert!(term.starts_with("skipped: ") && term.contains("timed out"), "{term}");
+    assert!(
+        term.starts_with("skipped: ") && term.contains("timed out"),
+        "{term}"
+    );
     assert!(wt.is_dir());
 
     fs::remove_file(env.root.join("release_sleep")).unwrap();
@@ -2499,7 +2600,15 @@ fn pr_lookup_names_origin_even_with_an_upstream_remote() {
     let env = setup(true);
     let wt = settled_task_as(&env, "pr");
     env.push_branch(&wt);
-    git(&env.repo, &["remote", "add", "upstream", "https://github.example/parent/widgets.git"]);
+    git(
+        &env.repo,
+        &[
+            "remote",
+            "add",
+            "upstream",
+            "https://github.example/parent/widgets.git",
+        ],
+    );
     env.set_prs(json!([]));
     env.sr(&["task", "done", "T-1"]);
     let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
@@ -2509,7 +2618,10 @@ fn pr_lookup_names_origin_even_with_an_upstream_remote() {
     let wt = settled_task_as(&env, "pr");
     env.push_branch(&wt);
     let origin = env.root.join("origin.git");
-    git(&env.repo, &["remote", "set-url", "origin", origin.to_str().unwrap()]);
+    git(
+        &env.repo,
+        &["remote", "set-url", "origin", origin.to_str().unwrap()],
+    );
     env.set_prs(json!([]));
     env.sr(&["task", "done", "T-1"]);
     let w = step(&env, "worktree");
@@ -2544,7 +2656,10 @@ fn pr_lookup_resolves_an_ssh_host_alias_only_to_a_host_gh_knows() {
 
     let env = with_alias(None);
     let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
-    assert!(log.contains("--repo=gh-work/acme/widgets ") && !log.contains("auth"), "{log}");
+    assert!(
+        log.contains("--repo=gh-work/acme/widgets ") && !log.contains("auth"),
+        "{log}"
+    );
 }
 
 #[test]
@@ -2647,7 +2762,10 @@ fn auto_detect_runs_only_as_the_coordinator_with_fresh_orca_state() {
     env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
                             "state": "succeeded", "liveness": "exited", "terminal": "term_w1"}]));
     let orca_wt = format!("repo1::{}", wt.display());
-    let in_orca_wt = [("SR_DETECT_MAX", "2"), ("ORCA_WORKTREE_ID", orca_wt.as_str())];
+    let in_orca_wt = [
+        ("SR_DETECT_MAX", "2"),
+        ("ORCA_WORKTREE_ID", orca_wt.as_str()),
+    ];
     ok(&env.sr_in(&env.repo, &["task", "list"], &in_orca_wt));
     let in_worker_term = [("SR_DETECT_MAX", "2"), ("ORCA_TERMINAL_HANDLE", "term_w1")];
     ok(&env.sr_in(&env.repo, &["task", "list"], &in_worker_term));
@@ -2799,7 +2917,11 @@ const CLEAN: &str = r#"{"findings":[]}"#;
 
 /// Starts T-1 (build), submits PLAN_MD as r1 and approves it; returns the sha256.
 fn planned_and_approved(env: &Env, p: &mut Pipe) -> String {
-    env.init();
+    planned_and_approved_as(env, p, "merged")
+}
+
+fn planned_and_approved_as(env: &Env, p: &mut Pipe, done_when: &str) -> String {
+    env.init_as(done_when);
     env.sr(&[
         "task",
         "add",
@@ -3076,7 +3198,7 @@ fn build_task_runs_plan_review_and_validation_to_ready() {
     ok(&p.submit("validate", "ctx_fake7", r#"{"steps":[{"step":1,"result":"pass","evidence":"ok"},{"step":2,"result":"fail","evidence":"STEP2-BOOM"}]}"#));
     let ev = &db_events(&env, "validation_verdict")[0];
     assert!(
-        ev.contains(r#"untracked files not ignored: "planted/conftest.py""#),
+        ev.contains(r#"untracked files new since the validation started: "planted/conftest.py""#),
         "{ev}"
     );
     fs::remove_dir_all(p.wt.join("planted")).unwrap();
@@ -3308,4 +3430,80 @@ fn pipeline_commands_have_help() {
         env.sr(&["validate", "submit", "--help"])
             .contains("VALIDATION step")
     );
+}
+
+#[test]
+fn auto_detect_closes_a_pushed_ready_task() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved_as(&env, &mut p, "pushed");
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_r1");
+    ok(&p.submit("review", "ctx_fake2", CLEAN));
+    p.done("ctx_fake2", "succeeded", false);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake3", "term_v1");
+    let pass = r#"{"steps":[{"step":1,"result":"pass","evidence":"ok"},{"step":2,"result":"pass","evidence":"ok"}]}"#;
+    ok(&p.submit("validate", "ctx_fake3", pass));
+    p.done("ctx_fake3", "succeeded", false);
+    assert_eq!(env.task("T-1")["task"]["status"], "ready");
+
+    ok(&env.sr_detect(&["task", "list"], &[]));
+    assert_eq!(env.task("T-1")["task"]["status"], "ready", "not pushed yet");
+    let checks = events_of(&env, "T-1", "done_check");
+    assert!(
+        checks.len() == 1 && checks[0].starts_with("unmet: "),
+        "ready is a candidate: {checks:?}"
+    );
+
+    env.push_branch(&p.wt);
+    let out = env.sr_detect(&["task", "list"], &[("SR_DETECT_TTL_SECS", "0")]);
+    ok(&out);
+    let done = events_of(&env, "T-1", "done");
+    assert_eq!(
+        done,
+        ["auto: its work is on origin/sr/t-1 (done when pushed)"]
+    );
+    assert!(!p.wt.exists(), "{}", step(&env, "worktree"));
+}
+
+#[test]
+fn plan_changes_with_the_builder_ended_is_todo() {
+    let env = setup(true);
+    env.init();
+    env.sr(&["task", "add", "Build it", "--kind", "build"]);
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_b");
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, PLAN_MD).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    let sha = out.split("sha256 ").nth(1).unwrap()[..12].to_owned();
+    p.ask("ctx_fake1", "approve?");
+    env.sr(&[
+        "plan",
+        "request-changes",
+        "T-1",
+        "--rev",
+        "1",
+        "--sha",
+        &sha,
+        "Add a fuzz test",
+    ]);
+    assert_eq!(env.task("T-1")["task"]["status"], "in_progress");
+    p.done("ctx_fake1", "succeeded", false);
+    let t = env.task("T-1");
+    assert_eq!(t["pipeline"]["stage"], "plan_changes");
+    assert_eq!(t["task"]["status"], "todo");
+    assert!(
+        t["pipeline"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("sr task start T-1"),
+        "{t}"
+    );
+    env.sr(&["task", "start", "T-1"]);
+    assert!(starts(&env).last().unwrap().contains("--keep-open"));
 }

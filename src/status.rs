@@ -97,8 +97,7 @@ impl AttemptFacts {
     /// Whether the worker reported an outcome and Orca still has it settled, so its terminal
     /// may be released at close even while live (D-13). A worker working again is not settled.
     pub fn reported(&self) -> bool {
-        self.outcome.is_some()
-            && matches!(self.orca_state.as_deref(), Some("succeeded" | "failed"))
+        self.outcome.is_some() && matches!(self.orca_state.as_deref(), Some("succeeded" | "failed"))
     }
 
     /// An ended attempt that did not report success counts as failed.
@@ -183,8 +182,7 @@ pub fn derive(f: &TaskFacts) -> Status {
     }
     match f.stage {
         Some(Stage::Ready) => return Status::Ready,
-        Some(Stage::AwaitingBuild) => return Status::Todo,
-        Some(Stage::PlanChanges) => return Status::InProgress,
+        Some(Stage::AwaitingBuild | Stage::PlanChanges) => return Status::Todo,
         Some(
             Stage::AwaitingReview
             | Stage::ReviewFailed
@@ -483,8 +481,10 @@ mod tests {
                 derive(&f(Stage::PlanChanges, a.clone())),
                 if a[0].is_failed() {
                     Status::Failed
-                } else {
+                } else if a[0].is_running() {
                     Status::InProgress
+                } else {
+                    Status::Todo
                 },
                 "plan_changes with {a:?}"
             );
