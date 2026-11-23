@@ -289,8 +289,9 @@ except to add a `Superseded by` line.
     small; today it is only `ssh.github.com` and `github.com`. The literal host is never a
     fallback: with `Host github.com` and `HostName ghe.corp.com` it is another server, where
     a same-named branch's PR would read as met. `pr` is then unknown, with a detail naming
-    both hosts; so it is for an origin URL that names no such repo, or none gh knows, or a
-    timed-out `ssh -G`. Alias resolution reads only the default ssh config; one given
+    both hosts; so it is when the URL git fetches from names no such repo (a local path or
+    `file://` URL; the configured URL is then not used), or none gh knows, or a timed-out
+    `ssh -G`. Alias resolution reads only the default ssh config; one given
     through `GIT_SSH_COMMAND` or `core.sshCommand` (`-F`) is not consulted.
   - **Automatic done.** After a successful ingest, a command run as the coordinator (not
     from a task worktree, not with `SR_TASK`, not in a terminal whose `ORCA_WORKTREE_ID` or
