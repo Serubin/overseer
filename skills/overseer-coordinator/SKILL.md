@@ -53,8 +53,17 @@ ordinary subagents (research, exploration, critique passes) and
 `coordinator.code_review_model` for code-review subagents. Pass that model when you spawn
 them. sr does not use these two keys.
 
+**Lean launch.** Before each worker start sr writes `.claude/settings.local.json` into the task
+worktree, which denies tools, claude.ai connectors and skills a worker never uses and cuts its
+first call from about 58k to about 30k tokens. `sr task start`, `task advance` and `plan
+approve` print `lean      on|off|skipped: <why>` under the role line; `skipped` means a file
+sr did not write was left alone, and the worker runs with the full baseline. `[lean]` in the
+config (`sr config show`) controls it: `sr config set lean.enabled false` turns it off, and
+`lean.claude_md exclude` needs a `lean.worker_rules` file. Do not edit the file; cleanup keeps a
+worktree whose lean file changed.
+
 `sr task show T-3` lists each attempt with its role, model, effort and token usage, and a task
-total. `sr stats` totals usage for this workspace by task, role and model (`--all`,
+total. `sr stats` totals usage for this workspace by task, role, model and lean launch (`--all`,
 `--since YYYY-MM-DD`, `--json`); its weighted column is relative to the input price, not
 dollars. `sr stats --backfill` reads usage for attempts from before sr tracked it.
 

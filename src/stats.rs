@@ -1,4 +1,4 @@
-//! `sr stats`: token usage totals by task, role and model.
+//! `sr stats`: token usage totals by task, role, model and lean launch.
 
 use std::collections::BTreeMap;
 
@@ -45,6 +45,8 @@ pub struct Stats {
     pub by_task: Vec<Row>,
     pub by_role: Vec<Row>,
     pub by_model: Vec<Row>,
+    /// By `attempt.lean`: `on`, `off`, `skipped`, or `before` for attempts that predate it.
+    pub by_lean: Vec<Row>,
     pub total: Row,
 }
 
@@ -95,7 +97,7 @@ fn collect(ctx: &Ctx, ws: Option<i64>, since: Option<&str>) -> Result<Stats> {
     };
     let mut stmt = conn.prepare(
         "SELECT a.id, a.task_id, t.title, a.config_role, a.role,
-                coalesce(s.state, 'pending')
+                coalesce(s.state, 'pending'), coalesce(a.lean, 'before')
          FROM attempt a JOIN task t ON t.id = a.task_id
          LEFT JOIN attempt_usage_scan s ON s.attempt_id = a.id
          WHERE (?1 IS NULL OR t.workspace_id = ?1) AND (?2 IS NULL OR a.started_at >= ?2)
@@ -111,12 +113,14 @@ fn collect(ctx: &Ctx, ws: Option<i64>, since: Option<&str>) -> Result<Stats> {
                 r.get::<_, String>(2)?,
                 config_role.unwrap_or_else(|| Role::parse(role.as_deref()).as_str().to_owned()),
                 r.get::<_, String>(5)? == "known",
+                r.get::<_, String>(6)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut by_task: BTreeMap<i64, Row> = BTreeMap::new();
     let mut by_role: BTreeMap<String, Row> = BTreeMap::new();
     let mut by_model: BTreeMap<String, Row> = BTreeMap::new();
+    let mut by_lean: BTreeMap<String, Row> = BTreeMap::new();
     let mut total = Row {
         key: "total".into(),
         ..Row::default()
@@ -125,7 +129,7 @@ fn collect(ctx: &Ctx, ws: Option<i64>, since: Option<&str>) -> Result<Stats> {
         "SELECT model, input_tokens, cache_write_tokens, cache_read_tokens, output_tokens
          FROM attempt_usage WHERE attempt_id = ?1",
     )?;
-    for (aid, task, title, role, known) in attempts {
+    for (aid, task, title, role, known, lean) in attempts {
         let rows: Vec<(String, Tokens)> = models
             .query_map(params![aid], |r| {
                 Ok((
@@ -148,13 +152,18 @@ fn collect(ctx: &Ctx, ws: Option<i64>, since: Option<&str>) -> Result<Stats> {
             key: role,
             ..Row::default()
         });
-        for row in [&mut *t_row, &mut *r_row, &mut total] {
+        let l_row = by_lean.entry(lean.clone()).or_insert_with(|| Row {
+            key: lean,
+            ..Row::default()
+        });
+        for row in [&mut *t_row, &mut *r_row, &mut *l_row, &mut total] {
             row.attempts += 1;
             row.without_usage += usize::from(!known);
         }
         for (model, t) in &rows {
             t_row.add(t);
             r_row.add(t);
+            l_row.add(t);
             total.add(t);
             let m = by_model.entry(model.clone()).or_insert_with(|| Row {
                 key: model.clone(),
@@ -180,6 +189,7 @@ fn collect(ctx: &Ctx, ws: Option<i64>, since: Option<&str>) -> Result<Stats> {
         by_task: by_task.into_values().collect(),
         by_role,
         by_model,
+        by_lean: by_lean.into_values().collect(),
         total,
     })
 }
@@ -198,6 +208,7 @@ fn print(s: &Stats) {
     table("TASK", &s.by_task);
     table("ROLE", &s.by_role);
     table("MODEL", &s.by_model);
+    table("LEAN", &s.by_lean);
     outln!();
     line(&s.total);
     if s.total.without_usage > 0 {

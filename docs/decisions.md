@@ -511,3 +511,97 @@ except to add a `Superseded by` line.
   costs a full review. In-flight reviewers started from the old spec have their old-format
   report rejected with the new shape. The config value is re-read when the file's mtime or
   size changes, so a long-running `sr ui` follows edits.
+
+## D-17: Lean launch for every worker
+
+- **Date:** 2026-11-23
+- **Decision:** Before every `worker-start`, sr writes project settings into the task worktree
+  that remove what a worker never uses, on by default and configurable under `[lean]`.
+  - **File.** `<worktree>/.claude/settings.local.json`, written atomically from
+    `lean::prepare` in `dispatch_worker`, the one path every role, retry and reused terminal
+    takes. Orca's `worker-start` takes no env or settings flag, so project settings are the
+    only per-worker lever; they are read because sr already trusts task worktrees (D-6, D-8),
+    deny rules hold under `--dangerously-skip-permissions`, and they reload in a running
+    session.
+  - **Content.** `permissions.deny` of `lean.deny_tools` (interactive-only and orchestration
+    tools) and `lean.deny_mcp` (default `mcp__claude_ai_*`: the connectors only, never user or
+    repo servers); `skillOverrides` `off` for every skill found under `~/.claude` and the
+    account dirs, a built-in list of bundled skills and `hide_skills`, less `keep_skills`
+    (default `commit`); `enableWorkflows`, `autoMemoryEnabled` and `includeGitInstructions`
+    false; with `claude_md = "exclude"`, `claudeMdExcludes` for each account `CLAUDE.md`, both
+    as written and symlink-resolved. `deny_mcp` entries must start with `mcp__`.
+  - **Never overwritten.** A file tracked in git, or present without a `lean_file` row whose
+    sha256 matches, is left alone; the start proceeds and prints `lean      skipped: <why>`.
+    A `.claude` that is a symlink is not followed. If git does not ignore the file sr appends
+    `/.claude/settings.local.json` to `$(git rev-parse --git-common-dir)/info/exclude`, once.
+  - **Record.** `lean_file(task_id, worktree, path, sha256, created_dir)` and
+    `attempt.lean` (`on`, `off`, `skipped`, NULL before this migration); `sr stats` has a LEAN
+    table.
+  - **Cleanup.** In the ignored-entry loop of `remove_worktree`, sr's unchanged file (or a
+    `.claude/` it created that holds only that file) is removable like build output; the row
+    is deleted after a successful removal. An edited file, or another file in `.claude/`,
+    holds the worktree as before.
+  - **House rules.** `lean.worker_rules` (a file, at most 32 KiB) is rendered into every spec
+    under `## House rules`, after the constraints and before the brief. `claude_md =
+    "exclude"` without a readable, non-empty rules file fails every start naming both keys.
+    The default is `keep`.
+- **Measured** (2026-11-23, Claude Code 2.1.330, builder spec of 26 KB, interactive launch as
+  Orca does it: `claude --dangerously-skip-permissions --plugin-dir <orca-agent-view> --model
+  claude-sonnet-5-5`, first assistant message of a new transcript, input + cache write + cache
+  read):
+
+  | Run | First call | Change |
+  |---|---|---|
+  | Without sr's settings | 58,272 | |
+  | With sr's settings (default config) | 29,621 and 29,628 | −28.6k (−49%) |
+
+  Earlier one-line-prompt probes, each lever alone (headless `claude -p`, baseline 37,837):
+  all `mcp__*` −3.5k; `mcp__claude_ai_*` −3.7k; `ENABLE_CLAUDEAI_MCP_SERVERS=false` −5.3k
+  (unreachable, see below); `claudeMdExcludes` on the user CLAUDE.md −6.4k; skill overrides
+  −2.3k; `enableWorkflows: false` −2.1k; three core tools denied −2.2k; `autoMemoryEnabled:
+  false` −0.7k; `includeGitInstructions: false` −0.6k; plugin LSP toggles ~0;
+  `disableBundledSkills: true` +3.9k (not used). Interactive sessions carry about 12.5k more
+  than headless ones in tool schemas (Artifact is the largest) and the deferred tool list,
+  which the deny list removes. Across 56 real worker transcripts the first call had median
+  57.9k (q1 57.0k, q3 58.3k). The real-worker "after" shows in `sr stats` (LEAN table, with
+  the usage columns) for tasks started with this version.
+- **Why:** T-106 brief: the baseline was about 29% of all worker token cost, re-read on every
+  call, and workers did not need most of it.
+- **Trade-off accepted:**
+  - The tool and skill names are hardcoded and drift with Claude Code versions; an unknown
+    name is ignored, a new default stays visible until the list is updated.
+  - `info/exclude` is shared by every worktree of the repo.
+  - A worker or the user who edits the file keeps its worktree from cleanup.
+  - `/commit` asks through `AskUserQuestion`, which workers cannot use; they fall back to the
+    spec's `orca orchestration ask`.
+  - The connectors' server instructions (~1.5k) remain until `worker-start` can pass
+    `ENABLE_CLAUDEAI_MCP_SERVERS=false`; Orca takes no env today.
+  - `claude_md` stays `keep`: excluding the user CLAUDE.md saves a further ~6.4k per call but
+    only once a rules file replaces it.
+- **Proposals, not applied** (global changes; sr does not touch `~/.claude`):
+  1. A worker-rules file, `~/.config/sr/worker-rules.md` (about 1k tokens), then
+     `sr config set lean.worker_rules ~/.config/sr/worker-rules.md` and
+     `sr config set lean.claude_md exclude`. Proposed text, **a proposal for the user to copy
+     and edit, not installed**:
+
+     ```markdown
+     # Worker rules
+
+     - Never add a `Co-Authored-By:` trailer or any "generated by" footer to a commit, PR or
+       any other artifact.
+     - Commit only through the `/commit` skill. Read the message back before committing and
+       strip any line naming Claude, Anthropic or an AI tool.
+     - Code comments explain why, in one or two lines. Default to none. No changelog comments
+       ("changed X to Y"), no comments addressed to the user.
+     - End every file with exactly one trailing newline.
+     - Move files with `mv`, not by reading and rewriting them.
+     - JavaScript and TypeScript repos use `yarn`. Do not install packages yourself; give the
+       user the exact command.
+     - Treat your first answer as a draft: check an assumption against the code before acting
+       on it, and say plainly when you were wrong.
+     ```
+
+  2. Ask Orca for `worker-start --env KEY=VALUE` (or launch args), so sr can set
+     `ENABLE_CLAUDEAI_MCP_SERVERS=false` and drop the connectors' instructions too.
+  3. Optionally move the "When you are an Orca-dispatched worker" section of the global
+     CLAUDE.md into the worker-rules file; it is dead weight in sessions that are not workers.

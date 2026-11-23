@@ -333,6 +333,62 @@ takes no `--model` with `--terminal`; a build reuses an earlier builder terminal
 model and effort match. If Orca refuses a model and effort pair, the start fails with Orca's
 message and the role and key to change; sr never drops the flag.
 
+### Lean worker launch
+
+A worker's first API call is about 58k tokens before it reads any code, and every later call
+re-reads it. Before each `worker-start`, sr writes `.claude/settings.local.json` into the task
+worktree (Claude Code reads project settings from there) to cut that baseline:
+
+- `permissions.deny` for interactive-only and orchestration tools (`Artifact`,
+  `AskUserQuestion`, plan-mode and worktree tools, cron, `Workflow`, and a few more) and for
+  the claude.ai connectors (`mcp__claude_ai_*`). Other MCP servers, from your `~/.claude.json`,
+  the repo's `.mcp.json` or a plugin, keep working.
+- `skillOverrides` set to `off` for every skill sr can name except `commit`.
+- `enableWorkflows`, `autoMemoryEnabled` and `includeGitInstructions` off.
+- With `claude_md = "exclude"`, `claudeMdExcludes` for the `CLAUDE.md` of `~/.claude` and every
+  account dir (`$CLAUDE_CONFIG_DIR` and each `~/.claude-*`), as written and symlink-resolved.
+  Repo and worktree `CLAUDE.md` files are never excluded.
+
+Workers keep Bash (`sr`, `orca`, `git`, builds), Read, Edit, Write, Skill, subagents,
+`ToolSearch`, the web tools, Orca's agent hooks and plugin, and the `/commit` skill. On a
+measured builder spec the first call went from 58.3k to 29.6k tokens (D-17).
+
+The file is rewritten on every dispatch, so a config change reaches the next worker, and Claude
+Code reloads it in a running session. sr never overwrites one it did not write: a file that is
+tracked in the repo, or that exists and no longer matches the hash sr recorded, is left as it
+is, the start goes ahead, and sr prints `lean      skipped: <why>`. If git does not already
+ignore the file, sr appends `/.claude/settings.local.json` to the repo's `.git/info/exclude`,
+so `git add -A` and the reviewer's untracked-file check never see it. Each attempt records
+`on`, `off` or `skipped` (`sr stats` has a LEAN table to compare them).
+
+Cleanup treats the file as sr's own: a worktree whose only ignored file is the unchanged lean
+file (or a `.claude/` that sr created and that holds nothing else) is removed with it, and the
+detail says `sr lean settings deleted`. A file someone edited, or other files in `.claude/`,
+hold the worktree like any ignored file that is not build output.
+
+```toml
+[lean]
+enabled = true                  # false: no file, no change to the launch
+claude_md = "keep"              # "exclude" hides your CLAUDE.md; needs worker_rules
+worker_rules = ""               # file whose text goes into every worker spec
+keep_skills = ["commit"]        # skills workers still see
+hide_skills = []                # extra skill names to hide
+deny_tools = ["Artifact", "AskUserQuestion", "..."]  # replaces the default list
+deny_mcp = ["mcp__claude_ai_*"] # replaces the default; [] keeps every MCP server
+```
+
+Every `deny_mcp` entry must start with `mcp__`; core tools go in `deny_tools`. `sr config set`
+takes `lean.enabled`, `lean.claude_md` and `lean.worker_rules`; the lists are edited by hand.
+`worker_rules` (an absolute or `~/` path, at most 32 KiB) is added to every spec under a
+`## House rules` heading, after the fixed constraints and before the brief. With
+`claude_md = "exclude"` it must name a readable, non-empty file, or every start fails naming
+both keys: excluding `CLAUDE.md` with nothing in its place would drop the rules workers need.
+`sr config show` lists each key and where it came from. Turn the whole thing off with
+`sr config set lean.enabled false` (`worker_rules` then also stops applying).
+
+The skill and tool names are fixed lists tied to Claude Code 2.1.x; a name Claude Code does
+not know is ignored, and a new default skill or tool stays visible until the list is updated.
+
 ### Token usage
 
 When an attempt has settled for a minute, sr reads its Claude transcripts and records the
@@ -345,7 +401,7 @@ that session. Usage that cannot be found is `unknown`, not zero.
 
 ```sh
 sr task show T-1           # per-attempt usage and a task total
-sr stats                   # this workspace by task, role and model; --all, --since 2026-11-01, --json
+sr stats                   # this workspace by task, role, model and lean launch; --all, --since 2026-11-01, --json
 sr stats --backfill        # first read attempts that settled before sr tracked usage, or were unknown
 ```
 
@@ -552,7 +608,7 @@ explicit `--port` fails if that port is taken.
 | `SR_ORCA` | the `orca` binary to run |
 | `SR_ORCA_WAIT_MS` | how long `sr init` and `sr task start` wait for Orca to see a worktree, in ms (default 15000) |
 | `SR_GH` | the `gh` binary to run |
-| `SR_CONFIG` | the config file with the model per role (default `$XDG_CONFIG_HOME/sr/config.toml`, else `~/.config/sr/config.toml`) |
+| `SR_CONFIG` | the config file with the model per role and the lean launch (default `$XDG_CONFIG_HOME/sr/config.toml`, else `~/.config/sr/config.toml`) |
 | `SR_USAGE_GRACE_MS` | how long after an attempt settles sr waits before reading its transcripts, in ms (default 60000) |
 | `SR_DETECT_MAX` | tasks automatic done detection checks per command (default 2; 0 turns it off) |
 | `SR_DETECT_BUDGET_MS` | network and Orca time for those checks and their automatic cleanups, per command, in ms (default 4000) |

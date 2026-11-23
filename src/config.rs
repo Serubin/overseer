@@ -1,4 +1,5 @@
-//! Global settings: the model and effort each worker role runs on, from `config.toml`.
+//! Global settings: the model and effort each worker role runs on, the review-round cap and the
+//! lean worker launch, from `config.toml`.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -76,6 +77,10 @@ const MAX_ROUNDS_KEY: &str = "max_failed_rounds";
 /// Failed review or validation verdicts against one approved plan before the task needs the user.
 pub const DEFAULT_FAILED_ROUND_CAP: usize = 2;
 const MAX_ROUNDS_CEILING: i64 = 20;
+const LEAN: &str = "lean";
+const LEAN_SCALARS: [&str; 3] = ["enabled", "claude_md", "worker_rules"];
+const LEAN_LISTS: [&str; 4] = ["keep_skills", "hide_skills", "deny_tools", "deny_mcp"];
+const CLAUDE_MD_MODES: [&str; 2] = ["keep", "exclude"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -167,11 +172,89 @@ impl Overrides {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct Entry {
     pub key: String,
+    /// The text form; a list is comma-joined.
     pub value: String,
     pub source: Source,
+    /// The items of a list setting, which `--json` prints as an array.
+    pub list: Option<Vec<String>>,
+}
+
+impl Entry {
+    fn scalar(key: String, value: String, source: Source) -> Self {
+        Entry {
+            key,
+            value,
+            source,
+            list: None,
+        }
+    }
+
+    fn list(key: String, items: &[String], source: Source) -> Self {
+        let value = if items.is_empty() {
+            "(none)".to_owned()
+        } else {
+            items.join(",")
+        };
+        Entry {
+            key,
+            value,
+            source,
+            list: Some(items.to_vec()),
+        }
+    }
+}
+
+impl Serialize for Entry {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = s.serialize_struct("Entry", 3)?;
+        st.serialize_field("key", &self.key)?;
+        match &self.list {
+            Some(items) => st.serialize_field("value", items)?,
+            None => st.serialize_field("value", &self.value)?,
+        }
+        st.serialize_field("source", &self.source)?;
+        st.end()
+    }
+}
+
+/// How the lean launch treats the user's `CLAUDE.md` for a worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudeMd {
+    Keep,
+    Exclude,
+}
+
+/// The `[lean]` section: what sr hides from a worker through the task worktree's project
+/// settings. See `crate::lean`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lean {
+    pub enabled: bool,
+    pub claude_md: ClaudeMd,
+    /// Path of a file whose text goes into every worker spec; empty when unset.
+    pub worker_rules: String,
+    pub keep_skills: Vec<String>,
+    pub hide_skills: Vec<String>,
+    pub deny_tools: Vec<String>,
+    pub deny_mcp: Vec<String>,
+}
+
+impl Default for Lean {
+    fn default() -> Self {
+        let own = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect();
+        Lean {
+            enabled: true,
+            claude_md: ClaudeMd::Keep,
+            worker_rules: String::new(),
+            keep_skills: own(&crate::lean::DEFAULT_KEEP_SKILLS),
+            hide_skills: Vec::new(),
+            deny_tools: own(&crate::lean::DEFAULT_DENY_TOOLS),
+            deny_mcp: own(&crate::lean::DEFAULT_DENY_MCP),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -181,6 +264,8 @@ pub struct Config {
     roles: Vec<Setting>,
     coordinator: Vec<Entry>,
     max_failed_rounds: (usize, Source),
+    pub lean: Lean,
+    lean_entries: Vec<Entry>,
 }
 
 impl Config {
@@ -200,23 +285,24 @@ impl Config {
     pub fn entries(&self) -> Vec<Entry> {
         let mut out = Vec::new();
         for s in &self.roles {
-            out.push(Entry {
-                key: format!("{}.model", s.role),
-                value: s.model.clone(),
-                source: s.model_source,
-            });
-            out.push(Entry {
-                key: format!("{}.effort", s.role),
-                value: s.effort.clone(),
-                source: s.effort_source,
-            });
+            out.push(Entry::scalar(
+                format!("{}.model", s.role),
+                s.model.clone(),
+                s.model_source,
+            ));
+            out.push(Entry::scalar(
+                format!("{}.effort", s.role),
+                s.effort.clone(),
+                s.effort_source,
+            ));
         }
         out.extend(self.coordinator.iter().cloned());
-        out.push(Entry {
-            key: format!("{PIPELINE}.{MAX_ROUNDS_KEY}"),
-            value: self.max_failed_rounds.0.to_string(),
-            source: self.max_failed_rounds.1,
-        });
+        out.push(Entry::scalar(
+            format!("{PIPELINE}.{MAX_ROUNDS_KEY}"),
+            self.max_failed_rounds.0.to_string(),
+            self.max_failed_rounds.1,
+        ));
+        out.extend(self.lean_entries.iter().cloned());
         out
     }
 }
@@ -279,11 +365,7 @@ pub fn load_from(path: &Path) -> Result<Config> {
                 Some(v) => (v.to_owned(), Source::File),
                 None => ((*default).to_owned(), Source::Default),
             };
-            Entry {
-                key: format!("{COORDINATOR}.{key}"),
-                value,
-                source,
-            }
+            Entry::scalar(format!("{COORDINATOR}.{key}"), value, source)
         })
         .collect();
     let max_failed_rounds = match doc
@@ -295,12 +377,15 @@ pub fn load_from(path: &Path) -> Result<Config> {
         Some(n) => (n as usize, Source::File),
         None => (DEFAULT_FAILED_ROUND_CAP, Source::Default),
     };
+    let (lean, lean_entries) = load_lean(&doc);
     Ok(Config {
         path: path.to_owned(),
         exists: text.is_some(),
         roles,
         coordinator,
         max_failed_rounds,
+        lean,
+        lean_entries,
     })
 }
 
@@ -329,6 +414,76 @@ pub fn max_failed_rounds() -> Result<usize> {
     Ok(n)
 }
 
+/// The `[lean]` settings and one entry per key; `parse` has already checked the types.
+fn load_lean(doc: &DocumentMut) -> (Lean, Vec<Entry>) {
+    let table = doc.get(LEAN).and_then(|i| i.as_table_like());
+    let get = |key: &str| table.and_then(|t| t.get(key));
+    let src = |key: &str| {
+        if get(key).is_some() {
+            Source::File
+        } else {
+            Source::Default
+        }
+    };
+    let mut lean = Lean::default();
+    if let Some(b) = get("enabled").and_then(Item::as_bool) {
+        lean.enabled = b;
+    }
+    if get("claude_md").and_then(Item::as_str) == Some("exclude") {
+        lean.claude_md = ClaudeMd::Exclude;
+    }
+    if let Some(p) = get("worker_rules").and_then(Item::as_str) {
+        lean.worker_rules = p.to_owned();
+    }
+    let list = |key: &str, into: &mut Vec<String>| {
+        if let Some(a) = get(key).and_then(Item::as_array) {
+            *into = a
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(str::to_owned)
+                .collect();
+        }
+    };
+    list("keep_skills", &mut lean.keep_skills);
+    list("hide_skills", &mut lean.hide_skills);
+    list("deny_tools", &mut lean.deny_tools);
+    list("deny_mcp", &mut lean.deny_mcp);
+
+    let key = |k: &str| format!("{LEAN}.{k}");
+    let claude_md = match lean.claude_md {
+        ClaudeMd::Keep => "keep",
+        ClaudeMd::Exclude => "exclude",
+    };
+    let rules = if lean.worker_rules.is_empty() {
+        "(none)".to_owned()
+    } else {
+        lean.worker_rules.clone()
+    };
+    let entries = vec![
+        Entry::scalar(key("enabled"), lean.enabled.to_string(), src("enabled")),
+        Entry::scalar(key("claude_md"), claude_md.to_owned(), src("claude_md")),
+        Entry::scalar(key("worker_rules"), rules, src("worker_rules")),
+        Entry::list(key("keep_skills"), &lean.keep_skills, src("keep_skills")),
+        Entry::list(key("hide_skills"), &lean.hide_skills, src("hide_skills")),
+        Entry::list(key("deny_tools"), &lean.deny_tools, src("deny_tools")),
+        Entry::list(key("deny_mcp"), &lean.deny_mcp, src("deny_mcp")),
+    ];
+    (lean, entries)
+}
+
+/// `~/…` expanded against `$HOME`; any other path as given.
+pub fn expand_home(path: &str) -> Result<PathBuf> {
+    match path.strip_prefix("~/") {
+        Some(rest) => {
+            let home = std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .context("HOME is not set, so `~` cannot be expanded")?;
+            Ok(Path::new(&home).join(rest))
+        }
+        None => Ok(PathBuf::from(path)),
+    }
+}
+
 fn str_at<'a>(doc: &'a DocumentMut, section: &str, key: &str) -> Option<&'a str> {
     doc.get(section)?.as_table_like()?.get(key)?.as_str()
 }
@@ -344,13 +499,17 @@ fn parse(path: &Path, text: &str) -> Result<DocumentMut> {
             check_pipeline(&file.to_string(), item)?;
             continue;
         }
+        if section == LEAN {
+            check_lean(&file.to_string(), item)?;
+            continue;
+        }
         let keys: &[&str] = if section == COORDINATOR {
             &["subagent_model", "code_review_model"]
         } else if ConfigRole::parse(section).is_some() {
             &ROLE_KEYS
         } else {
             bail!(
-                "{file}: unknown section `{section}`; known: {}, {COORDINATOR}, {PIPELINE}",
+                "{file}: unknown section `{section}`; known: {}, {COORDINATOR}, {PIPELINE}, {LEAN}",
                 ConfigRole::ALL.map(ConfigRole::as_str).join(", ")
             );
         };
@@ -387,6 +546,83 @@ fn check_pipeline(file: &str, item: &Item) -> Result<()> {
             .as_integer()
             .with_context(|| format!("{file}: `{PIPELINE}.{key}` must be an integer"))?;
         check_rounds(n).with_context(|| format!("{file}: `{PIPELINE}.{key}`"))?;
+    }
+    Ok(())
+}
+
+fn check_lean(file: &str, item: &Item) -> Result<()> {
+    let table = item
+        .as_table_like()
+        .with_context(|| format!("{file}: `{LEAN}` must be a table"))?;
+    for (key, value) in table.iter() {
+        let at = || format!("{file}: `{LEAN}.{key}`");
+        match key {
+            "enabled" => {
+                value
+                    .as_bool()
+                    .with_context(|| format!("{} must be true or false", at()))?;
+            }
+            "claude_md" => {
+                let v = value
+                    .as_str()
+                    .with_context(|| format!("{} must be a string", at()))?;
+                check_claude_md(v).with_context(at)?;
+            }
+            "worker_rules" => {
+                let v = value
+                    .as_str()
+                    .with_context(|| format!("{} must be a string", at()))?;
+                check_rules_path(v).with_context(at)?;
+            }
+            "keep_skills" | "hide_skills" | "deny_tools" | "deny_mcp" => {
+                let a = value
+                    .as_array()
+                    .with_context(|| format!("{} must be an array of strings", at()))?;
+                for v in a.iter() {
+                    let v = v
+                        .as_str()
+                        .with_context(|| format!("{} must be an array of strings", at()))?;
+                    check_lean_item(key, v).with_context(at)?;
+                }
+            }
+            _ => bail!(
+                "{file}: unknown key `{LEAN}.{key}`; known in [{LEAN}]: {}",
+                LEAN_SCALARS
+                    .iter()
+                    .chain(&LEAN_LISTS)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn check_claude_md(v: &str) -> Result<()> {
+    if !CLAUDE_MD_MODES.contains(&v) {
+        bail!(
+            "claude_md must be one of {} (got {v:?})",
+            CLAUDE_MD_MODES.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// A rules path is empty (unset), absolute, or `~/`-relative.
+fn check_rules_path(v: &str) -> Result<()> {
+    if !v.is_empty() && !v.starts_with("~/") && !Path::new(v).is_absolute() {
+        bail!("{v:?} must be an absolute path or start with ~/");
+    }
+    Ok(())
+}
+
+fn check_lean_item(key: &str, v: &str) -> Result<()> {
+    if v.trim().is_empty() || v.chars().any(char::is_control) {
+        bail!("{v:?} is not a name");
+    }
+    if key == "deny_mcp" && !v.starts_with("mcp__") {
+        bail!("{v:?} must start with mcp__; core tools go in lean.deny_tools");
     }
     Ok(())
 }
@@ -434,11 +670,18 @@ pub fn known_keys() -> Vec<String> {
         .collect();
     keys.extend(COORDINATOR_KEYS.map(|(k, _)| format!("{COORDINATOR}.{k}")));
     keys.push(format!("{PIPELINE}.{MAX_ROUNDS_KEY}"));
+    keys.extend(LEAN_SCALARS.map(|k| format!("{LEAN}.{k}")));
     keys
 }
 
 /// Sets `key` to `value` in the file at `path`, keeping its comments and other content.
 pub fn set(path: &Path, key: &str, value: &str) -> Result<()> {
+    if let Some(list) = key.strip_prefix("lean.").filter(|k| LEAN_LISTS.contains(k)) {
+        bail!(
+            "`{LEAN}.{list}` is a list; edit it by hand in {}",
+            path.display()
+        );
+    }
     if !known_keys().iter().any(|k| k == key) {
         bail!(
             "unknown key `{key}`; known keys: {}",
@@ -452,6 +695,22 @@ pub fn set(path: &Path, key: &str, value: &str) -> Result<()> {
             .with_context(|| format!("`{key}`: {value:?} is not a whole number"))?;
         check_rounds(n).with_context(|| format!("`{key}`"))?;
         toml_edit::value(n)
+    } else if section == LEAN {
+        match field {
+            "enabled" => toml_edit::value(match value {
+                "true" => true,
+                "false" => false,
+                _ => bail!("`{key}`: must be true or false (got {value:?})"),
+            }),
+            "claude_md" => {
+                check_claude_md(value).with_context(|| format!("`{key}`"))?;
+                toml_edit::value(value)
+            }
+            _ => {
+                check_rules_path(value).with_context(|| format!("`{key}`"))?;
+                toml_edit::value(value)
+            }
+        }
     } else {
         check_value(field, value).with_context(|| format!("`{key}`"))?;
         toml_edit::value(value)
@@ -530,7 +789,7 @@ mod tests {
             assert_eq!(s.source_label(), "default");
         }
         let e = c.entries();
-        assert_eq!(e.len(), 13);
+        assert_eq!(e.len(), 20);
         assert!(e.iter().all(|e| e.source == Source::Default));
         assert_eq!(e[10].key, "coordinator.subagent_model");
         assert_eq!(e[10].value, "claude-sonnet-5-5");
@@ -747,5 +1006,161 @@ mod tests {
                 .with_overrides(None, Some("hi"))
                 .is_err()
         );
+    }
+
+    fn lean_entry(c: &Config, key: &str) -> Entry {
+        c.entries().into_iter().find(|e| e.key == key).unwrap()
+    }
+
+    #[test]
+    fn lean_defaults_show_every_key_with_its_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = load_from(&dir.path().join("none.toml")).unwrap();
+        assert_eq!(c.lean, Lean::default());
+        for (key, value) in [
+            ("lean.enabled", "true"),
+            ("lean.claude_md", "keep"),
+            ("lean.worker_rules", "(none)"),
+            ("lean.keep_skills", "commit"),
+            ("lean.hide_skills", "(none)"),
+            ("lean.deny_mcp", "mcp__claude_ai_*"),
+        ] {
+            let e = lean_entry(&c, key);
+            assert_eq!(
+                (e.value.as_str(), e.source),
+                (value, Source::Default),
+                "{key}"
+            );
+        }
+        let tools = lean_entry(&c, "lean.deny_tools");
+        assert!(
+            tools.value.starts_with("Artifact,ArtifactComments,"),
+            "{}",
+            tools.value
+        );
+        let json = serde_json::to_value(&tools).unwrap();
+        assert_eq!(json["value"][0], "Artifact");
+        let mcp = serde_json::to_value(lean_entry(&c, "lean.deny_mcp")).unwrap();
+        assert_eq!(mcp["value"], serde_json::json!(["mcp__claude_ai_*"]));
+        let on = serde_json::to_value(lean_entry(&c, "lean.enabled")).unwrap();
+        assert_eq!(on["value"], "true");
+    }
+
+    #[test]
+    fn lean_section_is_read_from_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(
+            &dir,
+            "[lean]\nenabled = false\nclaude_md = \"exclude\"\nworker_rules = \"~/rules.md\"\n\
+             keep_skills = [\"commit\", \"simplify\"]\nhide_skills = [\"x\"]\n\
+             deny_tools = [\"Workflow\"]\ndeny_mcp = []\n",
+        );
+        let c = load_from(&p).unwrap();
+        assert!(!c.lean.enabled);
+        assert_eq!(c.lean.claude_md, ClaudeMd::Exclude);
+        assert_eq!(c.lean.worker_rules, "~/rules.md");
+        assert_eq!(c.lean.keep_skills, ["commit", "simplify"]);
+        assert_eq!(c.lean.hide_skills, ["x"]);
+        assert_eq!(c.lean.deny_tools, ["Workflow"]);
+        assert!(c.lean.deny_mcp.is_empty());
+        let e = lean_entry(&c, "lean.deny_mcp");
+        assert_eq!((e.value.as_str(), e.source), ("(none)", Source::File));
+        assert_eq!(
+            serde_json::to_value(&e).unwrap()["value"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn lean_errors_name_the_file_and_the_key() {
+        let cases = [
+            (
+                "[lean]\nenabled = \"yes\"\n",
+                "`lean.enabled` must be true or false",
+            ),
+            (
+                "[lean]\nclaude_md = \"drop\"\n",
+                "`lean.claude_md`: claude_md must be one of",
+            ),
+            (
+                "[lean]\nclaude_md = 1\n",
+                "`lean.claude_md` must be a string",
+            ),
+            (
+                "[lean]\nworker_rules = \"rules.md\"\n",
+                "`lean.worker_rules`",
+            ),
+            (
+                "[lean]\nkeep_skills = \"commit\"\n",
+                "`lean.keep_skills` must be an array",
+            ),
+            (
+                "[lean]\nhide_skills = [1]\n",
+                "`lean.hide_skills` must be an array",
+            ),
+            ("[lean]\ndeny_tools = [\"\"]\n", "`lean.deny_tools`"),
+            ("[lean]\ndeny_mcp = [\"Bash\"]\n", "`lean.deny_mcp`"),
+            ("[lean]\nlevel = 1\n", "unknown key `lean.level`"),
+            ("lean = true\n", "`lean` must be a table"),
+        ];
+        for (text, want) in cases {
+            let e = err(text);
+            assert!(e.contains("config.toml: "), "{e}");
+            assert!(e.contains(want), "{text:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn set_writes_lean_scalars_and_refuses_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(&dir, "# keep me\n[builder]\neffort = \"medium\"\n");
+        set(&p, "lean.enabled", "false").unwrap();
+        set(&p, "lean.claude_md", "exclude").unwrap();
+        set(&p, "lean.worker_rules", "/abs/rules.md").unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            text.contains("# keep me") && text.contains("enabled = false"),
+            "{text}"
+        );
+        let c = load_from(&p).unwrap();
+        assert!(!c.lean.enabled);
+        assert_eq!(c.lean.claude_md, ClaudeMd::Exclude);
+        assert_eq!(c.lean.worker_rules, "/abs/rules.md");
+        let before = std::fs::read_to_string(&p).unwrap();
+        for (key, bad) in [
+            ("lean.enabled", "maybe"),
+            ("lean.claude_md", "drop"),
+            ("lean.worker_rules", "relative.md"),
+        ] {
+            let e = format!("{:#}", set(&p, key, bad).unwrap_err());
+            assert!(e.contains(&format!("`{key}`")), "{key}: {e}");
+        }
+        for key in [
+            "lean.keep_skills",
+            "lean.hide_skills",
+            "lean.deny_tools",
+            "lean.deny_mcp",
+        ] {
+            let e = format!("{:#}", set(&p, key, "x").unwrap_err());
+            assert!(
+                e.contains("is a list") && e.contains("by hand"),
+                "{key}: {e}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), before);
+    }
+
+    #[test]
+    fn claude_md_exclude_without_worker_rules_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(&dir, "[lean]\nclaude_md = \"exclude\"\n");
+        let c = load_from(&p).unwrap();
+        let e = format!("{:#}", crate::lean::rules(&c.lean).unwrap_err());
+        assert!(
+            e.contains("lean.claude_md") && e.contains("lean.worker_rules"),
+            "{e}"
+        );
+        let e = err("[lean]\nclaude_md = \"exclude\"\nworker_rules = 3\n");
+        assert!(e.contains("`lean.worker_rules` must be a string"), "{e}");
     }
 }

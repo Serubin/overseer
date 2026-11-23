@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::config::{self, ConfigRole};
 use crate::done::{self, DoneWhen};
+use crate::lean;
 use crate::orca::{self, Orca};
 use crate::pipeline::{self, Role};
 use crate::status::{self, Status};
@@ -1164,6 +1165,7 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
         None => builder,
     };
     let plan_only = setting.role == ConfigRole::Planner;
+    let rules = lean::rules(&cfg.lean)?;
 
     let spec = match &retry {
         Some(_) => None,
@@ -1171,6 +1173,7 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
             *stage = "write_spec";
             let spec = if plan_only {
                 spec::render_planner(&spec::TaskInfo {
+                    house_rules: rules.as_deref(),
                     task_ref: &task_ref,
                     title: &t.title,
                     kind: &t.kind,
@@ -1180,6 +1183,7 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
                 })?
             } else if pipeline {
                 spec::render_builder_plan(&spec::TaskInfo {
+                    house_rules: rules.as_deref(),
                     task_ref: &task_ref,
                     title: &t.title,
                     kind: &t.kind,
@@ -1189,6 +1193,7 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
                 })?
             } else {
                 spec::render(&spec::SpecInput {
+                    house_rules: rules.as_deref(),
                     task_ref: &task_ref,
                     title: &t.title,
                     kind: &t.kind,
@@ -1234,6 +1239,7 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
         setting.effort,
         setting.source_label()
     );
+    outln!("lean      {}", started.lean);
     outln!("worktree  {worktree} ({branch})");
     outln!("dispatch  {}", started.dispatch_id);
     Ok(())
@@ -1326,12 +1332,26 @@ pub(crate) struct Started {
     pub attempt_id: i64,
     pub dispatch_id: String,
     pub what: &'static str,
+    /// What the lean step did, as `sr task start` prints it.
+    pub lean: String,
 }
 
 /// Runs `worker-start` and records the attempt. A start Orca reports failed is recorded,
 /// its terminal released, and returned as an error.
 pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started> {
     let task_ref = format!("T-{}", d.task_id);
+    let cfg = config::load()?;
+    lean::rules(&cfg.lean)?;
+    let lean = lean::prepare(
+        Path::new(d.worktree),
+        &cfg.lean,
+        &lean::accounts_from_env(),
+        &ctx.conn,
+        d.task_id,
+    );
+    if let lean::Outcome::Skipped(why) = &lean {
+        errln!("sr: lean settings skipped for {task_ref}: {why}");
+    }
     let mut cmd: Vec<String> = vec!["orchestration".into(), "worker-start".into()];
     match (d.retry, d.spec_path) {
         (Some((_, dispatch, orca_task)), _) => cmd.extend([
@@ -1397,9 +1417,9 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
         "INSERT INTO attempt(task_id, orca_dispatch_id, orca_task_id, retry_of, agent, spec_path,
                              orca_state, outcome, failed_stage, last_error, role, plan_id,
                              base_sha, head_sha, untracked_at_start, config_role, model, effort,
-                             terminal)
+                             terminal, lean)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19)",
+                 ?18, ?19, ?20)",
         params![
             d.task_id,
             ws.dispatch_id,
@@ -1423,6 +1443,7 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
                 Placement::Terminal(h) => Some(h),
                 Placement::Agent { .. } => None,
             },
+            lean.label(),
         ],
     )?;
     let aid = tx.last_insert_rowid();
@@ -1494,6 +1515,7 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
         attempt_id: aid,
         dispatch_id: ws.dispatch_id,
         what,
+        lean: lean.line(),
     })
 }
 

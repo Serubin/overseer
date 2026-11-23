@@ -6,6 +6,7 @@ use askama::Template;
 #[derive(Template)]
 #[template(path = "worker_spec.md", escape = "none")]
 struct WorkerSpec<'a> {
+    house_rules: Option<&'a str>,
     task_ref: &'a str,
     title: &'a str,
     kind: &'a str,
@@ -22,6 +23,8 @@ pub struct SpecInput<'a> {
     pub worktree: &'a str,
     pub branch: &'a str,
     pub brief: &'a str,
+    /// The text of `lean.worker_rules`, from the user's config.
+    pub house_rules: Option<&'a str>,
 }
 
 /// Task fields every pipeline spec carries.
@@ -32,6 +35,8 @@ pub struct TaskInfo<'a> {
     pub worktree: &'a str,
     pub branch: &'a str,
     pub brief: &'a str,
+    /// The text of `lean.worker_rules`, from the user's config.
+    pub house_rules: Option<&'a str>,
 }
 
 /// The approved plan a spec refers to.
@@ -44,6 +49,7 @@ pub struct PlanInfo<'a> {
 #[derive(Template)]
 #[template(path = "builder_plan.md", escape = "none")]
 struct BuilderPlan<'a> {
+    house_rules: Option<&'a str>,
     task_ref: &'a str,
     title: &'a str,
     kind: &'a str,
@@ -56,6 +62,7 @@ struct BuilderPlan<'a> {
 #[derive(Template)]
 #[template(path = "planner.md", escape = "none")]
 struct Planner<'a> {
+    house_rules: Option<&'a str>,
     task_ref: &'a str,
     title: &'a str,
     kind: &'a str,
@@ -68,6 +75,7 @@ struct Planner<'a> {
 #[derive(Template)]
 #[template(path = "builder_build.md", escape = "none")]
 struct BuilderBuild<'a> {
+    house_rules: Option<&'a str>,
     task_ref: &'a str,
     title: &'a str,
     kind: &'a str,
@@ -84,6 +92,7 @@ struct BuilderBuild<'a> {
 #[derive(Template)]
 #[template(path = "builder_followup.md", escape = "none")]
 struct BuilderFollowup<'a> {
+    house_rules: Option<&'a str>,
     task_ref: &'a str,
     title: &'a str,
     kind: &'a str,
@@ -102,6 +111,7 @@ struct BuilderFollowup<'a> {
 #[derive(Template)]
 #[template(path = "reviewer.md", escape = "none")]
 struct Reviewer<'a> {
+    house_rules: Option<&'a str>,
     task_ref: &'a str,
     title: &'a str,
     kind: &'a str,
@@ -121,6 +131,7 @@ struct Reviewer<'a> {
 #[derive(Template)]
 #[template(path = "re_reviewer.md", escape = "none")]
 struct ReReviewer<'a> {
+    house_rules: Option<&'a str>,
     task_ref: &'a str,
     title: &'a str,
     kind: &'a str,
@@ -140,6 +151,7 @@ struct ReReviewer<'a> {
 #[derive(Template)]
 #[template(path = "validator.md", escape = "none")]
 struct Validator<'a> {
+    house_rules: Option<&'a str>,
     task_ref: &'a str,
     title: &'a str,
     kind: &'a str,
@@ -176,6 +188,7 @@ pub fn render_builder_plan(t: &TaskInfo<'_>) -> Result<String> {
     let [brief_nonce] = nonces::<1>(&[t.brief])?;
     let title = one_line(t.title);
     Ok(BuilderPlan {
+        house_rules: t.house_rules,
         task_ref: t.task_ref,
         title: &title,
         kind: t.kind,
@@ -192,6 +205,7 @@ pub fn render_planner(t: &TaskInfo<'_>) -> Result<String> {
     let [brief_nonce] = nonces::<1>(&[t.brief])?;
     let title = one_line(t.title);
     Ok(Planner {
+        house_rules: t.house_rules,
         task_ref: t.task_ref,
         title: &title,
         kind: t.kind,
@@ -207,6 +221,7 @@ pub fn render_builder_build(t: &TaskInfo<'_>, p: &PlanInfo<'_>) -> Result<String
     let [brief_nonce, plan_nonce] = nonces::<2>(&[t.brief, p.body])?;
     let title = one_line(t.title);
     Ok(BuilderBuild {
+        house_rules: t.house_rules,
         task_ref: t.task_ref,
         title: &title,
         kind: t.kind,
@@ -237,6 +252,7 @@ pub fn render_builder_followup(
         ("review", "Review")
     };
     Ok(BuilderFollowup {
+        house_rules: t.house_rules,
         task_ref: t.task_ref,
         title: &title,
         kind: t.kind,
@@ -264,6 +280,7 @@ pub fn render_reviewer(
     let [brief_nonce, plan_nonce] = nonces::<2>(&[t.brief, p.body])?;
     let title = one_line(t.title);
     Ok(Reviewer {
+        house_rules: t.house_rules,
         task_ref: t.task_ref,
         title: &title,
         kind: t.kind,
@@ -295,6 +312,7 @@ pub fn render_re_reviewer(
     let [plan_nonce, findings_nonce] = nonces::<2>(&[p.body, prior_findings])?;
     let title = one_line(t.title);
     Ok(ReReviewer {
+        house_rules: t.house_rules,
         task_ref: t.task_ref,
         title: &title,
         kind: t.kind,
@@ -327,6 +345,7 @@ pub fn render_validator(
     let [steps_nonce] = nonces::<1>(&[&listed])?;
     let title = one_line(t.title);
     Ok(Validator {
+        house_rules: t.house_rules,
         task_ref: t.task_ref,
         title: &title,
         kind: t.kind,
@@ -364,6 +383,7 @@ pub fn render(input: &SpecInput<'_>) -> Result<String> {
     };
     let title = one_line(input.title);
     Ok(WorkerSpec {
+        house_rules: input.house_rules,
         task_ref: input.task_ref,
         title: &title,
         kind: input.kind,
@@ -387,6 +407,7 @@ mod tests {
             worktree: "/r/.claude/worktrees/t-7",
             branch: "sr/t-7",
             brief,
+            house_rules: None,
         }
     }
 
@@ -428,6 +449,7 @@ mod tests {
             worktree: "/r/.claude/worktrees/t-9",
             branch: "sr/t-9",
             brief: HOSTILE,
+            house_rules: None,
         }
     }
 
@@ -582,6 +604,78 @@ mod tests {
         assert!(out.contains("ends this attempt for good"));
         assert!(out.contains("rewriting `Cargo.lock`"));
         assert!(out.contains("git status --porcelain --untracked-files=no"));
+    }
+
+    fn all_eight(rules: Option<&str>) -> Vec<(&'static str, String)> {
+        let t = TaskInfo {
+            house_rules: rules,
+            ..task()
+        };
+        let p = plan();
+        let steps = vec!["cargo test".to_owned()];
+        vec![
+            (
+                "worker_spec",
+                render(&SpecInput {
+                    task_ref: t.task_ref,
+                    title: t.title,
+                    kind: t.kind,
+                    worktree: t.worktree,
+                    branch: t.branch,
+                    brief: t.brief,
+                    house_rules: rules,
+                })
+                .unwrap(),
+            ),
+            ("builder_plan", render_builder_plan(&t).unwrap()),
+            ("planner", render_planner(&t).unwrap()),
+            ("builder_build", render_builder_build(&t, &p).unwrap()),
+            (
+                "builder_followup",
+                render_builder_followup(&t, &p, false, "f").unwrap(),
+            ),
+            (
+                "reviewer",
+                render_reviewer(&t, &p, 1, "1111111", "2222222").unwrap(),
+            ),
+            (
+                "re_reviewer",
+                render_re_reviewer(&t, &p, 2, "f", "1111111", "2222222").unwrap(),
+            ),
+            (
+                "validator",
+                render_validator(&t, &p, &steps, "2222222").unwrap(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn house_rules_render_in_every_template_after_the_constraints() {
+        let rules = "RULE-TEXT-XYZ: no trailers";
+        let with = all_eight(Some(rules));
+        assert_eq!(with.len(), 8);
+        for (name, out) in &with {
+            let constraints = out.find("## Fixed constraints").expect(name);
+            let heading = out
+                .find("## House rules")
+                .unwrap_or_else(|| panic!("{name}"));
+            let text = out.find(rules).unwrap_or_else(|| panic!("{name}"));
+            let first_block = out.find("<<<SR-").unwrap_or_else(|| panic!("{name}"));
+            assert!(
+                constraints < heading && heading < text && text < first_block,
+                "{name}"
+            );
+            assert!(out.contains("not from the brief"), "{name}");
+            assert!(!out.contains("\n\n\n"), "{name}: stray blank lines");
+        }
+    }
+
+    #[test]
+    fn no_house_rules_changes_nothing() {
+        for (name, out) in all_eight(None) {
+            assert!(!out.contains("House rules"), "{name}");
+            assert!(!out.contains("\n\n\n"), "{name}: stray blank lines");
+        }
     }
 
     #[test]
