@@ -198,14 +198,16 @@ enum ConfigCmd {
     },
     /// Set one key in the config file, keeping its other content. Keys: <role>.model and
     /// <role>.effort for planner, builder, reviewer, re-review and validator;
-    /// coordinator.subagent_model and coordinator.code_review_model.
+    /// coordinator.subagent_model and coordinator.code_review_model; and
+    /// pipeline.max_failed_rounds (1 to 20, default 2).
     Set { key: String, value: String },
 }
 
 #[derive(Subcommand)]
 enum PlanCmd {
     /// Worker: store a new plan revision for this task (from SR_TASK or the worktree). The plan
-    /// needs a VALIDATION section listing the exact commands and checks that must pass.
+    /// needs a Scope section (edge cases and threat model in scope, and what is out of scope)
+    /// and a VALIDATION section listing the exact commands and checks that must pass.
     Submit {
         /// The plan file, or `-` for stdin.
         #[arg(long, value_name = "PATH")]
@@ -271,9 +273,11 @@ enum PlanCmd {
 
 #[derive(Subcommand)]
 enum ReviewCmd {
-    /// Reviewer: record the verdict. JSON: {"findings":[{"severity":"blocking|minor",
-    /// "area":"code|plan|brief","location":"path:line","summary":"...","detail":"..."}]};
-    /// any blocking finding fails the review. Rejected if HEAD or a tracked file changed.
+    /// Reviewer: record the verdict. JSON: {"result":"pass|fail","findings":[{"severity":
+    /// "blocker|should_fix|minor|follow_up","area":"code|plan|brief","location":"path:line",
+    /// "summary":"...","detail":"..."}]}. A review fails if and only if it has a blocker or
+    /// should_fix finding: a `fail` without one, or a `pass` with one, is rejected. Rejected if
+    /// HEAD or a tracked file changed.
     Submit {
         /// Your dispatch id, from the Orca preamble.
         #[arg(long)]
