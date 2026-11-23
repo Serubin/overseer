@@ -24,6 +24,11 @@ pub fn is_pipeline_kind(kind: &str) -> bool {
     matches!(kind, "build" | "debug")
 }
 
+/// Whether the task runs the pipeline: a build or debug task created after migration 0005.
+pub fn uses_pipeline(kind: &str, legacy: bool) -> bool {
+    is_pipeline_kind(kind) && !legacy
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {

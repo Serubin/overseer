@@ -230,14 +230,17 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
         |r| r.get(0),
     )?;
     let open_escalations = open_escalations as usize;
-    let kind: String = conn.query_row(
-        "SELECT kind FROM task WHERE id = ?1",
+    let (kind, legacy): (String, bool) = conn.query_row(
+        "SELECT kind, legacy FROM task WHERE id = ?1",
         params![task_id],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let (attempts, stage) = if pipeline::is_pipeline_kind(&kind) {
+    let (attempts, stage) = if pipeline::uses_pipeline(&kind, legacy) {
         let p = pipeline::load(conn, task_id)?;
-        let stage = pipeline::derive_stage(&p);
+        let stage = match terminal {
+            Some(_) => None,
+            None => pipeline::derive_stage(&p),
+        };
         (p.attempts.into_iter().map(|a| a.facts).collect(), stage)
     } else {
         let mut stmt = conn.prepare_cached(
@@ -537,5 +540,90 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(derive(&f), Status::NeedsAttention);
+    }
+
+    #[test]
+    fn tasks_from_before_the_pipeline_keep_their_statuses_after_migration() {
+        let conn = crate::db::open_memory_at(4).unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');
+             INSERT INTO task(workspace_id, title, kind) VALUES
+               (1, 'built', 'build'), (1, 'building', 'build'), (1, 'asking', 'debug'),
+               (1, 'queued', 'build'), (1, 'chore', 'misc');
+             INSERT INTO attempt(task_id, orca_dispatch_id, orca_state, liveness, outcome) VALUES
+               (1, 'ctx_1', 'succeeded', 'exited', 'succeeded'),
+               (2, 'ctx_2', 'ready', 'live', NULL),
+               (3, 'ctx_3', 'ready', 'live', NULL),
+               (5, 'ctx_5', 'succeeded', 'exited', 'succeeded');
+             INSERT INTO task_event(task_id, kind, actor) VALUES (3, 'question', 'worker');
+             INSERT INTO question(task_id, attempt_id, kind, text) VALUES (3, 3, 'question', 'q?');
+             INSERT INTO wait(task_id, kind, attempt_id, question_id, opened_event_id)
+               VALUES (3, 'user_input', 3, 1, 1);",
+        )
+        .unwrap();
+        crate::db::migrate_for_test(&conn).unwrap();
+
+        let want = [
+            Status::Review,
+            Status::InProgress,
+            Status::Waiting,
+            Status::Todo,
+            Status::Review,
+        ];
+        for (i, want) in want.into_iter().enumerate() {
+            let id = i as i64 + 1;
+            let f = load_facts(&conn, id).unwrap();
+            assert_eq!((derive(&f), f.stage), (want, None), "T-{id}");
+            assert!(crate::flow::pipeline_view(&conn, id).unwrap().is_none());
+        }
+        let legacy: Vec<i64> = conn
+            .prepare("SELECT legacy FROM task ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(legacy, [1, 1, 1, 1, 0]);
+        assert!(
+            conn.execute("UPDATE task SET legacy = 0 WHERE id = 1", [])
+                .is_err()
+        );
+
+        conn.execute_batch(
+            "INSERT INTO task(workspace_id, title, kind) VALUES (1, 'new', 'build');
+             INSERT INTO attempt(task_id, orca_dispatch_id, orca_state, liveness)
+               VALUES (6, 'ctx_6', 'ready', 'live');",
+        )
+        .unwrap();
+        assert_eq!(
+            load_facts(&conn, 6).unwrap().stage,
+            Some(Stage::Planning),
+            "a task created after the migration runs the pipeline"
+        );
+    }
+
+    #[test]
+    fn closed_pipeline_tasks_show_no_stage() {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 'b', 'build');
+             INSERT INTO attempt(task_id, orca_dispatch_id, orca_state, liveness, outcome)
+               VALUES (1, 'ctx_1', 'succeeded', 'exited', 'succeeded');",
+        )
+        .unwrap();
+        assert_eq!(
+            load_facts(&conn, 1).unwrap().stage,
+            Some(Stage::StuckNoPlan)
+        );
+        conn.execute(
+            "INSERT INTO task_event(task_id, kind, actor) VALUES (1, 'done', 'coordinator')",
+            [],
+        )
+        .unwrap();
+        let f = load_facts(&conn, 1).unwrap();
+        assert_eq!((derive(&f), f.stage), (Status::Done, None));
     }
 }

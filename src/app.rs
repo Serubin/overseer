@@ -863,6 +863,7 @@ pub struct StartArgs {
 struct StartRow {
     title: String,
     kind: String,
+    legacy: bool,
     brief: String,
     worktree: Option<String>,
     branch: Option<String>,
@@ -938,12 +939,13 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
 fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static str) -> Result<()> {
     let t = ctx.conn.query_row(
         "SELECT t.title, t.kind, t.brief, t.worktree, t.branch, w.path, w.orca_run_id, w.id,
-                r.path, r.remote, r.default_base
+                r.path, r.remote, r.default_base, t.legacy
          FROM task t JOIN workspace w ON w.id = t.workspace_id JOIN repo r ON r.id = w.repo_id
          WHERE t.id = ?1",
         params![id],
         |r| {
             Ok(StartRow {
+                legacy: r.get(11)?,
                 title: r.get(0)?,
                 kind: r.get(1)?,
                 brief: r.get(2)?,
@@ -1040,7 +1042,7 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
         }
         _ => None,
     };
-    let pipeline = pipeline::is_pipeline_kind(&t.kind);
+    let pipeline = pipeline::uses_pipeline(&t.kind, t.legacy);
 
     let spec = match &retry {
         Some(_) => None,

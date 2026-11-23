@@ -66,7 +66,9 @@ no-verdict breaker above).
 `needs_you` (task list, UI badge) counts open `user_input` and `plan_approval` waits,
 unanswered escalations, and `ready` (the user owes a push/PR decision).
 
-`misc` tasks: no stage; `derive()` behaves exactly as today (`review` on success).
+`misc` tasks: no stage; `derive()` behaves exactly as today (`review` on success). Build and
+debug tasks that existed before 0005 (`task.legacy = 1`) behave like `misc` tasks here, and
+closed (`done`/`canceled`) tasks show no stage.
 
 ## 3. Schema: migration `0005_pipeline.sql`
 
@@ -115,6 +117,9 @@ CREATE TABLE verdict (
     submitted_at TEXT NOT NULL DEFAULT (strftime(...))
 );
 ```
+
+`task` gains `legacy INTEGER NOT NULL DEFAULT 0`; 0005 sets it to 1 on every build and debug
+task that exists when it runs (any status, with or without attempts), and a trigger fixes it.
 
 `wait.kind` gains `plan_approval`. SQLite cannot alter a CHECK, so the migration rebuilds
 `wait` (create new, copy, drop, rename, recreate index and both triggers) inside the
@@ -412,6 +417,32 @@ that fails without it.
     files present when the reviewer or validator started (`attempt.untracked_at_start`, a
     column added to 0005) are left out. Tests: `flow::tests::untracked_list_names_new_ignored_files_but_not_old_ones_or_build_output`,
     `loose_snapshot_records_ignored_files_outside_build_output`.
+
+T-74, from the T-61 review. Items 16 and 17 have tests that fail without them.
+
+16. **Tasks from before the pipeline keep the old flow.** On a copy of the real v4 DB, 14
+    finished build tasks went `review` → `needs_attention` (`stuck_no_plan`), and in-flight ones
+    showed `planning`. 0005 adds `task.legacy` and sets it on every existing build/debug task,
+    including `todo` ones, which were briefed without the pipeline. `pipeline::uses_pipeline`
+    (kind and not legacy) replaces the kind check in status derivation (so stage, `needs_you`
+    and done-detection candidates follow), `sr task show`, and `sr task start` (old spec, no
+    `--keep-open`); `advance` and `plan *` refuse a legacy task with a message saying it keeps
+    the old flow (verdicts already need a reviewer or validator attempt, which it never has).
+    Tests:
+    `status::tests::tasks_from_before_the_pipeline_keep_their_statuses_after_migration` (v4
+    fixture: succeeded build in review, in-progress build, waiting debug, todo build, misc),
+    `legacy_build_task_keeps_the_old_flow_and_auto_closes`. Checked on a `.backup` copy of
+    the real DB: all 75 tasks keep their statuses and needs-you counts, none shows a stage.
+17. **Closed tasks show no stage**, in the list, the UI and `sr task show` (whose next action
+    says the task is closed); `show` no longer runs the `ready` HEAD check on a closed task.
+    Tests: `status::tests::closed_pipeline_tasks_show_no_stage`, the end of
+    `auto_detect_closes_a_pushed_ready_task`.
+18. **Build-output files.** `cleanup::is_build_output` also accepts ignored `.eslintcache`,
+    `*.tsbuildinfo` and `*.pyc` files, so the untracked list at verdict submit and cleanup both
+    skip them. Tests: `build_output_needs_an_ignored_untracked_allowlisted_dir`,
+    `flow::tests::untracked_list_names_new_ignored_files_but_not_old_ones_or_build_output`.
+19. **Commit hygiene.** The T-59 commit's subject is now `fix(sr): …`; its tree and body are
+    unchanged.
 
 ## VALIDATION
 

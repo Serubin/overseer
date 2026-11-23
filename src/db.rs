@@ -43,6 +43,23 @@ pub fn open_memory() -> Result<Connection> {
     Ok(conn)
 }
 
+/// In-memory DB at schema `version`, for upgrade tests; [`migrate_for_test`] finishes it.
+#[cfg(test)]
+pub(crate) fn open_memory_at(version: usize) -> Result<Connection> {
+    let conn = Connection::open_in_memory()?;
+    configure(&conn)?;
+    for sql in &MIGRATIONS[..version] {
+        conn.execute_batch(sql)?;
+    }
+    conn.pragma_update(None, "user_version", version as i64)?;
+    Ok(conn)
+}
+
+#[cfg(test)]
+pub(crate) fn migrate_for_test(conn: &Connection) -> Result<()> {
+    migrate(conn)
+}
+
 fn configure(conn: &Connection) -> Result<()> {
     conn.busy_timeout(Duration::from_secs(10))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
