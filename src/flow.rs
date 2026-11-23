@@ -260,8 +260,9 @@ fn is_rebuildable(wt: &Path, entry: &str) -> Result<bool> {
 
 /// Untracked files a validation step could pick up, one per file: those no ignore rule
 /// covers, and ignored ones that are not [rebuildable](is_rebuildable), such as a
-/// `conftest.py` in an ignored `notes/`.
-fn loose_files(worktree: &str) -> Result<BTreeSet<String>> {
+/// `conftest.py` in an ignored `notes/`. sr's own unchanged lean settings file, per `claim`,
+/// is not loose.
+fn loose_files(worktree: &str, claim: Option<&lean::Claim>) -> Result<BTreeSet<String>> {
     let wt = Path::new(worktree);
     let split = |out: String| -> Vec<String> {
         out.split('\0')
@@ -286,7 +287,7 @@ fn loose_files(worktree: &str) -> Result<BTreeSet<String>> {
         ],
     )?;
     for entry in status.split('\0').filter_map(|l| l.strip_prefix("!! ")) {
-        if is_rebuildable(wt, entry)? {
+        if is_rebuildable(wt, entry)? || claim.is_some_and(|c| c.owns(wt, entry)) {
             continue;
         }
         if !entry.ends_with('/') {
@@ -306,7 +307,7 @@ fn loose_files(worktree: &str) -> Result<BTreeSet<String>> {
             ],
         )?;
         for f in split(files) {
-            if !is_rebuildable(wt, &f)? {
+            if !is_rebuildable(wt, &f)? && !claim.is_some_and(|c| c.owns(wt, &f)) {
                 out.insert(f);
             }
         }
@@ -315,8 +316,12 @@ fn loose_files(worktree: &str) -> Result<BTreeSet<String>> {
 }
 
 /// [`loose_files`] as recorded on a reviewer or validator attempt at its start.
-fn loose_snapshot(worktree: &str) -> Result<String> {
-    Ok(serde_json::to_string(&loose_files(worktree)?)?)
+fn loose_snapshot(conn: &Connection, task_id: i64, worktree: &str) -> Result<String> {
+    let claim = lean::claim(conn, task_id, worktree)?;
+    Ok(serde_json::to_string(&loose_files(
+        worktree,
+        claim.as_ref(),
+    )?)?)
 }
 
 fn require_clean(t: &TaskRow, worktree: &str, before: &str) -> Result<()> {
@@ -1109,7 +1114,7 @@ fn start_reviewer(
     let worktree = t.worktree()?.to_owned();
     let run_id = t.run_id()?.to_owned();
     require_clean(t, &worktree, "review")?;
-    let loose = loose_snapshot(&worktree)?;
+    let loose = loose_snapshot(&ctx.conn, t.id, &worktree)?;
     let plan = approved_plan(&ctx.conn, t.id)?;
     let head = head(&worktree)?;
     let prior = if is_re_review(facts) {
@@ -1202,7 +1207,7 @@ fn start_validator(
     let worktree = t.worktree()?.to_owned();
     let run_id = t.run_id()?.to_owned();
     require_clean(t, &worktree, "validation")?;
-    let loose = loose_snapshot(&worktree)?;
+    let loose = loose_snapshot(&ctx.conn, t.id, &worktree)?;
     let plan = approved_plan(&ctx.conn, t.id)?;
     let reviewed = facts
         .attempts
@@ -1616,7 +1621,8 @@ fn record_verdict(conn: &mut Connection, v: &Submission) -> Result<String> {
         }
         None => BTreeSet::new(),
     };
-    let new: Vec<String> = loose_files(v.worktree)?
+    let claim = lean::claim(&tx, v.task_id, v.worktree)?;
+    let new: Vec<String> = loose_files(v.worktree, claim.as_ref())?
         .into_iter()
         .filter(|p| !at_start.contains(p))
         .collect();
@@ -2031,15 +2037,28 @@ mod tests {
 
     #[test]
     fn loose_snapshot_records_ignored_files_outside_build_output() {
-        let (_conn, dir, _) = validating(&[]);
+        let (conn, dir, _) = validating(&[]);
         let wt = dir.path();
         std::fs::create_dir_all(wt.join("notes/deep")).unwrap();
         std::fs::create_dir_all(wt.join("target")).unwrap();
         std::fs::write(wt.join("notes/deep/a.py"), "x").unwrap();
         std::fs::write(wt.join("target/b"), "x").unwrap();
         let got: Vec<String> =
-            serde_json::from_str(&loose_snapshot(wt.to_str().unwrap()).unwrap()).unwrap();
+            serde_json::from_str(&loose_snapshot(&conn, 1, wt.to_str().unwrap()).unwrap()).unwrap();
         assert_eq!(got, ["notes/deep/a.py"]);
+    }
+
+    #[test]
+    fn the_first_lean_dispatch_after_the_snapshot_is_not_a_new_untracked_file() {
+        let (mut conn, dir, head) = validating(&[]);
+        let wt = dir.path();
+        let before = loose_snapshot(&conn, 1, wt.to_str().unwrap()).unwrap();
+        assert_eq!(before, "[]");
+        let out = lean::prepare(wt, &crate::config::Lean::default(), &[], &conn, 1);
+        assert_eq!(out, lean::Outcome::Written);
+        assert!(wt.join(".claude/settings.local.json").is_file());
+        let summary = submit(&mut conn, wt, &head).unwrap();
+        assert!(!summary.contains("untracked"), "{summary}");
     }
 
     #[test]

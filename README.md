@@ -358,7 +358,8 @@ Code reloads it in a running session. sr never overwrites one it did not write: 
 tracked in the repo, or that exists and no longer matches the hash sr recorded, is left as it
 is, the start goes ahead, and sr prints `lean      skipped: <why>`. If git does not already
 ignore the file, sr appends `/.claude/settings.local.json` to the repo's `.git/info/exclude`,
-so `git add -A` and the reviewer's untracked-file check never see it. Each attempt records
+so `git add -A` does not pick it up, and the reviewer's and validator's untracked-file check
+skips it while it is unchanged. Each attempt records
 `on`, `off` or `skipped` (`sr stats` has a LEAN table to compare them).
 
 Cleanup treats the file as sr's own: a worktree whose only ignored file is the unchanged lean
