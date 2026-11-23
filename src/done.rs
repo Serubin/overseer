@@ -349,7 +349,7 @@ fn gh_bin() -> std::ffi::OsString {
 
 /// Origin as `host/owner/repo` for `gh --repo`, so gh never picks another remote such as a
 /// fork's `upstream`. A single candidate (see [`gh_candidates`]) is used as is; when they
-/// disagree, the first host gh is logged in to wins.
+/// disagree, see [`first_known`].
 fn origin_gh_repo(repo: &Path, deadline: Option<Instant>) -> Result<String> {
     let raw = git::run(repo, &["config", "--get", "remote.origin.url"]).ok();
     let cands = gh_candidates([git::origin_url(repo), raw], |h| ssh_hostname(h, deadline))?;
@@ -372,14 +372,14 @@ fn gh_candidates(
     let mut cands: Vec<GhRepo> = Vec::new();
     for url in urls.into_iter().flatten() {
         let Some(r) = parse_gh_repo(&url) else { continue };
-        if cands.contains(&r) {
+        if cands.iter().any(|c| c.same_repo(&r)) {
             continue;
         }
         if r.ssh
             && let Some(host) = resolve(&r.host)?
         {
             let resolved = GhRepo { host, ..r.clone() };
-            if !cands.contains(&resolved) {
+            if !cands.iter().any(|c| c.same_repo(&resolved)) {
                 cands.push(resolved);
             }
         }
@@ -388,13 +388,32 @@ fn gh_candidates(
     Ok(cands)
 }
 
+/// Host pairs that serve the same repos, so gh may be asked about one in place of the other.
+const SAME_REPOS: &[(&str, &str)] = &[("ssh.github.com", "github.com")];
+
+/// The repo git fetches from (the first candidate), on its own host or a [`SAME_REPOS`] twin
+/// gh is logged in to. Another candidate's host may be a different server, so it is never used.
 fn first_known(cands: Vec<GhRepo>, known: &[String]) -> Result<String> {
-    let listed = cands.iter().map(GhRepo::to_string).collect::<Vec<_>>().join(", ");
-    cands
-        .into_iter()
-        .find(|c| known.contains(&c.host))
-        .map(|c| c.to_string())
-        .with_context(|| format!("gh is logged in to none of origin's hosts ({listed})"))
+    let Some((fetch, rest)) = cands.split_first() else {
+        bail!("origin's URL does not name a host/owner/repo, so gh cannot be pointed at it");
+    };
+    let twins = SAME_REPOS.iter().filter_map(|&(a, b)| match fetch.host.as_str() {
+        h if h == a => Some(b),
+        h if h == b => Some(a),
+        _ => None,
+    });
+    if let Some(host) = std::iter::once(fetch.host.as_str())
+        .chain(twins)
+        .find(|h| known.iter().any(|k| k == h))
+    {
+        return Ok(GhRepo { host: host.to_owned(), ..fetch.clone() }.to_string());
+    }
+    let others = rest.iter().map(GhRepo::to_string).collect::<Vec<_>>().join(", ");
+    bail!(
+        "gh is not logged in to {}, the host git fetches origin from ({fetch}); origin's URL \
+         also names {others}, which may be a different repo, so gh is not asked about it",
+        fetch.host
+    )
 }
 
 /// The `HostName` ssh would connect to for `host`, when it differs (`ssh -G`, `$SR_SSH`).
@@ -443,6 +462,12 @@ struct GhRepo {
     owner: String,
     name: String,
     ssh: bool,
+}
+
+impl GhRepo {
+    fn same_repo(&self, other: &GhRepo) -> bool {
+        (&self.host, &self.owner, &self.name) == (&other.host, &other.owner, &other.name)
+    }
 }
 
 impl std::fmt::Display for GhRepo {
@@ -649,9 +674,33 @@ mod tests {
         assert_eq!(pick([ssh, ssh]), "ghe.example/acme/w");
         let only_literal = gh_candidates([Some(ssh.to_owned())], resolve).unwrap();
         let known = ["github.example".to_owned()];
-        assert_eq!(first_known(only_literal, &known).unwrap(), "github.example/acme/w");
+        assert!(first_known(only_literal, &known).is_err(), "never the literal host");
         let e = gh_candidates([Some(ssh.to_owned())], |_| Err(anyhow::anyhow!("timed out")));
         assert!(e.is_err(), "a failed resolve is not swallowed");
+    }
+
+    #[test]
+    fn gh_falls_back_only_to_a_host_known_to_serve_the_same_repos() {
+        let ghe = |h: &str| Ok((h == "github.com").then(|| "ghe.corp.com".to_owned()));
+        let c = gh_candidates([Some("git@github.com:acme/w.git".to_owned())], ghe).unwrap();
+        let e = first_known(c, &["github.com".to_owned()]).unwrap_err().to_string();
+        assert!(e.contains("ghe.corp.com") && e.contains("github.com/acme/w"), "{e}");
+
+        let ssh443 = |h: &str| Ok((h == "github.com").then(|| "ssh.github.com".to_owned()));
+        let c = gh_candidates([Some("git@github.com:acme/w.git".to_owned())], ssh443).unwrap();
+        assert_eq!(first_known(c, &["github.com".to_owned()]).unwrap(), "github.com/acme/w");
+        let c = gh_candidates([Some("git@gh-443:acme/w.git".to_owned())], |_| {
+            Ok(Some("ssh.github.com".to_owned()))
+        })
+        .unwrap();
+        assert_eq!(first_known(c, &["github.com".to_owned()]).unwrap(), "github.com/acme/w");
+    }
+
+    #[test]
+    fn gh_candidates_ignore_the_url_scheme_when_deduping() {
+        let urls = ["git@github.com:acme/w.git", "https://github.com/acme/w.git"];
+        let c = gh_candidates(urls.map(|u| Some(u.to_owned())), |_| Ok(None)).unwrap();
+        assert_eq!(c.len(), 1, "{c:?}");
     }
 
     #[test]

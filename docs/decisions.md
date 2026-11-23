@@ -283,11 +283,15 @@ except to add a `Superseded by` line.
     same compare-and-swap; the remote branch is never touched. The PR's URL goes in
     `task.pr_url`. `gh` is pointed at origin with `--repo <host>/<owner>/<repo>` from
     origin's URL, so a fork's `upstream` remote is never queried; an ssh host alias is
-    resolved with `ssh -G` and, when the URL's forms disagree, the host git fetches from
-    (after `insteadOf` and `HostName`) is tried before the literal one, and only a host `gh
-    auth status` knows is used. An origin URL that names no such repo, or none gh knows, or
-    a timed-out `ssh -G` makes `pr` unknown. Alias resolution reads only the default ssh
-    config; one given through `GIT_SSH_COMMAND` or `core.sshCommand` (`-F`) is not consulted.
+    resolved with `ssh -G`. When the URL's forms disagree, gh is asked only about the repo
+    git fetches from (after `insteadOf` and `HostName`): on that host if `gh auth status`
+    knows it, else on a host known to serve the same repos. That list is explicit and kept
+    small; today it is only `ssh.github.com` and `github.com`. The literal host is never a
+    fallback: with `Host github.com` and `HostName ghe.corp.com` it is another server, where
+    a same-named branch's PR would read as met. `pr` is then unknown, with a detail naming
+    both hosts; so it is for an origin URL that names no such repo, or none gh knows, or a
+    timed-out `ssh -G`. Alias resolution reads only the default ssh config; one given
+    through `GIT_SSH_COMMAND` or `core.sshCommand` (`-F`) is not consulted.
   - **Automatic done.** After a successful ingest, a command run as the coordinator (not
     from a task worktree, not with `SR_TASK`, not in a terminal whose `ORCA_WORKTREE_ID` or
     `ORCA_TERMINAL_HANDLE` names a task, never `sr ui`) checks up to 2 open `review` tasks
@@ -301,8 +305,9 @@ except to add a `Superseded by` line.
     the probe's fetches and PR lookup. Local git work is not bounded. sr never removes a ref
     lock: git removes its own on SIGTERM, and after a SIGKILL sr only warns about locks that
     appeared during the fetch. A task that meets the rule gets a `done` event from `sr`
-    whose body starts `auto:`, then cleanup. Results that change are recorded as `done_check` events;
-    detection never fails the command. `sr task done|cancel|cleanup` skip their own task.
+    whose body starts `auto:`, then cleanup. Results that change are recorded as
+    `done_check` events; detection never fails the command. `sr task done|cancel|cleanup`
+    skip their own task.
   - **Reported workers.** At close, a worker whose outcome is recorded and that Orca still
     reports settled (`succeeded` or `failed`) is released with `worker-release` even while
     live. It stops blocking only when Orca answers `released` or `already_released`;
