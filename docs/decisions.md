@@ -298,8 +298,9 @@ except to add a `Superseded by` line.
     through `GIT_SSH_COMMAND` or `core.sshCommand` (`-F`) is not consulted.
   - **Automatic done.** After a successful ingest, a command run as the coordinator (not
     from a task worktree, not with `SR_TASK`, not in a terminal whose `ORCA_WORKTREE_ID` or
-    `ORCA_TERMINAL_HANDLE` names a task, never `sr ui`) checks up to 2 open `review` or
-    `ready` tasks of its workspace whose branch has commits of its own, under every rule:
+    `ORCA_TERMINAL_HANDLE` names a task, never `sr ui`) checks up to 2 open candidate tasks
+    of its workspace (legacy and misc tasks in `review`, D-14 pipeline tasks only in
+    `ready`) whose branch has commits of its own, under every rule:
     the tip differs from `task.start_sha` (recorded at start), or, with no `start_sha` (tasks
     started before this), the tip is on neither the task's base nor the trunk as last
     fetched. A probe is cached for 120 s, 300 s after an unknown result. One budget per
@@ -321,7 +322,7 @@ except to add a `Superseded by` line.
   and it ran only from `sr task done`, which blocked on any live terminal, including workers
   that had already reported. T-19, T-25 and T-29 each needed a manual `sr task cleanup`.
 - **Trade-off accepted:** Auto-close skips the coordinator's look at the result; it only
-  takes `review` and `ready` tasks, never ones waiting on a question or escalation, and the
+  takes candidate tasks, never ones waiting on a question or escalation, and the
   `done` event says it was automatic. Releasing a reported worker closes its terminal, so
   work typed into it by hand after `worker_done` is lost, the same as Orca's own
   auto-release. Under
@@ -331,8 +332,10 @@ except to add a `Superseded by` line.
   the coordinator would. An upstream set by hand to a shared branch sr has never recorded
   (say `origin/develop`) is still taken as the task's remote branch: requiring `sr/t-<n>`
   would break git spr and stacked branches, whose remote names differ, and sr cannot tell
-  such a branch from an unlisted shared one. D-14's `ready` tasks are candidates exactly
-  like `review` tasks.
+  such a branch from an unlisted shared one. A D-14 pipeline task is a candidate only at
+  stage `ready`, once review and the validation gate have passed; at any earlier stage it is
+  never closed automatically, whatever its status, so a branch pushed before the gate or
+  after a failed gate keeps its task and worktree. A manual `sr task done` is unaffected.
 
 ## D-14: Plan, review and validation-gate pipeline for build and debug tasks
 
@@ -383,7 +386,8 @@ except to add a `Superseded by` line.
     status `ready`; `stuck_*` is `needs_attention`; `plan_changes` with no builder running
     is `todo`, like `awaiting_build`. A failed validation goes back through
     review before the gate. A commit after the gate passed (`head_moved`, checked by `sr task
-    show` and `advance`) returns the task to review.
+    show` and `advance`) returns the task to review. Automatic done (D-13) closes a pipeline
+    task only at `ready`: validation is the final gate and every step must pass first.
   - **Limits.** Three failed rounds (review and gate failures) against one approved plan, or
     three reviewer or validator attempts in a row that end without a verdict, make the task
     `needs_attention`. `sr task advance --allow-another-round` records the user's choice to

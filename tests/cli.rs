@@ -3549,6 +3549,71 @@ fn auto_detect_closes_a_pushed_ready_task() {
     );
 }
 
+#[test]
+fn pushed_pipeline_task_closes_only_once_ready() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved_as(&env, &mut p, "pushed");
+    let still_open = |p: &Pipe, stage: &str| {
+        env.push_branch(&p.wt);
+        ok(&env.sr_detect(&["task", "list"], &[("SR_DETECT_TTL_SECS", "0")]));
+        assert_eq!(p.stage(), stage);
+        assert!(
+            events_of(&env, "T-1", "done").is_empty(),
+            "closed at {stage}"
+        );
+        assert!(p.wt.exists(), "worktree removed at {stage}");
+    };
+
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    still_open(&p, "awaiting_review");
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_r1");
+    still_open(&p, "reviewing");
+    ok(&p.submit("review", "ctx_fake2", BLOCKING));
+    p.done("ctx_fake2", "succeeded", false);
+    still_open(&p, "review_failed");
+
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake3", "term_b");
+    p.commit("two.rs");
+    p.done("ctx_fake3", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake4", "term_r2");
+    ok(&p.submit("review", "ctx_fake4", CLEAN));
+    p.done("ctx_fake4", "succeeded", false);
+    still_open(&p, "awaiting_validation");
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake5", "term_v1");
+    let fail = r#"{"steps":[{"step":1,"result":"pass","evidence":"ok"},{"step":2,"result":"fail","evidence":"no"}]}"#;
+    ok(&p.submit("validate", "ctx_fake5", fail));
+    p.done("ctx_fake5", "succeeded", false);
+    still_open(&p, "validation_failed");
+
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake6", "term_b");
+    p.commit("three.rs");
+    p.done("ctx_fake6", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake7", "term_r3");
+    ok(&p.submit("review", "ctx_fake7", CLEAN));
+    p.done("ctx_fake7", "succeeded", false);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake8", "term_v2");
+    let pass = r#"{"steps":[{"step":1,"result":"pass","evidence":"ok"},{"step":2,"result":"pass","evidence":"ok"}]}"#;
+    ok(&p.submit("validate", "ctx_fake8", pass));
+    p.done("ctx_fake8", "succeeded", false);
+    assert_eq!(p.stage(), "ready");
+    env.push_branch(&p.wt);
+    ok(&env.sr_detect(&["task", "list"], &[("SR_DETECT_TTL_SECS", "0")]));
+    assert_eq!(
+        events_of(&env, "T-1", "done"),
+        ["auto: its work is on origin/sr/t-1 (done when pushed)"]
+    );
+    assert!(!p.wt.exists(), "{}", step(&env, "worktree"));
+}
+
 /// Marks T-n as a build/debug task from before migration 0005, as the migration would.
 fn make_legacy(env: &Env, task: &str) {
     let n: i64 = task.trim_start_matches("T-").parse().unwrap();
