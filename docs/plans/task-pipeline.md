@@ -399,7 +399,7 @@ that fails without it.
     `detect::worker_task`; plan approve/request-changes refuse when it names a reason, and
     automatic done skips the command. Tests: step c, and
     `worker::tests::worker_worktree_matches_through_symlinks_and_tmp_aliases`.
-11. **`ready` is a done-detection candidate**, like `review`. Test:
+11. **`ready` is a done-detection candidate** (narrowed by item 22). Test:
     `auto_detect_closes_a_pushed_ready_task`.
 12. **Verdict race.** The verdict/rejection checks, the worktree checks and the insert share
     one `BEGIN IMMEDIATE` transaction. Tests:
@@ -457,6 +457,21 @@ T-79, from the second review.
     `ignored_cache_named_files_outside_build_dirs_keep_the_worktree` (failed before),
     `flow::tests::cache_files_are_rebuildable_for_the_untracked_list_only`,
     `build_output_needs_an_ignored_untracked_allowlisted_dir`.
+
+T-81, after the T-79 review.
+
+22. **Only `ready` pipeline tasks auto-close.** Item 11 kept `review` as a candidate, and
+    status derivation gives `review` to every review and gate stage, so under `pushed` a
+    pipeline task pushed before the gate, or after its validation failed, closed as done and
+    lost its worktree without reaching `ready`. `detect::is_candidate` now takes a pipeline
+    (non-legacy build/debug) task only when its status is `ready`, which derives only from
+    stage `ready`; legacy and misc tasks keep `review`. A manual `sr task done` is
+    unaffected. D-13 and D-14 record the rule. Test:
+    `pushed_pipeline_task_closes_only_once_ready` (failed before) pushes at
+    `awaiting_review`, `reviewing`, `review_failed`, `awaiting_validation` and
+    `validation_failed`, where the task stays open with its worktree, then closes at
+    `ready`; `legacy_build_task_keeps_the_old_flow_and_auto_closes` still closes from
+    `review`.
 
 ## VALIDATION
 

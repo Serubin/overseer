@@ -1,5 +1,5 @@
-//! Automatic done detection (D-13): closes `review` and `ready` tasks whose branch meets the
-//! repo's rule.
+//! Automatic done detection (D-13): closes `ready` pipeline tasks, and `review` legacy and misc
+//! tasks, whose branch meets the repo's rule.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -10,6 +10,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use crate::cleanup::{self, Scratch, raw_commit};
 use crate::done::{self, DoneWhen, Gate, Verdict};
 use crate::orca::Orca;
+use crate::pipeline;
 use crate::status::{self, Status};
 use crate::store;
 use crate::worker;
@@ -195,7 +196,7 @@ fn candidates(
                 continue;
             }
         }
-        if !is_candidate(status::task_status(conn, id)?) {
+        if !is_candidate(conn, id)? {
             continue;
         }
         let Ok(tip) = raw_commit(Path::new(&repo.path), &format!("refs/heads/{branch}")) else {
@@ -219,10 +220,20 @@ fn candidates(
     Ok(out)
 }
 
-/// A worker reported success and nothing waits on the user: `review`, or `ready` after the
-/// pipeline's review and validation gate (D-14).
-fn is_candidate(st: Status) -> bool {
-    matches!(st, Status::Review | Status::Ready)
+/// A pipeline task only once it is `ready`, past review and the validation gate (D-14); a
+/// legacy or misc task once a worker reported success and nothing waits on the user (`review`).
+fn is_candidate(conn: &Connection, id: i64) -> Result<bool> {
+    let (kind, legacy): (String, bool) = conn.query_row(
+        "SELECT kind, legacy FROM task WHERE id = ?1",
+        params![id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let st = status::task_status(conn, id)?;
+    Ok(if pipeline::uses_pipeline(&kind, legacy) {
+        st == Status::Ready
+    } else {
+        matches!(st, Status::Review | Status::Ready)
+    })
 }
 
 /// For a task with no recorded start (begun before D-13): whether `tip` is provably not on
@@ -275,7 +286,7 @@ fn record_probe(conn: &Connection, c: &Candidate, v: &Verdict, dw: DoneWhen) -> 
     Ok(())
 }
 
-/// Closes the task as done unless another command already moved it out of `review` or `ready`.
+/// Closes the task as done unless another command already made it no longer a candidate.
 fn close(
     conn: &mut Connection,
     id: i64,
@@ -284,7 +295,7 @@ fn close(
     pr_url: Option<&str>,
 ) -> Result<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if !is_candidate(status::task_status(&tx, id)?) {
+    if !is_candidate(&tx, id)? {
         return Ok(false);
     }
     let body = format!("auto: {detail} (done when {})", dw.as_str());
