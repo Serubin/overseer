@@ -1,5 +1,6 @@
 //! Cleanup after `sr task done|cancel` (D-12, D-13): terminals, worktree, branch, trust.
 
+use std::cell::RefCell;
 use std::path::Path;
 use std::time::Instant;
 
@@ -59,6 +60,15 @@ struct Step<'a> {
     conn: &'a Connection,
     task_id: i64,
     to_stderr: bool,
+    failed: RefCell<Vec<String>>,
+}
+
+/// What a cleanup run did. A step sr chose not to take (`skipped`: a rule kept the work, or
+/// `--keep-worktree`) is not a failure; a step that errored (`failed`) is.
+#[must_use]
+pub struct Report {
+    /// The steps whose outcome was `failed`, in the order they ran.
+    pub failed: Vec<String>,
 }
 
 impl Step<'_> {
@@ -79,6 +89,7 @@ impl Step<'_> {
         }
         let line = format!("cleanup  {step:<9} {body}");
         if outcome == Outcome::Failed {
+            self.failed.borrow_mut().push(step.to_owned());
             errln!("sr: warning: {line}");
         } else if self.to_stderr {
             errln!("{line}");
@@ -159,19 +170,33 @@ pub(crate) fn shared_branches(conn: &Connection, id: i64) -> Result<Vec<String>>
         .collect())
 }
 
-/// Runs every cleanup step for a task that has just been closed. Never fails the close:
-/// each step's result, including failures, is recorded as a `cleanup_*` event.
-pub fn run(conn: &Connection, orca: &Orca, id: i64, opts: &Options) {
-    run_with(conn, orca, id, opts, None);
+/// Runs every cleanup step for a task that has just been closed. A failed step never stops
+/// the rest: each step's result, including failures, is recorded as a `cleanup_*` event.
+pub fn run(conn: &Connection, orca: &Orca, id: i64, opts: &Options) -> Report {
+    run_with(conn, orca, id, opts, None)
 }
 
 /// `run`, testing tips with `gate` when given, so fetches it already made are not repeated.
-pub fn run_with(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<Gate>) {
+pub fn run_with(
+    conn: &Connection,
+    orca: &Orca,
+    id: i64,
+    opts: &Options,
+    gate: Option<Gate>,
+) -> Report {
     let step = Step {
         conn,
         task_id: id,
         to_stderr: opts.to_stderr,
+        failed: RefCell::new(Vec::new()),
     };
+    steps(conn, orca, id, opts, gate, &step);
+    Report {
+        failed: step.failed.into_inner(),
+    }
+}
+
+fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<Gate>, step: &Step) {
     let t = match load(conn, id) {
         Ok(t) => t,
         Err(e) => {

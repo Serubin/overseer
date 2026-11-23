@@ -3973,8 +3973,119 @@ fn stdout_error_after_cancel_says_only_the_output_was_lost() {
         stderr.contains("`sr task cancel` completed; only its output was lost"),
         "{stderr}"
     );
+    assert!(stderr.contains("do not run it again"), "{stderr}");
     assert_eq!(env.task("T-1")["task"]["status"], "canceled");
     assert!(!wt.exists());
+}
+
+/// Runs `sr` with stdout on an unconnected UDP socket, where writes fail with an error other
+/// than `EPIPE`.
+fn sr_failing_stdout(env: &Env, args: &[&str]) -> Output {
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    env.cmd_in(&env.repo, args, &[])
+        .stdout(std::os::fd::OwnedFd::from(sock))
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn stdout_error_after_a_read_only_command_says_it_is_safe_to_rerun() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "Listed"]);
+    for (args, name) in [
+        (&["task", "list"][..], "sr task list"),
+        (&["task", "show", "T-1"], "sr task show"),
+        (&["questions"], "sr questions"),
+        (&["repo", "show"], "sr repo show"),
+    ] {
+        let out = sr_failing_stdout(&env, args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!("`{name}` lost its output")),
+            "{args:?}: {stderr}"
+        );
+        assert!(stderr.contains("safe to run again"), "{args:?}: {stderr}");
+        assert!(
+            !stderr.contains("do not run it again"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+/// Makes the trust step fail: the Claude config the task was trusted in no longer parses.
+fn break_trusted_config(env: &Env) -> Vec<u8> {
+    let good = fs::read(&env.cfg_trusted).unwrap();
+    fs::write(&env.cfg_trusted, "{not json").unwrap();
+    good
+}
+
+#[test]
+fn done_with_a_failed_cleanup_step_runs_every_step_and_exits_non_zero() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    let good = break_trusted_config(&env);
+    let out = env.sr_in(&env.repo, &["task", "done", "T-1"], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("T-1 is done, but cleanup failed at trust; fix the cause, then run `sr task cleanup T-1`"),
+        "{stderr}"
+    );
+    assert_eq!(env.task("T-1")["task"]["status"], "done");
+    assert!(!wt.exists());
+    assert!(!branch_exists(&env, "sr/t-1"));
+    assert!(step(&env, "terminals").starts_with("taken:"));
+    assert!(step(&env, "worktree").starts_with("taken:"));
+    assert!(step(&env, "branch").starts_with("taken:"));
+    assert!(step(&env, "trust").starts_with("failed:"));
+
+    let err = env.sr_err(&["task", "cleanup", "T-1"]);
+    assert!(err.contains("cleanup of T-1 failed at trust"), "{err}");
+    assert_eq!(steps(&env, "trust").len(), 2);
+
+    fs::write(&env.cfg_trusted, good).unwrap();
+    env.sr(&["task", "cleanup", "T-1"]);
+    assert!(
+        steps(&env, "trust")
+            .last()
+            .unwrap()
+            .starts_with("taken: removed")
+    );
+    assert_untrusted(&env, &wt);
+}
+
+#[test]
+fn a_failed_cleanup_step_is_reported_even_when_stdout_fails_too() {
+    let env = setup(false);
+    settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    break_trusted_config(&env);
+    let out = sr_failing_stdout(&env, &["task", "cancel", "T-1", "--reason", "x"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("T-1 is canceled, but cleanup failed at trust"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("completed"), "{stderr}");
+}
+
+#[test]
+fn kept_cleanup_steps_are_not_failures() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    let out = env.sr(&["task", "done", "T-1"]);
+    assert!(out.contains("skipped: kept"), "{out}");
+    assert!(wt.is_dir());
+    env.sr(&["task", "cleanup", "T-1"]);
+    assert!(
+        steps(&env, "worktree")
+            .iter()
+            .all(|s| s.starts_with("skipped:"))
+    );
 }
 
 #[test]
