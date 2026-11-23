@@ -28,6 +28,7 @@ case "$1 $2" in
     echo '{"ok":true,"result":{}}' ;;
   "orchestration worker-release")
     if [ -f "$FAKE_DIR/release_sleep" ]; then sleep "$(cat "$FAKE_DIR/release_sleep")"; fi
+    if [ -f "$FAKE_DIR/release_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
     printf '{"ok":true,"result":{"dispatchId":"%s","state":"%s"}}\n' "$4" "$(cat "$FAKE_DIR/release_state" 2>/dev/null || echo released)" ;;
   "orchestration run-create")
     echo '{"ok":true,"result":{"run":{"id":"run_fake","objective":"x"}}}' ;;
@@ -38,6 +39,7 @@ case "$1 $2" in
     if [ -f "$FAKE_DIR/workers.json" ]; then cat "$FAKE_DIR/workers.json"; else echo '{"ok":true,"result":{"workers":[]}}'; fi ;;
   "orchestration worker-show")
     if [ -f "$FAKE_DIR/worker_gone" ]; then echo '{"ok":false,"error":{"code":"dispatch_not_found","message":"Worker Dispatch was not found."}}'; exit 1; fi
+    if [ -f "$FAKE_DIR/worker_show_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
     echo '{"ok":true,"result":{"state":"ready","liveness":"live"}}' ;;
   "terminal show")
     if [ -f "$FAKE_DIR/terminal_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
@@ -1556,6 +1558,30 @@ fn nested_repo_under_ignored_build_output_keeps_the_worktree() {
 }
 
 #[test]
+fn unreadable_ignored_dir_fails_the_worktree_step() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    fs::write(wt.join(".gitignore"), "build/\n").unwrap();
+    git(&wt, &["add", ".gitignore"]);
+    git(&wt, &["commit", "-q", "-m", "ignore"]);
+    git(&env.repo, &["cherry-pick", "main..sr/t-1"]);
+    let locked = wt.join("build/locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let err = env.sr_err(&["task", "done", "T-1"]);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        err.contains("fix the cause, then run `sr task cleanup T-1`"),
+        "{err}"
+    );
+    assert!(wt.is_dir());
+    let w = step(&env, "worktree");
+    assert!(w.starts_with("failed: kept"), "{w}");
+    assert!(w.contains("could not scan build/locked"), "{w}");
+}
+
+#[test]
 fn bare_repo_under_ignored_build_output_keeps_the_worktree() {
     let env = setup(false);
     let wt = settled_task(&env);
@@ -1779,6 +1805,30 @@ fn worker_ended_does_not_cover_an_orca_error_looking_up_the_terminal() {
 }
 
 #[test]
+fn orca_error_showing_a_worker_fails_the_terminals_step() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "ready", "liveness": "live", "terminal": "term_w1"}]));
+    env.sr(&["task", "done", "T-1"]);
+    env.set_workers(json!([]));
+    fs::write(env.root.join("worker_show_err"), "").unwrap();
+    let err = env.sr_err(&["task", "cleanup", "T-1", "--worker-ended"]);
+    assert!(
+        err.contains(
+            "cleanup of T-1 failed at terminals; fix the cause, then run `sr task cleanup T-1`"
+        ),
+        "{err}"
+    );
+    assert!(wt.is_dir());
+    let t = steps(&env, "terminals").pop().unwrap();
+    assert!(t.starts_with("failed: "), "{t}");
+    assert!(t.contains("Orca runtime is not running"), "{t}");
+    assert!(confirmations(&env).is_empty());
+}
+
+#[test]
 fn forgotten_worker_without_a_known_terminal_needs_worker_ended() {
     let env = setup(false);
     let wt = settled_task(&env);
@@ -1875,6 +1925,54 @@ fn reported_worker_orca_does_not_release_keeps_blocking() {
         fs::write(env.root.join("release_state"), "already_released").unwrap();
         env.sr(&["task", "cleanup", "T-1"]);
         assert!(!wt.exists(), "{state}: {:?}", steps(&env, "worktree"));
+    }
+}
+
+#[test]
+fn reported_worker_release_error_fails_the_terminals_step() {
+    let env = setup(false);
+    let wt = reported_live_task(&env);
+    fs::write(env.root.join("release_err"), "").unwrap();
+    let err = env.sr_err(&["task", "done", "T-1"]);
+    assert!(
+        err.contains("failed at terminals; fix the cause, then run `sr task cleanup T-1`"),
+        "{err}"
+    );
+    assert!(wt.is_dir());
+    let t = step(&env, "terminals");
+    assert!(
+        t.starts_with("failed: worker ctx_fake1 reported succeeded"),
+        "{t}"
+    );
+    assert!(t.contains("Orca runtime is not running"), "{t}");
+    assert!(events_of(&env, "T-1", "worker_released").is_empty());
+}
+
+#[test]
+fn unreadable_worktree_parent_fails_cleanup_without_untrusting() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    let parent = wt.parent().unwrap().to_owned();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
+    let out = env.sr_in(&env.repo, &["task", "done", "T-1"], &[]);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("failed at worktree; fix the cause, then run `sr task cleanup T-1`"),
+        "{err}"
+    );
+    assert!(wt.is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let w = step(&env, "worktree");
+    assert!(w.starts_with("failed: could not tell whether"), "{w}");
+    for s in ["branch", "trust"] {
+        let got = step(&env, s);
+        assert!(
+            got.starts_with("skipped") && got.contains("could not tell whether"),
+            "{s}: {got}"
+        );
     }
 }
 
@@ -2683,7 +2781,7 @@ fn auto_close_reuses_its_lookups_and_one_budget_covers_the_release() {
     assert_eq!(env.task("T-1")["task"]["status"], "done");
     let term = step(&env, "terminals");
     assert!(
-        term.starts_with("skipped: ") && term.contains("timed out"),
+        term.starts_with("failed: ") && term.contains("timed out"),
         "{term}"
     );
     assert!(wt.is_dir());

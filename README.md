@@ -294,7 +294,8 @@ on purpose (the step is `skipped`, and the command exits 0) when:
   and the like): an ignored `.env` or notes file keeps it;
 - a nested or bare git repo sits under an ignored path (a `build/_deps/<dep>` checkout, say);
 - any worker that has not reported `worker_done` may still be running, including one Orca
-  answers with a stale terminal handle until you pass `--worker-ended`.
+  answers with a stale terminal handle until you pass `--worker-ended`;
+- Orca answers a reported worker's release with `retained` or `release_pending`.
 
 The branch is also kept while another worktree has it checked out or is rebasing it, or when
 it moved after the check.
@@ -303,7 +304,16 @@ They are also kept when cleanup cannot decide because of an error. The step is t
 and the command exits 1:
 
 - Orca's worker list cannot be read (the terminals step fails and the rest are skipped);
-- Orca errors looking up the terminal of a worker it no longer reports;
+- Orca errors showing a worker that has not reported (any answer but `dispatch_not_found`),
+  or looking up the terminal of a worker it no longer reports;
+- releasing a reported worker's terminal errors or times out, rather than Orca answering;
+- whether the worktree still exists cannot be checked (the branch and trust steps are then
+  skipped, so trust is never dropped for a worktree that may remain);
+- git fails while checking that the task's branch still exists;
+- an in-progress marker (`rebase-merge`, `MERGE_HEAD` and the like) cannot be checked, or a
+  directory under an ignored path cannot be read while scanning for nested git repos;
+- a rebase or bisect state file, or the `worktrees/` directory, exists but cannot be read
+  (the branch step fails);
 - fetching the trunk or the branch the rule needs fails or times out, `gh` cannot be asked
   about PRs, or the rule cannot be checked at all (no `origin` remote for `pushed` or `pr`);
 - the repo's done-when rule is malformed.
