@@ -39,7 +39,7 @@ impl Ctx {
         match ingest::ingest(&mut self.conn, &self.orca) {
             Ok(_) => true,
             Err(e) => {
-                eprintln!("sr: warning: Orca ingest failed, state may be stale: {e:#}");
+                errln!("sr: warning: Orca ingest failed, state may be stale: {e:#}");
                 false
             }
         }
@@ -53,7 +53,7 @@ impl Ctx {
             match detection_workspace(&self.conn) {
                 Ok(Some(ws)) => detect::run(&mut self.conn, &self.orca, ws, exclude),
                 Ok(None) => {}
-                Err(e) => eprintln!("sr: warning: automatic done detection skipped: {e:#}"),
+                Err(e) => errln!("sr: warning: automatic done detection skipped: {e:#}"),
             }
         }
         fresh
@@ -227,25 +227,25 @@ pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
     tx.commit()?;
     ctx.ingest();
 
-    println!("workspace  {ws_name} ({ws_path}) [{orca_id}]");
+    outln!("workspace  {ws_name} ({ws_path}) [{orca_id}]");
     if args.workspace.is_none() {
-        println!(
+        outln!(
             "           from `{source}`; pass --workspace <selector> if this is not the coordinator"
         );
     }
-    println!(
+    outln!(
         "repo       {repo_path} (base {base}{})",
         remote.map(|r| format!(", origin {r}")).unwrap_or_default()
     );
-    println!("done when  {}", done_when.as_str());
-    println!("orca run   {run_id}");
+    outln!("done when  {}", done_when.as_str());
+    outln!("orca run   {run_id}");
     if configs.is_empty() {
-        println!(
+        outln!(
             "trust      none: no ~/.claude-*/.claude.json found; workers may stop at the trust prompt"
         );
     }
     for c in &trust_lines {
-        println!("trust      {c}");
+        outln!("trust      {c}");
     }
     Ok(())
 }
@@ -316,7 +316,7 @@ pub fn repo_set(ctx: &mut Ctx, workspace: Option<&str>, done_when: DoneWhen) -> 
         "UPDATE repo SET done_when = ?2 WHERE id = ?1",
         params![r.id, done_when.as_str()],
     )?;
-    println!(
+    outln!(
         "{}: done when {} -> {}",
         r.path,
         r.done_when.as_deref().unwrap_or("unset"),
@@ -332,15 +332,15 @@ pub fn repo_show(ctx: &mut Ctx, workspace: Option<&str>, json: bool) -> Result<(
         let v = serde_json::json!({
             "path": r.path, "origin": r.remote, "base": r.base, "done_when": r.done_when,
         });
-        println!("{}", serde_json::to_string_pretty(&v)?);
+        outln!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
-    println!("repo       {}", r.path);
-    println!("origin     {}", r.remote.as_deref().unwrap_or("none"));
-    println!("base       {}", r.base);
+    outln!("repo       {}", r.path);
+    outln!("origin     {}", r.remote.as_deref().unwrap_or("none"));
+    outln!("base       {}", r.base);
     match r.done_when.as_deref() {
-        Some(d) => println!("done when  {d}"),
-        None => println!("done when  unset; {}", done::SET_HINT),
+        Some(d) => outln!("done when  {d}"),
+        None => outln!("done when  unset; {}", done::SET_HINT),
     }
     Ok(())
 }
@@ -514,7 +514,7 @@ pub(crate) fn record_cross(
     body: Option<String>,
 ) -> Result<()> {
     if let Some(b) = body {
-        eprintln!("sr: acting on T-{task_id} in another workspace: {b}");
+        errln!("sr: acting on T-{task_id} in another workspace: {b}");
         store::add_event(
             conn,
             task_id,
@@ -607,7 +607,7 @@ pub fn task_add(
         None,
     )?;
     tx.commit()?;
-    println!("T-{id}");
+    outln!("T-{id}");
     Ok(())
 }
 
@@ -620,19 +620,21 @@ pub fn task_list(ctx: &mut Ctx, workspace: Option<&str>, all: bool, json: bool) 
     };
     let rows = view::tasks(&ctx.conn, ws)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&rows)?);
+        outln!("{}", serde_json::to_string_pretty(&rows)?);
         return Ok(());
     }
     if rows.is_empty() {
-        println!("no tasks");
+        outln!("no tasks");
         return Ok(());
     }
-    let mut out = std::io::stdout().lock();
-    writeln!(
-        out,
+    outln!(
         "{:<6} {:<16} {:<6} {:<20} {:<5} TITLE",
-        "ID", "STATUS", "KIND", "STAGE", "NEED"
-    )?;
+        "ID",
+        "STATUS",
+        "KIND",
+        "STAGE",
+        "NEED"
+    );
     for r in rows {
         let waits = if r.waits.is_empty() {
             String::new()
@@ -644,8 +646,7 @@ pub fn task_list(ctx: &mut Ctx, workspace: Option<&str>, all: bool, json: bool) 
         } else {
             "-".into()
         };
-        writeln!(
-            out,
+        outln!(
             "{:<6} {:<16} {:<6} {:<20} {:<5} {}{}",
             r.id,
             r.status.as_str(),
@@ -654,7 +655,7 @@ pub fn task_list(ctx: &mut Ctx, workspace: Option<&str>, all: bool, json: bool) 
             need,
             r.title,
             waits
-        )?;
+        );
     }
     Ok(())
 }
@@ -677,7 +678,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     let pipeline = flow::pipeline_view(&ctx.conn, id)?;
     let (_, target) = task_title_and_workspace(&ctx.conn, id)?;
     let current = current_workspace(&ctx.conn).unwrap_or_else(|e| {
-        eprintln!("sr: warning: {e:#}");
+        errln!("sr: warning: {e:#}");
         None
     });
     let elsewhere = current.as_ref().is_none_or(|c| c.id != target.id);
@@ -689,30 +690,30 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             "current_workspace": current.as_ref().map(|c| &c.path),
             "other_workspace": elsewhere,
         });
-        println!("{}", serde_json::to_string_pretty(&v)?);
+        outln!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
     if elsewhere {
         let here = current.map_or_else(|| "no sr workspace".to_owned(), |c| c.to_string());
-        println!("!! {} is in workspace {target}; you are in {here}", row.id);
-        println!(
+        outln!("!! {} is in workspace {target}; you are in {here}", row.id);
+        outln!(
             "!! changing it from here needs --confirm-workspace {}\n",
             target.path
         );
     }
-    println!("{}  {}  [{}] {}", row.id, row.status, row.kind, row.title);
-    println!("workspace  {target}");
+    outln!("{}  {}  [{}] {}", row.id, row.status, row.kind, row.title);
+    outln!("workspace  {target}");
     if let Some(w) = &row.worktree {
-        println!("worktree   {w} ({})", row.branch.as_deref().unwrap_or("-"));
+        outln!("worktree   {w} ({})", row.branch.as_deref().unwrap_or("-"));
     }
     if let Some(u) = &row.pr_url {
-        println!("pr         {u}");
+        outln!("pr         {u}");
     }
     if !row.waits.is_empty() {
-        println!("waiting on {}", row.waits.join(", "));
+        outln!("waiting on {}", row.waits.join(", "));
     }
     if let Some(w) = &row.last_worker {
-        println!(
+        outln!(
             "worker     {} {} state={} liveness={} outcome={}",
             w.dispatch_id,
             w.agent.as_deref().unwrap_or("-"),
@@ -725,21 +726,21 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
         flow::print_pipeline(p);
     }
     if !brief.trim().is_empty() {
-        println!("\nbrief:\n{}", brief.trim_end());
+        outln!("\nbrief:\n{}", brief.trim_end());
     }
     if !questions.is_empty() {
-        println!("\nquestions:");
+        outln!("\nquestions:");
         for q in &questions {
             let state = q
                 .answer
                 .as_deref()
                 .map_or("OPEN".to_owned(), |a| format!("answered: {a}"));
-            println!("  {} ({}) {} -- {}", q.id, q.kind, q.text, state);
+            outln!("  {} ({}) {} -- {}", q.id, q.kind, q.text, state);
         }
     }
-    println!("\nevents:");
+    outln!("\nevents:");
     for e in &events {
-        println!(
+        outln!(
             "  {} {:<14} {:<12} {}",
             e.at,
             e.kind,
@@ -792,7 +793,7 @@ pub fn task_finish(
     let rerun_workspace = rerun_workspace(&ctx.conn, id, &cross)?;
     record_cross(&ctx.conn, id, "coordinator", cross)?;
     store::add_event(&ctx.conn, id, None, kind, "coordinator", reason, None)?;
-    println!("T-{id} {kind}");
+    outln!("T-{id} {kind}");
     cleanup::run(
         &ctx.conn,
         &ctx.orca,
@@ -931,7 +932,7 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
         if let Err(log_err) =
             store::add_event(&ctx.conn, id, None, "start_failed", "sr", Some(&body), None)
         {
-            eprintln!("sr: warning: could not record start_failed: {log_err:#}");
+            errln!("sr: warning: could not record start_failed: {log_err:#}");
         }
     }
     res
@@ -1093,9 +1094,9 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
             untracked_at_start: None,
         },
     )?;
-    println!("{task_ref} {}", started.what);
-    println!("worktree  {worktree} ({branch})");
-    println!("dispatch  {}", started.dispatch_id);
+    outln!("{task_ref} {}", started.what);
+    outln!("worktree  {worktree} ({branch})");
+    outln!("dispatch  {}", started.dispatch_id);
     Ok(())
 }
 
@@ -1247,7 +1248,7 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
                 Err(e) => format!("worker-release {rd} failed: {e:#}"),
             };
             if released.is_err() {
-                eprintln!("sr: warning: {note}");
+                errln!("sr: warning: {note}");
             }
             store::add_event(
                 &ctx.conn,
@@ -1345,7 +1346,7 @@ fn trust_everywhere(ctx: &Ctx, id: i64, ws_id: i64, repo_root: &str, worktree: &
         .query_map(params![ws_id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     if configs.is_empty() {
-        eprintln!(
+        errln!(
             "sr: warning: no Claude configs recorded at `sr init`; the worker may stop at the trust prompt"
         );
         return Ok(());
@@ -1355,7 +1356,7 @@ fn trust_everywhere(ctx: &Ctx, id: i64, ws_id: i64, repo_root: &str, worktree: &
         match trust::trust_worktree(Path::new(c), repo_root, worktree) {
             Ok(_) => trusted += 1,
             Err(e) if e.downcast_ref::<trust::RootUntrusted>().is_some() => {
-                eprintln!("sr: warning: {e}");
+                errln!("sr: warning: {e}");
                 store::add_event(
                     &ctx.conn,
                     id,
@@ -1461,7 +1462,7 @@ pub fn answer(ctx: &mut Ctx, question: &str, text: &str, confirm: Option<&str>) 
     record_cross(&ctx.conn, task_id, "coordinator", cross)?;
     ctx.orca.run(&cmd)?;
     store::record_answer(&ctx.conn, qid, text, "coordinator")?;
-    println!("Q-{qid} answered");
+    outln!("Q-{qid} answered");
     Ok(())
 }
 
@@ -1484,7 +1485,7 @@ pub fn note(ctx: &mut Ctx, task: Option<&str>, text: &str, confirm: Option<&str>
     let actor = if from_worker { "worker" } else { "coordinator" };
     record_cross(&ctx.conn, id, actor, cross)?;
     store::add_event(&ctx.conn, id, None, "note", actor, Some(text), None)?;
-    println!("noted on T-{id}");
+    outln!("noted on T-{id}");
     Ok(())
 }
 
@@ -1504,11 +1505,11 @@ pub fn questions(
     };
     let qs = view::questions(&ctx.conn, None, ws, !all)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&qs)?);
+        outln!("{}", serde_json::to_string_pretty(&qs)?);
         return Ok(());
     }
     if qs.is_empty() {
-        println!("no {}questions", if all { "" } else { "open " });
+        outln!("no {}questions", if all { "" } else { "open " });
     }
     for q in qs {
         let opts = q
@@ -1520,7 +1521,7 @@ pub fn questions(
         } else {
             String::new()
         };
-        println!("{} {}{place} ({}) {}{}", q.id, q.task, q.kind, q.text, opts);
+        outln!("{} {}{place} ({}) {}{}", q.id, q.task, q.kind, q.text, opts);
     }
     Ok(())
 }

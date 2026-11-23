@@ -225,14 +225,14 @@ pub fn bind(port: Option<u16>, default: u16) -> Result<(TcpListener, Option<Stri
 pub fn serve(ctx: &mut Ctx, port: Option<u16>) -> Result<()> {
     let (listener, warning) = bind(port, DEFAULT_PORT)?;
     if let Some(w) = warning {
-        eprintln!("{w}");
+        errln!("{w}");
     }
     let port = listener.local_addr()?.port();
     let server = Server::from_listener(listener, None)
         .map_err(|e| anyhow!("serving 127.0.0.1:{port}: {e}"))?;
     let token = random_hex(32)?;
-    println!("sr ui: http://127.0.0.1:{port}/?t={token}");
-    println!("(read-only; Ctrl-C to stop)");
+    outln!("sr ui: http://127.0.0.1:{port}/?t={token}");
+    outln!("(read-only; Ctrl-C to stop)");
     let mut last_ingest: Option<Instant> = None;
 
     for req in server.incoming_requests() {
@@ -268,14 +268,14 @@ pub fn serve(ctx: &mut Ctx, port: Option<u16>) -> Result<()> {
                 {
                     Ok(html) => respond(html.into_bytes(), 200, "text/html; charset=utf-8"),
                     Err(e) => {
-                        eprintln!("sr ui: {e:#}");
+                        errln!("sr ui: {e:#}");
                         respond(b"internal error".to_vec(), 500, "text/plain; charset=utf-8")
                     }
                 }
             }
         };
         if let Err(e) = req.respond(resp) {
-            eprintln!("sr ui: response failed: {e}");
+            errln!("sr ui: response failed: {e}");
         }
     }
     Ok(())

@@ -1,0 +1,76 @@
+//! Terminal output that never panics: a closed pipe is ignored, so it cannot stop a cleanup.
+
+use std::fmt::Arguments;
+use std::io::{self, ErrorKind, Write};
+use std::sync::Mutex;
+
+/// A stdout failure other than `EPIPE`, so `main` can still fail a truncated redirect.
+static STDOUT_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+#[doc(hidden)]
+pub fn stdout_line(args: Arguments) {
+    let mut w = io::stdout().lock();
+    if let Err(e) = w.write_fmt(args).and_then(|()| w.write_all(b"\n")) {
+        note_stdout_error(&e);
+    }
+}
+
+#[doc(hidden)]
+pub fn stderr_line(args: Arguments) {
+    let mut w = io::stderr().lock();
+    let _ = w.write_fmt(args).and_then(|()| w.write_all(b"\n"));
+}
+
+/// Flushes stdout and returns the first stdout write error other than a closed pipe.
+pub fn finish() -> Option<String> {
+    if let Err(e) = io::stdout().lock().flush() {
+        note_stdout_error(&e);
+    }
+    STDOUT_ERROR.lock().ok().and_then(|mut g| g.take())
+}
+
+fn note_stdout_error(e: &io::Error) {
+    if e.kind() == ErrorKind::BrokenPipe {
+        return;
+    }
+    if let Ok(mut g) = STDOUT_ERROR.lock() {
+        g.get_or_insert_with(|| e.to_string());
+    }
+}
+
+/// `println!` that never panics.
+#[macro_export]
+macro_rules! outln {
+    () => {
+        $crate::out::stdout_line(format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        $crate::out::stdout_line(format_args!($($arg)*))
+    };
+}
+
+/// `eprintln!` that never panics.
+#[macro_export]
+macro_rules! errln {
+    () => {
+        $crate::out::stderr_line(format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        $crate::out::stderr_line(format_args!($($arg)*))
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_closed_pipe_is_forgotten() {
+        note_stdout_error(&io::Error::from(ErrorKind::BrokenPipe));
+        assert_eq!(finish(), None);
+        note_stdout_error(&io::Error::other("disk full"));
+        note_stdout_error(&io::Error::other("second"));
+        assert_eq!(finish().as_deref(), Some("disk full"));
+        assert_eq!(finish(), None);
+    }
+}

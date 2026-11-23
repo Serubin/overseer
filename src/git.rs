@@ -237,7 +237,7 @@ pub fn fetch_by(
     };
     let (res, stale) = reporting_new_locks(&common, refs, || run_by(dir, args, deadline));
     for lock in stale {
-        eprintln!(
+        errln!(
             "sr: warning: {} may be stale (sr had to kill a git fetch); remove it if no git process is using {}",
             lock.display(),
             dir.display()

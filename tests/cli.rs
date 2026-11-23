@@ -218,6 +218,10 @@ fn setup(with_remote: bool) -> Env {
 
 impl Env {
     fn sr_in(&self, dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+        self.cmd_in(dir, args, extra_env).output().unwrap()
+    }
+
+    fn cmd_in(&self, dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_sr"));
         cmd.current_dir(dir)
             .args(args)
@@ -240,7 +244,7 @@ impl Env {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        cmd.output().unwrap()
+        cmd
     }
 
     fn sr(&self, args: &[&str]) -> String {
@@ -3863,4 +3867,143 @@ fn plan_changes_with_the_builder_ended_is_todo() {
     );
     env.sr(&["task", "start", "T-1"]);
     assert!(starts(&env).last().unwrap().contains("--keep-open"));
+}
+
+/// A pipe whose reader is already gone, so every write to it fails with `EPIPE`.
+fn closed_pipe() -> std::io::PipeWriter {
+    let (r, w) = std::io::pipe().unwrap();
+    drop(r);
+    w
+}
+
+impl Env {
+    /// `sr` with stdout closed, and stderr too when `close_stderr`; asserts it did not panic.
+    fn sr_closed(&self, args: &[&str], extra: &[(&str, &str)], close_stderr: bool) -> Output {
+        let mut cmd = self.cmd_in(&self.repo, args, extra);
+        cmd.stdout(closed_pipe());
+        if close_stderr {
+            cmd.stderr(closed_pipe());
+        }
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("panicked"), "sr {args:?}: {stderr}");
+        assert!(out.status.success(), "sr {args:?} failed: {stderr}");
+        out
+    }
+}
+
+fn assert_cleaned_up(env: &Env, wt: &Path) {
+    assert!(!wt.exists());
+    assert!(!branch_exists(env, "sr/t-1"));
+    assert!(step(env, "terminals").starts_with("taken: released ctx_fake1"));
+    assert!(step(env, "worktree").starts_with("taken: removed"));
+    assert!(step(env, "branch").starts_with("taken: deleted sr/t-1"));
+    assert!(step(env, "trust").starts_with("taken: removed"));
+    assert_untrusted(env, wt);
+}
+
+#[test]
+fn done_and_cancel_with_closed_output_run_every_cleanup_step() {
+    for (cmd, status, close_stderr) in [("done", "done", false), ("cancel", "canceled", true)] {
+        let env = setup(false);
+        let wt = settled_task(&env);
+        git(&env.repo, &["cherry-pick", "sr/t-1"]);
+        env.sr_closed(&["task", cmd, "T-1", "--reason", "x"], &[], close_stderr);
+        assert_eq!(env.task("T-1")["task"]["status"], status);
+        assert_cleaned_up(&env, &wt);
+    }
+}
+
+#[test]
+fn cleanup_with_closed_stdout_runs_every_step() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    env.sr(&["task", "done", "T-1", "--keep-worktree"]);
+    assert!(wt.is_dir());
+    env.sr_closed(&["task", "cleanup", "T-1"], &[], false);
+    assert!(!wt.exists());
+    assert!(!branch_exists(&env, "sr/t-1"));
+    assert!(
+        steps(&env, "trust")
+            .last()
+            .unwrap()
+            .starts_with("taken: removed")
+    );
+}
+
+#[test]
+fn auto_close_with_closed_output_runs_every_cleanup_step() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    env.sr_closed(&["task", "list"], &[("SR_DETECT_MAX", "2")], true);
+    assert_eq!(env.task("T-1")["task"]["status"], "done");
+    assert_cleaned_up(&env, &wt);
+}
+
+#[test]
+fn json_into_a_closed_pipe_exits_cleanly() {
+    let env = setup(false);
+    settled_task(&env);
+    for args in [
+        &["task", "list", "--json"][..],
+        &["task", "show", "T-1", "--json"],
+        &["questions", "--json"],
+        &["repo", "show", "--json"],
+        &["task", "list"],
+    ] {
+        env.sr_closed(args, &[], false);
+    }
+}
+
+#[test]
+fn cleanup_killed_midway_records_its_steps_and_a_rerun_finishes() {
+    let env = setup(true);
+    let wt = settled_task_as(&env, "pr");
+    env.push_branch(&wt);
+    env.set_prs(
+        json!([{"number": 7, "state": "OPEN", "url": "https://example.invalid/pr/7",
+                        "isCrossRepository": false}]),
+    );
+    fs::write(env.root.join("gh_sleep"), "30").unwrap();
+    let mut child = env
+        .cmd_in(&env.repo, &["task", "done", "T-1"], &[])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let kinds = || -> Vec<String> {
+        db(&env)
+            .prepare("SELECT kind FROM task_event WHERE task_id = 1 AND kind LIKE 'cleanup_%'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let t = std::time::Instant::now();
+    while kinds().is_empty() {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(20),
+            "no cleanup step ran"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(
+        kinds(),
+        ["cleanup_terminals"],
+        "killed while the PR lookup hangs"
+    );
+    assert!(wt.is_dir());
+
+    fs::remove_file(env.root.join("gh_sleep")).unwrap();
+    env.sr(&["task", "cleanup", "T-1"]);
+    assert!(!wt.exists());
+    assert!(!branch_exists(&env, "sr/t-1"));
+    assert!(steps(&env, "worktree")[0].starts_with("taken: removed"));
+    assert!(steps(&env, "branch")[0].starts_with("taken: deleted sr/t-1"));
+    assert!(steps(&env, "trust")[0].starts_with("taken: removed"));
 }
