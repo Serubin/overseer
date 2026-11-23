@@ -381,7 +381,9 @@ fn gh_candidates(
     }
     let mut cands: Vec<GhRepo> = Vec::new();
     for url in std::iter::once(fetch).chain(urls.flatten()) {
-        let Some(r) = parse_gh_repo(&url) else { continue };
+        let Some(r) = parse_gh_repo(&url) else {
+            continue;
+        };
         if cands.iter().any(|c| c.same_repo(&r)) {
             continue;
         }
@@ -407,18 +409,28 @@ fn first_known(cands: Vec<GhRepo>, known: &[String]) -> Result<String> {
     let Some((fetch, rest)) = cands.split_first() else {
         bail!("origin's URL does not name a host/owner/repo, so gh cannot be pointed at it");
     };
-    let twins = SAME_REPOS.iter().filter_map(|&(a, b)| match fetch.host.as_str() {
-        h if h == a => Some(b),
-        h if h == b => Some(a),
-        _ => None,
-    });
+    let twins = SAME_REPOS
+        .iter()
+        .filter_map(|&(a, b)| match fetch.host.as_str() {
+            h if h == a => Some(b),
+            h if h == b => Some(a),
+            _ => None,
+        });
     if let Some(host) = std::iter::once(fetch.host.as_str())
         .chain(twins)
         .find(|h| known.iter().any(|k| k == h))
     {
-        return Ok(GhRepo { host: host.to_owned(), ..fetch.clone() }.to_string());
+        return Ok(GhRepo {
+            host: host.to_owned(),
+            ..fetch.clone()
+        }
+        .to_string());
     }
-    let others = rest.iter().map(GhRepo::to_string).collect::<Vec<_>>().join(", ");
+    let others = rest
+        .iter()
+        .map(GhRepo::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
     bail!(
         "gh is not logged in to {}, the host git fetches origin from ({fetch}); origin's URL \
          also names {others}, which may be a different repo, so gh is not asked about it",
@@ -489,13 +501,16 @@ impl std::fmt::Display for GhRepo {
 fn is_word(w: &str) -> bool {
     !w.is_empty()
         && !w.starts_with(['-', '.'])
-        && w.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+        && w.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
 /// What kind of URL `url` is, without its credentials or path, for a message.
 fn url_kind(url: &str) -> String {
     let word = |w: &str| {
-        !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+        !w.is_empty()
+            && w.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
     };
     if let Some((scheme, _)) = url.split_once("://").filter(|(s, _)| word(s)) {
         return format!("{}:// URL", scheme.to_ascii_lowercase());
@@ -586,7 +601,15 @@ mod tests {
     }
 
     fn gate(repo: &Path) -> Gate {
-        Gate::new(repo, DoneWhen::Pushed, "main", true, "sr/t-1", Vec::new(), None)
+        Gate::new(
+            repo,
+            DoneWhen::Pushed,
+            "main",
+            true,
+            "sr/t-1",
+            Vec::new(),
+            None,
+        )
     }
 
     #[test]
@@ -641,13 +664,29 @@ mod tests {
         for up in ["origin/main", "origin/release"] {
             git_in(&repo, &["branch", "-q", "--set-upstream-to", up, "sr/t-1"]);
             let shared = vec!["release".to_owned()];
-            let g = Gate::new(&repo, DoneWhen::Pushed, "main", true, "sr/t-1", shared, None);
+            let g = Gate::new(
+                &repo,
+                DoneWhen::Pushed,
+                "main",
+                true,
+                "sr/t-1",
+                shared,
+                None,
+            );
             let v = g.check(&tip).unwrap();
             assert!(
                 matches!(&v, Verdict::Met(d) if d == "its work is on origin/main"),
                 "{up}: only the landed fallback may pass an untouched branch: {v:?}"
             );
-            let g = Gate::new(&repo, DoneWhen::Pushed, "main", true, "sr/t-1", vec![], None);
+            let g = Gate::new(
+                &repo,
+                DoneWhen::Pushed,
+                "main",
+                true,
+                "sr/t-1",
+                vec![],
+                None,
+            );
             let v = g.on_remote(&tip).unwrap();
             if up == "origin/main" {
                 assert!(
@@ -655,11 +694,18 @@ mod tests {
                     "the trunk is always shared: {v:?}"
                 );
             } else {
-                assert_eq!(v, Verdict::Met("its work is on origin/release".into()), "unlisted");
+                assert_eq!(
+                    v,
+                    Verdict::Met("its work is on origin/release".into()),
+                    "unlisted"
+                );
             }
         }
         git_in(&repo, &["push", "-q", "origin", "sr/t-1"]);
-        git_in(&repo, &["branch", "-q", "--set-upstream-to", "origin/main", "sr/t-1"]);
+        git_in(
+            &repo,
+            &["branch", "-q", "--set-upstream-to", "origin/main", "sr/t-1"],
+        );
         let v = gate(&repo).on_remote(&tip).unwrap();
         assert_eq!(v, Verdict::Met("its work is on origin/sr/t-1".into()));
     }
@@ -667,16 +713,32 @@ mod tests {
     #[test]
     fn gh_repo_comes_from_origins_url() {
         for (url, want) in [
-            ("git@github.com:acme/widgets.git", Some("github.com/acme/widgets")),
-            ("https://github.com/acme/widgets", Some("github.com/acme/widgets")),
-            ("https://u@ghe.example:8443/acme/widgets.git/", Some("ghe.example/acme/widgets")),
-            ("ssh://git@github.com:22/acme/widgets.git", Some("github.com/acme/widgets")),
+            (
+                "git@github.com:acme/widgets.git",
+                Some("github.com/acme/widgets"),
+            ),
+            (
+                "https://github.com/acme/widgets",
+                Some("github.com/acme/widgets"),
+            ),
+            (
+                "https://u@ghe.example:8443/acme/widgets.git/",
+                Some("ghe.example/acme/widgets"),
+            ),
+            (
+                "ssh://git@github.com:22/acme/widgets.git",
+                Some("github.com/acme/widgets"),
+            ),
             ("/srv/git/widgets.git", None),
             ("file:///srv/acme/widgets.git", None),
             ("https://github.com/acme/widgets/extra", None),
             ("git@github.com:-x/widgets", None),
         ] {
-            assert_eq!(parse_gh_repo(url).map(|r| r.to_string()).as_deref(), want, "{url}");
+            assert_eq!(
+                parse_gh_repo(url).map(|r| r.to_string()).as_deref(),
+                want,
+                "{url}"
+            );
         }
     }
 
@@ -692,8 +754,14 @@ mod tests {
         };
         let both = ["github.example".to_owned(), "ghe.example".to_owned()];
         let ssh = "git@github.example:acme/w.git";
-        assert_eq!(cands([ssh, ssh]), ["ghe.example/acme/w", "github.example/acme/w"]);
-        let https = ["https://ghe.corp/acme/w.git", "https://github.example/acme/w.git"];
+        assert_eq!(
+            cands([ssh, ssh]),
+            ["ghe.example/acme/w", "github.example/acme/w"]
+        );
+        let https = [
+            "https://ghe.corp/acme/w.git",
+            "https://github.example/acme/w.git",
+        ];
         assert_eq!(cands(https), ["ghe.corp/acme/w", "github.example/acme/w"]);
         let pick = |c: [&str; 2]| {
             let c = gh_candidates(c.map(|u| Some(u.to_owned())), resolve).unwrap();
@@ -702,8 +770,13 @@ mod tests {
         assert_eq!(pick([ssh, ssh]), "ghe.example/acme/w");
         let only_literal = gh_candidates([Some(ssh.to_owned())], resolve).unwrap();
         let known = ["github.example".to_owned()];
-        assert!(first_known(only_literal, &known).is_err(), "never the literal host");
-        let e = gh_candidates([Some(ssh.to_owned())], |_| Err(anyhow::anyhow!("timed out")));
+        assert!(
+            first_known(only_literal, &known).is_err(),
+            "never the literal host"
+        );
+        let e = gh_candidates([Some(ssh.to_owned())], |_| {
+            Err(anyhow::anyhow!("timed out"))
+        });
         assert!(e.is_err(), "a failed resolve is not swallowed");
     }
 
@@ -711,17 +784,28 @@ mod tests {
     fn gh_falls_back_only_to_a_host_known_to_serve_the_same_repos() {
         let ghe = |h: &str| Ok((h == "github.com").then(|| "ghe.corp.com".to_owned()));
         let c = gh_candidates([Some("git@github.com:acme/w.git".to_owned())], ghe).unwrap();
-        let e = first_known(c, &["github.com".to_owned()]).unwrap_err().to_string();
-        assert!(e.contains("ghe.corp.com") && e.contains("github.com/acme/w"), "{e}");
+        let e = first_known(c, &["github.com".to_owned()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("ghe.corp.com") && e.contains("github.com/acme/w"),
+            "{e}"
+        );
 
         let ssh443 = |h: &str| Ok((h == "github.com").then(|| "ssh.github.com".to_owned()));
         let c = gh_candidates([Some("git@github.com:acme/w.git".to_owned())], ssh443).unwrap();
-        assert_eq!(first_known(c, &["github.com".to_owned()]).unwrap(), "github.com/acme/w");
+        assert_eq!(
+            first_known(c, &["github.com".to_owned()]).unwrap(),
+            "github.com/acme/w"
+        );
         let c = gh_candidates([Some("git@gh-443:acme/w.git".to_owned())], |_| {
             Ok(Some("ssh.github.com".to_owned()))
         })
         .unwrap();
-        assert_eq!(first_known(c, &["github.com".to_owned()]).unwrap(), "github.com/acme/w");
+        assert_eq!(
+            first_known(c, &["github.com".to_owned()]).unwrap(),
+            "github.com/acme/w"
+        );
     }
 
     #[test]
@@ -745,10 +829,15 @@ mod tests {
             let e = gh_candidates([Some(fetch.to_owned()), configured.clone()], |_| Ok(None))
                 .unwrap_err()
                 .to_string();
-            assert!(e.contains(kind) && e.contains("does not name a host/owner/repo"), "{e}");
+            assert!(
+                e.contains(kind) && e.contains("does not name a host/owner/repo"),
+                "{e}"
+            );
             assert!(!e.contains("secret") && !e.contains("github.com"), "{e}");
         }
-        let e = gh_candidates([None, configured], |_| Ok(None)).unwrap_err().to_string();
+        let e = gh_candidates([None, configured], |_| Ok(None))
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("fetch URL"), "{e}");
     }
 

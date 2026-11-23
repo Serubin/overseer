@@ -444,6 +444,20 @@ T-74, from the T-61 review. Items 16 and 17 have tests that fail without them.
 19. **Commit hygiene.** The T-59 commit's subject is now `fix(sr): …`; its tree and body are
     unchanged.
 
+T-79, from the second review.
+
+20. **Guard for the legacy trigger.** A migration that rebuilds `task` would drop
+    `task_legacy_fixed` without notice. `db::tests::task_legacy_trigger_survives_every_migration`
+    applies every migration and fails, naming the trigger, if it is missing or lets
+    `task.legacy` change; `MIGRATIONS` in `db.rs` carries a one-line note for migration authors.
+21. **Cache files stay out of cleanup.** Item 18 let cleanup delete an ignored `foo.tsbuildinfo`
+    with the worktree, so a real file under such a name would be lost. `cleanup::is_build_output`
+    is back to its previous list; `.eslintcache`, `*.tsbuildinfo` and `*.pyc` are exempt only
+    from the untracked list (`flow::is_rebuildable`). Tests:
+    `ignored_cache_named_files_outside_build_dirs_keep_the_worktree` (failed before),
+    `flow::tests::cache_files_are_rebuildable_for_the_untracked_list_only`,
+    `build_output_needs_an_ignored_untracked_allowlisted_dir`.
+
 ## VALIDATION
 
 All commands run from the worktree root.
