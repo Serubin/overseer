@@ -811,9 +811,9 @@ pub fn task_finish(
     );
     if !report.failed.is_empty() {
         bail!(
-            "T-{id} is {kind}, but cleanup failed at {}; fix the cause, then run \
-             `sr task cleanup T-{id}{confirm}`",
-            report.failed.join(", ")
+            "T-{id} is {kind}, but cleanup failed at {}; {}",
+            report.failed.join(", "),
+            report.next_step(&format!("sr task cleanup T-{id}{confirm}"))
         );
     }
     Ok(())
@@ -869,8 +869,9 @@ pub fn task_cleanup(
     );
     if !report.failed.is_empty() {
         bail!(
-            "cleanup of T-{id} failed at {}; fix the cause, then run `sr task cleanup T-{id}{confirm}`",
-            report.failed.join(", ")
+            "cleanup of T-{id} failed at {}; {}",
+            report.failed.join(", "),
+            report.next_step(&format!("sr task cleanup T-{id}{confirm}"))
         );
     }
     Ok(())
