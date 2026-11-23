@@ -4,8 +4,9 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
-use crate::pipeline::Stage;
+use crate::pipeline::{Role, Stage};
 use crate::status::{self, Status};
+use crate::usage::{self, AttemptUsage, Tokens};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskRow {
@@ -124,6 +125,81 @@ fn last_worker(conn: &Connection, task_id: i64) -> Result<Option<WorkerRow>> {
             },
         )
         .optional()?)
+}
+
+/// One worker start of a task, with the model it ran on and its token usage.
+#[derive(Debug, Clone, Serialize)]
+pub struct AttemptRow {
+    pub dispatch_id: String,
+    /// The config role (`planner`, `builder`, `reviewer`, `re-review`, `validator`); for
+    /// attempts from before models were recorded, the pipeline role.
+    pub role: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub agent: Option<String>,
+    pub started_at: String,
+    pub outcome: Option<String>,
+    pub usage: AttemptUsage,
+}
+
+pub fn attempts(conn: &Connection, task_id: i64) -> Result<Vec<AttemptRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, orca_dispatch_id, config_role, role, model, effort, agent, started_at,
+                coalesce(outcome, orca_state)
+         FROM attempt WHERE task_id = ?1 ORDER BY id",
+    )?;
+    let rows = stmt
+        .query_map(params![task_id], |r| {
+            let config_role: Option<String> = r.get(2)?;
+            let role: Option<String> = r.get(3)?;
+            Ok((
+                r.get::<_, i64>(0)?,
+                AttemptRow {
+                    dispatch_id: r.get(1)?,
+                    role: config_role
+                        .unwrap_or_else(|| Role::parse(role.as_deref()).as_str().to_owned()),
+                    model: r.get(4)?,
+                    effort: r.get(5)?,
+                    agent: r.get(6)?,
+                    started_at: r.get(7)?,
+                    outcome: r.get(8)?,
+                    usage: AttemptUsage::default(),
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(id, mut a)| {
+            a.usage = usage::attempt_usage(conn, id)?;
+            Ok(a)
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageTotal {
+    #[serde(flatten)]
+    pub tokens: Tokens,
+    pub weighted: f64,
+    /// Attempts whose usage is unknown, not collected or not recorded yet.
+    pub unknown_attempts: usize,
+}
+
+pub fn usage_total(attempts: &[AttemptRow]) -> UsageTotal {
+    let mut tokens = Tokens::default();
+    let mut unknown_attempts = 0;
+    for a in attempts {
+        if a.usage.is_known() {
+            tokens.add(&a.usage.total);
+        } else {
+            unknown_attempts += 1;
+        }
+    }
+    UsageTotal {
+        weighted: tokens.weighted(),
+        tokens,
+        unknown_attempts,
+    }
 }
 
 #[derive(Debug, Serialize)]

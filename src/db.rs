@@ -14,6 +14,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0003_attempt_terminal.sql"),
     include_str!("migrations/0004_done_when.sql"),
     include_str!("migrations/0005_pipeline.sql"),
+    include_str!("migrations/0006_models_usage.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -312,7 +313,7 @@ mod tests {
         let v: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 5);
+        assert_eq!(v as usize, MIGRATIONS.len());
         let row: (String, String, String, Option<String>) = conn
             .query_row(
                 "SELECT r.done_when, t.start_sha, p.outcome, a.role
@@ -322,6 +323,47 @@ mod tests {
             )
             .unwrap();
         assert_eq!(row, ("pushed".into(), "abc".into(), "unmet".into(), None));
+    }
+
+    #[test]
+    fn models_usage_migration_marks_only_settled_attempts_and_fixes_the_model() {
+        let conn = open_memory_at(5).unwrap();
+        seed(&conn);
+        conn.execute_batch(
+            "INSERT INTO attempt(task_id, orca_dispatch_id, outcome) VALUES (1, 'done', 'succeeded');
+             INSERT INTO attempt(task_id, orca_dispatch_id, liveness) VALUES (1, 'gone', 'exited');
+             INSERT INTO attempt(task_id, orca_dispatch_id, orca_state) VALUES (1, 'live', 'ready');",
+        )
+        .unwrap();
+        migrate_for_test(&conn).unwrap();
+        let marked: Vec<String> = conn
+            .prepare(
+                "SELECT a.orca_dispatch_id FROM attempt_usage_scan s JOIN attempt a ON a.id = s.attempt_id
+                 WHERE s.state = 'not_collected' ORDER BY a.id",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(marked, ["done", "gone"]);
+        conn.execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id, config_role, model, effort)
+             VALUES (1, 'new', 'planner', 'm', 'high')",
+            [],
+        )
+        .unwrap();
+        for col in ["model = 'x'", "effort = 'low'", "config_role = 'builder'"] {
+            let sql = format!("UPDATE attempt SET {col} WHERE orca_dispatch_id = 'new'");
+            assert!(conn.execute(&sql, []).is_err(), "{col}");
+        }
+        assert!(
+            conn.execute(
+                "INSERT INTO attempt(task_id, orca_dispatch_id, config_role) VALUES (1, 'bad', 'boss')",
+                [],
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -7,11 +7,12 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
+use crate::config::{self, ConfigRole};
 use crate::done::{self, DoneWhen};
 use crate::orca::{self, Orca};
 use crate::pipeline::{self, Role};
 use crate::status::{self, Status};
-use crate::{cleanup, db, detect, flow, git, ingest, spec, store, trust, view};
+use crate::{cleanup, db, detect, flow, git, ingest, spec, store, trust, usage, view};
 
 pub struct Ctx {
     pub conn: Connection,
@@ -34,10 +35,16 @@ impl Ctx {
         self.try_ingest();
     }
 
-    /// Like `ingest`, returning whether Orca's state was read.
+    /// Like `ingest`, returning whether Orca's state was read. Then records the token usage
+    /// of attempts that settled; that never fails the command.
     pub fn try_ingest(&mut self) -> bool {
         match ingest::ingest(&mut self.conn, &self.orca) {
-            Ok(_) => true,
+            Ok(_) => {
+                if let Err(e) = usage::record_settled(&self.conn) {
+                    errln!("sr: warning: recording token usage failed: {e:#}");
+                }
+                true
+            }
             Err(e) => {
                 errln!("sr: warning: Orca ingest failed, state may be stale: {e:#}");
                 false
@@ -676,6 +683,8 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     let questions = view::questions(&ctx.conn, Some(id), None, false)?;
     let events = view::events(&ctx.conn, id, 30)?;
     let pipeline = flow::pipeline_view(&ctx.conn, id)?;
+    let attempts = view::attempts(&ctx.conn, id)?;
+    let usage_total = view::usage_total(&attempts);
     let (_, target) = task_title_and_workspace(&ctx.conn, id)?;
     let current = current_workspace(&ctx.conn).unwrap_or_else(|e| {
         errln!("sr: warning: {e:#}");
@@ -686,6 +695,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
         let v = serde_json::json!({
             "task": row, "brief": brief, "questions": questions, "events": events,
             "pipeline": pipeline,
+            "attempts": attempts, "usage_total": usage_total,
             "workspace": {"path": target.path, "orca_id": target.orca_id},
             "current_workspace": current.as_ref().map(|c| &c.path),
             "other_workspace": elsewhere,
@@ -724,6 +734,28 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     }
     if let Some(p) = &pipeline {
         flow::print_pipeline(p);
+    }
+    if !attempts.is_empty() {
+        outln!("\nattempts:");
+        for a in &attempts {
+            outln!(
+                "  {:<14} {:<9} {} effort {} {}  {}",
+                a.dispatch_id,
+                a.role,
+                a.model.as_deref().unwrap_or("-"),
+                a.effort.as_deref().unwrap_or("-"),
+                a.outcome.as_deref().unwrap_or("-"),
+                a.usage.describe()
+            );
+        }
+        let unknown = match usage_total.unknown_attempts {
+            0 => String::new(),
+            n => format!(", {n} attempt(s) without usage"),
+        };
+        outln!(
+            "  usage total {}{unknown}",
+            usage::tokens_line(&usage_total.tokens)
+        );
     }
     if !brief.trim().is_empty() {
         outln!("\nbrief:\n{}", brief.trim_end());
@@ -877,6 +909,38 @@ pub fn task_cleanup(
     Ok(())
 }
 
+// ---- config -------------------------------------------------------------------------------
+
+pub fn config_show(json: bool) -> Result<()> {
+    let c = config::load()?;
+    let entries = c.entries();
+    if json {
+        let v = serde_json::json!({
+            "path": c.path, "exists": c.exists, "settings": entries,
+        });
+        outln!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    let state = if c.exists {
+        "exists"
+    } else {
+        "not found; defaults apply"
+    };
+    outln!("config  {} ({state})", c.path.display());
+    outln!("{:<30} {:<24} SOURCE", "KEY", "VALUE");
+    for e in entries {
+        outln!("{:<30} {:<24} {}", e.key, e.value, e.source.as_str());
+    }
+    Ok(())
+}
+
+pub fn config_set(key: &str, value: &str) -> Result<()> {
+    let path = config::path()?;
+    config::set(&path, key, value)?;
+    outln!("{key} = {value} in {}", path.display());
+    Ok(())
+}
+
 // ---- task start ---------------------------------------------------------------------------
 
 pub struct StartArgs {
@@ -884,6 +948,7 @@ pub struct StartArgs {
     pub base: Option<String>,
     pub fresh: bool,
     pub confirm_workspace: Option<String>,
+    pub overrides: config::Overrides,
 }
 
 struct StartRow {
@@ -918,6 +983,7 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
     if matches!(st, Status::Done | Status::Canceled) {
         bail!("T-{id} is {st}");
     }
+    args.overrides.validate()?;
     let mut args = args;
     if let Some(stage) = status::load_facts(&ctx.conn, id)?.stage {
         use crate::pipeline::Stage;
@@ -925,7 +991,7 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
             Stage::AwaitingBuild => {
                 record_cross(&ctx.conn, id, "coordinator", cross)?;
                 let t = flow::load_task(&ctx.conn, id)?;
-                return flow::advance(ctx, &t, &args.agent, false);
+                return flow::advance(ctx, &t, &args.agent, false, &args.overrides);
             }
             Stage::PlanChanges | Stage::StuckNoPlan
                 if !status::load_facts(&ctx.conn, id)?
@@ -1046,10 +1112,17 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
         ])
     })?;
 
-    let prev: Option<(i64, String, Option<String>, status::AttemptFacts)> = ctx
+    type Prev = (
+        i64,
+        String,
+        Option<String>,
+        status::AttemptFacts,
+        Option<String>,
+    );
+    let prev: Option<Prev> = ctx
         .conn
         .query_row(
-            "SELECT id, orca_dispatch_id, orca_task_id, outcome, orca_state, liveness
+            "SELECT id, orca_dispatch_id, orca_task_id, outcome, orca_state, liveness, config_role
              FROM attempt WHERE task_id = ?1 ORDER BY id DESC LIMIT 1",
             params![id],
             |r| {
@@ -1058,23 +1131,54 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
                     r.get(1)?,
                     r.get(2)?,
                     status::AttemptFacts::from_columns(r, 3)?,
+                    r.get(6)?,
                 ))
             },
         )
         .optional()?;
-    let retry = match prev {
-        Some((aid, dispatch, Some(orca_task), facts)) if !args.fresh && facts.is_failed() => {
-            Some((aid, dispatch, orca_task))
+    let (retry, retry_role) = match prev {
+        Some((aid, dispatch, Some(orca_task), facts, role)) if !args.fresh && facts.is_failed() => {
+            let role = role
+                .as_deref()
+                .and_then(ConfigRole::parse)
+                .unwrap_or(ConfigRole::Builder);
+            (Some((aid, dispatch, orca_task)), Some(role))
         }
-        _ => None,
+        _ => (None, None),
     };
     let pipeline = pipeline::uses_pipeline(&t.kind, t.legacy);
+
+    *stage = "config";
+    let cfg = config::load()?;
+    let builder = args.overrides.apply(cfg.role(ConfigRole::Builder))?;
+    let setting = match retry_role {
+        Some(r) => args.overrides.apply(cfg.role(r))?,
+        None if pipeline => {
+            let planner = args.overrides.apply(cfg.role(ConfigRole::Planner))?;
+            if planner.same_as(&cfg.role(ConfigRole::Builder)) {
+                builder
+            } else {
+                planner
+            }
+        }
+        None => builder,
+    };
+    let plan_only = setting.role == ConfigRole::Planner;
 
     let spec = match &retry {
         Some(_) => None,
         None => {
             *stage = "write_spec";
-            let spec = if pipeline {
+            let spec = if plan_only {
+                spec::render_planner(&spec::TaskInfo {
+                    task_ref: &task_ref,
+                    title: &t.title,
+                    kind: &t.kind,
+                    worktree: &worktree,
+                    branch: &branch,
+                    brief: &t.brief,
+                })?
+            } else if pipeline {
                 spec::render_builder_plan(&spec::TaskInfo {
                     task_ref: &task_ref,
                     title: &t.title,
@@ -1101,15 +1205,20 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
         ctx,
         &Dispatch {
             task_id: id,
+            run_as: RunAs::setting(&setting),
             worktree: &worktree,
             run_id: &run_id,
             role: Role::Builder,
             spec_path: spec.as_deref(),
-            task_title: format!("{task_ref}: {}", t.title),
+            task_title: if plan_only {
+                format!("{task_ref}: plan {}", t.title)
+            } else {
+                format!("{task_ref}: {}", t.title)
+            },
             retry: retry.as_ref().map(|(a, d, o)| (*a, d.as_str(), o.as_str())),
             placement: Placement::Agent {
                 agent: &args.agent,
-                keep_open: pipeline,
+                keep_open: pipeline && !plan_only,
             },
             plan_id: None,
             base_sha: None,
@@ -1118,6 +1227,13 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
         },
     )?;
     outln!("{task_ref} {}", started.what);
+    outln!(
+        "role      {} on {} effort {} ({})",
+        setting.role,
+        setting.model,
+        setting.effort,
+        setting.source_label()
+    );
     outln!("worktree  {worktree} ({branch})");
     outln!("dispatch  {}", started.dispatch_id);
     Ok(())
@@ -1129,8 +1245,67 @@ pub(crate) enum Placement<'a> {
     Terminal(&'a str),
 }
 
+/// The config role a worker starts as, and the model and effort it runs on. A worker placed
+/// in a reused terminal inherits that session's model; Orca takes no `--model` with
+/// `--terminal`.
+#[derive(Debug, Clone)]
+pub(crate) struct RunAs {
+    pub role: ConfigRole,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Where the setting came from, when sr passes it to Orca.
+    pub source: Option<String>,
+}
+
+impl RunAs {
+    pub fn setting(s: &config::Setting) -> Self {
+        RunAs {
+            role: s.role,
+            model: Some(s.model.clone()),
+            effort: Some(s.effort.clone()),
+            source: Some(s.source_label()),
+        }
+    }
+
+    pub fn inherited(role: ConfigRole, model: Option<String>, effort: Option<String>) -> Self {
+        RunAs {
+            role,
+            model,
+            effort,
+            source: None,
+        }
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "model={} effort={} ({}, {})",
+            self.model.as_deref().unwrap_or("-"),
+            self.effort.as_deref().unwrap_or("-"),
+            self.role,
+            self.source
+                .as_deref()
+                .unwrap_or("inherited from the terminal")
+        )
+    }
+
+    /// What to change when Orca refuses a start that passed `--model`/`--effort`.
+    fn refusal_hint(&self) -> Option<String> {
+        let source = self.source.as_deref()?;
+        Some(format!(
+            "Orca refused the start with --model {} --effort {} ({} setting from {source}). If \
+             that model does not take that effort, change it with \"sr config set {}.effort \
+             <level>\" or pass --effort",
+            self.model.as_deref().unwrap_or("-"),
+            self.effort.as_deref().unwrap_or("-"),
+            self.role,
+            self.role
+        ))
+    }
+}
+
 pub(crate) struct Dispatch<'a> {
     pub task_id: i64,
+    pub run_as: RunAs,
     pub worktree: &'a str,
     pub run_id: &'a str,
     pub role: Role,
@@ -1180,6 +1355,9 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
             if keep_open {
                 cmd.push("--keep-open".into());
             }
+            if let (Some(m), Some(e)) = (&d.run_as.model, &d.run_as.effort) {
+                cmd.extend(["--model".into(), m.clone(), "--effort".into(), e.clone()]);
+            }
             Some(agent)
         }
         Placement::Terminal(handle) => {
@@ -1189,6 +1367,10 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
     };
     cmd.extend(["--run".into(), d.run_id.to_owned(), "--json".into()]);
 
+    let hint = match d.placement {
+        Placement::Agent { .. } => d.run_as.refusal_hint(),
+        Placement::Terminal(_) => None,
+    };
     let raw = ctx.orca.run_raw(&cmd)?;
     let ws = match orca::parse_worker_start(&raw.stdout) {
         Ok(ws) => ws,
@@ -1196,7 +1378,10 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
             let e = if raw.status.success() {
                 e
             } else {
-                anyhow::anyhow!("{}", raw.failure_message())
+                match &hint {
+                    Some(h) => anyhow::anyhow!("{}\n{h}", raw.failure_message()),
+                    None => anyhow::anyhow!("{}", raw.failure_message()),
+                }
             };
             return Err(e.context(format!("starting a worker for {task_ref}")));
         }
@@ -1211,8 +1396,10 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
     tx.execute(
         "INSERT INTO attempt(task_id, orca_dispatch_id, orca_task_id, retry_of, agent, spec_path,
                              orca_state, outcome, failed_stage, last_error, role, plan_id,
-                             base_sha, head_sha, untracked_at_start)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                             base_sha, head_sha, untracked_at_start, config_role, model, effort,
+                             terminal)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                 ?18, ?19)",
         params![
             d.task_id,
             ws.dispatch_id,
@@ -1229,6 +1416,13 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
             d.base_sha,
             d.head_sha,
             d.untracked_at_start,
+            d.run_as.role.as_str(),
+            d.run_as.model,
+            d.run_as.effort,
+            match d.placement {
+                Placement::Terminal(h) => Some(h),
+                Placement::Agent { .. } => None,
+            },
         ],
     )?;
     let aid = tx.last_insert_rowid();
@@ -1241,13 +1435,18 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
     };
     let detail = if failed {
         format!(
-            "{what}: {} ({label}) failedStage={} lastError={}",
+            "{what}: {} ({label}) {} failedStage={} lastError={}",
             ws.dispatch_id,
+            d.run_as.describe(),
             ws.failed_stage.as_deref().unwrap_or("-"),
             ws.last_error.as_deref().unwrap_or("-")
         )
     } else {
-        format!("{what}: {} ({label})", ws.dispatch_id)
+        format!(
+            "{what}: {} ({label}) {}",
+            ws.dispatch_id,
+            d.run_as.describe()
+        )
     };
     let kind = if failed {
         "attempt_failed"
@@ -1284,10 +1483,11 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
             )?;
         }
         bail!(
-            "{task_ref}: worker start failed at {} ({}); recorded as attempt {}, the next start retries it",
+            "{task_ref}: worker start failed at {} ({}); recorded as attempt {}, the next start retries it{}",
             ws.failed_stage.as_deref().unwrap_or("unknown stage"),
             ws.last_error.as_deref().unwrap_or("no error given"),
-            ws.dispatch_id
+            ws.dispatch_id,
+            hint.map(|h| format!("\n{h}")).unwrap_or_default()
         );
     }
     Ok(Started {

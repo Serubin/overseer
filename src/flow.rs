@@ -9,9 +9,10 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::app::{
-    self, CrossWorkspace, Ctx, Dispatch, Placement, check_workspace, record_cross, require_task,
-    resolve_task,
+    self, CrossWorkspace, Ctx, Dispatch, Placement, RunAs, check_workspace, record_cross,
+    require_task, resolve_task,
 };
+use crate::config::{self, ConfigRole, Overrides};
 use crate::pipeline::{
     self, MAX_FAILED_ROUNDS, MAX_PLAN_BYTES, PipelineFacts, ReviewReport, Role, Stage,
     ValidationReport,
@@ -510,6 +511,33 @@ pub fn plan_show(
     Ok(())
 }
 
+/// How `sr plan approve` starts the builder when a planner wrote the plan.
+#[derive(Default)]
+pub struct Handoff {
+    pub agent: Option<String>,
+    pub overrides: Overrides,
+}
+
+impl Handoff {
+    fn is_empty(&self) -> bool {
+        self.agent.is_none() && self.overrides.is_empty()
+    }
+}
+
+/// Whether `attempt` is a plan-only planner.
+fn is_planner(conn: &Connection, attempt: Option<i64>) -> Result<bool> {
+    let Some(aid) = attempt else {
+        return Ok(false);
+    };
+    let role: Option<String> = conn.query_row(
+        "SELECT config_role FROM attempt WHERE id = ?1",
+        params![aid],
+        |r| r.get(0),
+    )?;
+    Ok(role.as_deref() == Some("planner"))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn plan_decide(
     ctx: &mut Ctx,
     task: &str,
@@ -518,6 +546,7 @@ pub fn plan_decide(
     approve: bool,
     note: Option<&str>,
     confirm: Option<&str>,
+    handoff: Handoff,
 ) -> Result<()> {
     ctx.ingest();
     let action = if approve {
@@ -577,6 +606,15 @@ pub fn plan_decide(
     if !approve && note.is_none() {
         bail!("say which changes the user wants");
     }
+    let planner = is_planner(&ctx.conn, p.attempt_id)?;
+    if approve && !planner && !handoff.is_empty() {
+        bail!(
+            "--agent, --model and --effort set up the builder that approve starts after a \
+             planner; {} plan r{rev} was written by a builder, which builds it itself",
+            t.task_ref
+        );
+    }
+    handoff.overrides.validate()?;
     let short = &p.sha256[..SHA_PREFIX_MIN];
     let (kind, decision) = if approve {
         ("plan_approved", "approved")
@@ -607,7 +645,13 @@ pub fn plan_decide(
     tx.commit()?;
     outln!("{} plan r{rev} {}", t.task_ref, decision.replace('_', " "));
 
-    let text = if approve {
+    let text = if approve && planner {
+        format!(
+            "Plan revision {rev} (sha256 {short}) approved by the user. Your planning task is \
+             complete: change nothing, send worker_done with --outcome succeeded now. sr starts \
+             a separate builder for the build."
+        )
+    } else if approve {
         format!(
             "Plan revision {rev} (sha256 {short}) approved by the user. Run \"sr plan status\" \
              to confirm, then build it."
@@ -619,6 +663,7 @@ pub fn plan_decide(
             note.unwrap_or("")
         )
     };
+    let mut relayed = true;
     match open_plan_question(&ctx.conn, &p)? {
         Some((qid, msg)) => {
             let mut cmd = vec![
@@ -638,6 +683,16 @@ pub fn plan_decide(
                     store::record_answer(&ctx.conn, qid, &text, "coordinator")?;
                     outln!("relayed to the builder as the answer to Q-{qid}");
                 }
+                Err(e) if approve && planner => {
+                    relayed = false;
+                    errln!(
+                        "sr: warning: the decision is recorded, but relaying it to the planner \
+                         failed, so the builder was not started: {e:#}\nRelay it with: sr answer \
+                         Q-{qid} {}\nthen start the build with: sr task advance {}",
+                        shell_quote(&text),
+                        t.task_ref
+                    );
+                }
                 Err(e) => {
                     errln!(
                         "sr: warning: the decision is recorded, but relaying it to the builder \
@@ -647,6 +702,7 @@ pub fn plan_decide(
                 }
             }
         }
+        None if approve && planner => {}
         None if approve => outln!(
             "No builder is waiting on this plan; `sr task advance {}` starts the build.",
             t.task_ref
@@ -655,6 +711,17 @@ pub fn plan_decide(
             "No builder is waiting on this plan; `sr task start {}` restarts the builder to revise it.",
             t.task_ref
         ),
+    }
+    if approve && planner && relayed {
+        let facts = pipeline::load(&ctx.conn, id)?;
+        let agent = handoff.agent.as_deref().unwrap_or("claude");
+        start_builder(ctx, &t, &facts, agent, None, &handoff.overrides).with_context(|| {
+            format!(
+                "plan r{rev} is approved, but the builder did not start; start it with \
+                 `sr task advance {}`",
+                t.task_ref
+            )
+        })?;
     }
     Ok(())
 }
@@ -695,6 +762,7 @@ pub struct AdvanceArgs<'a> {
     pub agent: &'a str,
     pub allow_another_round: bool,
     pub confirm: Option<&'a str>,
+    pub overrides: Overrides,
 }
 
 pub fn task_advance(ctx: &mut Ctx, task: &str, args: AdvanceArgs<'_>) -> Result<()> {
@@ -713,8 +781,15 @@ pub fn task_advance(ctx: &mut Ctx, task: &str, args: AdvanceArgs<'_>) -> Result<
     let t = load_task(&ctx.conn, id)?;
     require_pipeline(&t)?;
     require_open(&ctx.conn, &t)?;
+    args.overrides.validate()?;
     record_cross(&ctx.conn, id, "coordinator", cross)?;
-    advance(ctx, &t, args.agent, args.allow_another_round)
+    advance(
+        ctx,
+        &t,
+        args.agent,
+        args.allow_another_round,
+        &args.overrides,
+    )
 }
 
 pub(crate) fn advance(
@@ -722,6 +797,7 @@ pub(crate) fn advance(
     t: &TaskRow,
     agent: &str,
     allow_another_round: bool,
+    ov: &Overrides,
 ) -> Result<()> {
     let mut facts = pipeline::load(&ctx.conn, t.id)?;
     let mut stage = pipeline::derive_stage(&facts);
@@ -765,13 +841,15 @@ pub(crate) fn advance(
         );
     }
     match stage {
-        Stage::AwaitingBuild => start_builder(ctx, t, &facts, agent, None),
-        Stage::AwaitingReview | Stage::ReviewIncomplete => start_reviewer(ctx, t, &facts, agent),
-        Stage::AwaitingValidation | Stage::ValidationIncomplete => {
-            start_validator(ctx, t, &facts, agent)
+        Stage::AwaitingBuild => start_builder(ctx, t, &facts, agent, None, ov),
+        Stage::AwaitingReview | Stage::ReviewIncomplete => {
+            start_reviewer(ctx, t, &facts, agent, ov)
         }
-        Stage::ReviewFailed => start_builder(ctx, t, &facts, agent, Some(false)),
-        Stage::ValidationFailed => start_builder(ctx, t, &facts, agent, Some(true)),
+        Stage::AwaitingValidation | Stage::ValidationIncomplete => {
+            start_validator(ctx, t, &facts, agent, ov)
+        }
+        Stage::ReviewFailed => start_builder(ctx, t, &facts, agent, Some(false), ov),
+        Stage::ValidationFailed => start_builder(ctx, t, &facts, agent, Some(true), ov),
         Stage::Ready => {
             match check_ready_head(&ctx.conn, t.id)? {
                 Some(moved) => outln!(
@@ -833,10 +911,12 @@ fn start_builder(
     facts: &PipelineFacts,
     agent: &str,
     findings: Option<bool>,
+    ov: &Overrides,
 ) -> Result<()> {
     let worktree = t.worktree()?.to_owned();
     let run_id = t.run_id()?.to_owned();
     let plan = approved_plan(&ctx.conn, t.id)?;
+    let setting = ov.apply(config::load()?.role(ConfigRole::Builder))?;
     let spec_text = match findings {
         None => spec::render_builder_build(&t.info(&worktree), &plan.info())?,
         Some(validation) => {
@@ -851,17 +931,34 @@ fn start_builder(
         Some(false) => format!("{}: fix review findings", t.task_ref),
         Some(true) => format!("{}: fix validation failures", t.task_ref),
     };
-    let terminal: Option<String> = ctx
+    let last: Option<(String, Option<String>, Option<String>)> = ctx
         .conn
         .query_row(
-            "SELECT terminal FROM attempt WHERE task_id = ?1 AND coalesce(role, 'builder') = 'builder'
+            "SELECT terminal, model, effort FROM attempt
+             WHERE task_id = ?1 AND coalesce(role, 'builder') = 'builder'
+               AND coalesce(config_role, 'builder') <> 'planner'
                AND terminal IS NOT NULL ORDER BY id DESC LIMIT 1",
             params![t.id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
+    let same = |m: &Option<String>, e: &Option<String>| {
+        m.as_deref() == Some(setting.model.as_str())
+            && e.as_deref() == Some(setting.effort.as_str())
+    };
+    // Fix rounds stay in the builder's session; a build reuses it only on the same setting.
+    let reuse = last.filter(|(_, m, e)| match (findings, m) {
+        _ if !ov.is_empty() => same(m, e),
+        (Some(_), _) | (None, None) => true,
+        (None, Some(_)) => same(m, e),
+    });
+    let terminal = reuse.as_ref().map(|(h, _, _)| h.clone());
     let mut d = Dispatch {
         task_id: t.id,
+        run_as: match &reuse {
+            Some((_, m, e)) => RunAs::inherited(ConfigRole::Builder, m.clone(), e.clone()),
+            None => RunAs::setting(&setting),
+        },
         worktree: &worktree,
         run_id: &run_id,
         role: Role::Builder,
@@ -877,7 +974,10 @@ fn start_builder(
         head_sha: None,
         untracked_at_start: None,
     };
-    let mut how = "a fresh builder".to_owned();
+    let mut how = format!(
+        "a fresh builder on {} effort {}",
+        setting.model, setting.effort
+    );
     let started = match terminal.as_deref() {
         Some(handle) => {
             d.placement = Placement::Terminal(handle);
@@ -904,6 +1004,7 @@ fn start_builder(
                         agent,
                         keep_open: true,
                     };
+                    d.run_as = RunAs::setting(&setting);
                     app::dispatch_worker(ctx, &d)?
                 }
             }
@@ -938,12 +1039,39 @@ fn start_builder(
     Ok(())
 }
 
-fn start_reviewer(ctx: &mut Ctx, t: &TaskRow, facts: &PipelineFacts, agent: &str) -> Result<()> {
+/// A review round after a failed one: the latest review of the approved plan failed.
+fn is_re_review(facts: &PipelineFacts) -> bool {
+    let Some(plan) = facts.approved_plan() else {
+        return false;
+    };
+    facts
+        .attempts
+        .iter()
+        .rev()
+        .filter(|a| a.role == Role::Reviewer)
+        .filter_map(|a| a.verdict.as_ref())
+        .find(|v| v.plan_id == plan.id)
+        .is_some_and(|v| !v.pass)
+}
+
+fn start_reviewer(
+    ctx: &mut Ctx,
+    t: &TaskRow,
+    facts: &PipelineFacts,
+    agent: &str,
+    ov: &Overrides,
+) -> Result<()> {
     let worktree = t.worktree()?.to_owned();
     let run_id = t.run_id()?.to_owned();
     require_clean(t, &worktree, "review")?;
     let loose = loose_snapshot(&worktree)?;
     let plan = approved_plan(&ctx.conn, t.id)?;
+    let role = if is_re_review(facts) {
+        ConfigRole::ReReview
+    } else {
+        ConfigRole::Reviewer
+    };
+    let setting = ov.apply(config::load()?.role(role))?;
     let head = head(&worktree)?;
     let base = trunk_base(t, &worktree)?;
     let round = rounds(facts, Role::Reviewer) + 1;
@@ -953,6 +1081,7 @@ fn start_reviewer(ctx: &mut Ctx, t: &TaskRow, facts: &PipelineFacts, agent: &str
         ctx,
         &Dispatch {
             task_id: t.id,
+            run_as: RunAs::setting(&setting),
             worktree: &worktree,
             run_id: &run_id,
             role: Role::Reviewer,
@@ -970,15 +1099,25 @@ fn start_reviewer(ctx: &mut Ctx, t: &TaskRow, facts: &PipelineFacts, agent: &str
         },
     )?;
     outln!(
-        "{} review round {round} started at {}: {}",
+        "{} review round {round} started at {} ({} on {} effort {}): {}",
         t.task_ref,
         &head[..12.min(head.len())],
+        role,
+        setting.model,
+        setting.effort,
         started.dispatch_id
     );
     Ok(())
 }
 
-fn start_validator(ctx: &mut Ctx, t: &TaskRow, facts: &PipelineFacts, agent: &str) -> Result<()> {
+fn start_validator(
+    ctx: &mut Ctx,
+    t: &TaskRow,
+    facts: &PipelineFacts,
+    agent: &str,
+    ov: &Overrides,
+) -> Result<()> {
+    let setting = ov.apply(config::load()?.role(ConfigRole::Validator))?;
     let worktree = t.worktree()?.to_owned();
     let run_id = t.run_id()?.to_owned();
     require_clean(t, &worktree, "validation")?;
@@ -1022,6 +1161,7 @@ fn start_validator(ctx: &mut Ctx, t: &TaskRow, facts: &PipelineFacts, agent: &st
         ctx,
         &Dispatch {
             task_id: t.id,
+            run_as: RunAs::setting(&setting),
             worktree: &worktree,
             run_id: &run_id,
             role: Role::Validator,

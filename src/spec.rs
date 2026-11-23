@@ -54,6 +54,18 @@ struct BuilderPlan<'a> {
 }
 
 #[derive(Template)]
+#[template(path = "planner.md", escape = "none")]
+struct Planner<'a> {
+    task_ref: &'a str,
+    title: &'a str,
+    kind: &'a str,
+    worktree: &'a str,
+    branch: &'a str,
+    brief: &'a str,
+    brief_nonce: &'a str,
+}
+
+#[derive(Template)]
 #[template(path = "builder_build.md", escape = "none")]
 struct BuilderBuild<'a> {
     task_ref: &'a str,
@@ -145,6 +157,22 @@ pub fn render_builder_plan(t: &TaskInfo<'_>) -> Result<String> {
     let [brief_nonce] = nonces::<1>(&[t.brief])?;
     let title = one_line(t.title);
     Ok(BuilderPlan {
+        task_ref: t.task_ref,
+        title: &title,
+        kind: t.kind,
+        worktree: t.worktree,
+        branch: t.branch,
+        brief: t.brief,
+        brief_nonce: &brief_nonce,
+    }
+    .render()?)
+}
+
+/// The plan-only spec: the worker stops once its plan is approved and a builder builds it.
+pub fn render_planner(t: &TaskInfo<'_>) -> Result<String> {
+    let [brief_nonce] = nonces::<1>(&[t.brief])?;
+    let title = one_line(t.title);
+    Ok(Planner {
         task_ref: t.task_ref,
         title: &title,
         kind: t.kind,
@@ -406,6 +434,18 @@ mod tests {
         assert!(out.contains("sr plan submit --file"));
         assert!(out.contains("sr plan status"));
         assert!(out.contains("Never run `sr plan approve`"));
+    }
+
+    #[test]
+    fn planner_spec_plans_only_and_stops_once_approved() {
+        let out = render_planner(&task()).unwrap();
+        check_blocks(&out, &["SR-BRIEF"]);
+        assert!(out.contains("Overseer planner for task T-9"));
+        assert!(out.contains("You plan only: do not change code."));
+        assert!(out.contains("sr plan submit --file"));
+        assert!(out.contains("`worker_done --outcome succeeded` and stop"));
+        assert!(out.contains("Never run `sr plan approve`"));
+        assert!(!out.contains("Build exactly the approved plan"));
     }
 
     #[test]
