@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use sr::app::{self, Ctx, InitArgs, StartArgs};
 use sr::done::DoneWhen;
 use sr::flow::{self, AdvanceArgs};
-use sr::{db, pipeline::Role};
+use sr::{db, errln, pipeline::Role};
 
 #[derive(Parser)]
 #[command(
@@ -553,11 +553,16 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("sr: {e:#}");
+    let res = run(Cli::parse());
+    match (res, sr::out::finish()) {
+        (Err(e), _) => {
+            errln!("sr: {e:#}");
             ExitCode::FAILURE
         }
+        (Ok(()), Some(e)) => {
+            errln!("sr: writing to stdout failed: {e}");
+            ExitCode::FAILURE
+        }
+        (Ok(()), None) => ExitCode::SUCCESS,
     }
 }

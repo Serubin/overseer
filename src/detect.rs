@@ -43,7 +43,7 @@ impl Limits {
 /// errors are printed as warnings, and each probe's result is recorded on its task.
 pub fn run(conn: &mut Connection, orca: &Orca, ws_id: i64, exclude: Option<i64>) {
     if let Err(e) = try_run(conn, orca, ws_id, exclude, &Limits::from_env()) {
-        eprintln!("sr: warning: automatic done detection failed: {e:#}");
+        errln!("sr: warning: automatic done detection failed: {e:#}");
     }
 }
 
@@ -85,7 +85,7 @@ fn try_run(
         },
     )?;
     let Some(dw) = repo.done_when.as_deref() else {
-        eprintln!(
+        errln!(
             "sr: note: done-when is not set for {}, so tasks are not closed automatically; {}",
             repo.path,
             done::SET_HINT
@@ -284,7 +284,7 @@ fn record_probe(conn: &Connection, c: &Candidate, v: &Verdict, dw: DoneWhen) -> 
         store::add_event(conn, c.id, None, "done_check", "sr", Some(&body), None)?;
     }
     if matches!(v, Verdict::Unknown(_)) {
-        eprintln!(
+        errln!(
             "sr: warning: T-{}: could not check whether it is done: {detail}",
             c.id
         );
@@ -318,7 +318,7 @@ fn close(
         let what = format!("{} tip", c.branch);
         if let Some(msg) = flow::record_head_moved(&tx, id, &validated, &tip, &what)? {
             tx.commit()?;
-            eprintln!("sr: T-{id} not closed: {msg}");
+            errln!("sr: T-{id} not closed: {msg}");
             return Ok(None);
         }
         if tip != c.tip {
@@ -337,7 +337,7 @@ fn close(
         )?;
     }
     tx.commit()?;
-    eprintln!("T-{id} done ({body})");
+    errln!("T-{id} done ({body})");
     Ok(Some(validated))
 }
 

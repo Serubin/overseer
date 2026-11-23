@@ -424,9 +424,9 @@ pub fn plan_submit(ctx: &mut Ctx, file: &Path) -> Result<()> {
         "sr",
     )?;
     tx.commit()?;
-    println!("{} plan r{rev} sha256 {sha}", t.task_ref);
-    println!("{} validation steps", steps.len());
-    println!(
+    outln!("{} plan r{rev} sha256 {sha}", t.task_ref);
+    outln!("{} validation steps", steps.len());
+    outln!(
         "Now ask the coordinator for approval with `orca orchestration ask`, naming r{rev} and \
          sha256 {}, and end your turn.",
         &sha[..SHA_PREFIX_MIN]
@@ -456,10 +456,10 @@ pub fn plan_status(ctx: &mut Ctx, task: Option<&str>) -> Result<()> {
     let t = load_task(&ctx.conn, id)?;
     require_pipeline(&t)?;
     match plan_row(&ctx.conn, id, None)? {
-        None => println!("{}: no plan submitted yet", t.task_ref),
+        None => outln!("{}: no plan submitted yet", t.task_ref),
         Some(p) => {
-            println!("{} plan r{} sha256 {}", t.task_ref, p.revision, p.sha256);
-            println!("{}", decision_line(&p));
+            outln!("{} plan r{} sha256 {}", t.task_ref, p.revision, p.sha256);
+            outln!("{}", decision_line(&p));
         }
     }
     Ok(())
@@ -489,23 +489,23 @@ pub fn plan_show(
         if !summary {
             v["body"] = Value::from(p.body.clone());
         }
-        println!("{}", serde_json::to_string_pretty(&v)?);
+        outln!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
-    println!("{} plan r{} (latest r{latest})", t.task_ref, p.revision);
-    println!("sha256    {}", p.sha256);
-    println!("submitted {}", p.submitted_at);
-    println!("decision  {}", decision_line(&p));
-    println!("\nVALIDATION steps ({}):", p.steps.len());
+    outln!("{} plan r{} (latest r{latest})", t.task_ref, p.revision);
+    outln!("sha256    {}", p.sha256);
+    outln!("submitted {}", p.submitted_at);
+    outln!("decision  {}", decision_line(&p));
+    outln!("\nVALIDATION steps ({}):", p.steps.len());
     for (i, s) in p.steps.iter().enumerate() {
         let mut lines = s.lines();
-        println!("{:>3}. {}", i + 1, lines.next().unwrap_or(""));
+        outln!("{:>3}. {}", i + 1, lines.next().unwrap_or(""));
         for l in lines {
-            println!("     {l}");
+            outln!("     {l}");
         }
     }
     if !summary {
-        println!("\n----- plan r{} -----\n{}", p.revision, p.body.trim_end());
+        outln!("\n----- plan r{} -----\n{}", p.revision, p.body.trim_end());
     }
     Ok(())
 }
@@ -605,7 +605,7 @@ pub fn plan_decide(
         store::close_wait(&tx, w, &format!("r{rev} {decision}"), "coordinator")?;
     }
     tx.commit()?;
-    println!("{} plan r{rev} {}", t.task_ref, decision.replace('_', " "));
+    outln!("{} plan r{rev} {}", t.task_ref, decision.replace('_', " "));
 
     let text = if approve {
         format!(
@@ -636,10 +636,10 @@ pub fn plan_decide(
             match ctx.orca.run(&cmd) {
                 Ok(_) => {
                     store::record_answer(&ctx.conn, qid, &text, "coordinator")?;
-                    println!("relayed to the builder as the answer to Q-{qid}");
+                    outln!("relayed to the builder as the answer to Q-{qid}");
                 }
                 Err(e) => {
-                    eprintln!(
+                    errln!(
                         "sr: warning: the decision is recorded, but relaying it to the builder \
                          failed: {e:#}\nRelay it with: sr answer Q-{qid} {}",
                         shell_quote(&text)
@@ -647,11 +647,11 @@ pub fn plan_decide(
                 }
             }
         }
-        None if approve => println!(
+        None if approve => outln!(
             "No builder is waiting on this plan; `sr task advance {}` starts the build.",
             t.task_ref
         ),
-        None => println!(
+        None => outln!(
             "No builder is waiting on this plan; `sr task start {}` restarts the builder to revise it.",
             t.task_ref
         ),
@@ -774,11 +774,12 @@ pub(crate) fn advance(
         Stage::ValidationFailed => start_builder(ctx, t, &facts, agent, Some(true)),
         Stage::Ready => {
             match check_ready_head(&ctx.conn, t.id)? {
-                Some(moved) => println!(
+                Some(moved) => outln!(
                     "{}: {moved}; run `sr task advance {}` again to review it",
-                    t.task_ref, t.task_ref
+                    t.task_ref,
+                    t.task_ref
                 ),
-                None => println!(
+                None => outln!(
                     "{} is ready: review and validation passed at its current HEAD. Ask the user about push and PR.",
                     t.task_ref
                 ),
@@ -889,7 +890,7 @@ fn start_builder(
                     let note = format!(
                         "reusing the builder's terminal {handle} failed, starting a fresh builder: {e:#}"
                     );
-                    eprintln!("sr: {note}");
+                    errln!("sr: {note}");
                     store::add_event(
                         &ctx.conn,
                         t.id,
@@ -924,7 +925,7 @@ fn start_builder(
             None,
         )?;
     }
-    println!(
+    outln!(
         "{} {} ({how}): {}",
         t.task_ref,
         match findings {
@@ -968,7 +969,7 @@ fn start_reviewer(ctx: &mut Ctx, t: &TaskRow, facts: &PipelineFacts, agent: &str
             untracked_at_start: Some(&loose),
         },
     )?;
-    println!(
+    outln!(
         "{} review round {round} started at {}: {}",
         t.task_ref,
         &head[..12.min(head.len())],
@@ -1037,7 +1038,7 @@ fn start_validator(ctx: &mut Ctx, t: &TaskRow, facts: &PipelineFacts, agent: &st
             untracked_at_start: Some(&loose),
         },
     )?;
-    println!(
+    outln!(
         "{} validation gate started at {} ({} steps): {}",
         t.task_ref,
         &head[..12.min(head.len())],
@@ -1263,8 +1264,8 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
             body: &body,
         },
     )?;
-    println!("{} {what} verdict recorded: {summary}", t.task_ref);
-    println!("Now report with `orca orchestration send --type worker_done`.");
+    outln!("{} {what} verdict recorded: {summary}", t.task_ref);
+    outln!("Now report with `orca orchestration send --type worker_done`.");
     Ok(())
 }
 
@@ -1535,7 +1536,7 @@ pub fn pipeline_view(conn: &Connection, id: i64) -> Result<Option<PipelineView>>
     let st = status::task_status(conn, id)?;
     let closed = matches!(st, Status::Done | Status::Canceled);
     if !closed && let Err(e) = check_ready_head(conn, id) {
-        eprintln!("sr: warning: could not check {}'s HEAD: {e:#}", t.task_ref);
+        errln!("sr: warning: could not check {}'s HEAD: {e:#}", t.task_ref);
     }
     let facts = pipeline::load(conn, id)?;
     let stage = (!closed).then(|| pipeline::derive_stage(&facts)).flatten();
@@ -1559,15 +1560,15 @@ pub fn pipeline_view(conn: &Connection, id: i64) -> Result<Option<PipelineView>>
 }
 
 pub fn print_pipeline(v: &PipelineView) {
-    println!(
+    outln!(
         "\npipeline   stage {}  failed rounds {}/{}",
         v.stage.map_or("-", Stage::as_str),
         v.failed_rounds,
         v.max_failed_rounds
     );
-    println!("next       {}", v.next);
+    outln!("next       {}", v.next);
     if let Some(p) = &v.plan {
-        println!(
+        outln!(
             "plan       r{} sha256 {} - {}",
             p.revision,
             p.sha256,
@@ -1575,7 +1576,7 @@ pub fn print_pipeline(v: &PipelineView) {
         );
     }
     if let Some(r) = &v.review {
-        println!(
+        outln!(
             "review     {} at {} ({})",
             r.result,
             short(&r.head_sha),
@@ -1585,7 +1586,7 @@ pub fn print_pipeline(v: &PipelineView) {
             let mut sorted: Vec<_> = rep.findings.iter().collect();
             sorted.sort_by_key(|f| f.severity != pipeline::Severity::Blocking);
             for f in sorted {
-                println!(
+                outln!(
                     "  [{}] {} {} - {}",
                     ser(&f.severity),
                     ser(&f.area),
@@ -1596,7 +1597,7 @@ pub fn print_pipeline(v: &PipelineView) {
         }
     }
     if let Some(r) = &v.validation {
-        println!(
+        outln!(
             "validation {} at {} ({})",
             r.result,
             short(&r.head_sha),
@@ -1606,7 +1607,7 @@ pub fn print_pipeline(v: &PipelineView) {
             let steps = v.plan.as_ref().map(|p| p.steps.as_slice()).unwrap_or(&[]);
             for s in &rep.steps {
                 let text = steps.get(s.step - 1).map_or("", String::as_str);
-                println!(
+                outln!(
                     "  {:>3} {:<4} {}",
                     s.step,
                     ser(&s.result),

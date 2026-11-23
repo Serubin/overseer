@@ -75,15 +75,15 @@ impl Step<'_> {
             Some(&body),
             None,
         ) {
-            eprintln!("sr: warning: could not record {kind}: {e:#}");
+            errln!("sr: warning: could not record {kind}: {e:#}");
         }
         let line = format!("cleanup  {step:<9} {body}");
         if outcome == Outcome::Failed {
-            eprintln!("sr: warning: {line}");
+            errln!("sr: warning: {line}");
         } else if self.to_stderr {
-            eprintln!("{line}");
+            errln!("{line}");
         } else {
-            println!("{line}");
+            outln!("{line}");
         }
     }
 }
@@ -271,7 +271,7 @@ pub fn run_with(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: O
             params![id, url],
         )
     {
-        eprintln!("sr: warning: could not record the PR of T-{id}: {e:#}");
+        errln!("sr: warning: could not record the PR of T-{id}: {e:#}");
     }
 
     let (outcome, detail) = if opts.keep_worktree {
