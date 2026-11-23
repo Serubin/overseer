@@ -613,8 +613,8 @@ fn main() -> ExitCode {
                 );
             } else {
                 errln!(
-                    "sr: `{name}` lost its output (writing to stdout failed: {e}); it changes \
-                     nothing, so it is safe to run again"
+                    "sr: `{name}` lost its output (writing to stdout failed: {e}); it is safe \
+                     to run again"
                 );
             }
             ExitCode::FAILURE

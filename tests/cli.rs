@@ -1594,17 +1594,24 @@ fn modified_tracked_file_keeps_the_worktree() {
 }
 
 #[test]
-fn unreadable_orca_skips_all_cleanup() {
+fn unreadable_orca_fails_terminals_and_skips_the_rest() {
     let env = setup(false);
     let wt = settled_task(&env);
     git(&env.repo, &["cherry-pick", "sr/t-1"]);
     fs::write(env.root.join("fail_workers"), "").unwrap();
-    let out = env.sr_in(&env.repo, &["task", "done", "T-1"], &[]);
-    assert!(out.status.success());
+    let err = env.sr_err(&["task", "done", "T-1"]);
     fs::remove_file(env.root.join("fail_workers")).unwrap();
+    assert!(
+        err.contains("T-1 is done, but cleanup failed at terminals"),
+        "{err}"
+    );
     assert!(!env.log().contains("worker-release"));
     assert!(wt.is_dir());
-    assert!(step(&env, "terminals").contains("could not read Orca"));
+    let t = step(&env, "terminals");
+    assert!(
+        t.starts_with("failed: ") && t.contains("could not read Orca"),
+        "{t}"
+    );
     for s in ["worktree", "branch", "trust"] {
         assert_eq!(step(&env, s), "skipped: Orca state unknown", "{s}");
     }
@@ -1754,10 +1761,16 @@ fn worker_ended_does_not_cover_an_orca_error_looking_up_the_terminal() {
     env.set_workers(json!([]));
     fs::write(env.root.join("worker_gone"), "").unwrap();
     fs::write(env.root.join("terminal_err"), "").unwrap();
-    env.sr(&["task", "cleanup", "T-1", "--worker-ended"]);
+    let err = env.sr_err(&["task", "cleanup", "T-1", "--worker-ended"]);
+    assert!(
+        err.contains(
+            "cleanup of T-1 failed at terminals; fix the cause, then run `sr task cleanup T-1`"
+        ),
+        "{err}"
+    );
     assert!(wt.is_dir(), "{:?}", steps(&env, "terminals"));
     let t = steps(&env, "terminals").pop().unwrap();
-    assert!(t.starts_with("skipped"), "{t}");
+    assert!(t.starts_with("failed: "), "{t}");
     assert!(
         t.contains("term_w1") && t.contains("Orca runtime is not running"),
         "{t}"
@@ -2045,12 +2058,20 @@ fn failed_fetch_keeps_the_worktree_and_branch() {
     let origin = env.root.join("origin.git");
     let moved = env.root.join("gone.git");
     fs::rename(&origin, &moved).unwrap();
-    env.sr(&["task", "done", "T-1"]);
+    let err = env.sr_err(&["task", "done", "T-1"]);
     fs::rename(&moved, &origin).unwrap();
+    assert!(
+        err.contains("T-1 is done, but cleanup failed at worktree; fix the cause, then run `sr task cleanup T-1`"),
+        "{err}"
+    );
+    assert_eq!(env.task("T-1")["task"]["status"], "done");
     assert!(wt.is_dir());
     assert!(branch_exists(&env, "sr/t-1"));
     let w = step(&env, "worktree");
-    assert!(w.contains("could not fetch origin/main"), "{w}");
+    assert!(
+        w.starts_with("failed: ") && w.contains("could not fetch origin/main"),
+        "{w}"
+    );
     assert!(step(&env, "branch").contains("its worktree remains"));
     assert_eq!(step(&env, "trust"), "skipped: the worktree remains");
 
@@ -2256,6 +2277,34 @@ fn unset_done_when_releases_terminals_but_keeps_the_work() {
 }
 
 #[test]
+fn malformed_done_when_fails_the_worktree_and_branch_steps() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    let conn = db(&env);
+    conn.execute_batch(
+        "PRAGMA ignore_check_constraints = ON; UPDATE repo SET done_when = 'landed'",
+    )
+    .unwrap();
+    drop(conn);
+    let err = env.sr_err(&["task", "done", "T-1"]);
+    assert!(
+        err.contains("T-1 is done, but cleanup failed at worktree, branch; fix the cause, then run `sr task cleanup T-1`"),
+        "{err}"
+    );
+    assert!(step(&env, "terminals").starts_with("taken: released ctx_fake1"));
+    for s in ["worktree", "branch"] {
+        let w = step(&env, s);
+        assert!(
+            w.starts_with("failed: ") && w.contains("unknown done-when \"landed\""),
+            "{w}"
+        );
+    }
+    assert!(wt.is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
+}
+
+#[test]
 fn pushed_branch_is_cleaned_up_without_merging() {
     let env = setup(true);
     let wt = settled_task_as(&env, "pushed");
@@ -2307,9 +2356,12 @@ fn unreachable_origin_keeps_the_work_when_done_when_pushed() {
         &env.repo,
         &["remote", "set-url", "origin", "/nonexistent/origin.git"],
     );
-    env.sr(&["task", "done", "T-1"]);
+    env.sr_err(&["task", "done", "T-1"]);
     let w = step(&env, "worktree");
-    assert!(w.contains("could not fetch origin/sr/t-1"), "{w}");
+    assert!(
+        w.starts_with("failed: ") && w.contains("could not fetch origin/sr/t-1"),
+        "{w}"
+    );
     assert!(wt.is_dir());
     assert!(branch_exists(&env, "sr/t-1"));
 }
@@ -2322,11 +2374,21 @@ fn pr_rule_needs_a_same_repo_open_or_merged_pr() {
                        "isCrossRepository": true}]);
     let closed = json!([{"number": 9, "state": "CLOSED", "url": "https://example.invalid/pr/9",
                          "isCrossRepository": false}]);
-    for (prs, want) in [
-        (Some(json!([])), "no open or merged PR from sr/t-1"),
-        (Some(fork), "no open or merged PR from sr/t-1"),
-        (Some(closed), "no open or merged PR from sr/t-1"),
-        (None, "could not look up PRs with gh"),
+    for (prs, want, outcome, code) in [
+        (
+            Some(json!([])),
+            "no open or merged PR from sr/t-1",
+            "skipped",
+            0,
+        ),
+        (Some(fork), "no open or merged PR from sr/t-1", "skipped", 0),
+        (
+            Some(closed),
+            "no open or merged PR from sr/t-1",
+            "skipped",
+            0,
+        ),
+        (None, "could not look up PRs with gh", "failed", 1),
     ] {
         let env = setup(true);
         let wt = settled_task_as(&env, "pr");
@@ -2334,8 +2396,10 @@ fn pr_rule_needs_a_same_repo_open_or_merged_pr() {
         if let Some(p) = prs {
             env.set_prs(p);
         }
-        env.sr(&["task", "done", "T-1"]);
+        let out = env.sr_in(&env.repo, &["task", "done", "T-1"], &[]);
+        assert_eq!(out.status.code(), Some(code), "{want}");
         let w = step(&env, "worktree");
+        assert!(w.starts_with(outcome), "{w}");
         assert!(w.contains(want) && w.contains("(done when pr)"), "{w}");
         assert!(wt.is_dir());
         assert!(branch_exists(&env, "sr/t-1"));
@@ -2657,16 +2721,19 @@ fn pr_lookup_names_origin_even_with_an_upstream_remote() {
         &["remote", "set-url", "origin", origin.to_str().unwrap()],
     );
     env.set_prs(json!([]));
-    env.sr(&["task", "done", "T-1"]);
+    env.sr_err(&["task", "done", "T-1"]);
     let w = step(&env, "worktree");
-    assert!(w.contains("does not name a host/owner/repo"), "{w}");
+    assert!(
+        w.starts_with("failed: ") && w.contains("does not name a host/owner/repo"),
+        "{w}"
+    );
     assert_eq!(env.gh_calls(), 0);
 }
 
 #[test]
 fn pr_lookup_resolves_an_ssh_host_alias_only_to_a_host_gh_knows() {
     let alias = "git@gh-work:acme/widgets.git";
-    let with_alias = |resolves_to: Option<&str>| {
+    let with_alias = |resolves_to: Option<&str>, code: i32| {
         let env = setup(true);
         let wt = settled_task_as(&env, "pr");
         env.push_branch(&wt);
@@ -2675,20 +2742,24 @@ fn pr_lookup_resolves_an_ssh_host_alias_only_to_a_host_gh_knows() {
             fs::write(env.root.join("ssh_hostname"), h).unwrap();
         }
         env.set_prs(json!([]));
-        env.sr(&["task", "done", "T-1"]);
+        let out = env.sr_in(&env.repo, &["task", "done", "T-1"], &[]);
+        assert_eq!(out.status.code(), Some(code), "{resolves_to:?}");
         env
     };
-    let env = with_alias(Some("github.example"));
+    let env = with_alias(Some("github.example"), 0);
     let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
     assert!(log.contains("--repo=github.example/acme/widgets "), "{log}");
 
-    let env = with_alias(Some("unknown.example"));
+    let env = with_alias(Some("unknown.example"), 1);
     let w = step(&env, "worktree");
-    assert!(w.contains("gh is not logged in to unknown.example"), "{w}");
+    assert!(
+        w.starts_with("failed: ") && w.contains("gh is not logged in to unknown.example"),
+        "{w}"
+    );
     let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
     assert!(!log.contains("pr list"), "{log}");
 
-    let env = with_alias(None);
+    let env = with_alias(None, 0);
     let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
     assert!(
         log.contains("--repo=gh-work/acme/widgets ") && !log.contains("auth"),
@@ -4007,6 +4078,7 @@ fn stdout_error_after_a_read_only_command_says_it_is_safe_to_rerun() {
             "{args:?}: {stderr}"
         );
         assert!(stderr.contains("safe to run again"), "{args:?}: {stderr}");
+        assert!(!stderr.contains("changes nothing"), "{args:?}: {stderr}");
         assert!(
             !stderr.contains("do not run it again"),
             "{args:?}: {stderr}"

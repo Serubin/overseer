@@ -284,19 +284,29 @@ remote branch is fetched first, and the tip must equal it or be one of its ances
 remote branch itself is never deleted. "Landed" is a content test against `origin/<base>`
 (fetched first) or the local `<base>`, so rebase and squash merges count; content that only a
 merge commit carries, or that the base reverted, does not. The worktree and branch are kept
-when:
+on purpose (the step is `skipped`, and the command exits 0) when:
 
-- the tip does not meet the rule, or the rule is not set for the repo;
+- the tip does not meet the rule: not merged, not pushed, or no open or merged PR;
+- the rule is not set for the repo;
 - the tree has uncommitted or untracked paths, or a rebase, merge, cherry-pick, revert or
   bisect in progress;
 - it holds ignored files other than build output (`target/`, `node_modules/`, `.DS_Store`
   and the like): an ignored `.env` or notes file keeps it;
 - a nested or bare git repo sits under an ignored path (a `build/_deps/<dep>` checkout, say);
-- any worker that has not reported `worker_done` may still be running;
-- Orca's worker list cannot be read;
-- fetching the branch the rule needs fails, or `gh` cannot be asked about PRs.
+- any worker that has not reported `worker_done` may still be running, including one Orca
+  answers with a stale terminal handle until you pass `--worker-ended`.
 
-The branch is also kept while another worktree has it checked out or is rebasing it.
+The branch is also kept while another worktree has it checked out or is rebasing it, or when
+it moved after the check.
+
+They are also kept when cleanup cannot decide because of an error. The step is then `failed`,
+and the command exits 1:
+
+- Orca's worker list cannot be read (the terminals step fails and the rest are skipped);
+- Orca errors looking up the terminal of a worker it no longer reports;
+- fetching the trunk or the branch the rule needs fails or times out, `gh` cannot be asked
+  about PRs, or the rule cannot be checked at all (no `origin` remote for `pushed` or `pr`);
+- the repo's done-when rule is malformed.
 `--keep-worktree` (on done, cancel and cleanup) skips steps 2 to 4 and still releases
 terminals.
 
@@ -305,10 +315,10 @@ Each step is recorded on the task as a `cleanup_<step>` event whose body starts 
 have dealt with the reason, rerun `sr task cleanup T-1`. It runs the same steps and refuses a
 task that is still open.
 
-`skipped` means sr chose to keep something: one of the reasons above, `--keep-worktree`, or
+`skipped` means sr chose to keep something: one of the keeps above, `--keep-worktree`, or
 nothing left to do. It is not an error, and `done`, `cancel` and `cleanup` still exit 0.
-`failed` means a step tried and errored (Orca would not release a terminal, git could not
-remove the worktree, a Claude config could not be rewritten). Every step still runs and is
+`failed` means a step errored: one of the errors above, or Orca would not release a terminal,
+git could not remove the worktree, a Claude config could not be rewritten. Every step still runs and is
 recorded, then the command exits 1 naming the failed steps. The task stays closed: fix the
 cause and run `sr task cleanup T-1`, not `done` or `cancel` again. An automatic close only
 warns about a failed step.

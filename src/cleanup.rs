@@ -56,6 +56,29 @@ impl Outcome {
     }
 }
 
+/// Why a step kept something: a rule sr honoured (`skipped`), or an error that stopped it
+/// deciding (`failed`).
+#[derive(Debug)]
+enum Hold {
+    Keep(String),
+    Error(String),
+}
+
+impl Hold {
+    fn outcome(&self) -> Outcome {
+        match self {
+            Hold::Keep(_) => Outcome::Skipped,
+            Hold::Error(_) => Outcome::Failed,
+        }
+    }
+
+    fn why(&self) -> &str {
+        match self {
+            Hold::Keep(w) | Hold::Error(w) => w,
+        }
+    }
+}
+
 struct Step<'a> {
     conn: &'a Connection,
     task_id: i64,
@@ -213,15 +236,20 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
     if !opts.orca_state_fresh {
         step.record(
             "terminals",
-            Outcome::Skipped,
+            Outcome::Failed,
             "could not read Orca's worker list, so a running worker cannot be ruled out",
         );
         skip_rest("Orca state unknown");
         return;
     }
     match release_terminals(conn, orca, id, opts) {
-        Ok(Released::Running(d)) => {
-            step.record("terminals", Outcome::Skipped, &d.join("; "));
+        Ok(Released::Running { why, error }) => {
+            let outcome = if error {
+                Outcome::Failed
+            } else {
+                Outcome::Skipped
+            };
+            step.record("terminals", outcome, &why.join("; "));
             skip_rest("a worker is still running");
             return;
         }
@@ -255,7 +283,7 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
     };
     let repo = Path::new(&t.repo_path);
     let gate = match gate {
-        _ if opts.keep_worktree => Err("--keep-worktree".to_owned()),
+        _ if opts.keep_worktree => Err(Hold::Keep("--keep-worktree".to_owned())),
         Some(g) => Ok(g),
         None => gate_for(repo, &t, opts.deadline),
     };
@@ -266,10 +294,10 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
         (Outcome::Skipped, format!("{worktree} is already gone"))
     } else {
         match &gate {
-            Err(why) => (Outcome::Skipped, format!("kept {worktree}: {why}")),
+            Err(h) => (h.outcome(), format!("kept {worktree}: {}", h.why())),
             Ok(gate) => match remove_worktree(repo, &worktree, gate, opts.expect_tip.as_deref()) {
                 Ok(Ok(d)) => (Outcome::Taken, d),
-                Ok(Err(why)) => (Outcome::Skipped, format!("kept {worktree}: {why}")),
+                Ok(Err(h)) => (h.outcome(), format!("kept {worktree}: {}", h.why())),
                 Err(e) => (Outcome::Failed, format!("kept {worktree}: {e:#}")),
             },
         }
@@ -280,12 +308,12 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
     let (outcome, detail) = match (&t.branch, &gate, worktree_gone) {
         (None, _, _) => (Outcome::Skipped, "the task has no branch".to_owned()),
         (Some(_), _, _) if opts.keep_worktree => (Outcome::Skipped, "--keep-worktree".to_owned()),
-        (Some(b), Err(why), _) => (Outcome::Skipped, format!("kept {b}: {why}")),
+        (Some(b), Err(h), _) => (h.outcome(), format!("kept {b}: {}", h.why())),
         (Some(b), Ok(_), false) => (Outcome::Skipped, format!("kept {b}: its worktree remains")),
         (Some(b), Ok(gate), true) => match delete_branch(repo, b, gate, opts.expect_tip.as_deref())
         {
             Ok(Ok(d)) => (Outcome::Taken, d),
-            Ok(Err(why)) => (Outcome::Skipped, format!("kept {b}: {why}")),
+            Ok(Err(h)) => (h.outcome(), format!("kept {b}: {}", h.why())),
             Err(e) => (Outcome::Failed, format!("kept {b}: {e:#}")),
         },
     };
@@ -313,7 +341,8 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
 }
 
 enum Released {
-    Running(Vec<String>),
+    /// A worker may still be running; `error` when an Orca error, not Orca's answer, says so.
+    Running { why: Vec<String>, error: bool },
     Done {
         released: Vec<String>,
         failed: Vec<String>,
@@ -346,6 +375,7 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
         .collect::<rusqlite::Result<_>>()?;
     // A start Orca reported failed never ran the task, so its leftover terminal is releasable.
     let (mut running, mut gone, mut reported) = (Vec::new(), Vec::new(), Vec::new());
+    let mut error = false;
     for (aid, dispatch, facts, already, start_failed, terminal) in &attempts {
         if *already || *start_failed || !facts.may_be_live() {
             continue;
@@ -360,11 +390,17 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
         }
         match unreported(orca, id, dispatch, terminal.as_deref(), opts) {
             Ok(note) => gone.push((*aid, note)),
-            Err(why) => running.push(why),
+            Err(h) => {
+                error |= matches!(h, Hold::Error(_));
+                running.push(h.why().to_owned());
+            }
         }
     }
     if !running.is_empty() {
-        return Ok(Released::Running(running));
+        return Ok(Released::Running {
+            why: running,
+            error,
+        });
     }
     let (mut released, mut failed) = (Vec::new(), Vec::new());
     let mut held = Vec::new();
@@ -389,7 +425,10 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
         if !released.is_empty() {
             held.push(format!("released {}", released.join(", ")));
         }
-        return Ok(Released::Running(held));
+        return Ok(Released::Running {
+            why: held,
+            error: false,
+        });
     }
     for (aid, note) in &gone {
         let confirmed = format!("{note}; the coordinator confirmed it ended (--worker-ended)");
@@ -500,7 +539,7 @@ fn unreported(
     dispatch: &str,
     terminal: Option<&str>,
     opts: &Options,
-) -> Result<String, String> {
+) -> Result<String, Hold> {
     let (worker_ended, rerun_workspace) = (opts.worker_ended, opts.rerun_workspace.as_deref());
     let still = format!("worker {dispatch} may still be running");
     match orca.run_by(
@@ -513,12 +552,16 @@ fn unreported(
         ],
         opts.deadline,
     ) {
-        Ok(_) => return Err(format!("worker {dispatch} is still running; stop it first")),
+        Ok(_) => {
+            return Err(Hold::Keep(format!(
+                "worker {dispatch} is still running; stop it first"
+            )));
+        }
         Err(e) if orca::failure_code(&e) == Some("dispatch_not_found") => {}
         Err(e) => {
-            return Err(format!(
+            return Err(Hold::Keep(format!(
                 "{still} as far as sr can tell ({e:#}); stop it first"
-            ));
+            )));
         }
     }
     let confirm = rerun_workspace.map_or_else(String::new, |w| format!(" --confirm-workspace {w}"));
@@ -529,10 +572,10 @@ fn unreported(
         return if worker_ended {
             Ok(note)
         } else {
-            Err(format!(
+            Err(Hold::Keep(format!(
                 "{still}: {note}, so its worktree, branch and trust are kept; close the worker's \
                  terminal in Orca if it is open, then {rerun} to confirm it has ended"
-            ))
+            )))
         };
     };
     let close = format!("`orca terminal close --terminal {t}`");
@@ -540,40 +583,41 @@ fn unreported(
         ["terminal", "show", "--terminal", t, "--json"],
         opts.deadline,
     ) {
-        Ok(_) => Err(format!(
+        Ok(_) => Err(Hold::Keep(format!(
             "{still}: Orca no longer reports it but its terminal {t} is open; close it with \
              {close}, then {rerun}"
-        )),
+        ))),
         Err(e) if orca::failure_code(&e) == Some("terminal_handle_stale") => {
             if worker_ended {
                 Ok(format!(
                     "Orca no longer reports {dispatch}, and answers its terminal {t} as stale"
                 ))
             } else {
-                Err(format!(
+                Err(Hold::Keep(format!(
                     "{still}: Orca no longer reports it, and Orca calling its terminal {t} stale \
                      ({e:#}) does not prove the terminal closed; if it is open, close it with \
                      {close}, then {rerun} to confirm the worker has ended"
-                ))
+                )))
             }
         }
-        Err(e) => Err(format!(
+        Err(e) => Err(Hold::Error(format!(
             "{still}: Orca no longer reports it, and could not look up its terminal {t}: {e:#}; \
              --worker-ended covers only a stale terminal handle, so retry once Orca answers"
-        )),
+        ))),
     }
 }
 
-/// The gate for the repo's done-when rule; `Err(why)` when the rule is unset or unusable.
-fn gate_for(repo: &Path, t: &TaskRow, deadline: Option<Instant>) -> Result<Gate, String> {
+/// The gate for the repo's done-when rule; `Err` keeps the work while the rule is unset and
+/// fails the step when it does not parse.
+fn gate_for(repo: &Path, t: &TaskRow, deadline: Option<Instant>) -> Result<Gate, Hold> {
     let Some(dw) = t.done_when.as_deref() else {
-        return Err(format!(
+        return Err(Hold::Keep(format!(
             "done-when is not set for {}; {}",
             t.repo_path,
             done::SET_HINT
-        ));
+        )));
     };
-    let dw = DoneWhen::parse(dw).map_err(|e| format!("{e:#}"))?;
+    let dw = DoneWhen::parse(dw).map_err(|e| Hold::Error(format!("{e:#}")))?;
     let branch = t.branch.as_deref().unwrap_or_default();
     Ok(Gate::new(
         repo,
@@ -879,27 +923,30 @@ fn list_some(paths: &[String]) -> String {
     s
 }
 
-/// Why a tip does not meet the gate, or `None` with the detail when it does.
-fn gate_says(gate: &Gate, tip: &str) -> Result<Result<String, String>> {
+/// The detail when a tip meets the gate; `Err` when it does not, or could not be checked.
+fn gate_says(gate: &Gate, tip: &str) -> Result<Result<String, Hold>> {
     let rule = gate.done_when().as_str();
     Ok(match gate.check(tip)? {
         Verdict::Met(d) => Ok(d),
-        Verdict::Unmet(d) | Verdict::Unknown(d) => Err(format!("{d} (done when {rule})")),
+        Verdict::Unmet(d) => Err(Hold::Keep(format!("{d} (done when {rule})"))),
+        Verdict::Unknown(d) => Err(Hold::Error(format!("{d} (done when {rule})"))),
     })
 }
 
-/// Removes a clean worktree whose work meets the gate. `Ok(Err(why))` means it was kept on purpose.
+/// Removes a clean worktree whose work meets the gate. `Ok(Err)` says why it was kept.
 fn remove_worktree(
     repo: &Path,
     worktree: &str,
     gate: &Gate,
     expect: Option<&str>,
-) -> Result<Result<String, String>> {
+) -> Result<Result<String, Hold>> {
     let wt = Path::new(worktree);
     let dirty = git::run(wt, &["status", "--porcelain=v1", "--untracked-files=all"])?;
     if !dirty.is_empty() {
         let n = dirty.lines().count();
-        return Ok(Err(format!("{n} uncommitted or untracked path(s)")));
+        return Ok(Err(Hold::Keep(format!(
+            "{n} uncommitted or untracked path(s)"
+        ))));
     }
     for marker in IN_PROGRESS {
         let p = git::run(
@@ -908,13 +955,20 @@ fn remove_worktree(
         )?;
         match Path::new(&p).try_exists() {
             Ok(false) => {}
-            Ok(true) => return Ok(Err(format!("a git operation is in progress ({marker})"))),
-            Err(e) => return Ok(Err(format!("could not check for {marker}: {e}"))),
+            Ok(true) => {
+                let why = format!("a git operation is in progress ({marker})");
+                return Ok(Err(Hold::Keep(why)));
+            }
+            Err(e) => {
+                return Ok(Err(Hold::Keep(format!(
+                    "could not check for {marker}: {e}"
+                ))));
+            }
         }
     }
     let head = raw_commit(wt, "HEAD")?;
     if let Some(why) = not_expected("HEAD", &head, expect) {
-        return Ok(Err(why));
+        return Ok(Err(Hold::Keep(why)));
     }
     let met = match gate_says(gate, &head)? {
         Ok(d) => d,
@@ -937,12 +991,12 @@ fn remove_worktree(
     match nested_repos(wt, &ignored) {
         Ok(repos) if repos.is_empty() => {}
         Ok(repos) => {
-            return Ok(Err(format!(
+            return Ok(Err(Hold::Keep(format!(
                 "nested git repos under ignored paths, which may hold unpushed work: {}",
                 list_some(&repos)
-            )));
+            ))));
         }
-        Err(why) => return Ok(Err(why)),
+        Err(why) => return Ok(Err(Hold::Keep(why))),
     }
     let (mut kept, mut output) = (Vec::new(), Vec::new());
     for entry in ignored {
@@ -953,10 +1007,10 @@ fn remove_worktree(
         }
     }
     if !kept.is_empty() {
-        return Ok(Err(format!(
+        return Ok(Err(Hold::Keep(format!(
             "ignored files that are not build output: {}",
             list_some(&kept)
-        )));
+        ))));
     }
     git::run(repo, &["worktree", "remove", worktree])
         .context("git worktree remove (without --force)")?;
@@ -1052,23 +1106,25 @@ fn delete_branch(
     branch: &str,
     gate: &Gate,
     expect: Option<&str>,
-) -> Result<Result<String, String>> {
+) -> Result<Result<String, Hold>> {
     let full = format!("refs/heads/{branch}");
     if !git::ref_exists(repo, &full) {
-        return Ok(Err("it no longer exists".into()));
+        return Ok(Err(Hold::Keep("it no longer exists".into())));
     }
     let checked_out = git::run(repo, &["worktree", "list", "--porcelain"])?
         .lines()
         .any(|l| l.strip_prefix("branch ") == Some(full.as_str()));
     if checked_out {
-        return Ok(Err("another worktree has it checked out".into()));
+        return Ok(Err(Hold::Keep(
+            "another worktree has it checked out".into(),
+        )));
     }
     if let Some(why) = branch_in_progress(repo, &full)? {
-        return Ok(Err(why));
+        return Ok(Err(Hold::Keep(why)));
     }
     let sha = raw_commit(repo, &full)?;
     if let Some(why) = not_expected("its tip", &sha, expect) {
-        return Ok(Err(why));
+        return Ok(Err(Hold::Keep(why)));
     }
     if let Err(why) = gate_says(gate, &sha)? {
         return Ok(Err(why));
@@ -1084,16 +1140,16 @@ fn not_expected(what: &str, sha: &str, expect: Option<&str>) -> Option<String> {
 }
 
 /// Compare-and-swap delete: the ref goes only if it still points at the tested `sha`.
-fn delete_if_at(repo: &Path, branch: &str, sha: &str) -> Result<Result<String, String>> {
+fn delete_if_at(repo: &Path, branch: &str, sha: &str) -> Result<Result<String, Hold>> {
     let full = format!("refs/heads/{branch}");
     let (deleted, _) = git::run_status(repo, &["update-ref", "-d", &full, sha])?;
     if deleted {
         return Ok(Ok(format!("deleted {branch} (was {sha})")));
     }
     if git::ref_exists(repo, &full) {
-        return Ok(Err(format!(
+        return Ok(Err(Hold::Keep(format!(
             "it moved after the landed check (tested {sha})"
-        )));
+        ))));
     }
     bail!("git update-ref -d {full} {sha} failed")
 }
@@ -1161,7 +1217,10 @@ mod tests {
         git_in(repo, &["branch", "-f", "sr/t-1", "main"]);
 
         let got = delete_if_at(repo, "sr/t-1", &tested).unwrap();
-        assert!(got.as_ref().is_err_and(|w| w.contains("moved")), "{got:?}");
+        assert!(
+            matches!(&got, Err(Hold::Keep(w)) if w.contains("moved")),
+            "{got:?}"
+        );
         assert!(git::ref_exists(repo, "refs/heads/sr/t-1"));
 
         let now = git_in(repo, &["rev-parse", "sr/t-1"]);
@@ -1271,12 +1330,11 @@ mod tests {
             None,
         );
         let got = delete_branch(repo, "sr/t-1", &gate, Some(&validated)).unwrap();
-        assert_eq!(
-            got,
-            Err(format!("its tip {tip} is not the validated {validated}"))
-        );
+        let want = format!("its tip {tip} is not the validated {validated}");
+        assert!(matches!(&got, Err(Hold::Keep(w)) if *w == want), "{got:?}");
         let got = delete_branch(repo, "sr/t-1", &gate, Some(&tip)).unwrap();
-        assert_eq!(got, Ok(format!("deleted sr/t-1 (was {tip})")));
+        let want = format!("deleted sr/t-1 (was {tip})");
+        assert!(matches!(&got, Ok(d) if *d == want), "{got:?}");
     }
 
     #[test]
