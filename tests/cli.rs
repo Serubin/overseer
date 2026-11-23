@@ -3614,6 +3614,146 @@ fn pushed_pipeline_task_closes_only_once_ready() {
     assert!(!p.wt.exists(), "{}", step(&env, "worktree"));
 }
 
+/// Builds, reviews and validates T-1 under done-when `pushed`; returns the validated sha.
+fn validated_and_ready(env: &Env, p: &mut Pipe) -> String {
+    planned_and_approved_as(env, p, "pushed");
+    let a = p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_r1");
+    ok(&p.submit("review", "ctx_fake2", CLEAN));
+    p.done("ctx_fake2", "succeeded", false);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake3", "term_v1");
+    ok(&p.submit("validate", "ctx_fake3", PASS));
+    p.done("ctx_fake3", "succeeded", false);
+    assert_eq!(p.stage(), "ready");
+    a
+}
+
+const PASS: &str = r#"{"steps":[{"step":1,"result":"pass","evidence":"ok"},{"step":2,"result":"pass","evidence":"ok"}]}"#;
+
+fn detect(env: &Env) {
+    ok(&env.sr_detect(&["task", "list"], &[("SR_DETECT_TTL_SECS", "0")]));
+}
+
+#[test]
+fn ready_task_with_an_unvalidated_tip_stays_open() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let a = validated_and_ready(&env, &mut p);
+    let b = p.commit("two.rs");
+    env.push_branch(&p.wt);
+    detect(&env);
+    assert!(events_of(&env, "T-1", "done").is_empty(), "closed at {b}");
+    assert!(p.wt.exists());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let moved = db_events(&env, "head_moved");
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert!(moved[0].contains(&a) && moved[0].contains(&b), "{moved:?}");
+    assert_ne!(p.stage(), "ready");
+}
+
+#[test]
+fn ready_task_at_the_validated_tip_closes_and_deletes_only_it() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let a = validated_and_ready(&env, &mut p);
+    env.push_branch(&p.wt);
+    detect(&env);
+    assert_eq!(
+        events_of(&env, "T-1", "done"),
+        ["auto: its work is on origin/sr/t-1 (done when pushed)"]
+    );
+    assert!(db_events(&env, "head_moved").is_empty());
+    assert!(!p.wt.exists(), "{}", step(&env, "worktree"));
+    assert_eq!(
+        step(&env, "branch"),
+        format!("taken: deleted sr/t-1 (was {a})")
+    );
+}
+
+#[test]
+fn pushed_pipeline_task_stays_open_while_validating_or_stuck() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved_as(&env, &mut p, "pushed");
+    let still_open = |p: &Pipe, stage: &str, status: &str| {
+        env.push_branch(&p.wt);
+        detect(&env);
+        let t = env.task("T-1");
+        assert_eq!(t["pipeline"]["stage"], stage);
+        assert_eq!(t["task"]["status"], status);
+        assert!(
+            events_of(&env, "T-1", "done").is_empty(),
+            "closed at {stage}"
+        );
+        assert!(p.wt.exists(), "worktree removed at {stage}");
+    };
+
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_r1");
+    ok(&p.submit("review", "ctx_fake2", CLEAN));
+    p.done("ctx_fake2", "succeeded", false);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake3", "term_v1");
+    still_open(&p, "validating", "review");
+
+    let fail = r#"{"steps":[{"step":1,"result":"pass","evidence":"ok"},{"step":2,"result":"fail","evidence":"no"}]}"#;
+    ok(&p.submit("validate", "ctx_fake3", fail));
+    p.done("ctx_fake3", "succeeded", false);
+    let mut n = 3;
+    for round in 0..2 {
+        env.sr(&["task", "advance", "T-1"]);
+        n += 1;
+        let builder = format!("ctx_fake{n}");
+        p.live(&builder, "term_b");
+        p.commit(&format!("r{round}.rs"));
+        p.done(&builder, "succeeded", true);
+        env.sr(&["task", "advance", "T-1"]);
+        n += 1;
+        let reviewer = format!("ctx_fake{n}");
+        p.live(&reviewer, "term_r");
+        ok(&p.submit("review", &reviewer, BLOCKING));
+        p.done(&reviewer, "succeeded", false);
+    }
+    still_open(&p, "stuck_round_limit", "needs_attention");
+}
+
+#[test]
+fn pushed_pipeline_task_stays_open_at_plan_changes() {
+    let env = setup(true);
+    env.init_as("pushed");
+    env.sr(&["task", "add", "Build it", "--kind", "build"]);
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_b");
+    p.commit("spike.rs");
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, PLAN_MD).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    let sha = out.split("sha256 ").nth(1).unwrap()[..12].to_owned();
+    p.ask("ctx_fake1", "approve?");
+    env.sr(&[
+        "plan",
+        "request-changes",
+        "T-1",
+        "--rev",
+        "1",
+        "--sha",
+        &sha,
+        "Add a fuzz test",
+    ]);
+    p.done("ctx_fake1", "succeeded", false);
+    env.push_branch(&p.wt);
+    detect(&env);
+    assert_eq!(env.task("T-1")["pipeline"]["stage"], "plan_changes");
+    assert!(events_of(&env, "T-1", "done").is_empty());
+    assert!(p.wt.exists());
+}
+
 /// Marks T-n as a build/debug task from before migration 0005, as the migration would.
 fn make_legacy(env: &Env, task: &str) {
     let n: i64 = task.trim_start_matches("T-").parse().unwrap();

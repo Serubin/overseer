@@ -335,7 +335,12 @@ except to add a `Superseded by` line.
   such a branch from an unlisted shared one. A D-14 pipeline task is a candidate only at
   stage `ready`, once review and the validation gate have passed; at any earlier stage it is
   never closed automatically, whatever its status, so a branch pushed before the gate or
-  after a failed gate keeps its task and worktree. A manual `sr task done` is unaffected.
+  after a failed gate keeps its task and worktree. Even at `ready`, it closes only when its
+  branch tip, read again inside the closing transaction, is the commit the passing
+  validation ran against and the one the rule just tested; otherwise detection records
+  `head_moved` and leaves it open, since the stored `ready` is checked against HEAD only by
+  `sr task show` and `advance`. Its cleanup then removes the worktree and deletes the
+  branch only at that validated commit. A manual `sr task done` is unaffected.
 
 ## D-14: Plan, review and validation-gate pipeline for build and debug tasks
 
@@ -386,8 +391,9 @@ except to add a `Superseded by` line.
     status `ready`; `stuck_*` is `needs_attention`; `plan_changes` with no builder running
     is `todo`, like `awaiting_build`. A failed validation goes back through
     review before the gate. A commit after the gate passed (`head_moved`, checked by `sr task
-    show` and `advance`) returns the task to review. Automatic done (D-13) closes a pipeline
-    task only at `ready`: validation is the final gate and every step must pass first.
+    show` and `advance`, and by automatic done against the branch tip) returns the task to
+    review. Automatic done (D-13) closes a pipeline task only at `ready` and only at the
+    validated commit: validation is the final gate and every step must pass first.
   - **Limits.** Three failed rounds (review and gate failures) against one approved plan, or
     three reviewer or validator attempts in a row that end without a verdict, make the task
     `needs_attention`. `sr task advance --allow-another-round` records the user's choice to

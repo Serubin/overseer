@@ -473,6 +473,24 @@ T-81, after the T-79 review.
     `ready`; `legacy_build_task_keeps_the_old_flow_and_auto_closes` still closes from
     `review`.
 
+T-83, after the T-81 review.
+
+23. **Auto-close only the validated tip.** Item 22 trusted the stored `ready` status, but
+    only `check_ready_head` (from `sr task show` and `advance`) records `head_moved`, so a
+    commit pushed after the gate passed closed on the next coordinator command without
+    review or validation. `detect::close` now reads `refs/heads/sr/t-N` inside its
+    transaction and closes a pipeline task only when that tip is the passing verdict's
+    `head_sha` and the tip the rule tested; a moved tip records `head_moved` (via
+    `flow::record_head_moved`) and leaves the task open. Cleanup gets the validated sha as
+    `Options::expect_tip`, and keeps the worktree or branch when HEAD or the tip is anything
+    else, so the compare-and-swap delete only ever removes that commit. D-13 and D-14
+    record the rule. Tests: `ready_task_with_an_unvalidated_tip_stays_open` (failed
+    before), `ready_task_at_the_validated_tip_closes_and_deletes_only_it`,
+    `cleanup::tests::branch_is_deleted_only_at_the_expected_tip`, and
+    `pushed_pipeline_task_stays_open_while_validating_or_stuck` and
+    `pushed_pipeline_task_stays_open_at_plan_changes` for `validating`,
+    `needs_attention` and `plan_changes`.
+
 ## VALIDATION
 
 All commands run from the worktree root.
