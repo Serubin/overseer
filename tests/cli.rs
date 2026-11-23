@@ -3,7 +3,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
 
@@ -68,7 +68,8 @@ case "$1 $2" in
 esac
 "#;
 
-/// `gh pr list` prints `$FAKE_DIR/prs.json`; `gh_sleep` makes it hang; no file fails.
+/// `gh pr list` prints `$FAKE_DIR/prs.json`; no file fails. `gh_sleep` makes it hang for that
+/// many seconds, or until its parent exits, after writing its pid to `gh.pid`.
 /// `gh auth status` is logged in to `github.example`, or the hosts in `gh_hosts.json`.
 const FAKE_GH: &str = r#"#!/bin/sh
 printf 'gh %s\n' "$*" >> "$FAKE_DIR/gh.log"
@@ -76,7 +77,11 @@ if [ "$1 $2" = "auth status" ]; then
   if [ -f "$FAKE_DIR/gh_hosts.json" ]; then cat "$FAKE_DIR/gh_hosts.json"; else echo '{"hosts":{"github.example":[]}}'; fi
   exit 0
 fi
-if [ -f "$FAKE_DIR/gh_sleep" ]; then sleep "$(cat "$FAKE_DIR/gh_sleep")"; fi
+if [ -f "$FAKE_DIR/gh_sleep" ]; then
+  echo $$ > "$FAKE_DIR/gh.pid"
+  i=$(( $(cat "$FAKE_DIR/gh_sleep") * 10 ))
+  while [ "$i" -gt 0 ] && kill -0 "$PPID" 2>/dev/null; do sleep 0.1; i=$((i - 1)); done
+fi
 if [ -f "$FAKE_DIR/prs.json" ]; then cat "$FAKE_DIR/prs.json"; exit 0; fi
 echo "fake gh: not authenticated" >&2; exit 4
 "#;
@@ -3879,14 +3884,22 @@ fn closed_pipe() -> std::io::PipeWriter {
 impl Env {
     /// `sr` with stdout closed, and stderr too when `close_stderr`; asserts it did not panic.
     fn sr_closed(&self, args: &[&str], extra: &[(&str, &str)], close_stderr: bool) -> Output {
+        let panic_log = self.root.join("panic.log");
         let mut cmd = self.cmd_in(&self.repo, args, extra);
-        cmd.stdout(closed_pipe());
+        cmd.env("SR_PANIC_LOG", &panic_log).stdout(closed_pipe());
         if close_stderr {
             cmd.stderr(closed_pipe());
         }
         let out = cmd.output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
+        let panics = fs::read_to_string(&panic_log).unwrap_or_default();
+        assert!(panics.is_empty(), "sr {args:?} panicked: {panics}");
         assert!(!stderr.contains("panicked"), "sr {args:?}: {stderr}");
+        assert_ne!(
+            out.status.code(),
+            Some(101),
+            "sr {args:?} panicked: {stderr}"
+        );
         assert!(out.status.success(), "sr {args:?} failed: {stderr}");
         out
     }
@@ -3943,6 +3956,28 @@ fn auto_close_with_closed_output_runs_every_cleanup_step() {
 }
 
 #[test]
+fn stdout_error_after_cancel_says_only_the_output_was_lost() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    // Writing to an unconnected UDP socket fails with an error other than EPIPE.
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let out = env
+        .cmd_in(&env.repo, &["task", "cancel", "T-1", "--reason", "x"], &[])
+        .stdout(std::os::fd::OwnedFd::from(sock))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("`sr task cancel` completed; only its output was lost"),
+        "{stderr}"
+    );
+    assert_eq!(env.task("T-1")["task"]["status"], "canceled");
+    assert!(!wt.exists());
+}
+
+#[test]
 fn json_into_a_closed_pipe_exits_cleanly() {
     let env = setup(false);
     settled_task(&env);
@@ -3983,7 +4018,7 @@ fn cleanup_killed_midway_records_its_steps_and_a_rerun_finishes() {
             .unwrap()
     };
     let t = std::time::Instant::now();
-    while kinds().is_empty() {
+    while kinds().is_empty() || !env.root.join("gh.pid").exists() {
         assert!(
             t.elapsed() < std::time::Duration::from_secs(20),
             "no cleanup step ran"
@@ -3997,6 +4032,22 @@ fn cleanup_killed_midway_records_its_steps_and_a_rerun_finishes() {
         ["cleanup_terminals"],
         "killed while the PR lookup hangs"
     );
+    let gh = fs::read_to_string(env.root.join("gh.pid")).unwrap();
+    let gh_alive = || {
+        Command::new("kill")
+            .args(["-0", gh.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    while gh_alive() {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(25),
+            "fake gh outlived sr"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     assert!(wt.is_dir());
 
     fs::remove_file(env.root.join("gh_sleep")).unwrap();

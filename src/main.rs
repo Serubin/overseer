@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 use sr::app::{self, Ctx, InitArgs, StartArgs};
 use sr::done::DoneWhen;
@@ -552,15 +552,33 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
+/// The subcommand path that ran, such as `sr task cancel`.
+fn command_name(mut m: &ArgMatches) -> String {
+    let mut name = String::from("sr");
+    while let Some((sub, next)) = m.subcommand() {
+        name.push(' ');
+        name.push_str(sub);
+        m = next;
+    }
+    name
+}
+
 fn main() -> ExitCode {
-    let res = run(Cli::parse());
+    sr::out::log_panics();
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let res = run(cli);
     match (res, sr::out::finish()) {
         (Err(e), _) => {
             errln!("sr: {e:#}");
             ExitCode::FAILURE
         }
         (Ok(()), Some(e)) => {
-            errln!("sr: writing to stdout failed: {e}");
+            let name = command_name(&matches);
+            errln!(
+                "sr: `{name}` completed; only its output was lost (writing to stdout failed: \
+                 {e}), so do not run it again to recover the output"
+            );
             ExitCode::FAILURE
         }
         (Ok(()), None) => ExitCode::SUCCESS,
