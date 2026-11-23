@@ -295,7 +295,11 @@ on purpose (the step is `skipped`, and the command exits 0) when:
 - a nested or bare git repo sits under an ignored path (a `build/_deps/<dep>` checkout, say);
 - any worker that has not reported `worker_done` may still be running, including one Orca
   answers with a stale terminal handle until you pass `--worker-ended`;
-- Orca answers a reported worker's release with `retained` or `release_pending`.
+- Orca answers a reported worker's release with `retained` or `release_pending`;
+- automatic done detection closed a build or debug task, and the worktree's `HEAD` or the
+  branch tip is no longer the commit the passing validation checked. (It only closes such a
+  task at that commit; if the tip has moved, it records `head_moved` and leaves the task
+  open. `sr task done` does not check this.)
 
 The branch is also kept while another worktree has it checked out or is rebasing it, or when
 it moved after the check.
