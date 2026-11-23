@@ -348,28 +348,47 @@ fn gh_bin() -> std::ffi::OsString {
 }
 
 /// Origin as `host/owner/repo` for `gh --repo`, so gh never picks another remote such as a
-/// fork's `upstream`. Candidates, in order: origin's configured URL, the URL `insteadOf`
-/// rewrites it to, and for an ssh URL the `HostName` ssh resolves its host alias to. A single
-/// candidate is used as is; when they disagree, the first host gh is logged in to wins.
+/// fork's `upstream`. A single candidate (see [`gh_candidates`]) is used as is; when they
+/// disagree, the first host gh is logged in to wins.
 fn origin_gh_repo(repo: &Path, deadline: Option<Instant>) -> Result<String> {
     let raw = git::run(repo, &["config", "--get", "remote.origin.url"]).ok();
-    let mut cands: Vec<GhRepo> = Vec::new();
-    for url in [raw, git::origin_url(repo)].into_iter().flatten() {
-        let Some(r) = parse_gh_repo(&url) else { continue };
-        let alias = r.ssh.then(|| ssh_hostname(&r.host, deadline)).flatten();
-        let resolved = alias.map(|host| GhRepo { host, ..r.clone() });
-        for c in std::iter::once(r).chain(resolved) {
-            if !cands.contains(&c) {
-                cands.push(c);
-            }
-        }
-    }
+    let cands = gh_candidates([git::origin_url(repo), raw], |h| ssh_hostname(h, deadline))?;
     match cands.as_slice() {
         [] => bail!("origin's URL does not name a host/owner/repo, so gh cannot be pointed at it"),
         [only] => return Ok(only.to_string()),
         _ => {}
     }
     let known = gh_hosts(deadline)?;
+    first_known(cands, &known)
+}
+
+/// Distinct repos origin's URLs name, the host git fetches from first: for each URL in order
+/// (the `insteadOf` rewrite, then the configured one), the `HostName` an ssh host resolves to
+/// via `resolve`, then the literal host.
+fn gh_candidates(
+    urls: impl IntoIterator<Item = Option<String>>,
+    mut resolve: impl FnMut(&str) -> Result<Option<String>>,
+) -> Result<Vec<GhRepo>> {
+    let mut cands: Vec<GhRepo> = Vec::new();
+    for url in urls.into_iter().flatten() {
+        let Some(r) = parse_gh_repo(&url) else { continue };
+        if cands.contains(&r) {
+            continue;
+        }
+        if r.ssh
+            && let Some(host) = resolve(&r.host)?
+        {
+            let resolved = GhRepo { host, ..r.clone() };
+            if !cands.contains(&resolved) {
+                cands.push(resolved);
+            }
+        }
+        cands.push(r);
+    }
+    Ok(cands)
+}
+
+fn first_known(cands: Vec<GhRepo>, known: &[String]) -> Result<String> {
     let listed = cands.iter().map(GhRepo::to_string).collect::<Vec<_>>().join(", ");
     cands
         .into_iter()
@@ -379,19 +398,23 @@ fn origin_gh_repo(repo: &Path, deadline: Option<Instant>) -> Result<String> {
 }
 
 /// The `HostName` ssh would connect to for `host`, when it differs (`ssh -G`, `$SR_SSH`).
-fn ssh_hostname(host: &str, deadline: Option<Instant>) -> Option<String> {
+/// Only a timeout is an error; any other failure leaves the host unresolved.
+fn ssh_hostname(host: &str, deadline: Option<Instant>) -> Result<Option<String>> {
     let bin = std::env::var_os("SR_SSH").unwrap_or_else(|| "ssh".into());
     let mut cmd = Command::new(bin);
     cmd.args(["-G", host]);
-    let out = git::output_by(&mut cmd, deadline).ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout)
+    let out = match git::output_by(&mut cmd, deadline) {
+        Ok(out) if out.status.success() => out,
+        Err(e) if e.is::<git::TimedOut>() => {
+            return Err(e.context(format!("resolving ssh host {host} with ssh -G")));
+        }
+        _ => return Ok(None),
+    };
+    Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .find_map(|l| l.strip_prefix("hostname "))
         .map(|h| h.trim().to_ascii_lowercase())
-        .filter(|h| h != &host.to_ascii_lowercase() && is_word(h))
+        .filter(|h| h != &host.to_ascii_lowercase() && is_word(h)))
 }
 
 /// The hosts gh is logged in to (`gh auth status --json hosts`).
@@ -602,6 +625,33 @@ mod tests {
         ] {
             assert_eq!(parse_gh_repo(url).map(|r| r.to_string()).as_deref(), want, "{url}");
         }
+    }
+
+    #[test]
+    fn gh_candidates_put_the_host_git_fetches_from_first() {
+        let resolve = |h: &str| Ok((h == "github.example").then(|| "ghe.example".to_owned()));
+        let cands = |urls: [&str; 2]| {
+            gh_candidates(urls.map(|u| Some(u.to_owned())), resolve)
+                .unwrap()
+                .iter()
+                .map(GhRepo::to_string)
+                .collect::<Vec<_>>()
+        };
+        let both = ["github.example".to_owned(), "ghe.example".to_owned()];
+        let ssh = "git@github.example:acme/w.git";
+        assert_eq!(cands([ssh, ssh]), ["ghe.example/acme/w", "github.example/acme/w"]);
+        let https = ["https://ghe.corp/acme/w.git", "https://github.example/acme/w.git"];
+        assert_eq!(cands(https), ["ghe.corp/acme/w", "github.example/acme/w"]);
+        let pick = |c: [&str; 2]| {
+            let c = gh_candidates(c.map(|u| Some(u.to_owned())), resolve).unwrap();
+            first_known(c, &both).unwrap()
+        };
+        assert_eq!(pick([ssh, ssh]), "ghe.example/acme/w");
+        let only_literal = gh_candidates([Some(ssh.to_owned())], resolve).unwrap();
+        let known = ["github.example".to_owned()];
+        assert_eq!(first_known(only_literal, &known).unwrap(), "github.example/acme/w");
+        let e = gh_candidates([Some(ssh.to_owned())], |_| Err(anyhow::anyhow!("timed out")));
+        assert!(e.is_err(), "a failed resolve is not swallowed");
     }
 
     #[test]

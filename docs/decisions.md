@@ -283,8 +283,11 @@ except to add a `Superseded by` line.
     same compare-and-swap; the remote branch is never touched. The PR's URL goes in
     `task.pr_url`. `gh` is pointed at origin with `--repo <host>/<owner>/<repo>` from
     origin's URL, so a fork's `upstream` remote is never queried; an ssh host alias is
-    resolved with `ssh -G` and, when the URL's forms disagree, only a host `gh auth status`
-    knows is used. An origin URL that names no such repo, or none gh knows, makes `pr` unknown.
+    resolved with `ssh -G` and, when the URL's forms disagree, the host git fetches from
+    (after `insteadOf` and `HostName`) is tried before the literal one, and only a host `gh
+    auth status` knows is used. An origin URL that names no such repo, or none gh knows, or
+    a timed-out `ssh -G` makes `pr` unknown. Alias resolution reads only the default ssh
+    config; one given through `GIT_SSH_COMMAND` or `core.sshCommand` (`-F`) is not consulted.
   - **Automatic done.** After a successful ingest, a command run as the coordinator (not
     from a task worktree, not with `SR_TASK`, not in a terminal whose `ORCA_WORKTREE_ID` or
     `ORCA_TERMINAL_HANDLE` names a task, never `sr ui`) checks up to 2 open `review` tasks
@@ -294,10 +297,11 @@ except to add a `Superseded by` line.
     probe is cached for 120 s, 300 s after an unknown result. One budget per command
     (default 4 s) bounds every network and Orca call that detection and its automatic
     cleanups make (fetches, `gh`, `worker-show`, `terminal show`, `worker-release`); each is
-    stopped when it runs out (SIGTERM, then SIGKILL after 500 ms), and the cleanup reuses the probe's fetches and PR lookup. Local
-    git work is not bounded. sr never removes a ref lock: git removes its own on SIGTERM,
-    and after a SIGKILL sr only warns about locks that appeared during the fetch. A task that meets the rule gets a `done` event from `sr` whose body
-    starts `auto:`, then cleanup. Results that change are recorded as `done_check` events;
+    stopped when it runs out (SIGTERM, then SIGKILL after 500 ms), and the cleanup reuses
+    the probe's fetches and PR lookup. Local git work is not bounded. sr never removes a ref
+    lock: git removes its own on SIGTERM, and after a SIGKILL sr only warns about locks that
+    appeared during the fetch. A task that meets the rule gets a `done` event from `sr`
+    whose body starts `auto:`, then cleanup. Results that change are recorded as `done_check` events;
     detection never fails the command. `sr task done|cancel|cleanup` skip their own task.
   - **Reported workers.** At close, a worker whose outcome is recorded and that Orca still
     reports settled (`succeeded` or `failed`) is released with `worker-release` even while
@@ -317,5 +321,5 @@ except to add a `Superseded by` line.
   the coordinator would. An upstream set by hand to a shared branch sr has never recorded
   (say `origin/develop`) is still taken as the task's remote branch: requiring `sr/t-<n>`
   would break git spr and stacked branches, whose remote names differ, and sr cannot tell
-  such a branch from an unlisted shared one. Once T-50's `ready` status exists, `ready` tasks become candidates too; whichever
-  of T-49 and T-50 merges second wires it in.
+  such a branch from an unlisted shared one. Once T-50's `ready` status exists, `ready`
+  tasks become candidates too; whichever of T-49 and T-50 merges second wires it in.

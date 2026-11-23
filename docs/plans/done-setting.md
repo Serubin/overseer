@@ -412,3 +412,28 @@ asserted the removal; items 2 and 4 by the tests named, which fail against the o
   `/private/tmp` or a symlinked path missed a worker. Both sides (and the cwd's toplevel) are
   now canonicalized before comparing (`detect::worker_task`). Test:
   `detect::tests::worker_worktree_matches_through_symlinks_and_tmp_aliases`.
+
+### T-62: third review follow-up
+
+Items 1 and 2 were reproduced on 14b9157 first, by the tests named (item 2's fails in most
+runs there: the old path raced the child it then killed).
+
+- **gh host order.** With `Host github.com` + `HostName ghe.corp.com` and gh logged in to
+  both, gh queried github.com while git fetched from GHE; likewise for an https URL that
+  `insteadOf` rewrites to another host. Candidates now go URL by URL, the `insteadOf`
+  rewrite before the configured URL, and within each the resolved `HostName` before the
+  literal host (`done::gh_candidates`), so the host git fetches from is tried first and the
+  literal one only when gh does not know it. `Host github.com / HostName ssh.github.com`
+  still lands on github.com, since gh knows no `ssh.github.com`. This replaces T-58's
+  "literal host first". Tests: `done::tests::gh_candidates_put_the_host_git_fetches_from_first`,
+  `pr_lookup_prefers_the_host_ssh_resolves_to_and_names_an_ssh_timeout`.
+- **Expired deadline.** `output_by` started the child even when the deadline had passed;
+  it now fails with `TimedOut` (not forced) without spawning. Test:
+  `git::tests::output_by_does_not_start_the_child_past_its_deadline`.
+- **`ssh -G` timeout.** A timed-out `ssh -G` was taken as "no alias", and the following
+  `gh` call timed out under a vaguer message. It is now an error naming it (`resolving ssh
+  host <h> with ssh -G: timed out …`), so `pr` is unknown with that detail and gh is not
+  called; any other `ssh -G` failure still leaves the host unresolved. Test: the CLI test
+  above.
+- **Docs.** Rewrapped the over-long README and D-13 lines; the `GIT_SSH_COMMAND` /
+  `core.sshCommand` `-F` limit of alias resolution is now in D-13 and the README too.

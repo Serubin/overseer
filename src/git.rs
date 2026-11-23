@@ -103,6 +103,9 @@ pub fn output_by(cmd: &mut Command, deadline: Option<Instant>) -> Result<Output>
     let Some(deadline) = deadline else {
         return Ok(cmd.output()?);
     };
+    if Instant::now() >= deadline {
+        return Err(TimedOut { forced: false }.into());
+    }
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -320,6 +323,17 @@ mod tests {
         assert!(out.status.success());
         assert_eq!(out.stdout, b"hi\n");
         assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn output_by_does_not_start_the_child_past_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let mut cmd = Command::new("touch");
+        cmd.arg(&ran);
+        let err = output_by(&mut cmd, Some(Instant::now())).unwrap_err();
+        assert!(!err.downcast_ref::<TimedOut>().expect("a TimedOut").forced);
+        assert!(!ran.exists(), "the child was started");
     }
 
     #[test]

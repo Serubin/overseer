@@ -110,9 +110,13 @@ when sr closes a task on its own (D-13):
 - `pr`: pushed, and `gh` finds an open or merged PR from that branch in origin's repo. sr
   passes `gh --repo <host>/<owner>/<repo>` from origin's URL (https, ssh or `git@host:`
   form, before or after `insteadOf`), so a fork's `upstream` remote is never queried. An ssh
-  host alias (`git@github-work:acme/w.git`) is resolved with `ssh -G`; when the forms
-  disagree, the first host `gh auth status` is logged in to is used. When origin's URL names
-  no such repo, or gh knows none of its hosts, the check is unknown and the work is kept.
+  host alias (`git@github-work:acme/w.git`) is resolved with `ssh -G`. When the forms
+  disagree, the host git fetches from (after `insteadOf` and the alias's `HostName`) is tried
+  first, then the literal one, and the first that `gh auth status` is logged in to is used.
+  When origin's URL names no such repo, or gh knows none of its hosts, the check is unknown
+  and the work is kept; so is a timed-out `ssh -G`. Alias resolution reads only the default
+  ssh config: one given through `GIT_SSH_COMMAND` or `core.sshCommand` (`-F`) is not
+  consulted.
 - `merged`: the work has landed on the base.
 
 Work that has landed on the base also counts for `pushed` and `pr`. A repo with no origin
@@ -261,8 +265,8 @@ without a squash is left for `sr task done`.
 One budget per command, 4 seconds by default (`SR_DETECT_BUDGET_MS`), covers every network
 and Orca call that detection and its automatic cleanups make: fetches, `gh`, and Orca's
 `worker-show`, `terminal show` and `worker-release`. Each call is killed when the budget
-runs out (SIGTERM, then SIGKILL after half a second), and the cleanup reuses the probe's fetches and PR lookup instead of repeating
-them. Local git work (the ancestry and landed tests, removing the worktree) is not bounded,
+runs out (SIGTERM, then SIGKILL after half a second), and the cleanup reuses the probe's
+fetches and PR lookup instead of repeating them. Local git work (the ancestry and landed tests, removing the worktree) is not bounded,
 so a command can run past the budget by that much. If the budget runs out mid-cleanup, the
 steps left are recorded as skipped and `sr task cleanup T-n` finishes them. sr never removes
 a ref lock file: a fetch stopped at the deadline gets SIGTERM first, and git removes its own
@@ -271,8 +275,8 @@ remove one only once no git process is using the repo.
 
 "Run as the coordinator" means none of these hold: `SR_TASK` is set; the current directory
 is inside a task worktree; Orca's terminal environment names a task, through
-`ORCA_WORKTREE_ID` (a task worktree, compared after resolving symlinks) or `ORCA_TERMINAL_HANDLE` (a worker's terminal, as Orca
-reported it). Orca exports both to every terminal it opens, so a worker that `cd`s to the
+`ORCA_WORKTREE_ID` (a task worktree, compared after resolving symlinks) or
+`ORCA_TERMINAL_HANDLE` (a worker's terminal, as Orca reported it). Orca exports both to every terminal it opens, so a worker that `cd`s to the
 repo root is still recognized. `SR_TASK` is only a line in the worker's spec; Orca's
 `worker-start` has no way to set a worker's environment. A worker that clears its
 environment (`env -i`) and leaves its worktree is not recognized.

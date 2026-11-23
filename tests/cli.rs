@@ -74,9 +74,11 @@ if [ -f "$FAKE_DIR/prs.json" ]; then cat "$FAKE_DIR/prs.json"; exit 0; fi
 echo "fake gh: not authenticated" >&2; exit 4
 "#;
 
-/// `ssh -G <host>` resolves `<host>` to `$FAKE_DIR/ssh_hostname` if set, else to itself.
+/// `ssh -G <host>` resolves `<host>` to `$FAKE_DIR/ssh_hostname` if set, else to itself;
+/// `ssh_sleep` makes it hang.
 const FAKE_SSH: &str = r#"#!/bin/sh
 [ "$1" = "-G" ] || { echo "fake ssh: unexpected: $*" >&2; exit 2; }
+if [ -f "$FAKE_DIR/ssh_sleep" ]; then sleep "$(cat "$FAKE_DIR/ssh_sleep")"; fi
 if [ -f "$FAKE_DIR/ssh_hostname" ]; then echo "hostname $(cat "$FAKE_DIR/ssh_hostname")"; else echo "hostname $2"; fi
 echo "port 22"
 "#;
@@ -2520,6 +2522,41 @@ fn pr_lookup_resolves_an_ssh_host_alias_only_to_a_host_gh_knows() {
     let env = with_alias(None);
     let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
     assert!(log.contains("--repo=gh-work/acme/widgets ") && !log.contains("auth"), "{log}");
+}
+
+#[test]
+fn pr_lookup_prefers_the_host_ssh_resolves_to_and_names_an_ssh_timeout() {
+    let alias = "git@github.example:acme/widgets.git";
+    let with_alias = |files: &[(&str, &str)], vars: &[(&str, &str)]| {
+        let env = setup(true);
+        let wt = settled_task_as(&env, "pr");
+        env.push_branch(&wt);
+        let origin = env.root.join("origin.git");
+        git(&env.repo, &["remote", "set-url", "origin", alias]);
+        git(&env.repo, &["config", &format!("url.{}.insteadOf", origin.display()), alias]);
+        for (f, body) in files {
+            fs::write(env.root.join(f), body).unwrap();
+        }
+        env.set_prs(json!([]));
+        ok(&env.sr_detect(&["task", "list"], vars));
+        env
+    };
+    let both = r#"{"hosts":{"github.example":[],"ghe.example":[]}}"#;
+    let env = with_alias(&[("ssh_hostname", "ghe.example"), ("gh_hosts.json", both)], &[]);
+    let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
+    assert!(log.contains("--repo=ghe.example/acme/widgets "), "{log}");
+
+    let env = with_alias(&[("ssh_hostname", "ssh.github.example")], &[]);
+    let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
+    assert!(log.contains("--repo=github.example/acme/widgets "), "{log}");
+
+    let slow = [("SR_DETECT_BUDGET_MS", "1500"), ("SR_DETECT_TTL_SECS", "0")];
+    let env = with_alias(&[("ssh_hostname", "ghe.example"), ("ssh_sleep", "10")], &slow);
+    let checks = events_of(&env, "T-1", "done_check");
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    let c = &checks[0];
+    assert!(c.starts_with("unknown: ") && c.contains("ssh -G") && c.contains("timed out"), "{c}");
+    assert_eq!(env.gh_calls(), 0);
 }
 
 #[test]
