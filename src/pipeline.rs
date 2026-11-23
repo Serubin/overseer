@@ -9,8 +9,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::status::AttemptFacts;
 
-/// Failed review or validation verdicts against one approved plan before the task needs the user.
-pub const MAX_FAILED_ROUNDS: usize = 3;
 /// Consecutive reviewer or validator attempts that end without a verdict before the same.
 pub const MAX_NO_VERDICT: usize = 3;
 pub const MAX_STEPS: usize = 50;
@@ -185,7 +183,7 @@ pub struct RoleAttempt {
     pub plan_only: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PipelineFacts {
     /// Oldest revision first.
     pub plans: Vec<PlanFacts>,
@@ -193,6 +191,20 @@ pub struct PipelineFacts {
     pub attempts: Vec<RoleAttempt>,
     pub last_override: Option<i64>,
     pub head_moved: Vec<i64>,
+    /// Failed verdicts against one approved plan before the task needs the user.
+    pub max_failed_rounds: usize,
+}
+
+impl Default for PipelineFacts {
+    fn default() -> Self {
+        PipelineFacts {
+            plans: Vec::new(),
+            attempts: Vec::new(),
+            last_override: None,
+            head_moved: Vec::new(),
+            max_failed_rounds: crate::config::DEFAULT_FAILED_ROUND_CAP,
+        }
+    }
 }
 
 impl PipelineFacts {
@@ -253,7 +265,7 @@ pub fn derive_stage(p: &PipelineFacts) -> Option<Stage> {
         Some((false, _)) => return Some(Stage::PlanChanges),
         Some((true, ev)) => ev,
     };
-    if p.failed_rounds() >= MAX_FAILED_ROUNDS {
+    if p.failed_rounds() >= p.max_failed_rounds {
         return Some(Stage::StuckRoundLimit);
     }
     if p.trailing_no_verdict() >= MAX_NO_VERDICT {
@@ -388,6 +400,7 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
         attempts,
         last_override,
         head_moved,
+        max_failed_rounds: crate::config::max_failed_rounds()?,
     })
 }
 
@@ -507,13 +520,62 @@ pub fn validation_steps(body: &str) -> Result<Vec<String>> {
     Ok(steps)
 }
 
+/// Requires a `Scope` section with content: the edge cases and threat model in scope, and what
+/// is out of scope. Reviewers judge against it.
+pub fn scope_section(body: &str) -> Result<()> {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut fenced = false;
+    let mut start = None;
+    for (i, l) in lines.iter().enumerate() {
+        if is_fence(l) {
+            fenced = !fenced;
+            continue;
+        }
+        if !fenced
+            && let Some((level, text)) = heading(l)
+            && text.eq_ignore_ascii_case("scope")
+        {
+            start = Some((i, level));
+            break;
+        }
+    }
+    let missing = || {
+        anyhow::anyhow!(
+            "the plan has no Scope section (a `## Scope` heading listing the edge cases and \
+             threat model in scope, and what is out of scope)"
+        )
+    };
+    let (start, level) = start.ok_or_else(missing)?;
+    let mut fenced = false;
+    for l in &lines[start + 1..] {
+        if is_fence(l) {
+            fenced = !fenced;
+        } else if !fenced && heading(l).is_some_and(|(lv, _)| lv <= level) {
+            break;
+        }
+        if !l.trim().is_empty() {
+            return Ok(());
+        }
+    }
+    bail!("the plan's Scope section is empty; list what is in scope and what is out of scope")
+}
+
 // ---- verdict reports ----------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// How a finding counts: `Blocker` and `ShouldFix` fail a review, `Minor` and `FollowUp` never do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
-    Blocking,
+    Blocker,
+    ShouldFix,
     Minor,
+    FollowUp,
+}
+
+impl Severity {
+    pub fn is_blocking(self) -> bool {
+        matches!(self, Severity::Blocker | Severity::ShouldFix)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -535,22 +597,86 @@ pub struct Finding {
     pub detail: String,
 }
 
+/// A reviewer's overall result; it must agree with the findings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Pass,
+    Fail,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewReport {
+    pub result: Verdict,
     pub findings: Vec<Finding>,
 }
 
 impl ReviewReport {
+    /// Blocker and should_fix findings: the ones that fail a review.
     pub fn blocking(&self) -> usize {
         self.findings
             .iter()
-            .filter(|f| f.severity == Severity::Blocking)
+            .filter(|f| f.severity.is_blocking())
+            .count()
+    }
+
+    pub fn count(&self, severity: Severity) -> usize {
+        self.findings
+            .iter()
+            .filter(|f| f.severity == severity)
             .count()
     }
 
     pub fn pass(&self) -> bool {
-        self.blocking() == 0
+        self.result == Verdict::Pass
+    }
+
+    /// `1 blocker, 2 should_fix, 0 minor, 1 follow_up`.
+    pub fn counts_line(&self) -> String {
+        format!(
+            "{} blocker, {} should_fix, {} minor, {} follow_up",
+            self.count(Severity::Blocker),
+            self.count(Severity::ShouldFix),
+            self.count(Severity::Minor),
+            self.count(Severity::FollowUp)
+        )
+    }
+
+    /// Reads a stored verdict body, including those written before the severity bar: `blocking`
+    /// reads as `blocker`, and a missing `result` is derived from the findings.
+    pub fn from_stored(raw: &str) -> Result<ReviewReport> {
+        Self::from_stored_value(serde_json::from_str(raw)?)
+    }
+
+    pub fn from_stored_value(mut v: serde_json::Value) -> Result<ReviewReport> {
+        if let Some(findings) = v.get_mut("findings").and_then(|f| f.as_array_mut()) {
+            for f in findings {
+                if f.get("severity").and_then(|s| s.as_str()) == Some("blocking") {
+                    f["severity"] = "blocker".into();
+                }
+            }
+        }
+        if v.get("result").is_none() {
+            let blocked = v
+                .get("findings")
+                .and_then(|f| f.as_array())
+                .is_some_and(|fs| {
+                    fs.iter().any(|f| {
+                        matches!(
+                            f.get("severity").and_then(|s| s.as_str()),
+                            Some("blocker" | "should_fix")
+                        )
+                    })
+                });
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert(
+                    "result".into(),
+                    if blocked { "fail" } else { "pass" }.into(),
+                );
+            }
+        }
+        Ok(serde_json::from_value(v)?)
     }
 }
 
@@ -602,8 +728,9 @@ pub fn parse_review(raw: &str) -> Result<ReviewReport> {
     check_size(raw)?;
     let r: ReviewReport = serde_json::from_str(raw).map_err(|e| {
         anyhow::anyhow!(
-            "not a review report ({e}); want {{\"findings\":[{{\"severity\":\"blocking|minor\",\
-             \"area\":\"code|plan|brief\",\"location\":\"path:line\",\"summary\":\"...\",\"detail\":\"...\"}}]}}"
+            "not a review report ({e}); want {{\"result\":\"pass|fail\",\"findings\":[{{\"severity\":\
+             \"blocker|should_fix|minor|follow_up\",\"area\":\"code|plan|brief\",\"location\":\"path:line\",\
+             \"summary\":\"...\",\"detail\":\"...\"}}]}}"
         )
     })?;
     if r.findings.len() > MAX_FINDINGS {
@@ -619,6 +746,16 @@ pub fn parse_review(raw: &str) -> Result<ReviewReport> {
                 i + 1
             );
         }
+    }
+    match (r.result, r.blocking()) {
+        (Verdict::Fail, 0) => bail!(
+            "a fail needs at least one blocker or should_fix finding; minor and follow_up never \
+             fail a review"
+        ),
+        (Verdict::Pass, n) if n > 0 => {
+            bail!("a pass cannot carry a blocker or should_fix finding ({n} found)")
+        }
+        _ => {}
     }
     Ok(r)
 }
@@ -872,10 +1009,39 @@ mod tests {
         );
     }
 
+    fn failed_review(p: &mut PipelineFacts, i: i64) {
+        let s = 20 + i * 10;
+        p.attempts.push(with_verdict(
+            ended(Role::Reviewer, "succeeded", s, s + 2),
+            false,
+            1,
+            s + 1,
+        ));
+        p.attempts
+            .push(ended(Role::Builder, "succeeded", s + 3, s + 4));
+    }
+
+    #[test]
+    fn round_cap_follows_the_configured_limit() {
+        let mut p = approved();
+        assert_eq!(p.max_failed_rounds, 2, "the default");
+        failed_review(&mut p, 0);
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingReview));
+        failed_review(&mut p, 1);
+        assert_eq!(derive_stage(&p), Some(Stage::StuckRoundLimit));
+        p.max_failed_rounds = 3;
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingReview));
+        failed_review(&mut p, 2);
+        assert_eq!(derive_stage(&p), Some(Stage::StuckRoundLimit));
+        p.last_override = Some(1000);
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingReview));
+    }
+
     #[test]
     fn round_limit_and_override() {
         let mut p = approved();
-        for i in 0..MAX_FAILED_ROUNDS as i64 {
+        let cap = p.max_failed_rounds;
+        for i in 0..cap as i64 {
             let s = 20 + i * 10;
             p.attempts.push(with_verdict(
                 ended(Role::Reviewer, "succeeded", s, s + 2),
@@ -886,7 +1052,7 @@ mod tests {
             p.attempts
                 .push(ended(Role::Builder, "succeeded", s + 3, s + 4));
         }
-        assert_eq!(p.failed_rounds(), MAX_FAILED_ROUNDS);
+        assert_eq!(p.failed_rounds(), cap);
         assert_eq!(derive_stage(&p), Some(Stage::StuckRoundLimit));
         p.last_override = Some(100);
         assert_eq!(p.failed_rounds(), 0);
@@ -896,7 +1062,7 @@ mod tests {
     #[test]
     fn failed_rounds_count_only_the_approved_plan() {
         let mut p = approved();
-        for i in 0..MAX_FAILED_ROUNDS as i64 {
+        for i in 0..p.max_failed_rounds as i64 {
             p.attempts.push(with_verdict(
                 ended(Role::Reviewer, "succeeded", 20 + i, 21 + i),
                 false,
@@ -967,32 +1133,148 @@ mod tests {
         );
     }
 
+    fn report(result: &str, severities: &[&str]) -> String {
+        let findings: Vec<String> = severities
+            .iter()
+            .map(|s| {
+                format!(
+                    r#"{{"severity":"{s}","area":"code","location":"a.rs:1","summary":"x","detail":"d"}}"#
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"result":"{result}","findings":[{}]}}"#,
+            findings.join(",")
+        )
+    }
+
     #[test]
     fn review_reports() {
-        let r = parse_review(r#"{"findings":[]}"#).unwrap();
+        let r = parse_review(r#"{"result":"pass","findings":[]}"#).unwrap();
         assert!(r.pass());
-        let r = parse_review(
-            r#"{"findings":[{"severity":"minor","area":"code","location":"a.rs:1","summary":"nit"},
-                            {"severity":"blocking","area":"plan","location":"-","summary":"missed step","detail":"d"}]}"#,
-        )
-        .unwrap();
+        for sev in ["blocker", "should_fix", "minor", "follow_up"] {
+            let result = if matches!(sev, "blocker" | "should_fix") {
+                "fail"
+            } else {
+                "pass"
+            };
+            let r = parse_review(&report(result, &[sev])).unwrap();
+            assert_eq!(r.findings.len(), 1, "{sev}");
+            assert_eq!(r.pass(), result == "pass", "{sev}");
+        }
+        let r = parse_review(&report("fail", &["should_fix"])).unwrap();
         assert!(!r.pass());
         assert_eq!(r.blocking(), 1);
+        let r = parse_review(&report("pass", &["minor", "follow_up"])).unwrap();
+        assert!(r.pass());
+        assert_eq!(
+            r.counts_line(),
+            "0 blocker, 0 should_fix, 1 minor, 1 follow_up"
+        );
+        let r = parse_review(&report(
+            "fail",
+            &["blocker", "should_fix", "minor", "minor"],
+        ))
+        .unwrap();
+        assert_eq!(
+            r.counts_line(),
+            "1 blocker, 1 should_fix, 2 minor, 0 follow_up"
+        );
         for bad in [
-            r#"{"findings":[{"severity":"major","area":"code","location":"-","summary":"x"}]}"#,
-            r#"{"findings":[{"severity":"minor","area":"code","location":"-","summary":" "}]}"#,
-            r#"{"findings":[],"verdict":"pass"}"#,
-            r#"{"verdict":"pass"}"#,
-            "pass",
+            report("fail", &["blocking"]),
+            report("pass", &["major"]),
+            r#"{"findings":[]}"#.to_owned(),
+            r#"{"result":"maybe","findings":[]}"#.to_owned(),
+            r#"{"result":"pass","findings":[{"severity":"minor","area":"code","location":"-","summary":" "}]}"#.to_owned(),
+            r#"{"result":"pass","findings":[],"verdict":"pass"}"#.to_owned(),
+            r#"{"verdict":"pass"}"#.to_owned(),
+            "pass".to_owned(),
         ] {
-            assert!(parse_review(bad).is_err(), "{bad}");
+            assert!(parse_review(&bad).is_err(), "{bad}");
         }
         let long = format!(
-            r#"{{"findings":[{{"severity":"minor","area":"code","location":"-","summary":"{}"}}]}}"#,
+            r#"{{"result":"pass","findings":[{{"severity":"minor","area":"code","location":"-","summary":"{}"}}]}}"#,
             "x".repeat(MAX_SUMMARY_CHARS + 1)
         );
         assert!(parse_review(&long).is_err());
         assert!(parse_review(&" ".repeat(MAX_REPORT_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn parse_review_rejects_a_result_that_disagrees_with_the_findings() {
+        for (raw, why) in [
+            (
+                report("fail", &[]),
+                "a fail needs at least one blocker or should_fix",
+            ),
+            (
+                report("fail", &["minor", "follow_up"]),
+                "minor and follow_up never fail",
+            ),
+            (
+                report("pass", &["blocker"]),
+                "a pass cannot carry a blocker or should_fix",
+            ),
+            (
+                report("pass", &["minor", "should_fix"]),
+                "a pass cannot carry a blocker or should_fix",
+            ),
+        ] {
+            let e = parse_review(&raw).unwrap_err().to_string();
+            assert!(e.contains(why), "{raw}: {e}");
+        }
+        let e = parse_review("{}").unwrap_err().to_string();
+        assert!(
+            e.contains("blocker|should_fix|minor|follow_up") && e.contains("result"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn stored_verdicts_from_before_the_severity_bar_still_read() {
+        let legacy = r#"{"findings":[
+            {"severity":"minor","area":"code","location":"a.rs:1","summary":"nit"},
+            {"severity":"blocking","area":"plan","location":"-","summary":"missed"}]}"#;
+        let r = ReviewReport::from_stored(legacy).unwrap();
+        assert_eq!(r.count(Severity::Blocker), 1);
+        assert_eq!(r.count(Severity::Minor), 1);
+        assert!(!r.pass(), "a blocking finding fails a legacy verdict");
+        assert!(parse_review(legacy).is_err(), "submissions are strict");
+        let clean =
+            r#"{"findings":[{"severity":"minor","area":"code","location":"-","summary":"n"}]}"#;
+        assert!(ReviewReport::from_stored(clean).unwrap().pass());
+        let new = report("fail", &["should_fix"]);
+        assert!(!ReviewReport::from_stored(&new).unwrap().pass());
+        assert!(ReviewReport::from_stored("not json").is_err());
+    }
+
+    #[test]
+    fn scope_section_is_required() {
+        assert!(scope_section("# P\n\n## Scope\n\nIn: x.\n\n## VALIDATION\n1. a\n").is_ok());
+        assert!(scope_section("### Scope\n- in: x\n").is_ok());
+        assert!(scope_section("## scope\nx\n").is_ok());
+        let e = scope_section("# P\n\n## VALIDATION\n1. a\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no Scope section"), "{e}");
+        let e = scope_section("## Scope\n\n   \n## VALIDATION\n1. a\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("Scope section is empty"), "{e}");
+        assert!(scope_section("## Scope\n").is_err());
+        assert!(
+            scope_section("```\n## Scope\nin\n```\n## VALIDATION\n1. a\n").is_err(),
+            "a heading inside a fence does not count"
+        );
+        assert!(scope_section("## Scopes\nx\n").is_err());
+        assert!(
+            scope_section("## Scope\n```\n# not a heading\n```\n").is_ok(),
+            "a fence is content, and its lines are not headings"
+        );
+        assert!(
+            scope_section("## Scope\n### Sub\ntext\n").is_ok(),
+            "a deeper heading stays inside"
+        );
     }
 
     #[test]

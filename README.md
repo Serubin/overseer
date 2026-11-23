@@ -206,11 +206,12 @@ the plain flow above. Every step is a worker in the task worktree, started by `s
 state change goes through `sr`.
 
 1. **Plan.** `sr task start T-1` starts a planner on the planner model with a plan-only spec.
-   The planner writes a plan ending in a `## VALIDATION` section that lists the exact commands
-   and checks that must pass, stores it with `sr plan submit --file plan.md`, asks through
-   Orca, and stops. The task is `waiting` on `plan_approval`. When the planner and builder
-   settings are the same model and effort, one builder session (kept open) plans and then
-   builds instead, as before.
+   The planner writes a plan with a `## Scope` section (the edge cases and threat model in
+   scope, and what is explicitly out of scope) that ends in a `## VALIDATION` section listing
+   the exact commands and checks that must pass, stores it with `sr plan submit --file plan.md`
+   (refused without both sections), asks through Orca, and stops. The task is `waiting` on
+   `plan_approval`. When the planner and builder settings are the same model and effort, one
+   builder session (kept open) plans and then builds instead, as before.
 2. **Approve.** The coordinator shows the user a summary (`sr plan show T-1 --summary`: the
    revision, sha256 and every VALIDATION step), and the full text on request, then records
    the user's decision:
@@ -235,11 +236,26 @@ state change goes through `sr`.
    task `todo`; `sr task start T-1` restarts it to revise the plan.
 3. **Build.** The builder implements the approved plan, commits, and sends `worker_done`.
 4. **Review.** `sr task advance T-1` checks the worktree is clean and starts a fresh reviewer
-   on the commits from the trunk to `HEAD`. The reviewer never edits code. It submits JSON
-   findings with `sr review submit --dispatch <id> --file findings.json`; any `blocking`
-   finding fails the review. On a fail, the next `sr task advance` sends the findings to the
-   builder's terminal (or a fresh builder if that terminal is gone), and the cycle repeats.
-   The review round after a failed one runs on the `re-review` setting.
+   on the commits from the trunk to `HEAD`, judged against the plan's Scope. The reviewer never
+   edits code. It submits JSON with `sr review submit --dispatch <id> --file report.json`:
+   `{"result":"pass|fail","findings":[...]}`, each finding rated `blocker`, `should_fix`,
+   `minor` or `follow_up`. A review fails if and only if it has a `blocker` or `should_fix`
+   finding, and sr rejects a `fail` without one or a `pass` with one. `blocker`: in scope and
+   breaks correctness or security, misses a plan requirement, or a VALIDATION step cannot
+   pass. `should_fix`: in scope, a real defect that does not break the change. `minor`: nits.
+   `follow_up`: a real issue outside the plan's Scope or in code the change did not touch;
+   it never fails a review. Verdicts stored before this bar read `blocking` as `blocker`.
+   On a fail, the next `sr task advance` sends the blocker and should_fix findings (and a
+   count of the others withheld) to the builder's terminal, or a fresh builder if that
+   terminal is gone. The builder fixes only those findings with the smallest change; if a fix
+   needs behaviour beyond the approved plan it submits a plan revision and asks.
+   **Re-review.** Any review after the first on the same approved plan (after a failed review,
+   or after a failed validation gate) runs on the `re-review` setting. Its spec holds the
+   plan, the prior blocking findings (or the failed gate steps) and the delta from the last
+   reviewed commit to `HEAD`, never the brief or the full diff. It checks that each prior
+   finding is closed and fails only on a regression the delta introduced; anything else is
+   `follow_up`. If the last reviewed commit is no longer an ancestor of `HEAD` (the builder
+   amended or rebased), sr prints that and runs a full review on the `reviewer` setting.
 5. **Validation gate.** Once a review passes, `sr task advance` starts a fresh validator at the
    reviewed commit. It runs every VALIDATION step and submits one result per step with
    `sr validate submit`. All must pass. A failure goes back to the builder, and review runs
@@ -259,8 +275,9 @@ that attempt then ends without a verdict and cannot submit again, and the next
 files, so a side effect becomes a failed step rather than a lost attempt. Untracked files
 that appeared since the reviewer or validator started are listed in the verdict event but do
 not reject it: unignored ones, and ignored ones outside build output (a `conftest.py` in an
-ignored `notes/`, say). Three failed rounds (reviews and gates) against one approved plan, or
-three reviewers or validators in a row that end without a verdict, make the task
+ignored `notes/`, say). `pipeline.max_failed_rounds` failed rounds (reviews and gates; default
+2) against one approved plan, or three reviewers or validators in a row that end without a
+verdict, make the task
 `needs_attention`; after the user decides, `sr task advance T-1 --allow-another-round`
 records that and continues.
 
@@ -281,8 +298,8 @@ its own.
 |---|---|---|---|
 | `planner` | writes the plan of a build or debug task | `claude-opus-5-5` | `medium` |
 | `builder` | builds the approved plan; misc tasks | `claude-sonnet-5-5` | `high` |
-| `reviewer` | first review round, or after a passed one | `claude-opus-5-5` | `high` |
-| `re-review` | a review round after a failed one | `claude-sonnet-5-5` | `high` |
+| `reviewer` | the first review on an approved plan, and a full review after rewritten history | `claude-opus-5-5` | `high` |
+| `re-review` | any review after the first on the same approved plan | `claude-sonnet-5-5` | `high` |
 | `validator` | the validation gate | `claude-haiku-5-5` | `high` |
 
 ```toml
@@ -293,19 +310,24 @@ effort = "high"
 [coordinator]                       # not used by sr; read by the coordinator skill
 subagent_model = "claude-sonnet-5-5"
 code_review_model = "claude-opus-5-5"
+
+[pipeline]
+max_failed_rounds = 2               # failed rounds before the task needs you; 1 to 20
 ```
 
 ```sh
 sr config show                     # every key, its value, and whether it came from the file
 sr config set re-review.effort max # edits the file, keeping comments and other keys
+sr config set pipeline.max_failed_rounds 3
 ```
 
 sr does not use the `[coordinator]` keys. The coordinator picks its own subagents' models
 from `sr config show`: `coordinator.subagent_model` for ordinary subagents (research,
 exploration, critique passes) and `coordinator.code_review_model` for code-review subagents.
 
-Efforts are `low`, `medium`, `high`, `xhigh` and `max`. A malformed file, an unknown section
-or key, or a bad value is an error naming the file and the key; it is never ignored. Fix
+Efforts are `low`, `medium`, `high`, `xhigh` and `max`; `max_failed_rounds` is a TOML integer.
+A malformed file, an unknown section or key, or a bad value is an error naming the file and
+the key; it is never ignored. Fix
 rounds after review or validation run in the builder's terminal and keep its model, since Orca
 takes no `--model` with `--terminal`; a build reuses an earlier builder terminal only when its
 model and effort match. If Orca refuses a model and effort pair, the start fails with Orca's

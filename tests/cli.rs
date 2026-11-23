@@ -3337,7 +3337,7 @@ fn manual_done_is_not_preempted_by_detection() {
 
 // ---- build and debug pipeline (D-14) ------------------------------------------------------
 
-const PLAN_MD: &str = "# Plan\n\nDo the thing.\n\n## VALIDATION\n\n1. `cargo test` passes.\n2. The CLI prints help.\n";
+const PLAN_MD: &str = "# Plan\n\nDo the thing.\n\n## Scope\n\nIn: the thing. Out: everything else.\n\n## VALIDATION\n\n1. `cargo test` passes.\n2. The CLI prints help.\n";
 
 /// Drives one build task through Orca messages and worker states the fake serves.
 struct Pipe<'a> {
@@ -3440,6 +3440,16 @@ fn starts(env: &Env) -> Vec<String> {
         .collect()
 }
 
+fn attempt_config_role(env: &Env, dispatch: &str) -> String {
+    let conn = rusqlite::Connection::open(&env.db).unwrap();
+    conn.query_row(
+        "SELECT config_role FROM attempt WHERE orca_dispatch_id = ?1",
+        [dispatch],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
 fn db_events(env: &Env, kind: &str) -> Vec<String> {
     let conn = rusqlite::Connection::open(&env.db).unwrap();
     let mut stmt = conn
@@ -3451,8 +3461,10 @@ fn db_events(env: &Env, kind: &str) -> Vec<String> {
         .unwrap()
 }
 
-const BLOCKING: &str = r#"{"findings":[{"severity":"blocking","area":"code","location":"a.rs:1","summary":"UNIQUE-FINDING breaks parsing","detail":"why"},{"severity":"minor","area":"plan","location":"-","summary":"nit"}]}"#;
-const CLEAN: &str = r#"{"findings":[]}"#;
+const BLOCKING: &str = r#"{"result":"fail","findings":[{"severity":"blocker","area":"code","location":"a.rs:1","summary":"UNIQUE-FINDING breaks parsing","detail":"why"},{"severity":"minor","area":"plan","location":"-","summary":"nit"}]}"#;
+const CLEAN: &str = r#"{"result":"pass","findings":[]}"#;
+/// A should_fix with a minor and a follow_up: fails the review, and only the first is sent on.
+const MIXED: &str = r#"{"result":"fail","findings":[{"severity":"should_fix","area":"code","location":"b.rs:2","summary":"SHOULD-FIX-ME wrong error path"},{"severity":"minor","area":"code","location":"b.rs:3","summary":"MINOR-NIT naming"},{"severity":"follow_up","area":"code","location":"c.rs:4","summary":"FOLLOW-UP-LATER old module"}]}"#;
 
 /// Starts T-1 (build), submits PLAN_MD as r1 and approves it; returns the sha256.
 fn planned_and_approved(env: &Env, p: &mut Pipe) -> String {
@@ -3484,6 +3496,7 @@ fn planned_and_approved_as(env: &Env, p: &mut Pipe, done_when: &str) -> String {
 #[test]
 fn build_task_runs_plan_review_and_validation_to_ready() {
     let env = setup(true);
+    env.sr(&["config", "set", "pipeline.max_failed_rounds", "3"]);
     env.init();
     env.sr(&[
         "task",
@@ -3669,12 +3682,15 @@ fn build_task_runs_plan_review_and_validation_to_ready() {
     assert_eq!(t["pipeline"]["failed_rounds"], 1);
     assert_eq!(
         t["pipeline"]["review"]["report"]["findings"][0]["severity"],
-        "blocking"
+        "blocker"
     );
+    let shown = env.sr(&["task", "show", "T-1"]);
     assert!(
-        env.sr(&["task", "show", "T-1"])
-            .contains("[blocking] code a.rs:1 - UNIQUE-FINDING")
+        shown.contains("[blocker] code a.rs:1 - UNIQUE-FINDING"),
+        "{shown}"
     );
+    assert!(shown.contains("failed rounds 1/3"), "{shown}");
+    assert_eq!(t["pipeline"]["review"]["result"], "fail");
     env.sr(&["task", "advance", "T-1"]);
     let fu = starts(&env).last().unwrap().clone();
     assert!(
@@ -3685,6 +3701,14 @@ fn build_task_runs_plan_review_and_validation_to_ready() {
     let open = spec.find("<<<SR-FINDINGS-").unwrap();
     assert!(spec[open..].contains("UNIQUE-FINDING"));
     assert!(spec.find("## Fixed constraints").unwrap() < open);
+    assert!(
+        spec[open..].contains("1 minor and 0 follow_up finding(s) not sent"),
+        "the builder is told how many findings were withheld"
+    );
+    assert!(
+        !spec.contains("] code - nit"),
+        "the minor finding is withheld"
+    );
     assert!(db_events(&env, "findings_sent")[0].contains("terminal term_b"));
     p.live("ctx_fake4", "term_b");
     assert_eq!(p.stage(), "building");
@@ -3694,11 +3718,22 @@ fn build_task_runs_plan_review_and_validation_to_ready() {
     p.done("ctx_fake4", "succeeded", true);
     env.sr(&["task", "advance", "T-1"]);
     p.live("ctx_fake5", "term_r2");
+    let re_spec = fs::read_to_string(env.root.join("spec5.md")).unwrap();
+    assert!(re_spec.contains("re-review, round 2"), "{re_spec}");
+    let fixed = git(&p.wt, &["rev-parse", "HEAD"]);
     assert!(
-        fs::read_to_string(env.root.join("spec5.md"))
-            .unwrap()
-            .contains("review, round 2")
+        re_spec.contains(&format!("git -C {} diff {head}..{fixed}", p.wt.display())),
+        "the delta is the fix since the last reviewed commit: {re_spec}"
     );
+    assert!(!re_spec.contains("<<<SR-BRIEF-") && !re_spec.contains("diff --git"));
+    let findings = re_spec.find("<<<SR-FINDINGS-").unwrap();
+    assert!(re_spec[findings..].contains("UNIQUE-FINDING breaks parsing"));
+    assert!(
+        !re_spec[findings..].contains("nit"),
+        "only blocking findings"
+    );
+    assert_eq!(attempt_config_role(&env, "ctx_fake5"), "re-review");
+    assert_eq!(attempt_config_role(&env, "ctx_fake3"), "reviewer");
     p.commit("sneaky.rs");
     assert!(refused(&p.submit("review", "ctx_fake5", CLEAN)).contains("verdict rejected"));
     assert!(db_events(&env, "verdict_rejected")[0].contains("HEAD moved"));
@@ -3772,11 +3807,17 @@ fn build_task_runs_plan_review_and_validation_to_ready() {
     p.done("ctx_fake8", "succeeded", true);
     assert_eq!(p.stage(), "awaiting_review");
     env.sr(&["task", "advance", "T-1"]);
+    let spec9 = fs::read_to_string(env.root.join("spec9.md")).unwrap();
+    assert!(spec9.contains("re-review, round 3"), "{spec9}");
     assert!(
-        fs::read_to_string(env.root.join("spec9.md"))
-            .unwrap()
-            .contains("review, round 3")
+        spec9.contains("STEP2-BOOM") && spec9.contains("Step 2 (fail)"),
+        "after a failed gate the prior findings are the failed steps: {spec9}"
     );
+    assert!(
+        !spec9.contains("Step 1 (pass)"),
+        "passed steps are not findings"
+    );
+    assert_eq!(attempt_config_role(&env, "ctx_fake9"), "re-review");
     p.live("ctx_fake9", "term_r3");
     ok(&p.submit("review", "ctx_fake9", CLEAN));
     p.done("ctx_fake9", "succeeded", false);
@@ -3905,14 +3946,11 @@ fn request_changes_needs_a_new_revision_and_approval() {
     );
 }
 
-#[test]
-fn round_limit_needs_the_user() {
-    let env = setup(true);
-    let mut p = Pipe::new(&env, "T-1");
-    planned_and_approved(&env, &mut p);
+/// Fails `cap` review rounds in a row and returns at `stuck_round_limit`.
+fn fail_rounds(env: &Env, p: &mut Pipe, cap: usize) {
     let mut n = 1;
     let mut builder = "ctx_fake1".to_owned();
-    for round in 0..3 {
+    for round in 0..cap {
         p.commit(&format!("r{round}.rs"));
         p.done(&builder, "succeeded", true);
         env.sr(&["task", "advance", "T-1"]);
@@ -3921,17 +3959,31 @@ fn round_limit_needs_the_user() {
         p.live(&reviewer, "term_r");
         ok(&p.submit("review", &reviewer, BLOCKING));
         p.done(&reviewer, "succeeded", false);
-        if round < 2 {
+        if round + 1 < cap {
+            assert_eq!(p.stage(), "review_failed", "round {round}");
             env.sr(&["task", "advance", "T-1"]);
             n += 1;
             builder = format!("ctx_fake{n}");
             p.live(&builder, "term_b");
         }
     }
+}
+
+#[test]
+fn round_limit_needs_the_user() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved(&env, &mut p);
+    fail_rounds(&env, &mut p, 2);
     let t = env.task("T-1");
     assert_eq!(t["task"]["status"], "needs_attention");
     assert_eq!(t["pipeline"]["stage"], "stuck_round_limit");
-    assert_eq!(t["pipeline"]["failed_rounds"], 3);
+    assert_eq!(t["pipeline"]["failed_rounds"], 2);
+    assert_eq!(t["pipeline"]["max_failed_rounds"], 2, "the default is 2");
+    assert!(
+        env.sr(&["task", "show", "T-1"])
+            .contains("failed rounds 2/2")
+    );
     let e = env.sr_err(&["task", "advance", "T-1"]);
     assert!(e.contains("--allow-another-round"), "{e}");
     assert!(
@@ -3946,6 +3998,190 @@ fn round_limit_needs_the_user() {
         env.sr_err(&["task", "advance", "T-1", "--allow-another-round"])
             .contains("only for a task at its round limit")
     );
+}
+
+#[test]
+fn round_limit_follows_the_configured_cap() {
+    let env = setup(true);
+    env.sr(&["config", "set", "pipeline.max_failed_rounds", "3"]);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved(&env, &mut p);
+    fail_rounds(&env, &mut p, 2);
+    assert_eq!(
+        p.stage(),
+        "review_failed",
+        "two failures are under a cap of 3"
+    );
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake5", "term_b");
+    p.commit("r9.rs");
+    p.done("ctx_fake5", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake6", "term_r");
+    ok(&p.submit("review", "ctx_fake6", BLOCKING));
+    p.done("ctx_fake6", "succeeded", false);
+    let t = env.task("T-1");
+    assert_eq!(t["pipeline"]["stage"], "stuck_round_limit");
+    assert_eq!(t["pipeline"]["max_failed_rounds"], 3);
+    assert!(
+        env.sr(&["task", "show", "T-1"])
+            .contains("failed rounds 3/3")
+    );
+}
+
+#[test]
+fn a_bad_round_cap_is_an_error_even_for_status_paths() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved(&env, &mut p);
+    let cfg = env.root.join("config.toml");
+    for bad in ["0", "21", "-1", "\"3\""] {
+        fs::write(&cfg, format!("[pipeline]\nmax_failed_rounds = {bad}\n")).unwrap();
+        for args in [&["task", "list"][..], &["task", "show", "T-1"]] {
+            let e = env.sr_err(args);
+            assert!(
+                e.contains(&format!("{}:", cfg.display()))
+                    && e.contains("`pipeline.max_failed_rounds`"),
+                "{bad} {args:?}: {e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_review_result_must_match_its_findings() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved(&env, &mut p);
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_r1");
+    let minor = r#"{"severity":"minor","area":"code","location":"-","summary":"nit"}"#;
+    let blocker = r#"{"severity":"blocker","area":"code","location":"-","summary":"bad"}"#;
+    let e = refused(&p.submit(
+        "review",
+        "ctx_fake2",
+        &format!(r#"{{"result":"fail","findings":[{minor}]}}"#),
+    ));
+    assert!(
+        e.contains("a fail needs at least one blocker or should_fix"),
+        "{e}"
+    );
+    let e = refused(&p.submit(
+        "review",
+        "ctx_fake2",
+        &format!(r#"{{"result":"pass","findings":[{blocker}]}}"#),
+    ));
+    assert!(
+        e.contains("a pass cannot carry a blocker or should_fix"),
+        "{e}"
+    );
+    let e = refused(&p.submit("review", "ctx_fake2", r#"{"findings":[]}"#));
+    assert!(
+        e.contains("not a review report") && e.contains("follow_up"),
+        "{e}"
+    );
+    let old = refused(&p.submit("review", "ctx_fake2", r#"{"result":"fail","findings":[{"severity":"blocking","area":"code","location":"-","summary":"x"}]}"#));
+    assert!(old.contains("not a review report"), "{old}");
+    let out = ok(&p.submit(
+        "review",
+        "ctx_fake2",
+        &format!(r#"{{"result":"pass","findings":[{minor}]}}"#),
+    ));
+    assert!(
+        out.contains("pass: 0 blocker, 0 should_fix, 1 minor, 0 follow_up"),
+        "{out}"
+    );
+    p.done("ctx_fake2", "succeeded", false);
+    assert_eq!(
+        p.stage(),
+        "awaiting_validation",
+        "minor findings never fail a review"
+    );
+}
+
+#[test]
+fn a_fix_round_sends_only_blocking_findings_and_a_follow_up_never_fails() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved(&env, &mut p);
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_r1");
+    let out = ok(&p.submit("review", "ctx_fake2", MIXED));
+    assert!(
+        out.contains("fail: 0 blocker, 1 should_fix, 1 minor, 1 follow_up"),
+        "{out}"
+    );
+    p.done("ctx_fake2", "succeeded", false);
+    env.sr(&["task", "advance", "T-1"]);
+    let spec = fs::read_to_string(env.root.join("spec3.md")).unwrap();
+    assert!(spec.contains("SHOULD-FIX-ME"), "{spec}");
+    assert!(
+        !spec.contains("MINOR-NIT") && !spec.contains("FOLLOW-UP-LATER"),
+        "{spec}"
+    );
+    assert!(
+        spec.contains("1 minor and 1 follow_up finding(s) not sent"),
+        "{spec}"
+    );
+    assert!(spec.contains("smallest change that closes it"));
+}
+
+#[test]
+fn amended_history_falls_back_to_a_full_review() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved(&env, &mut p);
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_r1");
+    ok(&p.submit("review", "ctx_fake2", BLOCKING));
+    p.done("ctx_fake2", "succeeded", false);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake3", "term_b");
+    fs::write(p.wt.join("one.rs"), "amended\n").unwrap();
+    git(&p.wt, &["add", "one.rs"]);
+    git(&p.wt, &["commit", "-q", "--amend", "-m", "one.rs"]);
+    p.done("ctx_fake3", "succeeded", true);
+    let out = env.sr(&["task", "advance", "T-1"]);
+    assert!(
+        out.contains("full review: the last reviewed commit") && out.contains("not an ancestor"),
+        "{out}"
+    );
+    let spec = fs::read_to_string(env.root.join("spec4.md")).unwrap();
+    assert!(spec.contains("<<<SR-BRIEF-") && spec.contains("review, round 2"));
+    assert!(!spec.contains("re-review"), "{spec}");
+    assert_eq!(attempt_config_role(&env, "ctx_fake4"), "reviewer");
+}
+
+#[test]
+fn a_plan_without_a_scope_section_is_refused() {
+    let env = setup(true);
+    env.init();
+    env.sr(&["task", "add", "Build it", "--kind", "build", "--brief", "x"]);
+    env.sr(&["task", "start", "T-1"]);
+    let p = Pipe::new(&env, "T-1");
+    let plan = env.root.join("plan.md");
+    fs::write(
+        &plan,
+        "# Plan\n\n## VALIDATION\n\n1. `cargo test` passes.\n",
+    )
+    .unwrap();
+    let e = refused(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    assert!(e.contains("no Scope section"), "{e}");
+    fs::write(
+        &plan,
+        "# Plan\n\n## Scope\n\n## VALIDATION\n\n1. `cargo test` passes.\n",
+    )
+    .unwrap();
+    let e = refused(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    assert!(e.contains("Scope section is empty"), "{e}");
+    fs::write(&plan, PLAN_MD).unwrap();
+    ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
 }
 
 #[test]
@@ -3964,7 +4200,12 @@ fn pipeline_commands_have_help() {
         env.sr(&["task", "advance", "--help"])
             .contains("--allow-another-round")
     );
-    assert!(env.sr(&["review", "submit", "--help"]).contains("blocking"));
+    let help = env.sr(&["review", "submit", "--help"]);
+    assert!(
+        help.contains("blocker|should_fix|minor|follow_up"),
+        "{help}"
+    );
+    assert!(help.contains("\"result\""), "{help}");
     assert!(
         env.sr(&["validate", "submit", "--help"])
             .contains("VALIDATION step")
@@ -4018,6 +4259,7 @@ fn auto_detect_closes_a_pushed_ready_task() {
 #[test]
 fn pushed_pipeline_task_closes_only_once_ready() {
     let env = setup(true);
+    env.sr(&["config", "set", "pipeline.max_failed_rounds", "3"]);
     let mut p = Pipe::new(&env, "T-1");
     planned_and_approved_as(&env, &mut p, "pushed");
     let still_open = |p: &Pipe, stage: &str| {
@@ -4171,7 +4413,7 @@ fn pushed_pipeline_task_stays_open_while_validating_or_stuck() {
     ok(&p.submit("validate", "ctx_fake3", fail));
     p.done("ctx_fake3", "succeeded", false);
     let mut n = 3;
-    for round in 0..2 {
+    for round in 0..1 {
         env.sr(&["task", "advance", "T-1"]);
         n += 1;
         let builder = format!("ctx_fake{n}");
@@ -4714,6 +4956,7 @@ fn config_show_and_set() {
         ("validator.model", "claude-haiku-5-5"),
         ("coordinator.subagent_model", "claude-sonnet-5-5"),
         ("coordinator.code_review_model", "claude-opus-5-5"),
+        ("pipeline.max_failed_rounds", "2"),
     ] {
         let line = out
             .lines()
@@ -4744,6 +4987,22 @@ fn config_show_and_set() {
     assert_eq!(get("validator.model")["source"], "file");
     assert_eq!(get("builder.effort")["source"], "file");
     assert_eq!(get("builder.model")["source"], "default");
+    env.sr(&["config", "set", "pipeline.max_failed_rounds", "4"]);
+    let text = fs::read_to_string(&cfg).unwrap();
+    assert!(
+        text.contains("max_failed_rounds = 4") && text.contains("# mine"),
+        "{text}"
+    );
+    let shown = env.sr(&["config", "show"]);
+    let line = shown
+        .lines()
+        .find(|l| l.starts_with("pipeline.max_failed_rounds "))
+        .unwrap();
+    assert!(line.contains(" 4 ") && line.ends_with("file"), "{line}");
+    assert!(
+        env.sr_err(&["config", "set", "pipeline.max_failed_rounds", "0"])
+            .contains("`pipeline.max_failed_rounds`")
+    );
 
     assert!(
         env.sr_err(&["config", "set", "planner.modle", "x"])

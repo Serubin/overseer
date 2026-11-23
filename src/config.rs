@@ -18,7 +18,7 @@ pub enum ConfigRole {
     Builder,
     #[serde(rename = "reviewer")]
     Reviewer,
-    /// A review round after a failed one.
+    /// Any review after the first on the same approved plan: it judges only the fix.
     #[serde(rename = "re-review")]
     ReReview,
     #[serde(rename = "validator")]
@@ -71,6 +71,11 @@ const COORDINATOR_KEYS: [(&str, &str); 2] = [
     ("code_review_model", "claude-opus-5-5"),
 ];
 const ROLE_KEYS: [&str; 2] = ["model", "effort"];
+const PIPELINE: &str = "pipeline";
+const MAX_ROUNDS_KEY: &str = "max_failed_rounds";
+/// Failed review or validation verdicts against one approved plan before the task needs the user.
+pub const DEFAULT_FAILED_ROUND_CAP: usize = 2;
+const MAX_ROUNDS_CEILING: i64 = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -175,6 +180,7 @@ pub struct Config {
     pub exists: bool,
     roles: Vec<Setting>,
     coordinator: Vec<Entry>,
+    max_failed_rounds: (usize, Source),
 }
 
 impl Config {
@@ -184,6 +190,10 @@ impl Config {
             .find(|s| s.role == r)
             .cloned()
             .expect("every role has a setting")
+    }
+
+    pub fn max_failed_rounds(&self) -> usize {
+        self.max_failed_rounds.0
     }
 
     /// Every key with its effective value, roles first, in file order.
@@ -202,6 +212,11 @@ impl Config {
             });
         }
         out.extend(self.coordinator.iter().cloned());
+        out.push(Entry {
+            key: format!("{PIPELINE}.{MAX_ROUNDS_KEY}"),
+            value: self.max_failed_rounds.0.to_string(),
+            source: self.max_failed_rounds.1,
+        });
         out
     }
 }
@@ -271,12 +286,47 @@ pub fn load_from(path: &Path) -> Result<Config> {
             }
         })
         .collect();
+    let max_failed_rounds = match doc
+        .get(PIPELINE)
+        .and_then(|i| i.as_table_like())
+        .and_then(|t| t.get(MAX_ROUNDS_KEY))
+        .and_then(Item::as_integer)
+    {
+        Some(n) => (n as usize, Source::File),
+        None => (DEFAULT_FAILED_ROUND_CAP, Source::Default),
+    };
     Ok(Config {
         path: path.to_owned(),
         exists: text.is_some(),
         roles,
         coordinator,
+        max_failed_rounds,
     })
+}
+
+/// The configured failed-round limit. Re-read only when the file's mtime or size changes, so a
+/// status listing does not parse the file per task and `sr ui` still sees edits.
+pub fn max_failed_rounds() -> Result<usize> {
+    use std::sync::Mutex;
+    use std::time::SystemTime;
+    type Stamp = (PathBuf, Option<(SystemTime, u64)>);
+    static CACHE: Mutex<Option<(Stamp, usize)>> = Mutex::new(None);
+    let path = path()?;
+    let stamp: Stamp = (
+        path.clone(),
+        std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok().map(|t| (t, m.len()))),
+    );
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((s, n)) = cache.as_ref()
+        && *s == stamp
+    {
+        return Ok(*n);
+    }
+    let n = load_from(&path)?.max_failed_rounds();
+    *cache = Some((stamp, n));
+    Ok(n)
 }
 
 fn str_at<'a>(doc: &'a DocumentMut, section: &str, key: &str) -> Option<&'a str> {
@@ -290,13 +340,17 @@ fn parse(path: &Path, text: &str) -> Result<DocumentMut> {
         .parse()
         .map_err(|e| anyhow::anyhow!("{file}: not valid TOML: {e}"))?;
     for (section, item) in doc.iter() {
+        if section == PIPELINE {
+            check_pipeline(&file.to_string(), item)?;
+            continue;
+        }
         let keys: &[&str] = if section == COORDINATOR {
             &["subagent_model", "code_review_model"]
         } else if ConfigRole::parse(section).is_some() {
             &ROLE_KEYS
         } else {
             bail!(
-                "{file}: unknown section `{section}`; known: {}, {COORDINATOR}",
+                "{file}: unknown section `{section}`; known: {}, {COORDINATOR}, {PIPELINE}",
                 ConfigRole::ALL.map(ConfigRole::as_str).join(", ")
             );
         };
@@ -317,6 +371,31 @@ fn parse(path: &Path, text: &str) -> Result<DocumentMut> {
         }
     }
     Ok(doc)
+}
+
+fn check_pipeline(file: &str, item: &Item) -> Result<()> {
+    let table = item
+        .as_table_like()
+        .with_context(|| format!("{file}: `{PIPELINE}` must be a table"))?;
+    for (key, value) in table.iter() {
+        if key != MAX_ROUNDS_KEY {
+            bail!(
+                "{file}: unknown key `{PIPELINE}.{key}`; known in [{PIPELINE}]: {MAX_ROUNDS_KEY}"
+            );
+        }
+        let n = value
+            .as_integer()
+            .with_context(|| format!("{file}: `{PIPELINE}.{key}` must be an integer"))?;
+        check_rounds(n).with_context(|| format!("{file}: `{PIPELINE}.{key}`"))?;
+    }
+    Ok(())
+}
+
+fn check_rounds(n: i64) -> Result<()> {
+    if !(1..=MAX_ROUNDS_CEILING).contains(&n) {
+        bail!("must be a whole number from 1 to {MAX_ROUNDS_CEILING} (got {n})");
+    }
+    Ok(())
 }
 
 fn check_value(key: &str, v: &str) -> Result<()> {
@@ -354,6 +433,7 @@ pub fn known_keys() -> Vec<String> {
         .flat_map(|r| ROLE_KEYS.map(|k| format!("{r}.{k}")))
         .collect();
     keys.extend(COORDINATOR_KEYS.map(|(k, _)| format!("{COORDINATOR}.{k}")));
+    keys.push(format!("{PIPELINE}.{MAX_ROUNDS_KEY}"));
     keys
 }
 
@@ -366,7 +446,16 @@ pub fn set(path: &Path, key: &str, value: &str) -> Result<()> {
         );
     }
     let (section, field) = key.split_once('.').expect("known keys are dotted");
-    check_value(field, value).with_context(|| format!("`{key}`"))?;
+    let item = if section == PIPELINE {
+        let n: i64 = value
+            .parse()
+            .with_context(|| format!("`{key}`: {value:?} is not a whole number"))?;
+        check_rounds(n).with_context(|| format!("`{key}`"))?;
+        toml_edit::value(n)
+    } else {
+        check_value(field, value).with_context(|| format!("`{key}`"))?;
+        toml_edit::value(value)
+    };
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let old = match std::fs::read_to_string(&target) {
         Ok(t) => Some(t),
@@ -383,7 +472,7 @@ pub fn set(path: &Path, key: &str, value: &str) -> Result<()> {
     let table = doc[section]
         .as_table_like_mut()
         .with_context(|| format!("{}: `{section}` must be a table", path.display()))?;
-    table.insert(field, toml_edit::value(value));
+    table.insert(field, item);
     let text = doc.to_string();
     parse(path, &text)?;
     write_atomic(&target, &text)
@@ -441,11 +530,68 @@ mod tests {
             assert_eq!(s.source_label(), "default");
         }
         let e = c.entries();
-        assert_eq!(e.len(), 12);
+        assert_eq!(e.len(), 13);
         assert!(e.iter().all(|e| e.source == Source::Default));
         assert_eq!(e[10].key, "coordinator.subagent_model");
         assert_eq!(e[10].value, "claude-sonnet-5-5");
         assert_eq!(e[11].value, "claude-opus-5-5");
+        assert_eq!(e[12].key, "pipeline.max_failed_rounds");
+        assert_eq!(e[12].value, "2");
+        assert_eq!(c.max_failed_rounds(), DEFAULT_FAILED_ROUND_CAP);
+    }
+
+    #[test]
+    fn max_failed_rounds_comes_from_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(&dir, "[pipeline]\nmax_failed_rounds = 4\n");
+        let c = load_from(&p).unwrap();
+        assert_eq!(c.max_failed_rounds(), 4);
+        let e = c
+            .entries()
+            .into_iter()
+            .find(|e| e.key == "pipeline.max_failed_rounds")
+            .unwrap();
+        assert_eq!((e.value.as_str(), e.source), ("4", Source::File));
+    }
+
+    #[test]
+    fn bad_max_failed_rounds_names_the_file_and_key() {
+        for text in [
+            "[pipeline]\nmax_failed_rounds = 0\n",
+            "[pipeline]\nmax_failed_rounds = 21\n",
+            "[pipeline]\nmax_failed_rounds = -1\n",
+            "[pipeline]\nmax_failed_rounds = \"3\"\n",
+            "[pipeline]\nmax_failed_rounds = 2.5\n",
+        ] {
+            let e = err(text);
+            assert!(
+                e.contains("config.toml: ") && e.contains("`pipeline.max_failed_rounds`"),
+                "{text:?}: {e}"
+            );
+        }
+        let e = err("[pipeline]\nrounds = 2\n");
+        assert!(e.contains("unknown key `pipeline.rounds`"), "{e}");
+        let e = err("pipeline = 2\n");
+        assert!(e.contains("`pipeline` must be a table"), "{e}");
+    }
+
+    #[test]
+    fn set_writes_max_failed_rounds_as_an_integer() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(&dir, "# keep me\n[builder]\neffort = \"medium\"\n");
+        set(&p, "pipeline.max_failed_rounds", "3").unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("# keep me"), "{text}");
+        assert!(text.contains("max_failed_rounds = 3"), "{text}");
+        assert_eq!(load_from(&p).unwrap().max_failed_rounds(), 3);
+        for bad in ["0", "abc", "21", "2.5"] {
+            let e = format!(
+                "{:#}",
+                set(&p, "pipeline.max_failed_rounds", bad).unwrap_err()
+            );
+            assert!(e.contains("`pipeline.max_failed_rounds`"), "{bad}: {e}");
+        }
+        assert_eq!(load_from(&p).unwrap().max_failed_rounds(), 3);
     }
 
     #[test]

@@ -424,6 +424,8 @@ except to add a `Superseded by` line.
   unseen, and a file present at the start is not listed even if a step changes it. The
   same tripwire limit applies to the restore a validator may run after a step's side effect.
   Plan and verdict text is stored in full in SQLite; the UI shows only the stage.
+- **Superseded by:** D-16 in part: the failed-round limit is configurable (default 2, not 3),
+  and a review after the first on one plan is a re-review of the fix only.
 
 ## D-15: A model per worker role, a separate planner, and token usage per attempt
 
@@ -461,3 +463,51 @@ except to add a `Superseded by` line.
   directory after start is found only if that directory is registered. The weighted cost uses
   fixed ratios relative to the input price, so it compares roles and tasks, not models with
   different prices.
+- **Superseded by:** D-16 in part: `re-review` is any review after the first on one approved
+  plan, not only a round after a failed one.
+
+## D-16: Converging review rounds
+
+- **Date:** 2026-11-23
+- **Decision:** The plan sets the review scope, findings carry a severity bar sr enforces, every
+  review after the first judges only the fix, and the failed-round cap is configurable.
+  - **Scope.** `sr plan submit` refuses a plan without a `## Scope` section (any heading level,
+    outside fences, with content): the edge cases and threat model in scope, and what is out of
+    scope. Reviewers judge against it; a real issue outside it is a `follow_up`.
+  - **Severity bar.** Findings are `blocker`, `should_fix`, `minor` or `follow_up`. A review
+    report carries `result: pass|fail`; the review fails if and only if it has a `blocker` or
+    `should_fix`, and `sr review submit` rejects a `fail` with no such finding and a `pass`
+    with one. The parse error leaves the attempt able to resubmit, like any malformed report.
+    The verdict summary reads `fail: 1 blocker, 2 should_fix, 0 minor, 1 follow_up`. The
+    builder's fix text lists only blocker and should_fix findings and counts the rest.
+  - **Legacy verdicts.** Stored bodies written before this change (`blocking`, `minor`, no
+    `result`) are read leniently: `blocking` is `blocker`, a missing `result` is derived from
+    the findings. The stored `verdict.result` column stays authoritative for the stage and the
+    round count, so old rows count as before. Only the submission path is strict.
+  - **Re-review.** A review is a re-review when a reviewer verdict already exists on the
+    approved plan (after a failed review, or after a failed validation gate). Its spec has the
+    plan, the prior blocking findings (or the failed gate steps) in a nonce-delimited block,
+    and the command `git diff <last reviewed>..<HEAD>`; no brief, no diff. It runs on the
+    `re-review` role, checks each prior finding is closed, and fails only on a regression the
+    delta introduced; anything else is `follow_up`. When the last reviewed commit is not an
+    ancestor of `HEAD`, sr says so and runs a full review on the `reviewer` role. A new
+    approved revision starts over with a full review and a zero round count.
+  - **Round cap.** `pipeline.max_failed_rounds` in config.toml, an integer from 1 to 20,
+    default 2 (was 3). Reaching it is `stuck_round_limit` as before. A bad value is an error
+    naming the file and key, also on status paths. `MAX_NO_VERDICT` stays 3.
+  - **Minimal fixes.** The fix spec tells the builder to fix only the listed findings with the
+    smallest change, add no screens, states, flows or options, and submit a plan revision
+    rather than build behaviour beyond the approved plan.
+  - **Coordinator skill.** `minor` and `follow_up` findings never start a round; several new
+    tasks are mapped by the modules they touch and overlapping ones stacked with `--base`;
+    `follow_up` findings are offered to the user as possible new tasks, batched.
+- **Why:** Rework chains ran up to six rounds (T-3 → T-7 → T-11 → T-14 → T-16 → T-17): each
+  fresh reviewer found new, deeper edge cases, nits alone triggered rounds, and fixes bred new
+  edge cases. On T-98, a review after a README-only validation fix re-reviewed everything and
+  found three new minors in unchanged code.
+- **Trade-off accepted:** sr cannot check that a re-review blocker sits in the fix delta; that
+  is the reviewer's instruction. Tasks already at two failed rounds when this ships become
+  `stuck_round_limit`; the user decides with `--allow-another-round`. A rewritten history
+  costs a full review. In-flight reviewers started from the old spec have their old-format
+  report rejected with the new shape. The config value is re-read when the file's mtime or
+  size changes, so a long-running `sr ui` follows edits.

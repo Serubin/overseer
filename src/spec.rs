@@ -119,6 +119,25 @@ struct Reviewer<'a> {
 }
 
 #[derive(Template)]
+#[template(path = "re_reviewer.md", escape = "none")]
+struct ReReviewer<'a> {
+    task_ref: &'a str,
+    title: &'a str,
+    kind: &'a str,
+    worktree: &'a str,
+    branch: &'a str,
+    round: usize,
+    last_reviewed: &'a str,
+    head_sha: &'a str,
+    plan_rev: i64,
+    plan_sha: &'a str,
+    plan: &'a str,
+    plan_nonce: &'a str,
+    findings: &'a str,
+    findings_nonce: &'a str,
+}
+
+#[derive(Template)]
 #[template(path = "validator.md", escape = "none")]
 struct Validator<'a> {
     task_ref: &'a str,
@@ -259,6 +278,37 @@ pub fn render_reviewer(
         plan_sha: sha(p.sha)?,
         plan: p.body,
         plan_nonce: &plan_nonce,
+    }
+    .render()?)
+}
+
+/// A review after the first on the same approved plan: it gets the prior blocking findings and
+/// the range from the last reviewed commit to `head_sha`, never the brief or the full diff.
+pub fn render_re_reviewer(
+    t: &TaskInfo<'_>,
+    p: &PlanInfo<'_>,
+    round: usize,
+    prior_findings: &str,
+    last_reviewed: &str,
+    head_sha: &str,
+) -> Result<String> {
+    let [plan_nonce, findings_nonce] = nonces::<2>(&[p.body, prior_findings])?;
+    let title = one_line(t.title);
+    Ok(ReReviewer {
+        task_ref: t.task_ref,
+        title: &title,
+        kind: t.kind,
+        worktree: t.worktree,
+        branch: t.branch,
+        round,
+        last_reviewed: sha(last_reviewed)?,
+        head_sha: sha(head_sha)?,
+        plan_rev: p.rev,
+        plan_sha: sha(p.sha)?,
+        plan: p.body,
+        plan_nonce: &plan_nonce,
+        findings: prior_findings,
+        findings_nonce: &findings_nonce,
     }
     .render()?)
 }
@@ -434,6 +484,8 @@ mod tests {
         assert!(out.contains("sr plan submit --file"));
         assert!(out.contains("sr plan status"));
         assert!(out.contains("Never run `sr plan approve`"));
+        assert!(out.contains("`## Scope` section"));
+        assert!(out.contains("what is explicitly out of scope"));
     }
 
     #[test]
@@ -446,6 +498,7 @@ mod tests {
         assert!(out.contains("`worker_done --outcome succeeded` and stop"));
         assert!(out.contains("Never run `sr plan approve`"));
         assert!(!out.contains("Build exactly the approved plan"));
+        assert!(out.contains("`## Scope` section"));
     }
 
     #[test]
@@ -463,6 +516,39 @@ mod tests {
     }
 
     #[test]
+    fn followup_spec_keeps_fixes_minimal() {
+        let out = render_builder_followup(&task(), &plan(), false, HOSTILE).unwrap();
+        assert!(out.contains("Fix only the listed\n   findings"));
+        assert!(out.contains("smallest change that closes it"));
+        assert!(out.contains("Add no new screens, states, flows,\n   options or refactors"));
+        assert!(out.contains("needs behaviour beyond the approved plan"));
+        assert!(out.contains("submit a new revision with\n   `sr plan submit` and ask"));
+        assert!(out.contains("checks only your\n   fix"));
+    }
+
+    #[test]
+    fn re_reviewer_spec_judges_only_the_fix() {
+        let out = render_re_reviewer(&task(), &plan(), 2, HOSTILE, "1111111", "2222222").unwrap();
+        check_blocks(&out, &["SR-PLAN", "SR-FINDINGS"]);
+        assert!(out.contains("git -C /r/.claude/worktrees/t-9 diff 1111111..2222222"));
+        assert!(out.contains("re-review, round 2"));
+        assert!(!out.contains("<<<SR-BRIEF-"), "no brief block");
+        assert!(!out.contains("diff --git"), "no diff text");
+        assert!(!out.contains("1111111...2222222"), "no full-range diff");
+        assert!(out.contains("is a `follow_up`"));
+        assert!(out.contains("Neither ever fails the review"));
+        assert!(out.contains("sr review submit --dispatch"));
+        assert!(out.contains("Never edit, create, delete or move tracked files"));
+        for word in ["blocker", "should_fix", "minor", "follow_up", "\"result\""] {
+            assert!(out.contains(word), "{word}");
+        }
+        let findings = out.find("<<<SR-FINDINGS-").unwrap();
+        assert!(out.find("## Fixed constraints").unwrap() < findings);
+        assert!(render_re_reviewer(&task(), &plan(), 2, "x", "HEAD; rm", "2222222").is_err());
+        assert!(render_re_reviewer(&task(), &plan(), 2, "x", "1111111", "bad").is_err());
+    }
+
+    #[test]
     fn reviewer_spec_names_the_range_and_embeds_no_diff() {
         let out = render_reviewer(&task(), &plan(), 3, "1111111", "2222222").unwrap();
         check_blocks(&out, &["SR-BRIEF", "SR-PLAN"]);
@@ -471,6 +557,17 @@ mod tests {
         assert!(out.contains("sr review submit --dispatch"));
         assert!(out.contains("Never edit, create, delete or move tracked files"));
         assert!(!out.contains("diff --git"));
+        for word in [
+            "blocker",
+            "should_fix",
+            "minor",
+            "follow_up",
+            "\"result\"",
+            "## Scope",
+        ] {
+            assert!(out.contains(word), "{word}");
+        }
+        assert!(out.contains("if and only if it has a `blocker` or `should_fix` finding"));
         assert!(render_reviewer(&task(), &plan(), 1, "HEAD; rm -rf /", "2222222").is_err());
     }
 

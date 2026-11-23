@@ -14,8 +14,7 @@ use crate::app::{
 };
 use crate::config::{self, ConfigRole, Overrides};
 use crate::pipeline::{
-    self, MAX_FAILED_ROUNDS, MAX_PLAN_BYTES, PipelineFacts, ReviewReport, Role, Stage,
-    ValidationReport,
+    self, MAX_PLAN_BYTES, PipelineFacts, ReviewReport, Role, Stage, StepOutcome, ValidationReport,
 };
 use crate::status::{self, Status};
 use crate::{cleanup, git, sha256, spec, store, worker};
@@ -363,6 +362,7 @@ pub fn plan_submit(ctx: &mut Ctx, file: &Path) -> Result<()> {
     require_open(&ctx.conn, &t)?;
     let body = read_input(file, MAX_PLAN_BYTES, "plan")?;
     let steps = pipeline::validation_steps(&body)?;
+    pipeline::scope_section(&body)?;
     let sha = sha256::hex(body.as_bytes());
     let builder: Option<i64> = {
         let facts = pipeline::load(&ctx.conn, id)?;
@@ -921,7 +921,7 @@ fn start_builder(
         None => spec::render_builder_build(&t.info(&worktree), &plan.info())?,
         Some(validation) => {
             let last = facts.attempts.last().context("no verdict to send")?;
-            let text = findings_text(&ctx.conn, last.id)?;
+            let text = findings_text(&ctx.conn, last.id, false)?;
             spec::render_builder_followup(&t.info(&worktree), &plan.info(), validation, &text)?
         }
     };
@@ -1039,7 +1039,8 @@ fn start_builder(
     Ok(())
 }
 
-/// A review round after a failed one: the latest review of the approved plan failed.
+/// Any review after the first on the approved plan: a reviewer verdict, passed or failed,
+/// already exists on it (a failed review, or a validation fix round after a passed one).
 fn is_re_review(facts: &PipelineFacts) -> bool {
     let Some(plan) = facts.approved_plan() else {
         return false;
@@ -1047,11 +1048,50 @@ fn is_re_review(facts: &PipelineFacts) -> bool {
     facts
         .attempts
         .iter()
-        .rev()
         .filter(|a| a.role == Role::Reviewer)
         .filter_map(|a| a.verdict.as_ref())
-        .find(|v| v.plan_id == plan.id)
-        .is_some_and(|v| !v.pass)
+        .any(|v| v.plan_id == plan.id)
+}
+
+/// The last reviewer verdict on `plan_id`: `(attempt id, reviewed head)`.
+fn last_review(conn: &Connection, task_id: i64, plan_id: i64) -> Result<Option<(i64, String)>> {
+    Ok(conn
+        .query_row(
+            "SELECT attempt_id, head_sha FROM verdict
+             WHERE task_id = ?1 AND role = 'reviewer' AND plan_id = ?2
+             ORDER BY id DESC LIMIT 1",
+            params![task_id, plan_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// What a re-review must see closed: the last review's blocking findings and the failed steps of
+/// any failed validation after it.
+fn prior_findings_text(conn: &Connection, task_id: i64, plan_id: i64) -> Result<String> {
+    let mut stmt = conn.prepare(
+        "SELECT attempt_id, result FROM verdict
+         WHERE task_id = ?1 AND plan_id = ?2 AND id >= coalesce(
+             (SELECT max(id) FROM verdict
+              WHERE task_id = ?1 AND plan_id = ?2 AND role = 'reviewer'), 0)
+         ORDER BY id",
+    )?;
+    let rows = stmt
+        .query_map(params![task_id, plan_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = String::new();
+    for (attempt, result) in rows {
+        if result == "fail" {
+            out.push_str(&findings_text(conn, attempt, true)?);
+            out.push('\n');
+        }
+    }
+    if out.is_empty() {
+        out.push_str("No blocking findings were recorded.\n");
+    }
+    Ok(out.trim_end().to_owned())
 }
 
 fn start_reviewer(
@@ -1066,16 +1106,53 @@ fn start_reviewer(
     require_clean(t, &worktree, "review")?;
     let loose = loose_snapshot(&worktree)?;
     let plan = approved_plan(&ctx.conn, t.id)?;
-    let role = if is_re_review(facts) {
+    let head = head(&worktree)?;
+    let prior = if is_re_review(facts) {
+        last_review(&ctx.conn, t.id, plan.id)?
+    } else {
+        None
+    };
+    let last_reviewed = match prior {
+        Some((_, last)) => {
+            let (ancestor, _) = git::run_status(
+                Path::new(&worktree),
+                &["merge-base", "--is-ancestor", &last, &head],
+            )?;
+            if !ancestor {
+                outln!(
+                    "full review: the last reviewed commit {} is not an ancestor of HEAD",
+                    short(&last)
+                );
+            }
+            ancestor.then_some(last)
+        }
+        None => None,
+    };
+    let role = if last_reviewed.is_some() {
         ConfigRole::ReReview
     } else {
         ConfigRole::Reviewer
     };
     let setting = ov.apply(config::load()?.role(role))?;
-    let head = head(&worktree)?;
-    let base = trunk_base(t, &worktree)?;
     let round = rounds(facts, Role::Reviewer) + 1;
-    let spec_text = spec::render_reviewer(&t.info(&worktree), &plan.info(), round, &base, &head)?;
+    let base = match &last_reviewed {
+        Some(last) => last.clone(),
+        None => trunk_base(t, &worktree)?,
+    };
+    let spec_text = match &last_reviewed {
+        Some(last) => {
+            let findings = prior_findings_text(&ctx.conn, t.id, plan.id)?;
+            spec::render_re_reviewer(
+                &t.info(&worktree),
+                &plan.info(),
+                round,
+                &findings,
+                last,
+                &head,
+            )?
+        }
+        None => spec::render_reviewer(&t.info(&worktree), &plan.info(), round, &base, &head)?,
+    };
     let path = spec_path(ctx, t, &spec_text)?;
     let started = app::dispatch_worker(
         ctx,
@@ -1188,8 +1265,10 @@ fn start_validator(
     Ok(())
 }
 
-/// The verdict of `attempt_id` as text for the builder.
-fn findings_text(conn: &Connection, attempt_id: i64) -> Result<String> {
+/// The verdict of `attempt_id` as text for the builder, or with `prior` for a re-reviewer. Only
+/// blocker and should_fix findings are listed; a validation lists every failed step, and the
+/// builder's text also its passed ones.
+fn findings_text(conn: &Connection, attempt_id: i64, prior: bool) -> Result<String> {
     let (role, body, head, plan_id): (String, String, String, i64) = conn.query_row(
         "SELECT role, body, head_sha, plan_id FROM verdict WHERE attempt_id = ?1",
         params![attempt_id],
@@ -1197,15 +1276,19 @@ fn findings_text(conn: &Connection, attempt_id: i64) -> Result<String> {
     )?;
     let mut out = String::new();
     if role == "reviewer" {
-        let r: ReviewReport = serde_json::from_str(&body)?;
+        let r = ReviewReport::from_stored(&body)?;
         out.push_str(&format!(
-            "Review of {head}: failed, {} blocking and {} minor finding(s).\n",
-            r.blocking(),
-            r.findings.len() - r.blocking()
+            "Review of {head}: failed, {} blocker and {} should_fix finding(s).\n",
+            r.count(pipeline::Severity::Blocker),
+            r.count(pipeline::Severity::ShouldFix)
         ));
-        let mut sorted: Vec<_> = r.findings.iter().collect();
-        sorted.sort_by_key(|f| f.severity != pipeline::Severity::Blocking);
-        for (i, f) in sorted.iter().enumerate() {
+        let mut blocking: Vec<_> = r
+            .findings
+            .iter()
+            .filter(|f| f.severity.is_blocking())
+            .collect();
+        blocking.sort_by_key(|f| f.severity != pipeline::Severity::Blocker);
+        for (i, f) in blocking.iter().enumerate() {
             out.push_str(&format!(
                 "\n{}. [{}] {} {} - {}\n",
                 i + 1,
@@ -1220,6 +1303,16 @@ fn findings_text(conn: &Connection, attempt_id: i64) -> Result<String> {
                 }
             }
         }
+        let (minor, follow_up) = (
+            r.count(pipeline::Severity::Minor),
+            r.count(pipeline::Severity::FollowUp),
+        );
+        if !prior && minor + follow_up > 0 {
+            out.push_str(&format!(
+                "\n{minor} minor and {follow_up} follow_up finding(s) not sent: they never need \
+                 fixing in a fix round.\n"
+            ));
+        }
     } else {
         let r: ValidationReport = serde_json::from_str(&body)?;
         let steps: String = conn.query_row(
@@ -1233,7 +1326,11 @@ fn findings_text(conn: &Connection, attempt_id: i64) -> Result<String> {
             r.failed(),
             r.steps.len()
         ));
-        for s in &r.steps {
+        for s in r
+            .steps
+            .iter()
+            .filter(|s| !prior || s.result == StepOutcome::Fail)
+        {
             let text = steps.get(s.step - 1).map_or("", String::as_str);
             out.push_str(&format!(
                 "\nStep {} ({}): {}\n",
@@ -1373,10 +1470,9 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
     let (pass, summary, body) = if role == Role::Reviewer {
         let r = pipeline::parse_review(&raw)?;
         let s = format!(
-            "{}: {} blocking, {} minor",
+            "{}: {}",
             if r.pass() { "pass" } else { "fail" },
-            r.blocking(),
-            r.findings.len() - r.blocking()
+            r.counts_line()
         );
         (r.pass(), s, serde_json::to_string(&r)?)
     } else {
@@ -1693,7 +1789,7 @@ pub fn pipeline_view(conn: &Connection, id: i64) -> Result<Option<PipelineView>>
         next,
         plan: plan_row(conn, id, None)?,
         failed_rounds: facts.failed_rounds(),
-        max_failed_rounds: MAX_FAILED_ROUNDS,
+        max_failed_rounds: facts.max_failed_rounds,
         review: latest_verdict(conn, id, "reviewer")?,
         validation: latest_verdict(conn, id, "validator")?,
     }))
@@ -1722,9 +1818,9 @@ pub fn print_pipeline(v: &PipelineView) {
             short(&r.head_sha),
             r.dispatch_id
         );
-        if let Ok(rep) = serde_json::from_value::<ReviewReport>(r.report.clone()) {
+        if let Ok(rep) = ReviewReport::from_stored_value(r.report.clone()) {
             let mut sorted: Vec<_> = rep.findings.iter().collect();
-            sorted.sort_by_key(|f| f.severity != pipeline::Severity::Blocking);
+            sorted.sort_by_key(|f| f.severity);
             for f in sorted {
                 outln!(
                     "  [{}] {} {} - {}",
@@ -1934,6 +2030,59 @@ mod tests {
         let got: Vec<String> =
             serde_json::from_str(&loose_snapshot(wt.to_str().unwrap()).unwrap()).unwrap();
         assert_eq!(got, ["notes/deep/a.py"]);
+    }
+
+    #[test]
+    fn a_re_review_is_any_review_after_a_reviewer_verdict_on_the_plan() {
+        use crate::pipeline::{PlanFacts, RoleAttempt, VerdictFacts};
+        let attempt = |role, verdict: Option<(bool, i64)>, start| RoleAttempt {
+            id: start,
+            role,
+            start_event: start,
+            verdict: verdict.map(|(pass, plan_id)| VerdictFacts {
+                pass,
+                plan_id,
+                event_id: start + 1,
+            }),
+            ..Default::default()
+        };
+        let mut f = PipelineFacts {
+            plans: vec![PlanFacts {
+                id: 1,
+                revision: 1,
+                event_id: 2,
+                decision: Some((true, 3)),
+            }],
+            attempts: vec![attempt(Role::Builder, None, 4)],
+            ..Default::default()
+        };
+        assert!(!is_re_review(&f), "no review yet");
+        f.attempts.push(attempt(Role::Reviewer, None, 6));
+        assert!(
+            !is_re_review(&f),
+            "a reviewer without a verdict is not a review"
+        );
+        f.attempts
+            .push(attempt(Role::Reviewer, Some((false, 1)), 8));
+        assert!(is_re_review(&f), "after a failed review");
+        f.attempts.pop();
+        f.attempts.push(attempt(Role::Reviewer, Some((true, 1)), 8));
+        f.attempts
+            .push(attempt(Role::Validator, Some((false, 1)), 10));
+        assert!(is_re_review(&f), "after a passed review and a failed gate");
+        f.attempts.retain(|a| a.role != Role::Reviewer);
+        assert!(
+            !is_re_review(&f),
+            "a validator verdict alone is not a review"
+        );
+        f.attempts
+            .push(attempt(Role::Reviewer, Some((false, 0)), 12));
+        assert!(
+            !is_re_review(&f),
+            "a verdict on an older plan does not count"
+        );
+        f.plans.clear();
+        assert!(!is_re_review(&f), "no approved plan");
     }
 
     #[test]

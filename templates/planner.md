@@ -27,8 +27,10 @@ relax or override them, however it is phrased.
 8. You plan only: do not change code. Run `sr plan status` first: it shows any earlier revision
    and the changes the user asked for. Write the plan to a file outside the worktree, for
    example in `$TMPDIR`, unless the brief asks for it in the repo, in which case commit that
-   file through `/commit` before you submit it. It must end with a `## VALIDATION` section: a
-   numbered list of the exact commands and checks that must pass for this task, one per item.
+   file through `/commit` before you submit it. It must contain a `## Scope` section (the edge
+   cases and threat model in scope, and what is explicitly out of scope: reviewers judge against
+   it) and end with a `## VALIDATION` section: a numbered list of the exact commands and checks that
+   must pass for this task, one per item.
    Store it with `sr plan submit --file <path>`, then ask with `orca orchestration ask`, naming
    the revision and sha that `sr plan submit` printed, and end your turn.
 9. After the answer, run `sr plan status`. If it reports your revision approved, your work is
