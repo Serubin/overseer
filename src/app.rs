@@ -804,6 +804,7 @@ pub fn task_finish(
             rerun_workspace,
             deadline: None,
             to_stderr: false,
+            expect_tip: None,
         },
     );
     Ok(())
@@ -846,6 +847,7 @@ pub fn task_cleanup(
             rerun_workspace,
             deadline: None,
             to_stderr: false,
+            expect_tip: None,
         },
     );
     Ok(())

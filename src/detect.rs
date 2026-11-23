@@ -9,6 +9,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::cleanup::{self, Scratch, raw_commit};
 use crate::done::{self, DoneWhen, Gate, Verdict};
+use crate::flow;
 use crate::orca::Orca;
 use crate::pipeline;
 use crate::status::{self, Status};
@@ -112,7 +113,7 @@ fn try_run(
             .unwrap_or_else(|e| Verdict::Unknown(format!("{e:#}")));
         record_probe(conn, &c, &verdict, dw)?;
         if let Verdict::Met(detail) = &verdict
-            && close(conn, c.id, detail, dw, gate.pr_url().as_deref())?
+            && let Some(validated) = close(conn, &repo, &c, detail, dw, gate.pr_url().as_deref())?
         {
             cleanup::run_with(
                 conn,
@@ -125,6 +126,7 @@ fn try_run(
                     rerun_workspace: None,
                     deadline: Some(deadline),
                     to_stderr: true,
+                    expect_tip: validated,
                 },
                 Some(gate),
             );
@@ -223,17 +225,21 @@ fn candidates(
 /// A pipeline task only once it is `ready`, past review and the validation gate (D-14); a
 /// legacy or misc task once a worker reported success and nothing waits on the user (`review`).
 fn is_candidate(conn: &Connection, id: i64) -> Result<bool> {
+    let st = status::task_status(conn, id)?;
+    Ok(if uses_pipeline(conn, id)? {
+        st == Status::Ready
+    } else {
+        matches!(st, Status::Review | Status::Ready)
+    })
+}
+
+fn uses_pipeline(conn: &Connection, id: i64) -> Result<bool> {
     let (kind, legacy): (String, bool) = conn.query_row(
         "SELECT kind, legacy FROM task WHERE id = ?1",
         params![id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let st = status::task_status(conn, id)?;
-    Ok(if pipeline::uses_pipeline(&kind, legacy) {
-        st == Status::Ready
-    } else {
-        matches!(st, Status::Review | Status::Ready)
-    })
+    Ok(pipeline::uses_pipeline(&kind, legacy))
 }
 
 /// For a task with no recorded start (begun before D-13): whether `tip` is provably not on
@@ -286,18 +292,42 @@ fn record_probe(conn: &Connection, c: &Candidate, v: &Verdict, dw: DoneWhen) -> 
     Ok(())
 }
 
-/// Closes the task as done unless another command already made it no longer a candidate.
+/// Closes the task unless no longer a candidate; a pipeline task only at its validated, tested
+/// branch tip, else records `head_moved` (D-14). `Some` holds the commit cleanup may remove.
 fn close(
     conn: &mut Connection,
-    id: i64,
+    repo: &Repo,
+    c: &Candidate,
     detail: &str,
     dw: DoneWhen,
     pr_url: Option<&str>,
-) -> Result<bool> {
+) -> Result<Option<Option<String>>> {
+    let id = c.id;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if !is_candidate(&tx, id)? {
-        return Ok(false);
+        return Ok(None);
     }
+    let validated = if uses_pipeline(&tx, id)? {
+        let Some(validated) = flow::validated_head(&tx, id)? else {
+            return Ok(None);
+        };
+        let full = format!("refs/heads/{}", c.branch);
+        let Ok(tip) = raw_commit(Path::new(&repo.path), &full) else {
+            return Ok(None);
+        };
+        let what = format!("{} tip", c.branch);
+        if let Some(msg) = flow::record_head_moved(&tx, id, &validated, &tip, &what)? {
+            tx.commit()?;
+            eprintln!("sr: T-{id} not closed: {msg}");
+            return Ok(None);
+        }
+        if tip != c.tip {
+            return Ok(None);
+        }
+        Some(validated)
+    } else {
+        None
+    };
     let body = format!("auto: {detail} (done when {})", dw.as_str());
     store::add_event(&tx, id, None, "done", "sr", Some(&body), None)?;
     if let Some(url) = pr_url {
@@ -308,7 +338,7 @@ fn close(
     }
     tx.commit()?;
     eprintln!("T-{id} done ({body})");
-    Ok(true)
+    Ok(Some(validated))
 }
 
 /// The workspace whose tasks detection may close: the acting one, and only when the command

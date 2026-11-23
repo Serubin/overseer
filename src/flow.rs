@@ -1119,27 +1119,45 @@ fn ser<T: Serialize>(v: &T) -> String {
 
 /// At `ready`, records `head_moved` when the worktree's HEAD is no longer the validated commit.
 pub(crate) fn check_ready_head(conn: &Connection, id: i64) -> Result<Option<String>> {
-    let facts = pipeline::load(conn, id)?;
-    if pipeline::derive_stage(&facts) != Some(Stage::Ready) {
+    let Some(validated) = validated_head(conn, id)? else {
         return Ok(None);
-    }
+    };
     let t = load_task(conn, id)?;
     let Ok(worktree) = t.worktree() else {
         return Ok(None);
     };
+    record_head_moved(conn, id, &validated, &head(worktree)?, "HEAD")
+}
+
+/// The commit the passing validation ran against, while the task is at stage `ready`.
+pub(crate) fn validated_head(conn: &Connection, id: i64) -> Result<Option<String>> {
+    let facts = pipeline::load(conn, id)?;
+    if pipeline::derive_stage(&facts) != Some(Stage::Ready) {
+        return Ok(None);
+    }
     let Some(last) = facts.attempts.last() else {
         return Ok(None);
     };
-    let validated: String = conn.query_row(
+    Ok(Some(conn.query_row(
         "SELECT head_sha FROM verdict WHERE attempt_id = ?1",
         params![last.id],
         |r| r.get(0),
-    )?;
-    let now = head(worktree)?;
+    )?))
+}
+
+/// Records `head_moved` when `what` (HEAD, or the branch tip) is at `now`, not `validated`.
+pub(crate) fn record_head_moved(
+    conn: &Connection,
+    id: i64,
+    validated: &str,
+    now: &str,
+    what: &str,
+) -> Result<Option<String>> {
     if now == validated {
         return Ok(None);
     }
-    let msg = format!("HEAD moved from the validated {validated} to {now}; it is no longer ready");
+    let msg =
+        format!("{what} moved from the validated {validated} to {now}; it is no longer ready");
     store::add_event(conn, id, None, "head_moved", "sr", Some(&msg), None)?;
     Ok(Some(msg))
 }

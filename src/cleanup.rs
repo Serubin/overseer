@@ -34,6 +34,8 @@ pub struct Options {
     pub deadline: Option<Instant>,
     /// Print step lines to stderr, so a command's own stdout (JSON, say) stays clean.
     pub to_stderr: bool,
+    /// The only commit the worktree's HEAD and the branch tip may be at to be removed.
+    pub expect_tip: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,7 +242,7 @@ pub fn run_with(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: O
     } else {
         match &gate {
             Err(why) => (Outcome::Skipped, format!("kept {worktree}: {why}")),
-            Ok(gate) => match remove_worktree(repo, &worktree, gate) {
+            Ok(gate) => match remove_worktree(repo, &worktree, gate, opts.expect_tip.as_deref()) {
                 Ok(Ok(d)) => (Outcome::Taken, d),
                 Ok(Err(why)) => (Outcome::Skipped, format!("kept {worktree}: {why}")),
                 Err(e) => (Outcome::Failed, format!("kept {worktree}: {e:#}")),
@@ -255,7 +257,8 @@ pub fn run_with(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: O
         (Some(_), _, _) if opts.keep_worktree => (Outcome::Skipped, "--keep-worktree".to_owned()),
         (Some(b), Err(why), _) => (Outcome::Skipped, format!("kept {b}: {why}")),
         (Some(b), Ok(_), false) => (Outcome::Skipped, format!("kept {b}: its worktree remains")),
-        (Some(b), Ok(gate), true) => match delete_branch(repo, b, gate) {
+        (Some(b), Ok(gate), true) => match delete_branch(repo, b, gate, opts.expect_tip.as_deref())
+        {
             Ok(Ok(d)) => (Outcome::Taken, d),
             Ok(Err(why)) => (Outcome::Skipped, format!("kept {b}: {why}")),
             Err(e) => (Outcome::Failed, format!("kept {b}: {e:#}")),
@@ -861,7 +864,12 @@ fn gate_says(gate: &Gate, tip: &str) -> Result<Result<String, String>> {
 }
 
 /// Removes a clean worktree whose work meets the gate. `Ok(Err(why))` means it was kept on purpose.
-fn remove_worktree(repo: &Path, worktree: &str, gate: &Gate) -> Result<Result<String, String>> {
+fn remove_worktree(
+    repo: &Path,
+    worktree: &str,
+    gate: &Gate,
+    expect: Option<&str>,
+) -> Result<Result<String, String>> {
     let wt = Path::new(worktree);
     let dirty = git::run(wt, &["status", "--porcelain=v1", "--untracked-files=all"])?;
     if !dirty.is_empty() {
@@ -880,6 +888,9 @@ fn remove_worktree(repo: &Path, worktree: &str, gate: &Gate) -> Result<Result<St
         }
     }
     let head = raw_commit(wt, "HEAD")?;
+    if let Some(why) = not_expected("HEAD", &head, expect) {
+        return Ok(Err(why));
+    }
     let met = match gate_says(gate, &head)? {
         Ok(d) => d,
         Err(why) => return Ok(Err(why)),
@@ -1011,7 +1022,12 @@ fn unreadable(path: &Path, e: &std::io::Error) -> String {
 }
 
 /// Deletes a branch whose tip meets the gate and that no worktree has checked out or is rebasing.
-fn delete_branch(repo: &Path, branch: &str, gate: &Gate) -> Result<Result<String, String>> {
+fn delete_branch(
+    repo: &Path,
+    branch: &str,
+    gate: &Gate,
+    expect: Option<&str>,
+) -> Result<Result<String, String>> {
     let full = format!("refs/heads/{branch}");
     if !git::ref_exists(repo, &full) {
         return Ok(Err("it no longer exists".into()));
@@ -1026,10 +1042,20 @@ fn delete_branch(repo: &Path, branch: &str, gate: &Gate) -> Result<Result<String
         return Ok(Err(why));
     }
     let sha = raw_commit(repo, &full)?;
+    if let Some(why) = not_expected("its tip", &sha, expect) {
+        return Ok(Err(why));
+    }
     if let Err(why) = gate_says(gate, &sha)? {
         return Ok(Err(why));
     }
     delete_if_at(repo, branch, &sha)
+}
+
+/// Why `sha` is not the `expect`ed commit, if one is set.
+fn not_expected(what: &str, sha: &str, expect: Option<&str>) -> Option<String> {
+    expect
+        .filter(|e| *e != sha)
+        .map(|e| format!("{what} {sha} is not the validated {e}"))
 }
 
 /// Compare-and-swap delete: the ref goes only if it still points at the tested `sha`.
@@ -1202,6 +1228,30 @@ mod tests {
         let tip = git_in(repo, &["rev-parse", "sr/t-1"]);
         assert!(unlanded(repo, "refs/heads/main", &tip).unwrap().is_some());
         (dir, main, tip)
+    }
+
+    #[test]
+    fn branch_is_deleted_only_at_the_expected_tip() {
+        let (dir, _, tip) = unlanded_branch();
+        let repo = dir.path();
+        let validated = git_in(repo, &["rev-parse", "sr/t-1~1"]);
+        git_in(repo, &["merge", "-q", "--no-edit", "sr/t-1"]);
+        let gate = Gate::new(
+            repo,
+            DoneWhen::Merged,
+            "main",
+            false,
+            "sr/t-1",
+            vec![],
+            None,
+        );
+        let got = delete_branch(repo, "sr/t-1", &gate, Some(&validated)).unwrap();
+        assert_eq!(
+            got,
+            Err(format!("its tip {tip} is not the validated {validated}"))
+        );
+        let got = delete_branch(repo, "sr/t-1", &gate, Some(&tip)).unwrap();
+        assert_eq!(got, Ok(format!("deleted sr/t-1 (was {tip})")));
     }
 
     #[test]
