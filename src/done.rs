@@ -90,7 +90,47 @@ pub struct Gate {
     deadline: Option<Instant>,
     trunk_ref: OnceCell<Result<String, String>>,
     remote_ref: OnceCell<Result<Option<(String, String)>, String>>,
-    pr: OnceCell<Result<Option<String>, String>>,
+    pr: OnceCell<Result<Option<String>, PrError>>,
+}
+
+/// Why the `pr` rule could not look up a PR; `instead` is set when the cause is the repo's
+/// configuration, so retrying cannot help.
+#[derive(Debug, Clone)]
+struct PrError {
+    why: String,
+    instead: Option<DoneWhen>,
+}
+
+/// An error that retrying cannot fix: the repo's configuration rules out a check, so
+/// done-when should be `instead`.
+#[derive(Debug)]
+struct Unusable {
+    why: String,
+    instead: DoneWhen,
+}
+
+impl std::fmt::Display for Unusable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for Unusable {}
+
+fn unusable(instead: DoneWhen, why: impl Into<String>) -> anyhow::Error {
+    Unusable {
+        why: why.into(),
+        instead,
+    }
+    .into()
+}
+
+/// The repo's rule cannot be checked for this repo until its configuration changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Uncheckable {
+    pub rule: DoneWhen,
+    /// The rule that can be checked instead.
+    pub instead: DoneWhen,
 }
 
 impl Gate {
@@ -128,6 +168,20 @@ impl Gate {
         self.pr
             .get()
             .and_then(|r| r.as_ref().ok().cloned().flatten())
+    }
+
+    /// Set when an `Unknown` verdict comes from the repo's configuration rather than a failure
+    /// that may pass: no origin, or an origin `gh` cannot be asked about.
+    pub fn uncheckable(&self) -> Option<Uncheckable> {
+        let rule = self.done_when;
+        let instead = if rule.needs_remote() && !self.has_remote {
+            DoneWhen::Merged
+        } else if rule == DoneWhen::Pr {
+            self.pr.get()?.as_ref().err()?.instead?
+        } else {
+            return None;
+        };
+        Some(Uncheckable { rule, instead })
     }
 
     /// Whether `tip` meets the rule. Landing on the trunk always counts; for `pushed` and
@@ -205,7 +259,7 @@ impl Gate {
         {
             Ok(Some(url)) => Verdict::Met(format!("{pushed} and PR {url} is open or merged")),
             Ok(None) => Verdict::Unmet(format!("no open or merged PR from {rb}")),
-            Err(why) => Verdict::Unknown(why.clone()),
+            Err(e) => Verdict::Unknown(e.why.clone()),
         }
     }
 
@@ -301,8 +355,14 @@ impl Gate {
 }
 
 /// The URL of a same-repo PR from `head` that is open or merged, via `gh` (`$SR_GH`).
-fn find_pr(repo: &Path, head: &str, deadline: Option<Instant>) -> Result<Option<String>, String> {
-    lookup_pr(repo, head, deadline).map_err(|e| format!("could not look up PRs with gh: {e:#}"))
+fn find_pr(repo: &Path, head: &str, deadline: Option<Instant>) -> Result<Option<String>, PrError> {
+    lookup_pr(repo, head, deadline).map_err(|e| PrError {
+        why: format!("could not look up PRs with gh: {e:#}"),
+        instead: e
+            .chain()
+            .find_map(|c| c.downcast_ref::<Unusable>())
+            .map(|u| u.instead),
+    })
 }
 
 fn lookup_pr(repo: &Path, head: &str, deadline: Option<Instant>) -> Result<Option<String>> {
@@ -354,7 +414,12 @@ fn origin_gh_repo(repo: &Path, deadline: Option<Instant>) -> Result<String> {
     let raw = git::run(repo, &["config", "--get", "remote.origin.url"]).ok();
     let cands = gh_candidates([git::origin_url(repo), raw], |h| ssh_hostname(h, deadline))?;
     match cands.as_slice() {
-        [] => bail!("origin's URL does not name a host/owner/repo, so gh cannot be pointed at it"),
+        [] => {
+            return Err(unusable(
+                DoneWhen::Pushed,
+                "origin's URL does not name a host/owner/repo, so gh cannot be pointed at it",
+            ));
+        }
         [only] => return Ok(only.to_string()),
         _ => {}
     }
@@ -371,13 +436,20 @@ fn gh_candidates(
 ) -> Result<Vec<GhRepo>> {
     let mut urls = urls.into_iter();
     let Some(fetch) = urls.next().flatten() else {
-        bail!("git cannot tell origin's fetch URL, so gh cannot be pointed at it");
+        return Err(unusable(
+            DoneWhen::Merged,
+            "git cannot tell origin's fetch URL, so gh cannot be pointed at it",
+        ));
     };
     if parse_gh_repo(&fetch).is_none() {
-        bail!(
-            "origin's fetch URL ({}) does not name a host/owner/repo, so gh cannot be pointed at it",
-            url_kind(&fetch)
-        );
+        return Err(unusable(
+            DoneWhen::Pushed,
+            format!(
+                "origin's fetch URL ({}) does not name a host/owner/repo, so gh cannot be \
+                 pointed at it",
+                url_kind(&fetch)
+            ),
+        ));
     }
     let mut cands: Vec<GhRepo> = Vec::new();
     for url in std::iter::once(fetch).chain(urls.flatten()) {
@@ -407,7 +479,10 @@ const SAME_REPOS: &[(&str, &str)] = &[("ssh.github.com", "github.com")];
 /// gh is logged in to. Another candidate's host may be a different server, so it is never used.
 fn first_known(cands: Vec<GhRepo>, known: &[String]) -> Result<String> {
     let Some((fetch, rest)) = cands.split_first() else {
-        bail!("origin's URL does not name a host/owner/repo, so gh cannot be pointed at it");
+        return Err(unusable(
+            DoneWhen::Pushed,
+            "origin's URL does not name a host/owner/repo, so gh cannot be pointed at it",
+        ));
     };
     let twins = SAME_REPOS
         .iter()
@@ -431,11 +506,14 @@ fn first_known(cands: Vec<GhRepo>, known: &[String]) -> Result<String> {
         .map(GhRepo::to_string)
         .collect::<Vec<_>>()
         .join(", ");
-    bail!(
-        "gh is not logged in to {}, the host git fetches origin from ({fetch}); origin's URL \
-         also names {others}, which may be a different repo, so gh is not asked about it",
-        fetch.host
-    )
+    Err(unusable(
+        DoneWhen::Pushed,
+        format!(
+            "gh is not logged in to {}, the host git fetches origin from ({fetch}); origin's \
+             URL also names {others}, which may be a different repo, so gh is not asked about it",
+            fetch.host
+        ),
+    ))
 }
 
 /// The `HostName` ssh would connect to for `host`, when it differs (`ssh -G`, `$SR_SSH`).
@@ -839,6 +917,59 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("fetch URL"), "{e}");
+    }
+
+    #[test]
+    fn only_configuration_makes_the_pr_rule_uncheckable() {
+        let instead = |e: anyhow::Error| e.downcast_ref::<Unusable>().map(|u| u.instead);
+        let e = gh_candidates([Some("/srv/acme/w.git".to_owned())], |_| Ok(None)).unwrap_err();
+        assert_eq!(instead(e), Some(DoneWhen::Pushed));
+        let e = gh_candidates([None], |_| Ok(None)).unwrap_err();
+        assert_eq!(instead(e), Some(DoneWhen::Merged));
+        let c = gh_candidates([Some("git@ghe.corp:acme/w.git".to_owned())], |_| {
+            Ok(Some("other.corp".to_owned()))
+        })
+        .unwrap();
+        let e = first_known(c, &["github.com".to_owned()]).unwrap_err();
+        assert_eq!(instead(e), Some(DoneWhen::Pushed));
+        let e = gh_candidates([Some("git@gh:acme/w.git".to_owned())], |_| {
+            bail!("timed out")
+        })
+        .unwrap_err();
+        assert_eq!(instead(e), None);
+
+        let (_d, repo) = with_origin();
+        let tip = git_in(&repo, &["rev-parse", "sr/t-1"]);
+        let g = Gate::new(
+            &repo,
+            DoneWhen::Pr,
+            "main",
+            false,
+            "sr/t-1",
+            Vec::new(),
+            None,
+        );
+        assert!(matches!(g.check(&tip).unwrap(), Verdict::Unknown(_)));
+        let want = Uncheckable {
+            rule: DoneWhen::Pr,
+            instead: DoneWhen::Merged,
+        };
+        assert_eq!(g.uncheckable(), Some(want));
+        git_in(
+            &repo,
+            &["remote", "set-url", "origin", "/nonexistent/origin.git"],
+        );
+        let g = Gate::new(
+            &repo,
+            DoneWhen::Pr,
+            "main",
+            true,
+            "sr/t-1",
+            Vec::new(),
+            None,
+        );
+        assert!(matches!(g.check(&tip).unwrap(), Verdict::Unknown(_)));
+        assert_eq!(g.uncheckable(), None, "a failed fetch may pass");
     }
 
     #[test]

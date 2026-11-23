@@ -7,7 +7,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
 
-use crate::done::{self, DoneWhen, Gate, Verdict};
+use crate::done::{self, DoneWhen, Gate, Uncheckable, Verdict};
 use crate::orca::Orca;
 use crate::status::AttemptFacts;
 use crate::{git, orca, store, trust};
@@ -57,24 +57,25 @@ impl Outcome {
 }
 
 /// Why a step kept something: a rule sr honoured (`skipped`), or an error that stopped it
-/// deciding (`failed`).
+/// deciding (`failed`), which `Uncheckable` says no retry can clear.
 #[derive(Debug)]
 enum Hold {
     Keep(String),
     Error(String),
+    Uncheckable(String, Uncheckable),
 }
 
 impl Hold {
     fn outcome(&self) -> Outcome {
         match self {
             Hold::Keep(_) => Outcome::Skipped,
-            Hold::Error(_) => Outcome::Failed,
+            Hold::Error(_) | Hold::Uncheckable(..) => Outcome::Failed,
         }
     }
 
     fn why(&self) -> &str {
         match self {
-            Hold::Keep(w) | Hold::Error(w) => w,
+            Hold::Keep(w) | Hold::Error(w) | Hold::Uncheckable(w, _) => w,
         }
     }
 }
@@ -84,6 +85,7 @@ struct Step<'a> {
     task_id: i64,
     to_stderr: bool,
     failed: RefCell<Vec<String>>,
+    uncheckable: RefCell<Option<(Uncheckable, Vec<String>)>>,
 }
 
 /// What a cleanup run did. A step sr chose not to take (`skipped`: a rule kept the work, or
@@ -92,9 +94,43 @@ struct Step<'a> {
 pub struct Report {
     /// The steps whose outcome was `failed`, in the order they ran.
     pub failed: Vec<String>,
+    /// Set when steps failed because the repo's done-when rule cannot be checked for it, with
+    /// those steps.
+    pub uncheckable: Option<(Uncheckable, Vec<String>)>,
+}
+
+impl Report {
+    /// What to do before rerunning `rerun`, e.g. `sr task cleanup T-1`.
+    pub fn next_step(&self, rerun: &str) -> String {
+        let Some((u, steps)) = &self.uncheckable else {
+            return format!("fix the cause, then run `{rerun}`");
+        };
+        let rest = if self.failed.iter().all(|f| steps.contains(f)) {
+            ""
+        } else {
+            " and fix the cause of the other failures"
+        };
+        format!(
+            "done-when {} cannot be checked for this repo, so this fails until the work lands; \
+             switch with `sr repo set --done-when {}`{rest}, then run `{rerun}`",
+            u.rule.as_str(),
+            u.instead.as_str()
+        )
+    }
 }
 
 impl Step<'_> {
+    /// `hold`'s outcome and reason for `step`, noting a rule that cannot be checked.
+    fn held(&self, step: &str, hold: &Hold) -> Outcome {
+        if let Hold::Uncheckable(_, u) = hold {
+            let mut slot = self.uncheckable.borrow_mut();
+            slot.get_or_insert_with(|| (*u, Vec::new()))
+                .1
+                .push(step.to_owned());
+        }
+        hold.outcome()
+    }
+
     /// Records `cleanup_<step>` and prints it; a recording failure is only a warning.
     fn record(&self, step: &str, outcome: Outcome, detail: &str) {
         let body = format!("{}: {detail}", outcome.as_str());
@@ -212,10 +248,12 @@ pub fn run_with(
         task_id: id,
         to_stderr: opts.to_stderr,
         failed: RefCell::new(Vec::new()),
+        uncheckable: RefCell::new(None),
     };
     steps(conn, orca, id, opts, gate, &step);
     Report {
         failed: step.failed.into_inner(),
+        uncheckable: step.uncheckable.into_inner(),
     }
 }
 
@@ -274,7 +312,11 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
             };
             step.record("terminals", outcome, &detail);
         }
-        Err(e) => step.record("terminals", Outcome::Failed, &format!("{e:#}")),
+        Err(e) => {
+            step.record("terminals", Outcome::Failed, &format!("{e:#}"));
+            skip_rest("releasing terminals failed, so a running worker cannot be ruled out");
+            return;
+        }
     }
 
     let Some(worktree) = t.worktree.clone() else {
@@ -289,6 +331,7 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
     };
 
     let unknown = |e: &std::io::Error| format!("could not tell whether {worktree} exists ({e})");
+    let mut gate_failed_worktree = false;
     let (outcome, detail) = if opts.keep_worktree {
         (Outcome::Skipped, "--keep-worktree".to_owned())
     } else if let Err(e) = Path::new(&worktree).try_exists() {
@@ -297,10 +340,16 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
         (Outcome::Skipped, format!("{worktree} is already gone"))
     } else {
         match &gate {
-            Err(h) => (h.outcome(), format!("kept {worktree}: {}", h.why())),
+            Err(h) => {
+                gate_failed_worktree = h.outcome() == Outcome::Failed;
+                (h.outcome(), format!("kept {worktree}: {}", h.why()))
+            }
             Ok(gate) => match remove_worktree(repo, &worktree, gate, opts.expect_tip.as_deref()) {
                 Ok(Ok(d)) => (Outcome::Taken, d),
-                Ok(Err(h)) => (h.outcome(), format!("kept {worktree}: {}", h.why())),
+                Ok(Err(h)) => (
+                    step.held("worktree", &h),
+                    format!("kept {worktree}: {}", h.why()),
+                ),
                 Err(e) => (Outcome::Failed, format!("kept {worktree}: {e:#}")),
             },
         }
@@ -324,12 +373,16 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
             },
             format!("kept {b}: {why}"),
         ),
+        (Some(b), Err(h), _) if gate_failed_worktree => (
+            Outcome::Skipped,
+            format!("kept {b}: {} (the worktree step failed on it)", h.why()),
+        ),
         (Some(b), Err(h), _) => (h.outcome(), format!("kept {b}: {}", h.why())),
         (Some(b), Ok(_), false) => (Outcome::Skipped, format!("kept {b}: its worktree remains")),
         (Some(b), Ok(gate), true) => match delete_branch(repo, b, gate, opts.expect_tip.as_deref())
         {
             Ok(Ok(d)) => (Outcome::Taken, d),
-            Ok(Err(h)) => (h.outcome(), format!("kept {b}: {}", h.why())),
+            Ok(Err(h)) => (step.held("branch", &h), format!("kept {b}: {}", h.why())),
             Err(e) => (Outcome::Failed, format!("kept {b}: {e:#}")),
         },
     };
@@ -951,7 +1004,13 @@ fn gate_says(gate: &Gate, tip: &str) -> Result<Result<String, Hold>> {
     Ok(match gate.check(tip)? {
         Verdict::Met(d) => Ok(d),
         Verdict::Unmet(d) => Err(Hold::Keep(format!("{d} (done when {rule})"))),
-        Verdict::Unknown(d) => Err(Hold::Error(format!("{d} (done when {rule})"))),
+        Verdict::Unknown(d) => {
+            let why = format!("{d} (done when {rule})");
+            Err(match gate.uncheckable() {
+                Some(u) => Hold::Uncheckable(why, u),
+                None => Hold::Error(why),
+            })
+        }
     })
 }
 
@@ -1131,7 +1190,7 @@ fn delete_branch(
     expect: Option<&str>,
 ) -> Result<Result<String, Hold>> {
     let full = format!("refs/heads/{branch}");
-    if !branch_exists(repo, &full)? {
+    if branch_tip(repo, &full)?.is_none() {
         return Ok(Err(Hold::Keep("it no longer exists".into())));
     }
     let checked_out = git::run(repo, &["worktree", "list", "--porcelain"])?
@@ -1162,18 +1221,35 @@ fn not_expected(what: &str, sha: &str, expect: Option<&str>) -> Option<String> {
         .map(|e| format!("{what} {sha} is not the validated {e}"))
 }
 
-/// Whether `full` names a commit; unlike `git::ref_exists`, a git failure is an error, not absence.
-fn branch_exists(repo: &Path, full: &str) -> Result<bool> {
+/// The commit the ref `full` points at, `None` when there is no such ref. A ref to a missing
+/// or non-commit object is an error, not absence.
+fn branch_tip(repo: &Path, full: &str) -> Result<Option<String>> {
+    let refs = git::run(
+        repo,
+        &["for-each-ref", "--format=%(refname) %(objectname)", full],
+    )?;
+    let Some(value) = refs
+        .lines()
+        .find_map(|l| l.strip_prefix(full)?.strip_prefix(' '))
+    else {
+        return Ok(None);
+    };
     let rev = format!("{full}^{{commit}}");
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["rev-parse", "--verify", "--quiet", &rev])
+        .args([
+            "--no-replace-objects",
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &rev,
+        ])
         .output()
         .context("running git rev-parse")?;
     match out.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
+        Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())),
+        Some(1) => bail!("{full} points at {value}, which is missing or not a commit"),
         _ => bail!(
             "git rev-parse --verify {rev} failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
@@ -1184,16 +1260,25 @@ fn branch_exists(repo: &Path, full: &str) -> Result<bool> {
 /// Compare-and-swap delete: the ref goes only if it still points at the tested `sha`.
 fn delete_if_at(repo: &Path, branch: &str, sha: &str) -> Result<Result<String, Hold>> {
     let full = format!("refs/heads/{branch}");
-    let (deleted, _) = git::run_status(repo, &["update-ref", "-d", &full, sha])?;
-    if deleted {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["update-ref", "-d", &full, sha])
+        .output()
+        .context("running git update-ref")?;
+    if out.status.success() {
         return Ok(Ok(format!("deleted {branch} (was {sha})")));
     }
-    if git::ref_exists(repo, &full) {
-        return Ok(Err(Hold::Keep(format!(
+    match branch_tip(repo, &full)? {
+        None => Ok(Err(Hold::Keep("it no longer exists".into()))),
+        Some(now) if now != sha => Ok(Err(Hold::Keep(format!(
             "it moved after the landed check (tested {sha})"
-        ))));
+        )))),
+        Some(_) => bail!(
+            "git update-ref -d {full} {sha} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
     }
-    bail!("git update-ref -d {full} {sha} failed")
 }
 
 fn untrust(t: &TaskRow, worktree: &str) -> (Outcome, String) {
@@ -1449,14 +1534,51 @@ mod tests {
     }
 
     #[test]
-    fn branch_exists_errors_when_git_fails() {
+    fn branch_tip_errors_when_git_fails_or_the_ref_dangles() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
-        assert!(branch_exists(repo, "refs/heads/main").is_err());
+        assert!(branch_tip(repo, "refs/heads/main").is_err());
         git_in(repo, &["init", "-q", "-b", "main"]);
         git_in(repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
-        assert!(branch_exists(repo, "refs/heads/main").unwrap());
-        assert!(!branch_exists(repo, "refs/heads/sr/t-1").unwrap());
+        let main = git_in(repo, &["rev-parse", "main"]);
+        assert_eq!(branch_tip(repo, "refs/heads/main").unwrap(), Some(main));
+        assert_eq!(branch_tip(repo, "refs/heads/sr/t-1").unwrap(), None);
+
+        let missing = "1".repeat(40);
+        std::fs::create_dir_all(repo.join(".git/refs/heads/sr")).unwrap();
+        std::fs::write(repo.join(".git/refs/heads/sr/t-1"), format!("{missing}\n")).unwrap();
+        let e = branch_tip(repo, "refs/heads/sr/t-1")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(&missing) && e.contains("missing or not a commit"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_failed_delete_of_the_tested_tip_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_in(repo, &["init", "-q", "-b", "main"]);
+        git_in(repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git_in(repo, &["branch", "sr/t-1"]);
+        let tested = git_in(repo, &["rev-parse", "sr/t-1"]);
+        let lock = repo.join(".git/refs/heads/sr/t-1.lock");
+        std::fs::write(&lock, "").unwrap();
+        let e = delete_if_at(repo, "sr/t-1", &tested)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("update-ref -d") && e.contains(".lock"), "{e}");
+        assert!(git::ref_exists(repo, "refs/heads/sr/t-1"));
+
+        std::fs::remove_file(&lock).unwrap();
+        git_in(repo, &["branch", "-D", "sr/t-1"]);
+        let got = delete_if_at(repo, "sr/t-1", &tested).unwrap();
+        assert!(
+            matches!(&got, Err(Hold::Keep(w)) if w == "it no longer exists"),
+            "{got:?}"
+        );
     }
 
     #[test]

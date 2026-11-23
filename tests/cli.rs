@@ -2375,7 +2375,7 @@ fn unset_done_when_releases_terminals_but_keeps_the_work() {
 }
 
 #[test]
-fn malformed_done_when_fails_the_worktree_and_branch_steps() {
+fn malformed_done_when_fails_the_worktree_step_once() {
     let env = setup(false);
     let wt = settled_task(&env);
     git(&env.repo, &["cherry-pick", "sr/t-1"]);
@@ -2387,15 +2387,90 @@ fn malformed_done_when_fails_the_worktree_and_branch_steps() {
     drop(conn);
     let err = env.sr_err(&["task", "done", "T-1"]);
     assert!(
-        err.contains("T-1 is done, but cleanup failed at worktree, branch; fix the cause, then run `sr task cleanup T-1`"),
+        err.contains("T-1 is done, but cleanup failed at worktree; fix the cause, then run `sr task cleanup T-1`"),
         "{err}"
     );
     assert!(step(&env, "terminals").starts_with("taken: released ctx_fake1"));
-    for s in ["worktree", "branch"] {
+    let w = step(&env, "worktree");
+    assert!(
+        w.starts_with("failed: ") && w.contains("unknown done-when \"landed\""),
+        "{w}"
+    );
+    let b = step(&env, "branch");
+    assert!(
+        b.starts_with("skipped: ")
+            && b.contains("unknown done-when \"landed\"")
+            && b.contains("the worktree step failed on it"),
+        "{b}"
+    );
+    assert!(wt.is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
+}
+
+#[test]
+fn a_pr_rule_the_repo_cannot_check_says_which_rule_to_switch_to() {
+    let env = setup(true);
+    let wt = settled_task_as(&env, "pr");
+    env.push_branch(&wt);
+    let origin = env.root.join("origin.git");
+    git(
+        &env.repo,
+        &["remote", "set-url", "origin", origin.to_str().unwrap()],
+    );
+    env.set_prs(json!([]));
+    let err = env.sr_err(&["task", "done", "T-1"]);
+    assert!(
+        err.contains(
+            "cleanup failed at worktree; done-when pr cannot be checked for this repo, so this \
+             fails until the work lands; switch with `sr repo set --done-when pushed`, then run \
+             `sr task cleanup T-1`"
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("fix the cause"), "{err}");
+    env.sr(&["repo", "set", "--done-when", "pushed"]);
+    env.sr(&["task", "cleanup", "T-1"]);
+    assert!(!wt.exists());
+
+    let env = setup(true);
+    let wt = settled_task_as(&env, "pr");
+    db(&env)
+        .execute("UPDATE repo SET remote = NULL", [])
+        .unwrap();
+    let err = env.sr_err(&["task", "done", "T-1"]);
+    assert!(
+        err.contains("done-when pr cannot be checked for this repo")
+            && err.contains("`sr repo set --done-when merged`"),
+        "{err}"
+    );
+    assert!(wt.is_dir());
+
+    let env = setup(true);
+    let wt = settled_task_as(&env, "pr");
+    env.push_branch(&wt);
+    let err = env.sr_err(&["task", "done", "T-1"]);
+    assert!(
+        err.contains("cleanup failed at worktree; fix the cause, then run `sr task cleanup T-1`"),
+        "a failing gh is not a reason to switch: {err}"
+    );
+}
+
+#[test]
+fn a_terminals_error_stops_the_destructive_steps() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    db(&env)
+        .execute("UPDATE attempt SET terminal = x'ff'", [])
+        .unwrap();
+    let err = env.sr_err(&["task", "done", "T-1"]);
+    assert!(err.contains("cleanup failed at terminals;"), "{err}");
+    assert!(step(&env, "terminals").starts_with("failed: "));
+    for s in ["worktree", "branch", "trust"] {
         let w = step(&env, s);
         assert!(
-            w.starts_with("failed: ") && w.contains("unknown done-when \"landed\""),
-            "{w}"
+            w.starts_with("skipped: ") && w.contains("running worker"),
+            "{s}: {w}"
         );
     }
     assert!(wt.is_dir());
