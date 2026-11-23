@@ -299,10 +299,13 @@ mod tests {
 
     #[test]
     fn default_port_is_used_when_free() {
-        let p = free_port();
-        let (l, warning) = bind(None, p).unwrap();
-        assert_eq!(l.local_addr().unwrap().port(), p);
-        assert_eq!(warning, None);
+        // A parallel test can take the probed port before bind runs, so try a few ports.
+        let used = (0..5).any(|_| {
+            let p = free_port();
+            let (l, warning) = bind(None, p).unwrap();
+            l.local_addr().unwrap().port() == p && warning.is_none()
+        });
+        assert!(used, "bind never used a free default port");
     }
 
     #[test]
