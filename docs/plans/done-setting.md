@@ -425,7 +425,8 @@ runs there: the old path raced the child it then killed).
   literal host (`done::gh_candidates`), so the host git fetches from is tried first and the
   literal one only when gh does not know it. `Host github.com / HostName ssh.github.com`
   still lands on github.com, since gh knows no `ssh.github.com`. This replaces T-58's
-  "literal host first". Tests: `done::tests::gh_candidates_put_the_host_git_fetches_from_first`,
+  "literal host first". Tests:
+  `done::tests::gh_candidates_put_the_host_git_fetches_from_first`,
   `pr_lookup_prefers_the_host_ssh_resolves_to_and_names_an_ssh_timeout`.
 - **Expired deadline.** `output_by` started the child even when the deadline had passed;
   it now fails with `TimedOut` (not forced) without spawning. Test:
@@ -437,3 +438,28 @@ runs there: the old path raced the child it then killed).
   above.
 - **Docs.** Rewrapped the over-long README and D-13 lines; the `GIT_SSH_COMMAND` /
   `core.sshCommand` `-F` limit of alias resolution is now in D-13 and the README too.
+
+### T-71: T-62 review follow-up
+
+Item 1 was reproduced on 607ae33 first, by the tests named; item 3 by its unit test.
+
+- **gh host fallback fails safe.** With `Host github.com` + `HostName ghe.corp.com` and gh
+  logged in only to github.com, sr fell back to the literal host and queried
+  github.com/acme/w, so a same-named branch's PR there closed a task whose origin is GHE.
+  `done::first_known` now asks gh only about the first candidate (the repo git fetches
+  from), on its own host or a `done::SAME_REPOS` twin (only `ssh.github.com` ↔
+  `github.com`); otherwise `pr` is unknown, naming the fetch host and the other candidates.
+  This replaces T-62's "literal one only when gh does not know it". The unit and CLI tests
+  that asserted the old fallback or its message now assert the refusal. Tests:
+  `done::tests::gh_falls_back_only_to_a_host_known_to_serve_the_same_repos`,
+  `pr_lookup_falls_back_only_to_a_host_that_serves_the_same_repos` (which takes over the
+  `ssh.github.com` case, with real host names, from
+  `pr_lookup_prefers_the_host_ssh_resolves_to_and_names_an_ssh_timeout`). D-13 and the
+  README state the rule.
+- **Rewrap.** README's budget and "run as the coordinator" paragraphs, D-13's automatic-done
+  line and T-62's notes above are rewrapped to the files' width; every line this branch
+  touched is within it.
+- **Dedupe.** Candidates are deduped by host/owner/repo, ignoring the ssh flag
+  (`GhRepo::same_repo`), so an https URL `insteadOf`-rewritten to the same repo over ssh no
+  longer counts as a disagreement and calls `gh auth status`. Test:
+  `done::tests::gh_candidates_ignore_the_url_scheme_when_deduping`.

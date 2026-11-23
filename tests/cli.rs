@@ -2515,7 +2515,7 @@ fn pr_lookup_resolves_an_ssh_host_alias_only_to_a_host_gh_knows() {
 
     let env = with_alias(Some("unknown.example"));
     let w = step(&env, "worktree");
-    assert!(w.contains("gh is logged in to none of origin's hosts"), "{w}");
+    assert!(w.contains("gh is not logged in to unknown.example"), "{w}");
     let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
     assert!(!log.contains("pr list"), "{log}");
 
@@ -2546,9 +2546,6 @@ fn pr_lookup_prefers_the_host_ssh_resolves_to_and_names_an_ssh_timeout() {
     let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
     assert!(log.contains("--repo=ghe.example/acme/widgets "), "{log}");
 
-    let env = with_alias(&[("ssh_hostname", "ssh.github.example")], &[]);
-    let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
-    assert!(log.contains("--repo=github.example/acme/widgets "), "{log}");
 
     let slow = [("SR_DETECT_BUDGET_MS", "1500"), ("SR_DETECT_TTL_SECS", "0")];
     let env = with_alias(&[("ssh_hostname", "ghe.example"), ("ssh_sleep", "10")], &slow);
@@ -2557,6 +2554,38 @@ fn pr_lookup_prefers_the_host_ssh_resolves_to_and_names_an_ssh_timeout() {
     let c = &checks[0];
     assert!(c.starts_with("unknown: ") && c.contains("ssh -G") && c.contains("timed out"), "{c}");
     assert_eq!(env.gh_calls(), 0);
+}
+
+#[test]
+fn pr_lookup_falls_back_only_to_a_host_that_serves_the_same_repos() {
+    let alias = "git@github.com:acme/widgets.git";
+    let resolving_to = |hostname: &str| {
+        let env = setup(true);
+        let wt = settled_task_as(&env, "pr");
+        env.push_branch(&wt);
+        let origin = env.root.join("origin.git");
+        git(&env.repo, &["remote", "set-url", "origin", alias]);
+        git(&env.repo, &["config", &format!("url.{}.insteadOf", origin.display()), alias]);
+        fs::write(env.root.join("ssh_hostname"), hostname).unwrap();
+        fs::write(env.root.join("gh_hosts.json"), r#"{"hosts":{"github.com":[]}}"#).unwrap();
+        env.set_prs(json!([{"number": 7, "state": "OPEN", "url": "https://example.invalid/pr/7",
+                            "isCrossRepository": false}]));
+        ok(&env.sr_detect(&["task", "list"], &[]));
+        env
+    };
+    let env = resolving_to("ghe.corp.com");
+    assert_eq!(env.task("T-1")["task"]["status"], "review");
+    let checks = events_of(&env, "T-1", "done_check");
+    let c = checks.last().unwrap();
+    assert!(c.starts_with("unknown: ") && c.contains("ghe.corp.com"), "{c}");
+    assert!(c.contains("github.com/acme/widgets"), "{c}");
+    let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
+    assert!(!log.contains("pr list"), "{log}");
+
+    let env = resolving_to("ssh.github.com");
+    let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
+    assert!(log.contains("--repo=github.com/acme/widgets "), "{log}");
+    assert_eq!(env.task("T-1")["task"]["status"], "done");
 }
 
 #[test]
