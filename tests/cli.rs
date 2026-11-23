@@ -187,10 +187,16 @@ fn setup(with_remote: bool) -> Env {
                 origin.to_str().unwrap(),
             ],
         );
-        git(&repo, &["config", "core.sshCommand", &git_ssh_command(&root)]);
+        git(
+            &repo,
+            &["config", "core.sshCommand", &git_ssh_command(&root)],
+        );
         git(&repo, &["config", "ssh.variant", "simple"]);
         git(&repo, &["remote", "add", "origin", GH_ORIGIN]);
-        git(&repo, &["config", &format!("url.{GH_FETCH}.insteadOf"), GH_ORIGIN]);
+        git(
+            &repo,
+            &["config", &format!("url.{GH_FETCH}.insteadOf"), GH_ORIGIN],
+        );
         git(&repo, &["fetch", "-q", "origin"]);
         git(&repo, &["remote", "set-head", "origin", "main"]);
     }
@@ -1496,6 +1502,25 @@ fn ignored_files_keep_the_worktree_but_build_output_does_not() {
 }
 
 #[test]
+fn ignored_cache_named_files_outside_build_dirs_keep_the_worktree() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    fs::write(wt.join(".gitignore"), "*.tsbuildinfo\n").unwrap();
+    git(&wt, &["add", ".gitignore"]);
+    git(&wt, &["commit", "-q", "-m", "ignore"]);
+    git(&env.repo, &["cherry-pick", "main..sr/t-1"]);
+    fs::write(wt.join("foo.tsbuildinfo"), "x").unwrap();
+
+    env.sr(&["task", "done", "T-1"]);
+    assert!(wt.join("foo.tsbuildinfo").exists());
+    let w = step(&env, "worktree");
+    assert!(
+        w.contains("ignored files that are not build output: foo.tsbuildinfo"),
+        "{w}"
+    );
+}
+
+#[test]
 fn nested_repo_under_ignored_build_output_keeps_the_worktree() {
     let env = setup(false);
     let wt = settled_task(&env);
@@ -2678,16 +2703,25 @@ fn pr_lookup_prefers_the_host_ssh_resolves_to_and_names_an_ssh_timeout() {
         env
     };
     let both = r#"{"hosts":{"github.example":[],"ghe.example":[]}}"#;
-    let env = with_alias(&[("ssh_hostname", "ghe.example"), ("gh_hosts.json", both)], &[]);
+    let env = with_alias(
+        &[("ssh_hostname", "ghe.example"), ("gh_hosts.json", both)],
+        &[],
+    );
     let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
     assert!(log.contains("--repo=ghe.example/acme/widgets "), "{log}");
 
     let slow = [("SR_DETECT_BUDGET_MS", "1500"), ("SR_DETECT_TTL_SECS", "0")];
-    let env = with_alias(&[("ssh_hostname", "ghe.example"), ("ssh_sleep", "10")], &slow);
+    let env = with_alias(
+        &[("ssh_hostname", "ghe.example"), ("ssh_sleep", "10")],
+        &slow,
+    );
     let checks = events_of(&env, "T-1", "done_check");
     assert_eq!(checks.len(), 1, "{checks:?}");
     let c = &checks[0];
-    assert!(c.starts_with("unknown: ") && c.contains("ssh -G") && c.contains("timed out"), "{c}");
+    assert!(
+        c.starts_with("unknown: ") && c.contains("ssh -G") && c.contains("timed out"),
+        "{c}"
+    );
     assert_eq!(env.gh_calls(), 0);
 }
 
@@ -2697,12 +2731,33 @@ fn pr_lookup_falls_back_only_to_a_host_that_serves_the_same_repos() {
         let env = setup(true);
         let wt = settled_task_as(&env, "pr");
         env.push_branch(&wt);
-        git(&env.repo, &["remote", "set-url", "origin", "https://github.com/acme/widgets.git"]);
-        git(&env.repo, &["config", "url.git@github.com:.insteadOf", "https://github.com/"]);
+        git(
+            &env.repo,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/acme/widgets.git",
+            ],
+        );
+        git(
+            &env.repo,
+            &[
+                "config",
+                "url.git@github.com:.insteadOf",
+                "https://github.com/",
+            ],
+        );
         fs::write(env.root.join("ssh_hostname"), hostname).unwrap();
-        fs::write(env.root.join("gh_hosts.json"), r#"{"hosts":{"github.com":[]}}"#).unwrap();
-        env.set_prs(json!([{"number": 7, "state": "OPEN", "url": "https://example.invalid/pr/7",
-                            "isCrossRepository": false}]));
+        fs::write(
+            env.root.join("gh_hosts.json"),
+            r#"{"hosts":{"github.com":[]}}"#,
+        )
+        .unwrap();
+        env.set_prs(
+            json!([{"number": 7, "state": "OPEN", "url": "https://example.invalid/pr/7",
+                            "isCrossRepository": false}]),
+        );
         ok(&env.sr_detect(&["task", "list"], &[]));
         env
     };
@@ -2710,7 +2765,10 @@ fn pr_lookup_falls_back_only_to_a_host_that_serves_the_same_repos() {
     assert_eq!(env.task("T-1")["task"]["status"], "review");
     let checks = events_of(&env, "T-1", "done_check");
     let c = checks.last().unwrap();
-    assert!(c.starts_with("unknown: ") && c.contains("ghe.corp.com"), "{c}");
+    assert!(
+        c.starts_with("unknown: ") && c.contains("ghe.corp.com"),
+        "{c}"
+    );
     assert!(c.contains("github.com/acme/widgets"), "{c}");
     let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
     assert!(!log.contains("pr list"), "{log}");
@@ -2730,10 +2788,19 @@ fn pr_lookup_never_falls_back_from_an_unparseable_fetch_url() {
         env.push_branch(&wt);
         let fetch = fetch(&env.root);
         git(&env.repo, &["remote", "set-url", "origin", configured]);
-        git(&env.repo, &["config", &format!("url.{fetch}.insteadOf"), configured]);
-        fs::write(env.root.join("gh_hosts.json"), r#"{"hosts":{"github.com":[]}}"#).unwrap();
-        env.set_prs(json!([{"number": 7, "state": "OPEN", "url": "https://example.invalid/pr/7",
-                            "isCrossRepository": false}]));
+        git(
+            &env.repo,
+            &["config", &format!("url.{fetch}.insteadOf"), configured],
+        );
+        fs::write(
+            env.root.join("gh_hosts.json"),
+            r#"{"hosts":{"github.com":[]}}"#,
+        )
+        .unwrap();
+        env.set_prs(
+            json!([{"number": 7, "state": "OPEN", "url": "https://example.invalid/pr/7",
+                            "isCrossRepository": false}]),
+        );
         ok(&env.sr_detect(&["task", "list"], &[]));
         let checks = events_of(&env, "T-1", "done_check");
         let log = fs::read_to_string(env.root.join("gh.log")).unwrap_or_default();
@@ -2742,9 +2809,15 @@ fn pr_lookup_never_falls_back_from_an_unparseable_fetch_url() {
         checks.last().unwrap().clone()
     };
     let c = rewritten_to(&|_| "git+ssh://git@ghe.corp.com/acme/widgets.git".to_owned());
-    assert!(c.starts_with("unknown: ") && c.contains("gh is not logged in to ghe.corp.com"), "{c}");
+    assert!(
+        c.starts_with("unknown: ") && c.contains("gh is not logged in to ghe.corp.com"),
+        "{c}"
+    );
     let c = rewritten_to(&|root| root.join("origin.git").display().to_string());
-    assert!(c.starts_with("unknown: ") && c.contains("(local path) does not name"), "{c}");
+    assert!(
+        c.starts_with("unknown: ") && c.contains("(local path) does not name"),
+        "{c}"
+    );
 }
 
 #[test]

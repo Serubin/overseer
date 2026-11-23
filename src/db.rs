@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 
 /// Ordered migrations; index + 1 is the `user_version` after applying it.
+/// A migration that rebuilds `task` must recreate trigger `task_legacy_fixed` (0005).
 const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0001_init.sql"),
     include_str!("migrations/0002_failed_start.sql"),
@@ -123,6 +124,42 @@ mod tests {
         )
         .unwrap();
         conn.last_insert_rowid()
+    }
+
+    /// Why `task.legacy` is not fixed on `conn`, if it is not.
+    fn legacy_guard_missing(conn: &Connection) -> Option<String> {
+        let on: Option<String> = conn
+            .query_row(
+                "SELECT tbl_name FROM sqlite_master \
+                 WHERE type = 'trigger' AND name = 'task_legacy_fixed'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        if on.as_deref() != Some("task") {
+            return Some(format!(
+                "trigger task_legacy_fixed is missing (on {on:?}); a migration that rebuilds \
+                 `task` must recreate it from 0005_pipeline.sql"
+            ));
+        }
+        conn.execute("UPDATE task SET legacy = 1 - legacy WHERE id = 1", [])
+            .ok()
+            .map(|_| "task_legacy_fixed exists but let task.legacy change".to_owned())
+    }
+
+    #[test]
+    fn task_legacy_trigger_survives_every_migration() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure(&conn).unwrap();
+        migrate(&conn).unwrap();
+        seed(&conn);
+        if let Some(why) = legacy_guard_missing(&conn) {
+            panic!("{why}");
+        }
+        conn.execute_batch("DROP TRIGGER task_legacy_fixed")
+            .unwrap();
+        let why = legacy_guard_missing(&conn).expect("a dropped trigger is caught");
+        assert!(why.contains("is missing"), "{why}");
     }
 
     #[test]

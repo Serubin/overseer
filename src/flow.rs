@@ -241,8 +241,24 @@ fn changes(worktree: &str) -> Result<(Vec<String>, Vec<String>)> {
     Ok((tracked, untracked))
 }
 
+/// Ignored editor and compiler caches that sit beside the sources. Not build output for
+/// cleanup, which would delete a real file under such a name.
+const CACHE_NAMES: [&str; 1] = [".eslintcache"];
+const CACHE_SUFFIXES: [&str; 2] = [".tsbuildinfo", ".pyc"];
+
+/// Whether an ignored entry is build output (as cleanup defines it) or a cache file.
+fn is_rebuildable(wt: &Path, entry: &str) -> Result<bool> {
+    let name = entry.rsplit('/').next().unwrap_or_default();
+    if !entry.ends_with('/')
+        && (CACHE_NAMES.contains(&name) || CACHE_SUFFIXES.iter().any(|s| name.ends_with(s)))
+    {
+        return Ok(true);
+    }
+    cleanup::is_build_output(wt, entry)
+}
+
 /// Untracked files a validation step could pick up, one per file: those no ignore rule
-/// covers, and ignored ones outside build output (as cleanup defines it), such as a
+/// covers, and ignored ones that are not [rebuildable](is_rebuildable), such as a
 /// `conftest.py` in an ignored `notes/`.
 fn loose_files(worktree: &str) -> Result<BTreeSet<String>> {
     let wt = Path::new(worktree);
@@ -269,7 +285,7 @@ fn loose_files(worktree: &str) -> Result<BTreeSet<String>> {
         ],
     )?;
     for entry in status.split('\0').filter_map(|l| l.strip_prefix("!! ")) {
-        if cleanup::is_build_output(wt, entry)? {
+        if is_rebuildable(wt, entry)? {
             continue;
         }
         if !entry.ends_with('/') {
@@ -289,7 +305,7 @@ fn loose_files(worktree: &str) -> Result<BTreeSet<String>> {
             ],
         )?;
         for f in split(files) {
-            if !cleanup::is_build_output(wt, &f)? {
+            if !is_rebuildable(wt, &f)? {
                 out.insert(f);
             }
         }
@@ -1728,6 +1744,24 @@ mod tests {
             ),
             "{summary}"
         );
+    }
+
+    #[test]
+    fn cache_files_are_rebuildable_for_the_untracked_list_only() {
+        let (_conn, dir, _) = validating(&[]);
+        let wt = dir.path();
+        for p in [
+            "tsconfig.tsbuildinfo",
+            "packages/web/tsconfig.app.tsbuildinfo",
+            "src/mod.pyc",
+            ".eslintcache",
+            ".DS_Store",
+        ] {
+            assert!(is_rebuildable(wt, p).unwrap(), "{p}");
+        }
+        for p in ["tsbuildinfo/", "notes/tsbuildinfo.md", "a.eslintcache.bak"] {
+            assert!(!is_rebuildable(wt, p).unwrap(), "{p}");
+        }
     }
 
     #[test]

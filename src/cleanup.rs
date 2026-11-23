@@ -752,18 +752,14 @@ const BUILD_OUTPUT: [&str; 15] = [
     ".tox",
     "coverage",
 ];
-const IGNORED_JUNK: [&str; 2] = [".DS_Store", ".eslintcache"];
-/// Suffixes of ignored compiler caches that sit beside the sources, outside any output dir.
-const IGNORED_BUILD_FILES: [&str; 2] = [".tsbuildinfo", ".pyc"];
+const IGNORED_JUNK: [&str; 1] = [".DS_Store"];
 
 /// Whether an ignored entry from `git status --ignored=matching` is build output: a junk file,
-/// a compiler cache file, or anything under an allowlisted directory that an ignore rule matches itself and that holds
+/// or anything under an allowlisted directory that an ignore rule matches itself and that holds
 /// no tracked file. A directory whose files merely match a rule like `*.local` is not one.
 pub(crate) fn is_build_output(wt: &Path, entry: &str) -> Result<bool> {
     let name = entry.rsplit('/').next().unwrap_or_default();
-    if !entry.ends_with('/')
-        && (IGNORED_JUNK.contains(&name) || IGNORED_BUILD_FILES.iter().any(|s| name.ends_with(s)))
-    {
+    if !entry.ends_with('/') && IGNORED_JUNK.contains(&name) {
         return Ok(true);
     }
     let parts: Vec<&str> = entry.trim_end_matches('/').split('/').collect();
@@ -1366,10 +1362,6 @@ mod tests {
             "target/x.local",
             ".DS_Store",
             "a/.DS_Store",
-            "tsconfig.tsbuildinfo",
-            "packages/web/tsconfig.app.tsbuildinfo",
-            "src/mod.pyc",
-            ".eslintcache",
         ] {
             assert!(is_build_output(wt, p).unwrap(), "{p}");
         }
@@ -1381,8 +1373,9 @@ mod tests {
             "dist/creds.local",
             "src/dist/notes.local",
             "target.local",
-            "tsbuildinfo/",
-            "notes/tsbuildinfo.md",
+            "tsconfig.tsbuildinfo",
+            "src/mod.pyc",
+            ".eslintcache",
         ] {
             assert!(!is_build_output(wt, p).unwrap(), "{p}");
         }
