@@ -364,13 +364,23 @@ fn origin_gh_repo(repo: &Path, deadline: Option<Instant>) -> Result<String> {
 
 /// Distinct repos origin's URLs name, the host git fetches from first: for each URL in order
 /// (the `insteadOf` rewrite, then the configured one), the `HostName` an ssh host resolves to
-/// via `resolve`, then the literal host.
+/// via `resolve`, then the literal host. An error unless the first URL names a repo.
 fn gh_candidates(
     urls: impl IntoIterator<Item = Option<String>>,
     mut resolve: impl FnMut(&str) -> Result<Option<String>>,
 ) -> Result<Vec<GhRepo>> {
+    let mut urls = urls.into_iter();
+    let Some(fetch) = urls.next().flatten() else {
+        bail!("git cannot tell origin's fetch URL, so gh cannot be pointed at it");
+    };
+    if parse_gh_repo(&fetch).is_none() {
+        bail!(
+            "origin's fetch URL ({}) does not name a host/owner/repo, so gh cannot be pointed at it",
+            url_kind(&fetch)
+        );
+    }
     let mut cands: Vec<GhRepo> = Vec::new();
-    for url in urls.into_iter().flatten() {
+    for url in std::iter::once(fetch).chain(urls.flatten()) {
         let Some(r) = parse_gh_repo(&url) else { continue };
         if cands.iter().any(|c| c.same_repo(&r)) {
             continue;
@@ -482,12 +492,30 @@ fn is_word(w: &str) -> bool {
         && w.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
+/// What kind of URL `url` is, without its credentials or path, for a message.
+fn url_kind(url: &str) -> String {
+    let word = |w: &str| {
+        !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+    };
+    if let Some((scheme, _)) = url.split_once("://").filter(|(s, _)| word(s)) {
+        return format!("{}:// URL", scheme.to_ascii_lowercase());
+    }
+    if let Some((helper, _)) = url.split_once("::").filter(|(h, _)| word(h)) {
+        return format!("{}:: URL", helper.to_ascii_lowercase());
+    }
+    // git reads a URL as scp-style only when a ':' comes before any '/'.
+    match (url.find(':'), url.find('/')) {
+        (Some(c), s) if s.is_none_or(|s| c < s) => "scp-style URL".to_owned(),
+        _ => "local path".to_owned(),
+    }
+}
+
 /// Host, owner and repo from an https, ssh or scp-style URL; `None` for anything else.
 fn parse_gh_repo(url: &str) -> Option<GhRepo> {
     let (authority, path, ssh) = match url.split_once("://") {
-        Some((scheme @ ("https" | "http" | "ssh" | "git"), rest)) => {
+        Some((scheme @ ("https" | "http" | "ssh" | "git+ssh" | "ssh+git" | "git"), rest)) => {
             let (a, p) = rest.split_once('/')?;
-            (a, p, scheme == "ssh")
+            (a, p, scheme.contains("ssh"))
         }
         Some(_) => return None,
         None => {
@@ -694,6 +722,34 @@ mod tests {
         })
         .unwrap();
         assert_eq!(first_known(c, &["github.com".to_owned()]).unwrap(), "github.com/acme/w");
+    }
+
+    #[test]
+    fn an_unparseable_fetch_url_never_falls_back_to_the_configured_one() {
+        let configured = Some("git@github.com:acme/w.git".to_owned());
+        let github = ["github.com".to_owned()];
+        for scheme in ["git+ssh", "ssh+git"] {
+            let fetch = Some(format!("{scheme}://git@ghe.corp/acme/w.git"));
+            let c = gh_candidates([fetch, configured.clone()], |_| Ok(None)).unwrap();
+            assert_eq!(c[0].to_string(), "ghe.corp/acme/w", "{scheme}");
+            assert!(c[0].ssh, "{scheme}");
+            assert!(first_known(c, &github).is_err(), "{scheme}");
+        }
+        for (fetch, kind) in [
+            ("file:///srv/acme/w.git", "(file:// URL)"),
+            ("/srv/acme/w.git", "(local path)"),
+            ("../w.git", "(local path)"),
+            ("ext::ssh -i key ghe.corp %S acme/w", "(ext:: URL)"),
+            ("https://tok:secret@ghe.corp/w", "(https:// URL)"),
+        ] {
+            let e = gh_candidates([Some(fetch.to_owned()), configured.clone()], |_| Ok(None))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(kind) && e.contains("does not name a host/owner/repo"), "{e}");
+            assert!(!e.contains("secret") && !e.contains("github.com"), "{e}");
+        }
+        let e = gh_candidates([None, configured], |_| Ok(None)).unwrap_err().to_string();
+        assert!(e.contains("fetch URL"), "{e}");
     }
 
     #[test]

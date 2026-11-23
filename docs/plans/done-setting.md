@@ -463,3 +463,27 @@ Item 1 was reproduced on 607ae33 first, by the tests named; item 3 by its unit t
   (`GhRepo::same_repo`), so an https URL `insteadOf`-rewritten to the same repo over ssh no
   longer counts as a disagreement and calls `gh auth status`. Test:
   `done::tests::gh_candidates_ignore_the_url_scheme_when_deduping`.
+
+### T-75: T-71 follow-up
+
+Item 1 was reproduced on 09826e1 first, by both tests named below.
+
+- **Unparseable fetch URL.** When `git remote get-url origin` (the URL after `insteadOf`)
+  named no host/owner/repo, `done::gh_candidates` skipped it and the configured URL became
+  the only candidate: with `url."git+ssh://git@ghe.corp/".insteadOf "git@github.com:"` git
+  fetched from GHE and gh was asked about github.com/acme/w. The fetch URL must now parse,
+  or `pr` is unknown with a detail naming its kind (`file:// URL`, `local path`, `ext::
+  URL`, ...), never the URL itself, so credentials in it are not recorded; a missing fetch
+  URL is unknown too. `git+ssh://` and `ssh+git://`, which git treats as ssh, now parse as
+  ssh. The configured URL still counts only as a further candidate. README and D-13 state
+  it. Tests: `done::tests::an_unparseable_fetch_url_never_falls_back_to_the_configured_one`,
+  `pr_lookup_never_falls_back_from_an_unparseable_fetch_url`.
+- **Test harness.** Every CLI test's origin was `GH_ORIGIN` rewritten by `insteadOf` to the
+  local bare repo, so all `pr` tests relied on the skip, not only T-71's. `setup` now
+  rewrites it to `git@github.example:acme/widgets.git` and serves that through a fake ssh
+  transport (`git-ssh`, set as `core.sshCommand` with `ssh.variant simple`, and as
+  `GIT_SSH_COMMAND` for `sr`, which otherwise sets its own). The alias tests set the alias
+  as origin with no rewrite; `pr_lookup_falls_back_only_to_a_host_that_serves_the_same_repos`
+  now rewrites `https://github.com/` to `git@github.com:`, a real, parseable rewrite.
+- **Blank lines.** Removed the doubled blank line in
+  `pr_lookup_prefers_the_host_ssh_resolves_to_and_names_an_ssh_timeout`.

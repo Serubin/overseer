@@ -116,9 +116,10 @@ when sr closes a task on its own (D-13):
   that serves the same repos. `ssh.github.com` and `github.com` are the only such pair. sr
   never falls back to the literal host, which may be a different server with a same-named
   repo; the check is then unknown, naming both hosts. It is also unknown, and the work kept,
-  when origin's URL names no such repo or `ssh -G` times out. Alias resolution reads only
-  the default ssh config: one given through `GIT_SSH_COMMAND` or `core.sshCommand` (`-F`)
-  is not consulted.
+  when the URL git fetches from names no such repo (a local path or `file://` URL, say, even
+  if the configured URL does) or `ssh -G` times out. Alias resolution reads only the default
+  ssh config: one given through `GIT_SSH_COMMAND` or `core.sshCommand` (`-F`) is not
+  consulted.
 - `merged`: the work has landed on the base.
 
 Work that has landed on the base also counts for `pushed` and `pr`. A repo with no origin

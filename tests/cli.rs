@@ -83,7 +83,18 @@ if [ -f "$FAKE_DIR/ssh_hostname" ]; then echo "hostname $(cat "$FAKE_DIR/ssh_hos
 echo "port 22"
 "#;
 
+/// git's ssh transport: `git-ssh <bare repo> <host> <command>` serves `<bare repo>` whatever
+/// the URL names.
+const FAKE_GIT_SSH: &str = r#"#!/bin/sh
+origin=$1
+eval "cmd=\${$#}"
+verb=${cmd%% *}
+exec git "${verb#git-}" "$origin"
+"#;
+
 const GH_ORIGIN: &str = "https://github.example/acme/widgets.git";
+/// Where git fetches [`GH_ORIGIN`] from: an `insteadOf` rewrite to ssh, served by `git-ssh`.
+const GH_FETCH: &str = "git@github.example:acme/widgets.git";
 
 struct Env {
     _tmp: tempfile::TempDir,
@@ -132,6 +143,12 @@ fn write_cfg(path: &Path, trusted_root: Option<&str>) {
     .unwrap();
 }
 
+/// Overrides the batch-mode `GIT_SSH_COMMAND` sr sets for its fetches.
+fn git_ssh_command(root: &Path) -> String {
+    let q = |p: PathBuf| format!("'{}'", p.display());
+    format!("{} {}", q(root.join("git-ssh")), q(root.join("origin.git")))
+}
+
 fn setup(with_remote: bool) -> Env {
     let tmp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
@@ -141,6 +158,16 @@ fn setup(with_remote: bool) -> Env {
     fs::write(repo.join("README"), "hi\n").unwrap();
     git(&repo, &["add", "README"]);
     git(&repo, &["commit", "-q", "-m", "init"]);
+    for (name, script) in [
+        ("orca", FAKE_ORCA),
+        ("gh", FAKE_GH),
+        ("ssh", FAKE_SSH),
+        ("git-ssh", FAKE_GIT_SSH),
+    ] {
+        let bin = root.join(name);
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     if with_remote {
         let origin = root.join("origin.git");
         git(
@@ -153,23 +180,12 @@ fn setup(with_remote: bool) -> Env {
                 origin.to_str().unwrap(),
             ],
         );
-        // A GitHub-shaped origin (for `gh --repo`) that git rewrites to the local bare repo.
+        git(&repo, &["config", "core.sshCommand", &git_ssh_command(&root)]);
+        git(&repo, &["config", "ssh.variant", "simple"]);
         git(&repo, &["remote", "add", "origin", GH_ORIGIN]);
-        git(
-            &repo,
-            &[
-                "config",
-                &format!("url.{}.insteadOf", origin.to_str().unwrap()),
-                GH_ORIGIN,
-            ],
-        );
+        git(&repo, &["config", &format!("url.{GH_FETCH}.insteadOf"), GH_ORIGIN]);
         git(&repo, &["fetch", "-q", "origin"]);
         git(&repo, &["remote", "set-head", "origin", "main"]);
-    }
-    for (name, script) in [("orca", FAKE_ORCA), ("gh", FAKE_GH), ("ssh", FAKE_SSH)] {
-        let bin = root.join(name);
-        fs::write(&bin, script).unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     let repo_s = repo.to_str().unwrap();
@@ -202,6 +218,7 @@ impl Env {
             .env("SR_ORCA_WAIT_MS", "3000")
             .env("SR_GH", self.root.join("gh"))
             .env("SR_SSH", self.root.join("ssh"))
+            .env("GIT_SSH_COMMAND", git_ssh_command(&self.root))
             .env("SR_DETECT_MAX", "0")
             .env_remove("SR_TASK")
             .env_remove("SR_WORKSPACE")
@@ -2409,6 +2426,7 @@ fn ui_never_runs_detection() {
         .env("HOME", env.root.join("home"))
         .env("SR_GH", env.root.join("gh"))
         .env("SR_SSH", env.root.join("ssh"))
+        .env("GIT_SSH_COMMAND", git_ssh_command(&env.root))
         .env("SR_DETECT_MAX", "2")
         .env_remove("SR_TASK")
         .env_remove("SR_WORKSPACE")
@@ -2499,9 +2517,7 @@ fn pr_lookup_resolves_an_ssh_host_alias_only_to_a_host_gh_knows() {
         let env = setup(true);
         let wt = settled_task_as(&env, "pr");
         env.push_branch(&wt);
-        let origin = env.root.join("origin.git");
         git(&env.repo, &["remote", "set-url", "origin", alias]);
-        git(&env.repo, &["config", &format!("url.{}.insteadOf", origin.display()), alias]);
         if let Some(h) = resolves_to {
             fs::write(env.root.join("ssh_hostname"), h).unwrap();
         }
@@ -2531,9 +2547,7 @@ fn pr_lookup_prefers_the_host_ssh_resolves_to_and_names_an_ssh_timeout() {
         let env = setup(true);
         let wt = settled_task_as(&env, "pr");
         env.push_branch(&wt);
-        let origin = env.root.join("origin.git");
         git(&env.repo, &["remote", "set-url", "origin", alias]);
-        git(&env.repo, &["config", &format!("url.{}.insteadOf", origin.display()), alias]);
         for (f, body) in files {
             fs::write(env.root.join(f), body).unwrap();
         }
@@ -2546,7 +2560,6 @@ fn pr_lookup_prefers_the_host_ssh_resolves_to_and_names_an_ssh_timeout() {
     let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
     assert!(log.contains("--repo=ghe.example/acme/widgets "), "{log}");
 
-
     let slow = [("SR_DETECT_BUDGET_MS", "1500"), ("SR_DETECT_TTL_SECS", "0")];
     let env = with_alias(&[("ssh_hostname", "ghe.example"), ("ssh_sleep", "10")], &slow);
     let checks = events_of(&env, "T-1", "done_check");
@@ -2558,14 +2571,12 @@ fn pr_lookup_prefers_the_host_ssh_resolves_to_and_names_an_ssh_timeout() {
 
 #[test]
 fn pr_lookup_falls_back_only_to_a_host_that_serves_the_same_repos() {
-    let alias = "git@github.com:acme/widgets.git";
     let resolving_to = |hostname: &str| {
         let env = setup(true);
         let wt = settled_task_as(&env, "pr");
         env.push_branch(&wt);
-        let origin = env.root.join("origin.git");
-        git(&env.repo, &["remote", "set-url", "origin", alias]);
-        git(&env.repo, &["config", &format!("url.{}.insteadOf", origin.display()), alias]);
+        git(&env.repo, &["remote", "set-url", "origin", "https://github.com/acme/widgets.git"]);
+        git(&env.repo, &["config", "url.git@github.com:.insteadOf", "https://github.com/"]);
         fs::write(env.root.join("ssh_hostname"), hostname).unwrap();
         fs::write(env.root.join("gh_hosts.json"), r#"{"hosts":{"github.com":[]}}"#).unwrap();
         env.set_prs(json!([{"number": 7, "state": "OPEN", "url": "https://example.invalid/pr/7",
@@ -2586,6 +2597,32 @@ fn pr_lookup_falls_back_only_to_a_host_that_serves_the_same_repos() {
     let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
     assert!(log.contains("--repo=github.com/acme/widgets "), "{log}");
     assert_eq!(env.task("T-1")["task"]["status"], "done");
+}
+
+#[test]
+fn pr_lookup_never_falls_back_from_an_unparseable_fetch_url() {
+    let configured = "git@github.com:acme/widgets.git";
+    let rewritten_to = |fetch: &dyn Fn(&Path) -> String| {
+        let env = setup(true);
+        let wt = settled_task_as(&env, "pr");
+        env.push_branch(&wt);
+        let fetch = fetch(&env.root);
+        git(&env.repo, &["remote", "set-url", "origin", configured]);
+        git(&env.repo, &["config", &format!("url.{fetch}.insteadOf"), configured]);
+        fs::write(env.root.join("gh_hosts.json"), r#"{"hosts":{"github.com":[]}}"#).unwrap();
+        env.set_prs(json!([{"number": 7, "state": "OPEN", "url": "https://example.invalid/pr/7",
+                            "isCrossRepository": false}]));
+        ok(&env.sr_detect(&["task", "list"], &[]));
+        let checks = events_of(&env, "T-1", "done_check");
+        let log = fs::read_to_string(env.root.join("gh.log")).unwrap_or_default();
+        assert!(!log.contains("pr list"), "{log}");
+        assert_eq!(env.task("T-1")["task"]["status"], "review");
+        checks.last().unwrap().clone()
+    };
+    let c = rewritten_to(&|_| "git+ssh://git@ghe.corp.com/acme/widgets.git".to_owned());
+    assert!(c.starts_with("unknown: ") && c.contains("gh is not logged in to ghe.corp.com"), "{c}");
+    let c = rewritten_to(&|root| root.join("origin.git").display().to_string());
+    assert!(c.starts_with("unknown: ") && c.contains("(local path) does not name"), "{c}");
 }
 
 #[test]
