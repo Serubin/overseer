@@ -17,7 +17,7 @@ use crate::pipeline::{
     self, MAX_PLAN_BYTES, PipelineFacts, ReviewReport, Role, Stage, StepOutcome, ValidationReport,
 };
 use crate::status::{self, Status};
-use crate::{cleanup, git, sha256, spec, store, worker};
+use crate::{cleanup, git, lean, sha256, spec, store, worker};
 
 const SHA_PREFIX_MIN: usize = 12;
 
@@ -81,8 +81,9 @@ impl TaskRow {
             .context("workspace has no Orca run; rerun `sr init`")
     }
 
-    fn info<'a>(&'a self, worktree: &'a str) -> spec::TaskInfo<'a> {
+    fn info<'a>(&'a self, worktree: &'a str, house_rules: Option<&'a str>) -> spec::TaskInfo<'a> {
         spec::TaskInfo {
+            house_rules,
             task_ref: &self.task_ref,
             title: &self.title,
             kind: &self.kind,
@@ -916,13 +917,16 @@ fn start_builder(
     let worktree = t.worktree()?.to_owned();
     let run_id = t.run_id()?.to_owned();
     let plan = approved_plan(&ctx.conn, t.id)?;
-    let setting = ov.apply(config::load()?.role(ConfigRole::Builder))?;
+    let cfg = config::load()?;
+    let setting = ov.apply(cfg.role(ConfigRole::Builder))?;
+    let rules = lean::rules(&cfg.lean)?;
+    let info = t.info(&worktree, rules.as_deref());
     let spec_text = match findings {
-        None => spec::render_builder_build(&t.info(&worktree), &plan.info())?,
+        None => spec::render_builder_build(&info, &plan.info())?,
         Some(validation) => {
             let last = facts.attempts.last().context("no verdict to send")?;
             let text = findings_text(&ctx.conn, last.id, false)?;
-            spec::render_builder_followup(&t.info(&worktree), &plan.info(), validation, &text)?
+            spec::render_builder_followup(&info, &plan.info(), validation, &text)?
         }
     };
     let path = spec_path(ctx, t, &spec_text)?;
@@ -1036,6 +1040,7 @@ fn start_builder(
         },
         started.dispatch_id
     );
+    outln!("lean      {}", started.lean);
     Ok(())
 }
 
@@ -1133,7 +1138,10 @@ fn start_reviewer(
     } else {
         ConfigRole::Reviewer
     };
-    let setting = ov.apply(config::load()?.role(role))?;
+    let cfg = config::load()?;
+    let setting = ov.apply(cfg.role(role))?;
+    let rules = lean::rules(&cfg.lean)?;
+    let info = t.info(&worktree, rules.as_deref());
     let round = rounds(facts, Role::Reviewer) + 1;
     let base = match &last_reviewed {
         Some(last) => last.clone(),
@@ -1142,16 +1150,9 @@ fn start_reviewer(
     let spec_text = match &last_reviewed {
         Some(last) => {
             let findings = prior_findings_text(&ctx.conn, t.id, plan.id)?;
-            spec::render_re_reviewer(
-                &t.info(&worktree),
-                &plan.info(),
-                round,
-                &findings,
-                last,
-                &head,
-            )?
+            spec::render_re_reviewer(&info, &plan.info(), round, &findings, last, &head)?
         }
-        None => spec::render_reviewer(&t.info(&worktree), &plan.info(), round, &base, &head)?,
+        None => spec::render_reviewer(&info, &plan.info(), round, &base, &head)?,
     };
     let path = spec_path(ctx, t, &spec_text)?;
     let started = app::dispatch_worker(
@@ -1184,6 +1185,7 @@ fn start_reviewer(
         setting.effort,
         started.dispatch_id
     );
+    outln!("lean      {}", started.lean);
     Ok(())
 }
 
@@ -1194,7 +1196,9 @@ fn start_validator(
     agent: &str,
     ov: &Overrides,
 ) -> Result<()> {
-    let setting = ov.apply(config::load()?.role(ConfigRole::Validator))?;
+    let cfg = config::load()?;
+    let setting = ov.apply(cfg.role(ConfigRole::Validator))?;
+    let rules = lean::rules(&cfg.lean)?;
     let worktree = t.worktree()?.to_owned();
     let run_id = t.run_id()?.to_owned();
     require_clean(t, &worktree, "validation")?;
@@ -1232,7 +1236,12 @@ fn start_validator(
         );
     }
     let round = rounds(facts, Role::Validator) + 1;
-    let spec_text = spec::render_validator(&t.info(&worktree), &plan.info(), &plan.steps, &head)?;
+    let spec_text = spec::render_validator(
+        &t.info(&worktree, rules.as_deref()),
+        &plan.info(),
+        &plan.steps,
+        &head,
+    )?;
     let path = spec_path(ctx, t, &spec_text)?;
     let started = app::dispatch_worker(
         ctx,
@@ -1262,6 +1271,7 @@ fn start_validator(
         plan.steps.len(),
         started.dispatch_id
     );
+    outln!("lean      {}", started.lean);
     Ok(())
 }
 

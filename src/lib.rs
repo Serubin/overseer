@@ -12,6 +12,7 @@ pub mod done;
 pub mod flow;
 pub mod git;
 pub mod ingest;
+pub mod lean;
 pub mod orca;
 pub mod pipeline;
 pub mod sha256;

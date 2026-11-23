@@ -77,6 +77,9 @@ case "$1 $2" in
     prev=""
     for a in "$@"; do
       if [ "$prev" = "--spec-file" ]; then cp "$a" "$FAKE_DIR/spec$n.md"; fi
+      if [ "$prev" = "--worktree" ] && [ -f "${a#path:}/.claude/settings.local.json" ]; then
+        cp "${a#path:}/.claude/settings.local.json" "$FAKE_DIR/lean$n.json"
+      fi
       prev="$a"
     done
     printf '{"ok":true,"result":{"stage":"creating"}}\n{\n  "ok": true,\n  "result": {"dispatch": {"dispatchId": "ctx_fake%s", "taskId": "task_fake%s"}}\n}\n{"ok":true,"result":{"next":"end your turn"}}\n' $n $n ;;
@@ -5375,6 +5378,8 @@ fn usage_is_recorded_from_transcripts_and_totalled() {
     assert_eq!(v["by_role"][0]["key"], "builder");
     assert_eq!(v["by_task"][0]["key"], "T-1");
     assert_eq!(v["by_model"][0]["key"], "claude-sonnet-5-5");
+    assert_eq!(v["by_lean"][0]["key"], "on");
+    assert_eq!(v["by_lean"][0]["output_tokens"], 24);
     let text = env.sr(&["stats", "--all"]);
     assert!(
         text.contains("relative to the input price, not dollars"),
@@ -5427,4 +5432,175 @@ fn usage_without_a_transcript_is_unknown_not_zero() {
     assert_eq!(v["usage_total"]["unknown_attempts"], 1);
     let v: Value = serde_json::from_str(&env.sr(&["stats", "--json"])).unwrap();
     assert_eq!(v["total"]["without_usage"], 1);
+}
+
+// ---- lean worker launch ---------------------------------------------------------------------
+
+fn attempt_lean(env: &Env, dispatch: &str) -> Option<String> {
+    let conn = rusqlite::Connection::open(&env.db).unwrap();
+    conn.query_row(
+        "SELECT lean FROM attempt WHERE orca_dispatch_id = ?1",
+        [dispatch],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn start_writes_lean_settings_before_worker_start_and_records_it() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "Lean"]);
+    let out = env.sr(&["task", "start", "T-1"]);
+    assert!(out.contains("lean      on\n"), "{out}");
+    assert_eq!(attempt_lean(&env, "ctx_fake1").as_deref(), Some("on"));
+
+    let seen = fs::read_to_string(env.root.join("lean1.json"))
+        .expect("the file existed when worker-start ran");
+    let v: Value = serde_json::from_str(&seen).unwrap();
+    let deny = v["permissions"]["deny"].as_array().unwrap();
+    assert!(deny.contains(&json!("mcp__claude_ai_*")));
+    assert!(deny.contains(&json!("AskUserQuestion")));
+    assert!(!deny.contains(&json!("mcp__*")));
+    assert_eq!(v["skillOverrides"]["code-review"], "off");
+    assert!(v["skillOverrides"].get("commit").is_none());
+    assert!(v.get("claudeMdExcludes").is_none());
+
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+    let row: (String, i64) = db(&env)
+        .query_row("SELECT sha256, created_dir FROM lean_file", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(row.0.len(), 64);
+    assert_eq!(row.1, 1);
+}
+
+#[test]
+fn lean_can_be_turned_off() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["config", "set", "lean.enabled", "false"]);
+    env.sr(&["task", "add", "Lean"]);
+    let out = env.sr(&["task", "start", "T-1"]);
+    assert!(out.contains("lean      off\n"), "{out}");
+    assert_eq!(attempt_lean(&env, "ctx_fake1").as_deref(), Some("off"));
+    assert!(!env.root.join("lean1.json").exists());
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    assert!(!wt.join(".claude/settings.local.json").exists());
+}
+
+#[test]
+fn a_settings_file_sr_did_not_write_is_left_alone() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "Lean"]);
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    env.sr(&["task", "start", "T-1"]);
+    let f = wt.join(".claude/settings.local.json");
+    fs::write(&f, "{\"mine\": 1}\n").unwrap();
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "succeeded", "liveness": "exited"}]));
+    let out = env.sr(&["task", "start", "T-1", "--fresh"]);
+    assert!(out.contains("lean      skipped: "), "{out}");
+    assert_eq!(attempt_lean(&env, "ctx_fake2").as_deref(), Some("skipped"));
+    assert_eq!(fs::read_to_string(&f).unwrap(), "{\"mine\": 1}\n");
+}
+
+#[test]
+fn excluding_claude_md_needs_worker_rules_and_puts_them_in_every_spec() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["config", "set", "lean.claude_md", "exclude"]);
+    env.sr(&["task", "add", "Lean"]);
+    let e = env.sr_err(&["task", "start", "T-1"]);
+    assert!(
+        e.contains("lean.claude_md") && e.contains("lean.worker_rules"),
+        "{e}"
+    );
+    assert_eq!(starts(&env).len(), 0);
+
+    let rules = env.root.join("rules.md");
+    fs::write(&rules, "RULE-ONE: no trailers.\n").unwrap();
+    env.sr(&[
+        "config",
+        "set",
+        "lean.worker_rules",
+        rules.to_str().unwrap(),
+    ]);
+    env.sr(&["task", "start", "T-1"]);
+    let spec = fs::read_to_string(env.root.join("spec1.md")).unwrap();
+    let rules_at = spec.find("RULE-ONE: no trailers.").unwrap();
+    assert!(spec.find("## Fixed constraints").unwrap() < spec.find("## House rules").unwrap());
+    assert!(rules_at < spec.find("<<<SR-BRIEF-").unwrap());
+    let seen: Value =
+        serde_json::from_str(&fs::read_to_string(env.root.join("lean1.json")).unwrap()).unwrap();
+    let excludes = seen["claudeMdExcludes"].as_array().unwrap();
+    assert!(
+        excludes
+            .iter()
+            .all(|p| p.as_str().unwrap().ends_with("/CLAUDE.md")),
+        "{excludes:?}"
+    );
+}
+
+#[test]
+fn config_show_lists_the_lean_keys() {
+    let env = setup(false);
+    fs::remove_file(env.root.join("config.toml")).unwrap();
+    let out = env.sr(&["config", "show"]);
+    for (key, value) in [
+        ("lean.enabled", "true"),
+        ("lean.claude_md", "keep"),
+        ("lean.deny_mcp", "mcp__claude_ai_*"),
+        ("lean.keep_skills", "commit"),
+    ] {
+        let line = out
+            .lines()
+            .find(|l| l.starts_with(key))
+            .unwrap_or_else(|| panic!("{key}"));
+        assert!(line.contains(value) && line.ends_with("default"), "{line}");
+    }
+    for key in ["lean.worker_rules", "lean.hide_skills", "lean.deny_tools"] {
+        assert!(out.lines().any(|l| l.starts_with(key)), "{key}");
+    }
+    let json: Value = serde_json::from_str(&env.sr(&["config", "show", "--json"])).unwrap();
+    let mcp = json["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["key"] == "lean.deny_mcp")
+        .unwrap();
+    assert_eq!(mcp["value"], json!(["mcp__claude_ai_*"]));
+    let e = env.sr_err(&["config", "set", "lean.deny_mcp", "x"]);
+    assert!(e.contains("is a list"), "{e}");
+}
+
+#[test]
+fn done_removes_a_worktree_whose_only_extra_file_is_the_lean_settings() {
+    let env = setup(false);
+    env.init();
+    let wt = settled_task(&env);
+    assert!(wt.join(".claude/settings.local.json").is_file());
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    env.sr(&["task", "done", "T-1", "--reason", "landed"]);
+    assert!(!wt.exists());
+    assert!(step(&env, "worktree").contains("sr lean settings deleted"));
+    let rows: i64 = db(&env)
+        .query_row("SELECT count(*) FROM lean_file", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[test]
+fn done_keeps_a_worktree_whose_lean_settings_were_edited() {
+    let env = setup(false);
+    env.init();
+    let wt = settled_task(&env);
+    fs::write(wt.join(".claude/settings.local.json"), "{}\n").unwrap();
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    env.sr(&["task", "done", "T-1", "--reason", "landed"]);
+    assert!(wt.is_dir());
+    assert!(step(&env, "worktree").contains("ignored files that are not build output"));
 }

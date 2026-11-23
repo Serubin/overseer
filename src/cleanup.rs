@@ -10,7 +10,7 @@ use rusqlite::{Connection, params};
 use crate::done::{self, DoneWhen, Gate, Uncheckable, Verdict};
 use crate::orca::Orca;
 use crate::status::AttemptFacts;
-use crate::{git, orca, store, trust};
+use crate::{git, lean, orca, store, trust};
 
 /// The repo state files that mean a git operation is still in progress in a worktree.
 const IN_PROGRESS: [&str; 6] = [
@@ -331,6 +331,13 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
         None => gate_for(repo, &t, opts.deadline),
     };
 
+    let claim = match lean::claim(conn, id, &worktree) {
+        Ok(c) => c,
+        Err(e) => {
+            errln!("sr: warning: could not read the lean record of T-{id}: {e:#}");
+            None
+        }
+    };
     let unknown = |e: &std::io::Error| format!("could not tell whether {worktree} exists ({e})");
     let mut gate_failed_worktree = false;
     let (outcome, detail) = if opts.keep_worktree {
@@ -345,8 +352,19 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
                 gate_failed_worktree = h.outcome() == Outcome::Failed;
                 (h.outcome(), format!("kept {worktree}: {}", h.why()))
             }
-            Ok(gate) => match remove_worktree(repo, &worktree, gate, opts.expect_tip.as_deref()) {
-                Ok(Ok(d)) => (Outcome::Taken, d),
+            Ok(gate) => match remove_worktree(
+                repo,
+                &worktree,
+                gate,
+                opts.expect_tip.as_deref(),
+                claim.as_ref(),
+            ) {
+                Ok(Ok(d)) => {
+                    if let Err(e) = lean::forget(conn, id, &worktree) {
+                        errln!("sr: warning: could not clear the lean record of T-{id}: {e:#}");
+                    }
+                    (Outcome::Taken, d)
+                }
                 Ok(Err(h)) => (
                     step.held("worktree", &h),
                     format!("kept {worktree}: {}", h.why()),
@@ -1204,6 +1222,7 @@ fn remove_worktree(
     worktree: &str,
     gate: &Gate,
     expect: Option<&str>,
+    lean: Option<&lean::Claim>,
 ) -> Result<Result<String, Hold>> {
     let wt = Path::new(worktree);
     let dirty = git::run(wt, &["status", "--porcelain=v1", "--untracked-files=all"])?;
@@ -1264,8 +1283,11 @@ fn remove_worktree(
         Err(why) => return Ok(Err(Hold::Error(why))),
     }
     let (mut kept, mut output) = (Vec::new(), Vec::new());
+    let mut lean_deleted = false;
     for entry in ignored {
-        if is_build_output(wt, entry)? {
+        if lean.is_some_and(|c| c.owns(wt, entry)) {
+            lean_deleted = true;
+        } else if is_build_output(wt, entry)? {
             output.push(entry.to_owned());
         } else {
             kept.push(entry.to_owned());
@@ -1282,6 +1304,9 @@ fn remove_worktree(
     let mut detail = format!("removed {worktree}; {met}");
     if !output.is_empty() {
         detail.push_str(&format!("; build output deleted: {}", list_some(&output)));
+    }
+    if lean_deleted {
+        detail.push_str("; sr lean settings deleted");
     }
     Ok(Ok(detail))
 }
@@ -1923,5 +1948,128 @@ mod tests {
         ] {
             assert!(!is_build_output(wt, p).unwrap(), "{p}");
         }
+    }
+
+    struct LeanWorktree {
+        _dir: tempfile::TempDir,
+        repo: std::path::PathBuf,
+        wt: std::path::PathBuf,
+        conn: Connection,
+    }
+
+    /// A linked worktree whose branch is already on `main`, with sr's lean file written.
+    /// `dir_ignored` ignores `.claude/` as a whole, as a global gitignore does.
+    fn lean_worktree(dir_ignored: bool) -> LeanWorktree {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(dir.path()).unwrap().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["config", "core.excludesFile", "/dev/null"]);
+        std::fs::write(repo.join("a"), "x").unwrap();
+        git_in(&repo, &["add", "a"]);
+        if dir_ignored {
+            std::fs::write(repo.join(".gitignore"), ".claude/\n").unwrap();
+            git_in(&repo, &["add", ".gitignore"]);
+        }
+        git_in(&repo, &["commit", "-q", "-m", "one"]);
+        let wt = repo.parent().unwrap().join("wt");
+        git_in(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "sr/t-1",
+                wt.to_str().unwrap(),
+            ],
+        );
+        let conn = crate::db::open_memory().unwrap();
+        for sql in [
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main')",
+            "INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r')",
+            "INSERT INTO task(workspace_id, title, kind) VALUES (1, 't', 'misc')",
+        ] {
+            conn.execute(sql, []).unwrap();
+        }
+        let out = lean::prepare(&wt, &crate::config::Lean::default(), &[], &conn, 1);
+        assert_eq!(out, lean::Outcome::Written);
+        LeanWorktree {
+            _dir: dir,
+            repo,
+            wt,
+            conn,
+        }
+    }
+
+    fn remove(w: &LeanWorktree) -> Result<Result<String, Hold>> {
+        let gate = Gate::new(
+            &w.repo,
+            DoneWhen::Merged,
+            "main",
+            false,
+            "sr/t-1",
+            vec![],
+            None,
+        );
+        let claim = lean::claim(&w.conn, 1, &w.wt.to_string_lossy()).unwrap();
+        remove_worktree(
+            &w.repo,
+            &w.wt.to_string_lossy(),
+            &gate,
+            None,
+            claim.as_ref(),
+        )
+    }
+
+    #[test]
+    fn an_unchanged_lean_file_does_not_hold_the_worktree() {
+        for dir_ignored in [false, true] {
+            let w = lean_worktree(dir_ignored);
+            let detail = remove(&w).unwrap().unwrap_or_else(|h| panic!("{h:?}"));
+            assert!(detail.contains("sr lean settings deleted"), "{detail}");
+            assert!(!w.wt.exists(), "dir_ignored={dir_ignored}");
+        }
+    }
+
+    #[test]
+    fn an_edited_lean_file_holds_the_worktree() {
+        for dir_ignored in [false, true] {
+            let w = lean_worktree(dir_ignored);
+            std::fs::write(w.wt.join(".claude/settings.local.json"), "{}").unwrap();
+            let Err(Hold::Keep(why)) = remove(&w).unwrap() else {
+                panic!("expected a hold");
+            };
+            assert!(
+                why.contains("ignored files that are not build output"),
+                "{why}"
+            );
+            assert!(w.wt.exists());
+        }
+    }
+
+    #[test]
+    fn another_file_in_claude_holds_the_worktree() {
+        for dir_ignored in [false, true] {
+            let w = lean_worktree(dir_ignored);
+            std::fs::write(w.wt.join(".claude/notes.md"), "keep me").unwrap();
+            let Err(Hold::Keep(why)) = remove(&w).unwrap() else {
+                panic!("expected a hold");
+            };
+            // Without a directory rule, git shows the other file as untracked, not ignored.
+            let want = if dir_ignored { ".claude/" } else { "untracked" };
+            assert!(why.contains(want), "{why}");
+            assert!(w.wt.join(".claude/notes.md").exists());
+        }
+    }
+
+    #[test]
+    fn a_worktree_without_a_lean_record_is_held_by_its_file() {
+        let w = lean_worktree(false);
+        lean::forget(&w.conn, 1, &w.wt.to_string_lossy()).unwrap();
+        let Err(Hold::Keep(why)) = remove(&w).unwrap() else {
+            panic!("expected a hold");
+        };
+        assert!(why.contains(".claude/settings.local.json"), "{why}");
     }
 }
