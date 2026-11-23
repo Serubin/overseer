@@ -167,8 +167,10 @@ except to add a `Superseded by` line.
      Orca server did not issue, garbage included, so neither proves the worker ended. Such a
      worker stays blocking until the user reruns with `--worker-ended` (on done, cancel and
      cleanup), which covers only a terminal `terminal show` answers `terminal_handle_stale`
-     and an attempt with no recorded terminal (those started before migration 0003). A
-     terminal `terminal show` still finds open keeps blocking, and so does any other error
+     or shows ended (`connected: false` with an `exitCause`; closing a terminal leaves it
+     answering `ok`, so `ok` alone does not mean open), and an attempt with no recorded
+     terminal (those started before migration 0003). A
+     terminal `terminal show` still finds live or detached keeps blocking, and so does any other error
      from it (`runtime_unavailable`, say), whose event carries Orca's error and says the
      override does not cover it. The blocked event names `--worker-ended` and, when sr has a
      handle, `orca terminal close --terminal <handle>`; for a task in another workspace the
@@ -315,9 +317,14 @@ except to add a `Superseded by` line.
     skip their own task.
   - **Reported workers.** At close, a worker whose outcome is recorded and that Orca still
     reports settled (`succeeded` or `failed`) is released with `worker-release` even while
-    live. It stops blocking only when Orca answers `released` or `already_released`;
-    `retained`, `release_pending` and errors keep blocking. A live worker without a reported
-    outcome, or one Orca shows working again, blocks as before.
+    live. It stops blocking when Orca answers `released` or `already_released`. `retained`
+    (every reason: Orca keeps the terminal for the user and never auto-releases it) blocks
+    until the user closes the terminal and reruns with `--worker-ended`; sr then asks `terminal
+    show` and clears the worker only for `connected: false` with an `exitCause`, or a stale
+    handle, using the handle sr recorded or `worker-show` names. A live or detached terminal,
+    or an error, keeps blocking, and without the flag sr makes no extra call. The override is
+    recorded like a forgotten worker's. `release_pending` and errors keep blocking. A live
+    worker without a reported outcome, or one Orca shows working again, blocks as before.
 - **Why:** Cleanup only removed landed work, so pushed branches with open PRs stayed forever,
   and it ran only from `sr task done`, which blocked on any live terminal, including workers
   that had already reported. T-19, T-25 and T-29 each needed a manual `sr task cleanup`.

@@ -27,7 +27,8 @@ pub struct Options {
     pub keep_worktree: bool,
     /// False when Orca could not be read, so running workers cannot be ruled out.
     pub orca_state_fresh: bool,
-    /// `--worker-ended`: the user confirms that workers Orca no longer reports have ended.
+    /// `--worker-ended`: the user confirms that a worker Orca no longer reports, or keeps as
+    /// `retained`, has ended; sr still requires its terminal to be shown as ended or stale.
     pub worker_ended: bool,
     /// The workspace a rerun must confirm, when the task is in another one (D-11).
     pub rerun_workspace: Option<String>,
@@ -456,6 +457,7 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
                 *aid,
                 dispatch.clone(),
                 facts.outcome.clone().unwrap_or_default(),
+                terminal.clone(),
             ));
             continue;
         }
@@ -475,9 +477,11 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
     }
     let (mut released, mut failed) = (Vec::new(), Vec::new());
     let (mut held, mut held_error) = (Vec::new(), false);
-    for (aid, dispatch, outcome) in &reported {
-        match release_reported(orca, id, dispatch, outcome, opts.deadline) {
-            Ok(note) => {
+    let mut confirmed_reported = Vec::new();
+    let mut confirmed_ids = Vec::new();
+    for (aid, dispatch, outcome, terminal) in &reported {
+        match release_reported(orca, id, dispatch, outcome, terminal.as_deref(), opts) {
+            Ok(Release::Released(note)) => {
                 store::add_event(
                     conn,
                     id,
@@ -489,6 +493,7 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
                 )?;
                 released.push(dispatch.clone());
             }
+            Ok(Release::Confirmed(note)) => confirmed_reported.push((*aid, note)),
             Err(h) => {
                 held_error |= matches!(h, Hold::Error(_));
                 held.push(h.why().to_owned());
@@ -504,7 +509,7 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
             error: held_error,
         });
     }
-    for (aid, note) in &gone {
+    for (aid, note) in gone.into_iter().chain(confirmed_reported) {
         let confirmed = format!("{note}; the coordinator confirmed it ended (--worker-ended)");
         for (kind, actor, body) in [
             ("worker_ended_confirmed", "coordinator", confirmed.clone()),
@@ -514,12 +519,13 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
                 format!("{confirmed}; nothing to release"),
             ),
         ] {
-            store::add_event(conn, id, Some(*aid), kind, actor, Some(&body), None)?;
+            store::add_event(conn, id, Some(aid), kind, actor, Some(&body), None)?;
         }
+        confirmed_ids.push(aid);
         released.push(confirmed);
     }
     for (aid, dispatch, _, already, _, _) in attempts {
-        if already || gone.iter().any(|g| g.0 == aid) || reported.iter().any(|r| r.0 == aid) {
+        if already || confirmed_ids.contains(&aid) || reported.iter().any(|r| r.0 == aid) {
             continue;
         }
         let res = orca.run_by(
@@ -557,17 +563,77 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
     Ok(Released::Done { released, failed })
 }
 
-/// Releases a worker that reported `outcome` but whose terminal may be live. Only Orca answering
-/// `released` or `already_released` ends it; `retained`, `release_pending` and anything else keep
-/// it blocking. `Err` says why and how to unblock: `Keep` for Orca's answer, `Error` when the
-/// call failed.
+/// How a reported worker's terminal was dealt with.
+enum Release {
+    /// Orca released it.
+    Released(String),
+    /// Orca keeps it (`retained`), and `--worker-ended` was given for a terminal it shows ended.
+    Confirmed(String),
+}
+
+/// What Orca says about a terminal handle.
+#[derive(Debug, PartialEq, Eq)]
+enum TerminalState {
+    /// Disconnected with an exit cause (its kind), or a handle Orca calls stale.
+    Ended(String),
+    /// Connected.
+    Live,
+    /// Disconnected with no exit cause, or an answer without a boolean `connected`.
+    Detached,
+}
+
+const STALE: &str = "stale";
+
+fn terminal_state_of(v: &serde_json::Value) -> TerminalState {
+    let t = v.get("terminal").unwrap_or(v);
+    match t.get("connected").and_then(serde_json::Value::as_bool) {
+        Some(true) => TerminalState::Live,
+        Some(false) => match t.get("exitCause").filter(|c| c.is_object()) {
+            Some(c) => TerminalState::Ended(
+                c.get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned(),
+            ),
+            None => TerminalState::Detached,
+        },
+        None => TerminalState::Detached,
+    }
+}
+
+/// Asks Orca about terminal `t`. `Err` is any Orca error other than `terminal_handle_stale`.
+fn terminal_state(orca: &Orca, t: &str, deadline: Option<Instant>) -> Result<TerminalState> {
+    match orca.json_by(["terminal", "show", "--terminal", t, "--json"], deadline) {
+        Ok(v) => Ok(terminal_state_of(&v)),
+        Err(e) if orca::failure_code(&e) == Some("terminal_handle_stale") => {
+            Ok(TerminalState::Ended(STALE.to_owned()))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// `sr task cleanup T-<id> --worker-ended[ --confirm-workspace <w>]`, for a hint.
+fn rerun_worker_ended(id: i64, opts: &Options) -> String {
+    let confirm = opts
+        .rerun_workspace
+        .as_deref()
+        .map_or_else(String::new, |w| format!(" --confirm-workspace {w}"));
+    format!("sr task cleanup T-{id} --worker-ended{confirm}")
+}
+
+/// Releases a worker that reported `outcome` but whose terminal may be live. Orca answering
+/// `released` or `already_released` ends it. A `retained` terminal never releases itself: it ends
+/// only with `--worker-ended`, once Orca shows `terminal` (or the handle `worker-show` names) as
+/// ended or stale. `release_pending` and anything else keep it blocking. `Err` says why and how
+/// to unblock: `Keep` for Orca's answer, `Error` when a call failed.
 fn release_reported(
     orca: &Orca,
     id: i64,
     dispatch: &str,
     outcome: &str,
-    deadline: Option<Instant>,
-) -> Result<String, Hold> {
+    terminal: Option<&str>,
+    opts: &Options,
+) -> Result<Release, Hold> {
     let held = |what: String| {
         format!(
             "worker {dispatch} reported {outcome} but {what}; close its terminal or wait for \
@@ -582,20 +648,26 @@ fn release_reported(
             dispatch,
             "--json",
         ],
-        deadline,
+        opts.deadline,
     );
     let v = res.map_err(|e| Hold::Error(held(format!("worker-release failed: {e:#}"))))?;
     let state = v.get("state").and_then(serde_json::Value::as_str);
+    let reason = v.get("reason").and_then(serde_json::Value::as_str);
     match state {
-        Some(s @ ("released" | "already_released")) => Ok(format!(
+        Some(s @ ("released" | "already_released")) => Ok(Release::Released(format!(
             "released the terminal of {dispatch} ({s}) after it reported {outcome}"
-        )),
+        ))),
+        Some("retained") => {
+            let kept = Kept {
+                dispatch,
+                outcome,
+                why: reason.map_or_else(|| "retained".to_owned(), |r| format!("retained: {r}")),
+                rerun: format!("rerun `{}`", rerun_worker_ended(id, opts)),
+            };
+            kept.release(orca, terminal, opts)
+        }
         other => {
-            let reason = v
-                .get("reason")
-                .and_then(serde_json::Value::as_str)
-                .map(|r| format!(": {r}"))
-                .unwrap_or_default();
+            let reason = reason.map(|r| format!(": {r}")).unwrap_or_default();
             Err(Hold::Keep(held(format!(
                 "Orca did not release its terminal ({}{reason})",
                 other.unwrap_or("no release state")
@@ -604,10 +676,110 @@ fn release_reported(
     }
 }
 
+/// A reported worker whose terminal Orca keeps for the user, whatever the reason.
+struct Kept<'a> {
+    dispatch: &'a str,
+    outcome: &'a str,
+    why: String,
+    rerun: String,
+}
+
+impl Kept<'_> {
+    fn head(&self, t: Option<&str>) -> String {
+        let t = t.map_or_else(String::new, |t| format!(" {t}"));
+        format!(
+            "worker {} reported {} but Orca keeps its terminal{t} ({})",
+            self.dispatch, self.outcome, self.why
+        )
+    }
+
+    fn release(
+        &self,
+        orca: &Orca,
+        terminal: Option<&str>,
+        opts: &Options,
+    ) -> Result<Release, Hold> {
+        let (dispatch, rerun) = (self.dispatch, &self.rerun);
+        let close = |t: &str| format!("`orca terminal close --terminal {t}`");
+        if !opts.worker_ended {
+            return Err(Hold::Keep(match terminal {
+                Some(t) => format!(
+                    "{} and will not release it; close it with {} if it is still open, then \
+                     {rerun} to confirm it has ended",
+                    self.head(Some(t)),
+                    close(t)
+                ),
+                None => format!(
+                    "{} and will not release it; close its terminal in Orca, then {rerun} to \
+                     confirm it has ended",
+                    self.head(None)
+                ),
+            }));
+        }
+        let shown;
+        let t = if let Some(t) = terminal {
+            t
+        } else {
+            let v = orca
+                .json_by(
+                    [
+                        "orchestration",
+                        "worker-show",
+                        "--dispatch",
+                        dispatch,
+                        "--json",
+                    ],
+                    opts.deadline,
+                )
+                .map_err(|e| {
+                    Hold::Error(format!(
+                        "{}: sr has no terminal handle and could not ask Orca for one ({e:#}); \
+                         retry once Orca answers",
+                        self.head(None)
+                    ))
+                })?;
+            let Some(t) = v.get("terminal").and_then(serde_json::Value::as_str) else {
+                return Err(Hold::Keep(format!(
+                    "{} and sr has no terminal handle for it, so it cannot tell whether it \
+                     ended; close the worker's terminal in Orca, then {rerun} once \
+                     `orca orchestration worker-show --dispatch {dispatch}` names its terminal",
+                    self.head(None)
+                )));
+            };
+            shown = t.to_owned();
+            &shown
+        };
+        match terminal_state(orca, t, opts.deadline) {
+            Ok(TerminalState::Ended(kind)) => Ok(Release::Confirmed(format!(
+                "worker {dispatch} reported {}; Orca keeps its terminal {t} ({}), which has \
+                 ended ({kind})",
+                self.outcome, self.why
+            ))),
+            Ok(TerminalState::Live) => Err(Hold::Keep(format!(
+                "{} and it is still live; close it with {}, then {rerun}",
+                self.head(Some(t)),
+                close(t)
+            ))),
+            Ok(TerminalState::Detached) => Err(Hold::Keep(format!(
+                "{} and Orca does not show it as ended; if it is open, close it with {}, then \
+                 {rerun} once Orca shows it ended",
+                self.head(Some(t)),
+                close(t)
+            ))),
+            Err(e) => Err(Hold::Error(format!(
+                "{}: could not look up the terminal: {e:#}; --worker-ended covers only an ended \
+                 or stale terminal, so retry once Orca answers",
+                self.head(Some(t))
+            ))),
+        }
+    }
+}
+
 /// Whether a worker Orca last saw live may be treated as ended. Orca forgetting its dispatch
 /// proves nothing, and `terminal_handle_stale` answers any handle this Orca server did not
-/// issue, so only `--worker-ended` releases it, and only for a stale or unknown handle. `Err` says why it blocks and
-/// how to unblock; `rerun_workspace` goes into that hint as `--confirm-workspace`.
+/// issue, so only `--worker-ended` releases it, and only for a terminal Orca shows as ended or
+/// stale, or an unknown handle. `Err` says why it blocks and how to unblock; `rerun_workspace`
+/// goes into that hint as `--confirm-workspace`.
 fn unreported(
     orca: &Orca,
     id: i64,
@@ -615,7 +787,7 @@ fn unreported(
     terminal: Option<&str>,
     opts: &Options,
 ) -> Result<String, Hold> {
-    let (worker_ended, rerun_workspace) = (opts.worker_ended, opts.rerun_workspace.as_deref());
+    let worker_ended = opts.worker_ended;
     let still = format!("worker {dispatch} may still be running");
     match orca.run_by(
         [
@@ -639,8 +811,7 @@ fn unreported(
             )));
         }
     }
-    let confirm = rerun_workspace.map_or_else(String::new, |w| format!(" --confirm-workspace {w}"));
-    let rerun = format!("rerun `sr task cleanup T-{id} --worker-ended{confirm}`");
+    let rerun = format!("rerun `{}`", rerun_worker_ended(id, opts));
     let Some(t) = terminal else {
         let note =
             format!("Orca no longer reports {dispatch} and sr has no terminal handle for it");
@@ -654,15 +825,12 @@ fn unreported(
         };
     };
     let close = format!("`orca terminal close --terminal {t}`");
-    match orca.run_by(
-        ["terminal", "show", "--terminal", t, "--json"],
-        opts.deadline,
-    ) {
-        Ok(_) => Err(Hold::Keep(format!(
+    match terminal_state(orca, t, opts.deadline) {
+        Ok(TerminalState::Live) => Err(Hold::Keep(format!(
             "{still}: Orca no longer reports it but its terminal {t} is open; close it with \
              {close}, then {rerun}"
         ))),
-        Err(e) if orca::failure_code(&e) == Some("terminal_handle_stale") => {
+        Ok(TerminalState::Ended(kind)) if kind == STALE => {
             if worker_ended {
                 Ok(format!(
                     "Orca no longer reports {dispatch}, and answers its terminal {t} as stale"
@@ -670,14 +838,30 @@ fn unreported(
             } else {
                 Err(Hold::Keep(format!(
                     "{still}: Orca no longer reports it, and Orca calling its terminal {t} stale \
-                     ({e:#}) does not prove the terminal closed; if it is open, close it with \
-                     {close}, then {rerun} to confirm the worker has ended"
+                     does not prove the terminal closed; if it is open, close it with {close}, \
+                     then {rerun} to confirm the worker has ended"
                 )))
             }
         }
+        Ok(TerminalState::Ended(kind)) => {
+            if worker_ended {
+                Ok(format!(
+                    "Orca no longer reports {dispatch}, and its terminal {t} has ended ({kind})"
+                ))
+            } else {
+                Err(Hold::Keep(format!(
+                    "{still}: Orca no longer reports it, and its terminal {t} has ended ({kind}); \
+                     {rerun} to confirm the worker has ended"
+                )))
+            }
+        }
+        Ok(TerminalState::Detached) => Err(Hold::Keep(format!(
+            "{still}: Orca no longer reports it, and does not show its terminal {t} as ended; if \
+             it is open, close it with {close}, then {rerun}"
+        ))),
         Err(e) => Err(Hold::Error(format!(
             "{still}: Orca no longer reports it, and could not look up its terminal {t}: {e:#}; \
-             --worker-ended covers only a stale terminal handle, so retry once Orca answers"
+             --worker-ended covers only an ended or stale terminal, so retry once Orca answers"
         ))),
     }
 }
@@ -1317,6 +1501,45 @@ fn untrust(t: &TaskRow, worktree: &str) -> (Outcome, String) {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    fn state_of(json: &str) -> TerminalState {
+        terminal_state_of(&serde_json::from_str::<serde_json::Value>(json).unwrap())
+    }
+
+    #[test]
+    fn closed_terminal_answer_is_ended() {
+        let closed = r#"{"terminal":{"handle":"term_4cf7","connected":false,"writable":false,
+            "orphaned":true,"exitCause":{"kind":"operator_close"}}}"#;
+        assert_eq!(
+            state_of(closed),
+            TerminalState::Ended("operator_close".to_owned())
+        );
+    }
+
+    #[test]
+    fn live_terminal_answer_is_live() {
+        assert_eq!(
+            state_of(r#"{"terminal":{"handle":"term_w1","connected":true,"writable":true}}"#),
+            TerminalState::Live
+        );
+    }
+
+    #[test]
+    fn only_a_disconnected_terminal_with_an_exit_cause_is_ended() {
+        let live_with_cause =
+            r#"{"terminal":{"connected":true,"exitCause":{"kind":"operator_close"}}}"#;
+        assert_eq!(state_of(live_with_cause), TerminalState::Live);
+        for detached in [
+            r#"{"terminal":{"connected":false}}"#,
+            r#"{"terminal":{"connected":false,"exitCause":null}}"#,
+            r#"{"terminal":{"connected":false,"exitCause":"operator_close"}}"#,
+            r#"{"terminal":{}}"#,
+            r#"{"terminal":{"connected":"false","exitCause":{"kind":"x"}}}"#,
+            r#"{}"#,
+        ] {
+            assert_eq!(state_of(detached), TerminalState::Detached, "{detached}");
+        }
+    }
 
     fn git_in(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
