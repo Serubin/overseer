@@ -4259,6 +4259,53 @@ fn stdout_error_after_a_read_only_command_says_it_is_safe_to_rerun() {
     }
 }
 
+#[test]
+fn stdout_error_after_a_pipeline_command_says_whether_to_rerun() {
+    let env = setup(true);
+    env.init();
+    env.sr(&["task", "add", "Build it", "--kind", "build"]);
+    env.sr(&["task", "start", "T-1"]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_b");
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, PLAN_MD).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    let sha = out.split("sha256 ").nth(1).unwrap()[..12].to_owned();
+    p.ask("ctx_fake1", "Plan r1 ready");
+
+    let out = sr_failing_stdout(
+        &env,
+        &["plan", "approve", "T-1", "--rev", "1", "--sha", &sha],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("`sr plan approve` completed; only its output was lost"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("do not run it again"), "{stderr}");
+    assert!(!stderr.contains("safe to run again"), "{stderr}");
+    assert!(env.sr(&["plan", "status", "T-1"]).contains("approved"));
+
+    for (args, name) in [
+        (&["plan", "status", "T-1"][..], "sr plan status"),
+        (&["plan", "show", "T-1"], "sr plan show"),
+    ] {
+        let out = sr_failing_stdout(&env, args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!("`{name}` lost its output")),
+            "{args:?}: {stderr}"
+        );
+        assert!(stderr.contains("safe to run again"), "{args:?}: {stderr}");
+        assert!(
+            !stderr.contains("do not run it again"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
 /// Makes the trust step fail: the Claude config the task was trusted in no longer parses.
 fn break_trusted_config(env: &Env) -> Vec<u8> {
     let good = fs::read(&env.cfg_trusted).unwrap();
