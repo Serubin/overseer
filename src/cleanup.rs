@@ -288,8 +288,11 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
         None => gate_for(repo, &t, opts.deadline),
     };
 
+    let unknown = |e: &std::io::Error| format!("could not tell whether {worktree} exists ({e})");
     let (outcome, detail) = if opts.keep_worktree {
         (Outcome::Skipped, "--keep-worktree".to_owned())
+    } else if let Err(e) = Path::new(&worktree).try_exists() {
+        (Outcome::Failed, unknown(&e))
     } else if !Path::new(&worktree).exists() {
         (Outcome::Skipped, format!("{worktree} is already gone"))
     } else {
@@ -303,11 +306,24 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
         }
     };
     step.record("worktree", outcome, &detail);
-    let worktree_gone = !Path::new(&worktree).exists();
+    let worktree_failed = outcome == Outcome::Failed;
+    let (worktree_gone, gone_err) = match Path::new(&worktree).try_exists() {
+        Ok(exists) => (!exists, None),
+        Err(e) => (false, Some(unknown(&e))),
+    };
 
     let (outcome, detail) = match (&t.branch, &gate, worktree_gone) {
         (None, _, _) => (Outcome::Skipped, "the task has no branch".to_owned()),
         (Some(_), _, _) if opts.keep_worktree => (Outcome::Skipped, "--keep-worktree".to_owned()),
+        // A failure the worktree step already counted is not counted twice.
+        (Some(b), _, _) if let Some(why) = &gone_err => (
+            if worktree_failed {
+                Outcome::Skipped
+            } else {
+                Outcome::Failed
+            },
+            format!("kept {b}: {why}"),
+        ),
         (Some(b), Err(h), _) => (h.outcome(), format!("kept {b}: {}", h.why())),
         (Some(b), Ok(_), false) => (Outcome::Skipped, format!("kept {b}: its worktree remains")),
         (Some(b), Ok(gate), true) => match delete_branch(repo, b, gate, opts.expect_tip.as_deref())
@@ -332,6 +348,8 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
             Outcome::Skipped,
             "--keep-worktree; the worktree remains".to_owned(),
         )
+    } else if let Some(why) = &gone_err {
+        (Outcome::Skipped, why.clone())
     } else if !worktree_gone {
         (Outcome::Skipped, "the worktree remains".to_owned())
     } else {
@@ -403,7 +421,7 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
         });
     }
     let (mut released, mut failed) = (Vec::new(), Vec::new());
-    let mut held = Vec::new();
+    let (mut held, mut held_error) = (Vec::new(), false);
     for (aid, dispatch, outcome) in &reported {
         match release_reported(orca, id, dispatch, outcome, opts.deadline) {
             Ok(note) => {
@@ -418,7 +436,10 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
                 )?;
                 released.push(dispatch.clone());
             }
-            Err(why) => held.push(why),
+            Err(h) => {
+                held_error |= matches!(h, Hold::Error(_));
+                held.push(h.why().to_owned());
+            }
         }
     }
     if !held.is_empty() {
@@ -427,7 +448,7 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
         }
         return Ok(Released::Running {
             why: held,
-            error: false,
+            error: held_error,
         });
     }
     for (aid, note) in &gone {
@@ -485,14 +506,15 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
 
 /// Releases a worker that reported `outcome` but whose terminal may be live. Only Orca answering
 /// `released` or `already_released` ends it; `retained`, `release_pending` and anything else keep
-/// it blocking. `Err` says why and how to unblock.
+/// it blocking. `Err` says why and how to unblock: `Keep` for Orca's answer, `Error` when the
+/// call failed.
 fn release_reported(
     orca: &Orca,
     id: i64,
     dispatch: &str,
     outcome: &str,
     deadline: Option<Instant>,
-) -> Result<String, String> {
+) -> Result<String, Hold> {
     let held = |what: String| {
         format!(
             "worker {dispatch} reported {outcome} but {what}; close its terminal or wait for \
@@ -509,7 +531,7 @@ fn release_reported(
         ],
         deadline,
     );
-    let v = res.map_err(|e| held(format!("worker-release failed: {e:#}")))?;
+    let v = res.map_err(|e| Hold::Error(held(format!("worker-release failed: {e:#}"))))?;
     let state = v.get("state").and_then(serde_json::Value::as_str);
     match state {
         Some(s @ ("released" | "already_released")) => Ok(format!(
@@ -521,10 +543,10 @@ fn release_reported(
                 .and_then(serde_json::Value::as_str)
                 .map(|r| format!(": {r}"))
                 .unwrap_or_default();
-            Err(held(format!(
+            Err(Hold::Keep(held(format!(
                 "Orca did not release its terminal ({}{reason})",
                 other.unwrap_or("no release state")
-            )))
+            ))))
         }
     }
 }
@@ -559,8 +581,8 @@ fn unreported(
         }
         Err(e) if orca::failure_code(&e) == Some("dispatch_not_found") => {}
         Err(e) => {
-            return Err(Hold::Keep(format!(
-                "{still} as far as sr can tell ({e:#}); stop it first"
+            return Err(Hold::Error(format!(
+                "{still}: could not ask Orca about it ({e:#}); retry once Orca answers"
             )));
         }
     }
@@ -960,7 +982,7 @@ fn remove_worktree(
                 return Ok(Err(Hold::Keep(why)));
             }
             Err(e) => {
-                return Ok(Err(Hold::Keep(format!(
+                return Ok(Err(Hold::Error(format!(
                     "could not check for {marker}: {e}"
                 ))));
             }
@@ -996,7 +1018,7 @@ fn remove_worktree(
                 list_some(&repos)
             ))));
         }
-        Err(why) => return Ok(Err(Hold::Keep(why))),
+        Err(why) => return Ok(Err(Hold::Error(why))),
     }
     let (mut kept, mut output) = (Vec::new(), Vec::new());
     for entry in ignored {
@@ -1021,9 +1043,9 @@ fn remove_worktree(
     Ok(Ok(detail))
 }
 
-/// Why `full` is in use by a rebase or bisect in any worktree, which shows it as detached,
-/// or why that could not be ruled out.
-fn branch_in_progress(repo: &Path, full: &str) -> Result<Option<String>> {
+/// Why `full` is in use by a rebase or bisect in any worktree, which shows it as detached
+/// (`Keep`), or why that could not be ruled out (`Error`).
+fn branch_in_progress(repo: &Path, full: &str) -> Result<Option<Hold>> {
     let common = git::run(
         repo,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -1036,7 +1058,7 @@ fn branch_in_progress(repo: &Path, full: &str) -> Result<Option<String>> {
             for e in entries {
                 let d = match e {
                     Ok(e) => e.path(),
-                    Err(e) => return Ok(Some(unreadable(&linked, &e))),
+                    Err(e) => return Ok(Some(Hold::Error(unreadable(&linked, &e)))),
                 };
                 let label = std::fs::read_to_string(d.join("gitdir"))
                     .ok()
@@ -1050,7 +1072,7 @@ fn branch_in_progress(repo: &Path, full: &str) -> Result<Option<String>> {
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Ok(Some(unreadable(&linked, &e))),
+        Err(e) => return Ok(Some(Hold::Error(unreadable(&linked, &e)))),
     }
     let short = full.trim_start_matches("refs/heads/");
     let update_ref = format!("update-ref {full}");
@@ -1082,11 +1104,12 @@ fn branch_in_progress(repo: &Path, full: &str) -> Result<Option<String>> {
                         s.trim() == want
                     };
                     if hit {
-                        return Ok(Some(format!("{what} of it is in progress in {label}")));
+                        let why = format!("{what} of it is in progress in {label}");
+                        return Ok(Some(Hold::Keep(why)));
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Ok(Some(unreadable(&path, &e))),
+                Err(e) => return Ok(Some(Hold::Error(unreadable(&path, &e)))),
             }
         }
     }
@@ -1108,7 +1131,7 @@ fn delete_branch(
     expect: Option<&str>,
 ) -> Result<Result<String, Hold>> {
     let full = format!("refs/heads/{branch}");
-    if !git::ref_exists(repo, &full) {
+    if !branch_exists(repo, &full)? {
         return Ok(Err(Hold::Keep("it no longer exists".into())));
     }
     let checked_out = git::run(repo, &["worktree", "list", "--porcelain"])?
@@ -1120,7 +1143,7 @@ fn delete_branch(
         )));
     }
     if let Some(why) = branch_in_progress(repo, &full)? {
-        return Ok(Err(Hold::Keep(why)));
+        return Ok(Err(why));
     }
     let sha = raw_commit(repo, &full)?;
     if let Some(why) = not_expected("its tip", &sha, expect) {
@@ -1137,6 +1160,25 @@ fn not_expected(what: &str, sha: &str, expect: Option<&str>) -> Option<String> {
     expect
         .filter(|e| *e != sha)
         .map(|e| format!("{what} {sha} is not the validated {e}"))
+}
+
+/// Whether `full` names a commit; unlike `git::ref_exists`, a git failure is an error, not absence.
+fn branch_exists(repo: &Path, full: &str) -> Result<bool> {
+    let rev = format!("{full}^{{commit}}");
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--verify", "--quiet", &rev])
+        .output()
+        .context("running git rev-parse")?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "git rev-parse --verify {rev} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
 }
 
 /// Compare-and-swap delete: the ref goes only if it still points at the tested `sha`.
@@ -1407,20 +1449,44 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_rebase_state_keeps_the_branch() {
+    fn branch_exists_errors_when_git_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        assert!(branch_exists(repo, "refs/heads/main").is_err());
+        git_in(repo, &["init", "-q", "-b", "main"]);
+        git_in(repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        assert!(branch_exists(repo, "refs/heads/main").unwrap());
+        assert!(!branch_exists(repo, "refs/heads/sr/t-1").unwrap());
+    }
+
+    #[test]
+    fn unreadable_rebase_state_fails_the_branch_step() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
         git_in(repo, &["init", "-q", "-b", "main"]);
         git_in(repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
         let full = "refs/heads/sr/t-1";
-        assert_eq!(branch_in_progress(repo, full).unwrap(), None);
+        assert!(branch_in_progress(repo, full).unwrap().is_none());
 
         std::fs::create_dir_all(repo.join(".git/rebase-merge/head-name")).unwrap();
-        let got = branch_in_progress(repo, full).unwrap().unwrap();
+        let got = branch_in_progress(repo, full).unwrap();
         assert!(
-            got.contains("could not read") && got.contains("head-name"),
-            "{got}"
+            matches!(&got, Some(Hold::Error(w)) if w.contains("could not read") && w.contains("head-name")),
+            "{got:?}"
+        );
+        std::fs::remove_dir_all(repo.join(".git/rebase-merge")).unwrap();
+
+        std::fs::create_dir(repo.join(".git/rebase-merge")).unwrap();
+        std::fs::write(
+            repo.join(".git/rebase-merge/head-name"),
+            format!("{full}\n"),
+        )
+        .unwrap();
+        let got = branch_in_progress(repo, full).unwrap();
+        assert!(
+            matches!(&got, Some(Hold::Keep(w)) if w.contains("a rebase of it")),
+            "{got:?}"
         );
         std::fs::remove_dir_all(repo.join(".git/rebase-merge")).unwrap();
 
@@ -1429,10 +1495,10 @@ mod tests {
         std::fs::set_permissions(&linked, std::fs::Permissions::from_mode(0o000)).unwrap();
         let got = branch_in_progress(repo, full);
         std::fs::set_permissions(&linked, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let got = got.unwrap().unwrap();
+        let got = got.unwrap();
         assert!(
-            got.contains("could not read") && got.contains("worktrees"),
-            "{got}"
+            matches!(&got, Some(Hold::Error(w)) if w.contains("could not read") && w.contains("worktrees")),
+            "{got:?}"
         );
     }
 
