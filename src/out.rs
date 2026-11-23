@@ -21,6 +21,25 @@ pub fn stderr_line(args: Arguments) {
     let _ = w.write_fmt(args).and_then(|()| w.write_all(b"\n"));
 }
 
+/// With `SR_PANIC_LOG` set, appends each panic message to that file too, since stderr may be
+/// closed.
+pub fn log_panics() {
+    let Some(path) = std::env::var_os("SR_PANIC_LOG") else {
+        return;
+    };
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(f, "{info}");
+        }
+        default(info);
+    }));
+}
+
 /// Flushes stdout and returns the first stdout write error other than a closed pipe.
 pub fn finish() -> Option<String> {
     if let Err(e) = io::stdout().lock().flush() {
@@ -49,7 +68,7 @@ macro_rules! outln {
     };
 }
 
-/// `eprintln!` that never panics.
+/// `eprintln!` that never panics; every stderr write error is dropped, not just `EPIPE`.
 #[macro_export]
 macro_rules! errln {
     () => {

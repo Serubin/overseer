@@ -305,6 +305,12 @@ Each step is recorded on the task as a `cleanup_<step>` event whose body starts 
 have dealt with the reason, rerun `sr task cleanup T-1`. It runs the same steps and refuses a
 task that is still open.
 
+A reader that goes away never stops a command: a closed pipe (`sr task cancel T-1 | head
+-1`) is ignored. Any other stdout write error, such as a full disk under a redirect, makes the
+command exit 1 once it has finished, with `` sr: `sr task cancel` completed; only its output
+was lost `` on stderr. The command did run: check `sr task show T-1` instead of rerunning
+`done` or `cancel`. Stderr write errors of any kind are ignored.
+
 A worker Orca no longer reports blocks cleanup, because Orca forgetting a dispatch does not
 prove the worker ended. Check that it has (close a leftover terminal with the `orca terminal
 close --terminal <handle>` the event names), then rerun with `--worker-ended`. The flag
@@ -401,3 +407,4 @@ explicit `--port` fails if that port is taken.
 | `SR_DETECT_MAX` | tasks automatic done detection checks per command (default 2; 0 turns it off) |
 | `SR_DETECT_BUDGET_MS` | network and Orca time for those checks and their automatic cleanups, per command, in ms (default 4000) |
 | `SR_DETECT_TTL_SECS` | how long a check result is reused, in seconds (default 120, 300 after a failure) |
+| `SR_PANIC_LOG` | file each panic message is appended to as well as stderr, for when stderr is closed |
