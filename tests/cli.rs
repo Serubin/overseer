@@ -32,7 +32,9 @@ case "$1 $2" in
   "orchestration worker-release")
     if [ -f "$FAKE_DIR/release_sleep" ]; then sleep "$(cat "$FAKE_DIR/release_sleep")"; fi
     if [ -f "$FAKE_DIR/release_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
-    printf '{"ok":true,"result":{"dispatchId":"%s","state":"%s"}}\n' "$4" "$(cat "$FAKE_DIR/release_state" 2>/dev/null || echo released)" ;;
+    reason=""
+    if [ -f "$FAKE_DIR/release_reason" ]; then reason=",\"reason\":\"$(cat "$FAKE_DIR/release_reason")\""; fi
+    printf '{"ok":true,"result":{"dispatchId":"%s","state":"%s"%s}}\n' "$4" "$(cat "$FAKE_DIR/release_state" 2>/dev/null || echo released)" "$reason" ;;
   "orchestration run-create")
     echo '{"ok":true,"result":{"run":{"id":"run_fake","objective":"x"}}}' ;;
   "orchestration inbox")
@@ -43,11 +45,15 @@ case "$1 $2" in
   "orchestration worker-show")
     if [ -f "$FAKE_DIR/worker_gone" ]; then echo '{"ok":false,"error":{"code":"dispatch_not_found","message":"Worker Dispatch was not found."}}'; exit 1; fi
     if [ -f "$FAKE_DIR/worker_show_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
-    echo '{"ok":true,"result":{"state":"ready","liveness":"live"}}' ;;
+    term=""
+    if [ -f "$FAKE_DIR/worker_terminal" ]; then term=",\"terminal\":\"$(cat "$FAKE_DIR/worker_terminal")\""; fi
+    printf '{"ok":true,"result":{"state":"ready","liveness":"live"%s}}\n' "$term" ;;
   "terminal show")
     if [ -f "$FAKE_DIR/terminal_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
     if [ -f "$FAKE_DIR/terminal_gone" ]; then echo '{"ok":false,"error":{"code":"terminal_handle_stale","message":"terminal_handle_stale"}}'; exit 1; fi
-    echo '{"ok":true,"result":{"terminal":{}}}' ;;
+    if [ -f "$FAKE_DIR/terminal_closed" ]; then echo '{"ok":true,"result":{"terminal":{"handle":"'"$4"'","connected":false,"writable":false,"orphaned":true,"exitCause":{"kind":"operator_close"}}}}'; exit 0; fi
+    if [ -f "$FAKE_DIR/terminal_detached" ]; then echo '{"ok":true,"result":{"terminal":{"handle":"'"$4"'","connected":false}}}'; exit 0; fi
+    echo '{"ok":true,"result":{"terminal":{"handle":"'"$4"'","connected":true}}}' ;;
   "orchestration worker-start")
     if [ -f "$FAKE_DIR/fail_terminal" ]; then
       case " $* " in *" --terminal "*)
@@ -1868,6 +1874,28 @@ fn forgotten_worker_without_a_known_terminal_needs_worker_ended() {
 }
 
 #[test]
+fn forgotten_worker_with_closed_terminal_is_cleared_by_worker_ended() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "ready", "liveness": "live", "terminal": "term_w1"}]));
+    env.sr(&["task", "done", "T-1"]);
+    env.set_workers(json!([]));
+    fs::write(env.root.join("worker_gone"), "").unwrap();
+    fs::write(env.root.join("terminal_closed"), "").unwrap();
+    env.sr(&["task", "cleanup", "T-1"]);
+    assert!(wt.is_dir());
+    let t = steps(&env, "terminals").pop().unwrap();
+    assert!(t.contains("has ended (operator_close)"), "{t}");
+    assert!(t.contains("sr task cleanup T-1 --worker-ended"), "{t}");
+
+    env.sr(&["task", "cleanup", "T-1", "--worker-ended"]);
+    assert!(!wt.exists(), "{:?}", steps(&env, "terminals"));
+    assert_eq!(confirmations(&env).len(), 1);
+}
+
+#[test]
 fn worker_ended_on_done_covers_a_worker_with_no_terminal() {
     let env = setup(false);
     let wt = settled_task(&env);
@@ -1884,14 +1912,23 @@ fn worker_ended_on_done_covers_a_worker_with_no_terminal() {
 
 /// T-1 landed, its worker sent `worker_done` and Orca reports it settled but still live.
 fn reported_live_task(env: &Env) -> PathBuf {
+    reported_task(env, None)
+}
+
+/// `reported_live_task`, with Orca's worker list naming `terminal` as the worker's terminal.
+fn reported_task(env: &Env, terminal: Option<&str>) -> PathBuf {
     let wt = settled_task(env);
     git(&env.repo, &["cherry-pick", "sr/t-1"]);
     env.set_inbox(json!([{"id": "msg_d", "run_id": "run_fake", "type": "worker_done",
         "from_handle": "term_x", "to_handle": "run:run_fake", "subject": "ok", "body": "done",
         "created_at": "2026-11-20T11:00:00Z",
         "payload": json!({"taskId": "task_fake1", "dispatchId": "ctx_fake1", "outcome": "succeeded"}).to_string()}]));
-    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
-                            "state": "succeeded", "liveness": "live"}]));
+    let mut worker = json!({"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "succeeded", "liveness": "live"});
+    if let Some(t) = terminal {
+        worker["terminal"] = json!(t);
+    }
+    env.set_workers(json!([worker]));
     wt
 }
 
@@ -1918,31 +1955,190 @@ fn reported_worker_with_a_live_terminal_is_released_and_cleanup_proceeds() {
 
 #[test]
 fn reported_worker_orca_does_not_release_keeps_blocking() {
-    for state in ["retained", "release_pending"] {
+    let env = setup(false);
+    let wt = reported_live_task(&env);
+    fs::write(env.root.join("release_state"), "release_pending").unwrap();
+    env.sr(&["task", "done", "T-1"]);
+    assert!(wt.is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let t = step(&env, "terminals");
+    assert!(
+        t.starts_with("skipped: worker ctx_fake1 reported succeeded"),
+        "{t}"
+    );
+    assert!(
+        t.contains("did not release its terminal (release_pending)"),
+        "{t}"
+    );
+    assert!(t.contains("auto-release"), "{t}");
+    assert!(events_of(&env, "T-1", "worker_released").is_empty());
+    for s in ["worktree", "branch", "trust"] {
+        assert!(step(&env, s).starts_with("skipped"), "{s}");
+    }
+
+    env.sr(&["task", "cleanup", "T-1", "--worker-ended"]);
+    assert!(wt.is_dir(), "--worker-ended does not cover release_pending");
+    let t = steps(&env, "terminals").pop().unwrap();
+    assert!(t.contains("auto-release"), "{t}");
+    assert!(confirmations(&env).is_empty());
+
+    fs::write(env.root.join("release_state"), "already_released").unwrap();
+    env.sr(&["task", "cleanup", "T-1"]);
+    assert!(!wt.exists(), "{:?}", steps(&env, "worktree"));
+}
+
+const RETAINED_REASONS: [&str; 7] = [
+    "ownership_transferred",
+    "user_takeover",
+    "user_kept",
+    "user_requested",
+    "external_terminal",
+    "identity_unproven",
+    "no_owned_resource",
+];
+
+fn retain(env: &Env, reason: &str) {
+    fs::write(env.root.join("release_state"), "retained").unwrap();
+    fs::write(env.root.join("release_reason"), reason).unwrap();
+}
+
+#[test]
+fn retained_worker_with_closed_terminal_needs_worker_ended() {
+    for reason in RETAINED_REASONS {
         let env = setup(false);
-        let wt = reported_live_task(&env);
-        fs::write(env.root.join("release_state"), state).unwrap();
+        let wt = reported_task(&env, Some("term_w1"));
+        retain(&env, reason);
+        fs::write(env.root.join("terminal_closed"), "").unwrap();
+
         env.sr(&["task", "done", "T-1"]);
-        assert!(wt.is_dir(), "{state}");
-        assert!(branch_exists(&env, "sr/t-1"));
+        assert!(wt.is_dir(), "{reason}");
+        assert!(branch_exists(&env, "sr/t-1"), "{reason}");
         let t = step(&env, "terminals");
         assert!(
             t.starts_with("skipped: worker ctx_fake1 reported succeeded"),
             "{t}"
         );
+        assert!(t.contains(&format!("(retained: {reason})")), "{t}");
+        assert!(t.contains("orca terminal close --terminal term_w1"), "{t}");
+        assert!(t.contains("sr task cleanup T-1 --worker-ended"), "{t}");
+        assert!(!t.contains("auto-release"), "{t}");
+        for s in ["worktree", "branch", "trust"] {
+            assert!(step(&env, s).starts_with("skipped"), "{s}");
+        }
         assert!(
-            t.contains(&format!("did not release its terminal ({state})")),
+            !env.log().contains("terminal show"),
+            "no probe without the flag: {}",
+            env.log()
+        );
+        assert!(confirmations(&env).is_empty());
+
+        env.sr(&["task", "cleanup", "T-1", "--worker-ended"]);
+        assert!(!wt.exists(), "{reason}: {:?}", steps(&env, "worktree"));
+        assert!(!branch_exists(&env, "sr/t-1"), "{reason}");
+        let t = steps(&env, "terminals").pop().unwrap();
+        assert!(t.starts_with("taken: "), "{t}");
+        assert!(t.contains(reason) && t.contains("operator_close"), "{t}");
+        let c = confirmations(&env);
+        assert_eq!(c.len(), 1, "{reason}: {c:?}");
+        assert_eq!(c[0]["actor"], "coordinator");
+        let body = c[0]["body"].as_str().unwrap();
+        assert!(
+            body.contains(reason) && body.contains("operator_close"),
+            "{body}"
+        );
+        assert_eq!(events_of(&env, "T-1", "worker_released").len(), 1);
+
+        let releases = env.log().matches("worker-release").count();
+        env.sr(&["task", "cleanup", "T-1"]);
+        assert_eq!(env.log().matches("worker-release").count(), releases);
+        assert_eq!(confirmations(&env).len(), 1);
+    }
+}
+
+#[test]
+fn retained_worker_with_live_terminal_blocks_even_with_worker_ended() {
+    for detached in [false, true] {
+        let env = setup(false);
+        let wt = reported_task(&env, Some("term_w1"));
+        retain(&env, "ownership_transferred");
+        if detached {
+            fs::write(env.root.join("terminal_detached"), "").unwrap();
+        }
+        env.sr(&["task", "done", "T-1", "--worker-ended"]);
+        assert!(wt.is_dir(), "detached={detached}");
+        assert!(branch_exists(&env, "sr/t-1"));
+        let t = step(&env, "terminals");
+        assert!(t.starts_with("skipped: "), "{t}");
+        assert!(t.contains("orca terminal close --terminal term_w1"), "{t}");
+        assert!(
+            t.contains(if detached {
+                "does not show it as ended"
+            } else {
+                "still live"
+            }),
             "{t}"
         );
+        assert!(confirmations(&env).is_empty());
         assert!(events_of(&env, "T-1", "worker_released").is_empty());
         for s in ["worktree", "branch", "trust"] {
             assert!(step(&env, s).starts_with("skipped"), "{s}");
         }
-
-        fs::write(env.root.join("release_state"), "already_released").unwrap();
-        env.sr(&["task", "cleanup", "T-1"]);
-        assert!(!wt.exists(), "{state}: {:?}", steps(&env, "worktree"));
     }
+}
+
+#[test]
+fn retained_worker_terminal_error_fails_with_worker_ended() {
+    let env = setup(false);
+    let wt = reported_task(&env, Some("term_w1"));
+    retain(&env, "user_takeover");
+    fs::write(env.root.join("terminal_err"), "").unwrap();
+    let err = env.sr_err(&["task", "done", "T-1", "--worker-ended"]);
+    assert!(err.contains("failed at terminals"), "{err}");
+    assert!(wt.is_dir());
+    let t = step(&env, "terminals");
+    assert!(t.starts_with("failed: "), "{t}");
+    assert!(t.contains("Orca runtime is not running"), "{t}");
+    assert!(confirmations(&env).is_empty());
+}
+
+#[test]
+fn retained_worker_with_stale_terminal_is_cleared_by_worker_ended() {
+    let env = setup(false);
+    let wt = reported_task(&env, Some("term_w1"));
+    retain(&env, "user_kept");
+    fs::write(env.root.join("terminal_gone"), "").unwrap();
+    env.sr(&["task", "done", "T-1"]);
+    assert!(wt.is_dir());
+    env.sr(&["task", "cleanup", "T-1", "--worker-ended"]);
+    assert!(!wt.exists(), "{:?}", steps(&env, "terminals"));
+    let t = steps(&env, "terminals").pop().unwrap();
+    assert!(t.starts_with("taken: ") && t.contains("stale"), "{t}");
+    assert_eq!(confirmations(&env).len(), 1);
+}
+
+#[test]
+fn retained_worker_without_recorded_terminal_uses_orcas_handle() {
+    let env = setup(false);
+    let wt = reported_task(&env, None);
+    retain(&env, "ownership_transferred");
+    fs::write(env.root.join("terminal_closed"), "").unwrap();
+    env.sr(&["task", "done", "T-1"]);
+    assert!(wt.is_dir());
+    let t = step(&env, "terminals");
+    assert!(t.contains("close its terminal in Orca"), "{t}");
+    assert!(t.contains("sr task cleanup T-1 --worker-ended"), "{t}");
+
+    env.sr(&["task", "cleanup", "T-1", "--worker-ended"]);
+    assert!(wt.is_dir(), "no handle from either source");
+    let t = steps(&env, "terminals").pop().unwrap();
+    assert!(t.contains("no terminal handle"), "{t}");
+    assert!(confirmations(&env).is_empty());
+
+    fs::write(env.root.join("worker_terminal"), "term_w9").unwrap();
+    env.sr(&["task", "cleanup", "T-1", "--worker-ended"]);
+    assert!(!wt.exists(), "{:?}", steps(&env, "terminals"));
+    assert!(env.log().contains("terminal show --terminal term_w9"));
+    assert_eq!(confirmations(&env).len(), 1);
 }
 
 #[test]

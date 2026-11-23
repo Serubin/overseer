@@ -344,9 +344,11 @@ closing. The steps run in order:
 
 1. **Terminals:** release every worker attempt not already released. A worker that reported
    `worker_done` is released even while its terminal is live, and counts as ended once Orca
-   answers `released`. If any other worker may still be running, Orca keeps a reported
-   worker's terminal (`retained`, `release_pending`), or Orca's worker list cannot be read,
-   nothing else runs.
+   answers `released`. If any other worker may still be running, Orca answers a reported
+   worker's release with `release_pending` (it will auto-release) or `retained` (it never
+   will: a user took the terminal over, or a later attempt reused it), or Orca's worker list
+   cannot be read, nothing else runs. Close a `retained` worker's terminal, then rerun with
+   `--worker-ended`; see below.
 2. **Worktree:** `git worktree remove` without `--force`.
 3. **Branch:** delete `sr/t-<n>` once its worktree is gone.
 4. **Trust:** drop the worktree's trust entries from each recorded `.claude.json`.
@@ -367,7 +369,8 @@ on purpose (the step is `skipped`, and the command exits 0) when:
 - a nested or bare git repo sits under an ignored path (a `build/_deps/<dep>` checkout, say);
 - any worker that has not reported `worker_done` may still be running, including one Orca
   answers with a stale terminal handle until you pass `--worker-ended`;
-- Orca answers a reported worker's release with `retained` or `release_pending`;
+- Orca answers a reported worker's release with `release_pending`, or with `retained` and
+  you have not yet closed its terminal and reran with `--worker-ended`;
 - automatic done detection closed a build or debug task, and the worktree's `HEAD` or the
   branch tip is no longer the commit the passing validation checked. (It only closes such a
   task at that commit; if the tip has moved, it records `head_moved` and leaves the task
@@ -428,10 +431,19 @@ of any kind are ignored.
 A worker Orca no longer reports blocks cleanup, because Orca forgetting a dispatch does not
 prove the worker ended. Check that it has (close a leftover terminal with the `orca terminal
 close --terminal <handle>` the event names), then rerun with `--worker-ended`. The flag
-overrides only two cases: a terminal Orca answers as `terminal_handle_stale`, and an attempt
-with no recorded terminal. A terminal Orca still finds open, or any other Orca error, keeps
-blocking. Each override is recorded as a `worker_ended_confirmed` event; pass the flag only
-once you know the worker is gone.
+overrides only these cases: a terminal Orca answers as `terminal_handle_stale`, a terminal
+Orca shows as ended (disconnected, with an exit cause such as `operator_close`), and an
+attempt with no recorded terminal. A terminal Orca still shows live or detached, or any other
+Orca error, keeps blocking.
+
+A worker that reported `worker_done` but whose release Orca answers `retained` (any reason:
+`ownership_transferred`, `user_takeover`, `user_kept`, `user_requested`, `external_terminal`,
+`identity_unproven`, `no_owned_resource`) never auto-releases. Close its terminal, then rerun
+with `--worker-ended`: sr asks Orca about the terminal (the recorded one, or the one
+`worker-show` names), and clears the worker only when it is ended or stale. Without the flag
+sr makes no extra Orca call and the message says to close the terminal and rerun. `release_pending`
+still waits for Orca. Each override is recorded as a `worker_ended_confirmed` event; pass the
+flag only once you know the worker is gone.
 
 ### Automatic done
 

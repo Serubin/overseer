@@ -116,12 +116,16 @@ counts, whatever `--base` the task was started from (rebase and squash merges co
 only in a merge commit, or reverted on the base, does not). While the rule is unset, cleanup
 keeps the work and says to run `sr repo set --done-when`. A worker that sent `worker_done` is
 released even if its terminal is still live, and stops blocking once Orca confirms the
-release; if Orca keeps the terminal (`retained`, `release_pending`), the event says so. Any
+release. `release_pending` clears by itself; a `retained` terminal never does, so close it
+(`orca terminal close --terminal <handle>`, as the event says), then rerun with
+`sr task cleanup T-3 --worker-ended`: sr clears it only once Orca shows the terminal ended
+or stale, and a live or detached one keeps blocking. Any
 other worker whose terminal is still live, or whose liveness Orca has not reported, stops all
 cleanup; so does an Orca worker list sr could not read, which fails the terminals step. A
 worker Orca no longer reports at all also stops cleanup, because Orca forgetting a dispatch, or
 not finding its terminal, does not prove it ended. Check that it has (close a leftover terminal
-with the `orca terminal close --terminal <handle>` the event gives), then rerun with
+with the `orca terminal close --terminal <handle>` the event gives; one Orca shows as closed
+or stale counts as ended), then rerun with
 `sr task cleanup T-3 --worker-ended`; sr records that you confirmed it. Only pass
 `--worker-ended` once you know the worker is gone, never to get past a block. The
 worktree is also kept when it holds ignored files other than ignored build directories
