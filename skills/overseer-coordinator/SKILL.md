@@ -36,6 +36,27 @@ yourself and you do not manage worktrees or workers by hand.
   the nits too?") lists those items in the question, one short line each. Ask in plain prose
   only when the dialog is unavailable.
 
+## Models
+
+`sr config show` prints the model and effort each worker role runs on and whether each came
+from the defaults or `~/.config/sr/config.toml` (`$SR_CONFIG`). Roles: `planner`
+(`claude-opus-5-5`, medium), `builder` (`claude-sonnet-5-5`, high), `reviewer`
+(`claude-opus-5-5`, high), `re-review` for a review round after a failed one
+(`claude-sonnet-5-5`, high) and `validator` (`claude-haiku-5-5`, high). `sr` passes them to
+Orca itself. Change one only when the user asks, with `sr config set <role>.<model|effort>
+<value>`; for a single start, `sr task start` and `sr task advance` take `--model` and
+`--effort`.
+
+**Pick your own subagents' models from `sr config show`:** `coordinator.subagent_model` for
+ordinary subagents (research, exploration, critique passes) and
+`coordinator.code_review_model` for code-review subagents. Pass that model when you spawn
+them. sr does not use these two keys.
+
+`sr task show T-3` lists each attempt with its role, model, effort and token usage, and a task
+total. `sr stats` totals usage for this workspace by task, role and model (`--all`,
+`--since YYYY-MM-DD`, `--json`); its weighted column is relative to the input price, not
+dollars. `sr stats --backfill` reads usage for attempts from before sr tracked it.
+
 ## Set up once per workspace
 
 Run in the coordinator workspace (the Orca workspace whose only chat is you):
@@ -70,7 +91,7 @@ sr task add "Short imperative title" --kind build|debug|misc --brief-file brief.
 sr task add "..." --brief "one-paragraph brief"
 sr task list            # this workspace; --all for every workspace; --json for parsing
 sr task show T-3        # brief, questions, worker state, recent events; --json available
-sr task start T-3       # worktree + trust + Orca worker; --agent, --base, --fresh
+sr task start T-3       # worktree + trust + Orca worker; --agent, --base, --fresh, --model, --effort
 sr task done T-3 --reason "merged #42"
 sr task cancel T-3 --reason "superseded by T-5"   # both take --keep-worktree, --worker-ended
 sr task cleanup T-3     # retry cleanup on a done or canceled task; same flags
@@ -138,9 +159,10 @@ Build and debug tasks go plan → build → review → validation gate → ready
 is a worker `sr` starts; reviewers and validators always start with fresh context and never
 edit code. Workers never push and never approve their own plan.
 
-1. `sr task start T-3` starts the builder, which writes a plan with a `## VALIDATION` section
+1. `sr task start T-3` starts a planner, which writes a plan with a `## VALIDATION` section
    (the exact commands and checks that must pass), stores it with `sr plan submit`, and asks
-   you to get it approved. The task is `waiting` on `plan_approval`.
+   you to get it approved. The task is `waiting` on `plan_approval`. (When `sr config show`
+   gives the planner and builder the same model and effort, one builder plans and builds.)
 2. **Relay the plan approval.** Run `sr plan show T-3` and show the user a short summary of
    the plan: its design, its risks, and the VALIDATION steps listed in full, with the revision
    and sha256. Show the full text whenever the user asks. Ask approve or request changes
@@ -152,11 +174,14 @@ edit code. Workers never push and never approve their own plan.
    sr plan request-changes T-3 --rev 1 --sha <sha> "the changes the user asked for"
    ```
 
-   `sr` relays it to the builder as the answer to its question. Never answer a plan question
-   with `sr answer`, never approve a revision the user has not been shown, and never approve
-   on the user's behalf. A new revision needs a new summary and a new approval. If no builder
-   is waiting, `sr` says so: `sr task advance T-3` starts the build after an approval;
-   `sr task start T-3` restarts the builder after a change request.
+   `sr` relays it as the answer to the worker's question. After a planner, `sr plan approve`
+   also starts the builder on the builder model: nothing more to do but end your turn. If it
+   says the relay failed, run the `sr answer` and `sr task advance` commands it prints; if the
+   builder start failed, `sr task advance T-3` starts it. Never answer a plan question
+   with `sr answer` otherwise, never approve a revision the user has not been shown, and never
+   approve on the user's behalf. A new revision needs a new summary and a new approval. If no
+   worker is waiting on a builder's plan, `sr` says so: `sr task advance T-3` starts the build
+   after an approval; `sr task start T-3` restarts the worker after a change request.
 3. On each `worker_done` for a build or debug task, show the user the results as usual, then
    run `sr task advance T-3`. It takes exactly one next step: start a fresh reviewer, send
    review findings or failed validation steps to the builder, start the validation gate, or
@@ -255,6 +280,7 @@ it for them or share it elsewhere.
 
 - `SR_DB` overrides the database path (default `~/.local/share/overseer/sr.db`).
 - `SR_ORCA` overrides the `orca` binary.
+- `SR_CONFIG` overrides the config file with the model per role.
 - `SR_WORKSPACE` picks a workspace by path or Orca id when the current directory is not one.
   It is also the current workspace for the cross-workspace check; an unknown value is an
   error.

@@ -181,6 +181,8 @@ pub struct RoleAttempt {
     pub end_event: Option<i64>,
     pub facts: AttemptFacts,
     pub verdict: Option<VerdictFacts>,
+    /// A planner: it writes the plan and never builds it.
+    pub plan_only: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -257,6 +259,9 @@ pub fn derive_stage(p: &PipelineFacts) -> Option<Stage> {
     if p.trailing_no_verdict() >= MAX_NO_VERDICT {
         return Some(Stage::StuckNoVerdict);
     }
+    // Once a plan is approved, a planner's attempt is neither the build nor its progress.
+    let build: Vec<&RoleAttempt> = p.attempts.iter().filter(|a| !a.plan_only).collect();
+    let running = build.iter().rev().find(|a| a.facts.is_running());
     if let Some(r) = running {
         return Some(match r.role {
             Role::Builder => Stage::Building,
@@ -264,7 +269,9 @@ pub fn derive_stage(p: &PipelineFacts) -> Option<Stage> {
             Role::Validator => Stage::Validating,
         });
     }
-    let last = last?;
+    let Some(last) = build.last() else {
+        return Some(Stage::AwaitingBuild);
+    };
     if last.role != Role::Builder && last.start_event < approved_at {
         return Some(Stage::AwaitingBuild);
     }
@@ -317,7 +324,7 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 (SELECT min(e.id) FROM task_event e WHERE e.attempt_id = a.id),
                 (SELECT min(e.id) FROM task_event e WHERE e.attempt_id = a.id AND e.kind = 'worker_done'),
                 (SELECT max(e.id) FROM task_event e WHERE e.attempt_id = a.id),
-                v.result, v.plan_id, v.event_id
+                v.result, v.plan_id, v.event_id, a.config_role
          FROM attempt a LEFT JOIN verdict v ON v.attempt_id = a.id
          WHERE a.task_id = ?1",
     )?;
@@ -352,6 +359,7 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 }),
                 _ => None,
             };
+            let plan_only = r.get::<_, Option<String>>(12)?.as_deref() == Some("planner");
             Ok(RoleAttempt {
                 id,
                 role,
@@ -359,6 +367,7 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 end_event,
                 facts,
                 verdict,
+                plan_only,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -671,6 +680,7 @@ mod tests {
                 ..Default::default()
             },
             verdict: None,
+            plan_only: false,
         }
     }
 
@@ -687,6 +697,7 @@ mod tests {
                 ..Default::default()
             },
             verdict: None,
+            plan_only: false,
         }
     }
 
@@ -752,6 +763,43 @@ mod tests {
             Some(Stage::PlanApproval),
             "a new revision voids the approval"
         );
+    }
+
+    fn planner(mut a: RoleAttempt) -> RoleAttempt {
+        a.plan_only = true;
+        a
+    }
+
+    #[test]
+    fn a_planner_never_counts_as_the_build() {
+        let mut p = PipelineFacts {
+            attempts: vec![planner(running(Role::Builder, 1))],
+            ..Default::default()
+        };
+        assert_eq!(derive_stage(&p), Some(Stage::Planning));
+        p.plans = vec![plan(1, 2, None)];
+        assert_eq!(derive_stage(&p), Some(Stage::PlanApproval));
+        p.plans[0].decision = Some((false, 3));
+        assert_eq!(derive_stage(&p), Some(Stage::PlanChanges));
+        p.plans[0].decision = Some((true, 3));
+        assert_eq!(
+            derive_stage(&p),
+            Some(Stage::AwaitingBuild),
+            "a planner still running after approval is not building"
+        );
+        p.attempts = vec![planner(ended(Role::Builder, "succeeded", 1, 4))];
+        assert_eq!(
+            derive_stage(&p),
+            Some(Stage::AwaitingBuild),
+            "a planner's worker_done after approval is not a finished build"
+        );
+        p.attempts.push(running(Role::Builder, 5));
+        assert_eq!(derive_stage(&p), Some(Stage::Building));
+        p.attempts = vec![
+            planner(running(Role::Builder, 1)),
+            ended(Role::Builder, "succeeded", 5, 8),
+        ];
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingReview));
     }
 
     #[test]

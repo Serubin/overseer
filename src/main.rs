@@ -7,6 +7,7 @@ use anyhow::Result;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 use sr::app::{self, Ctx, InitArgs, StartArgs};
+use sr::config::Overrides;
 use sr::done::DoneWhen;
 use sr::flow::{self, AdvanceArgs};
 use sr::{db, errln, pipeline::Role};
@@ -95,6 +96,31 @@ enum Cmd {
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
     },
+    /// Global settings: the model and effort each worker role runs on.
+    #[command(subcommand)]
+    Config(ConfigCmd),
+    /// Token usage of workers by task, role and model, read from their Claude transcripts.
+    ///
+    /// The weighted column is relative to the input price, not dollars: input + 1.25 × cache
+    /// write + 0.1 × cache read + 5 × output, in input-token equivalents. It is not comparable
+    /// across models with different prices.
+    Stats {
+        /// Every workspace.
+        #[arg(long)]
+        all: bool,
+        /// Workspace path or Orca id.
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
+        /// Only attempts started on or after this date (YYYY-MM-DD).
+        #[arg(long, value_name = "DATE")]
+        since: Option<String>,
+        #[arg(long)]
+        json: bool,
+        /// First read usage for settled attempts in scope whose usage is unknown, not collected
+        /// (they settled before sr tracked usage) or not recorded yet.
+        #[arg(long)]
+        backfill: bool,
+    },
     /// Serve the read-only status page on 127.0.0.1.
     Ui {
         /// Port to bind; 0 picks a random one. Without it, sr ui uses 7575, or a random port
@@ -162,6 +188,21 @@ impl Kind {
 }
 
 #[derive(Subcommand)]
+enum ConfigCmd {
+    /// Print every setting, its effective value and where it came from (default or file).
+    /// The file is $SR_CONFIG, else $XDG_CONFIG_HOME/sr/config.toml, else
+    /// ~/.config/sr/config.toml.
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set one key in the config file, keeping its other content. Keys: <role>.model and
+    /// <role>.effort for planner, builder, reviewer, re-review and validator;
+    /// coordinator.subagent_model and coordinator.code_review_model.
+    Set { key: String, value: String },
+}
+
+#[derive(Subcommand)]
 enum PlanCmd {
     /// Worker: store a new plan revision for this task (from SR_TASK or the worktree). The plan
     /// needs a VALIDATION section listing the exact commands and checks that must pass.
@@ -188,8 +229,9 @@ enum PlanCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Coordinator: record that the user approved the latest revision, and relay it to the
-    /// builder. Refused from a task worktree or with SR_TASK set.
+    /// Coordinator: record that the user approved the latest revision and relay it. A builder
+    /// that wrote the plan builds it; after a planner, approve starts a fresh builder. Refused
+    /// from a task worktree or with SR_TASK set.
     Approve {
         task: String,
         /// The revision the user approved; must be the latest.
@@ -198,6 +240,15 @@ enum PlanCmd {
         /// At least 12 hex characters of the sha256 the user was shown.
         #[arg(long)]
         sha: String,
+        /// Agent for the builder started after a planner [default: claude].
+        #[arg(long)]
+        agent: Option<String>,
+        /// Model for the builder started after a planner, instead of builder.model.
+        #[arg(long)]
+        model: Option<String>,
+        /// Effort for the builder started after a planner, instead of builder.effort.
+        #[arg(long)]
+        effort: Option<String>,
         /// Required to act on a task in another workspace: that workspace's path or Orca id.
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
@@ -291,6 +342,12 @@ enum TaskCmd {
         /// Start a new Orca task even if the last attempt failed (no --retry-of).
         #[arg(long)]
         fresh: bool,
+        /// Model for this start instead of the role's configured one (`sr config show`).
+        #[arg(long)]
+        model: Option<String>,
+        /// Effort for this start instead of the role's configured one.
+        #[arg(long)]
+        effort: Option<String>,
         /// Required to act on a task in another workspace: that workspace's path or Orca id.
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
@@ -305,6 +362,12 @@ enum TaskCmd {
         /// The user allowed another round after the failed-round or no-verdict limit.
         #[arg(long)]
         allow_another_round: bool,
+        /// Model for the worker this starts instead of the role's configured one.
+        #[arg(long)]
+        model: Option<String>,
+        /// Effort for the worker this starts instead of the role's configured one.
+        #[arg(long)]
+        effort: Option<String>,
         /// Required to act on a task in another workspace: that workspace's path or Orca id.
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
@@ -381,12 +444,20 @@ impl Cmd {
             Cmd::Review(ReviewCmd::Submit { .. }) | Cmd::Validate(ValidateCmd::Submit { .. }) => {
                 true
             }
+            Cmd::Config(ConfigCmd::Set { .. }) => true,
+            Cmd::Config(ConfigCmd::Show { .. }) => false,
+            Cmd::Stats { backfill, .. } => *backfill,
             Cmd::Questions { .. } | Cmd::Ui { .. } => false,
         }
     }
 }
 
 fn run(cli: Cli) -> Result<()> {
+    match &cli.cmd {
+        Cmd::Config(ConfigCmd::Show { json }) => return app::config_show(*json),
+        Cmd::Config(ConfigCmd::Set { key, value }) => return app::config_set(key, value),
+        _ => {}
+    }
     let db_path = match cli.db {
         Some(p) => p,
         None => db::default_path()?,
@@ -446,6 +517,8 @@ fn run(cli: Cli) -> Result<()> {
                 agent,
                 base,
                 fresh,
+                model,
+                effort,
                 confirm_workspace,
             } => app::task_start(
                 &mut ctx,
@@ -455,6 +528,7 @@ fn run(cli: Cli) -> Result<()> {
                     base,
                     fresh,
                     confirm_workspace,
+                    overrides: Overrides { model, effort },
                 },
             ),
             TaskCmd::Done {
@@ -491,6 +565,8 @@ fn run(cli: Cli) -> Result<()> {
                 task,
                 agent,
                 allow_another_round,
+                model,
+                effort,
                 confirm_workspace,
             } => flow::task_advance(
                 &mut ctx,
@@ -499,6 +575,7 @@ fn run(cli: Cli) -> Result<()> {
                     agent: &agent,
                     allow_another_round,
                     confirm: confirm_workspace.as_deref(),
+                    overrides: Overrides { model, effort },
                 },
             ),
             TaskCmd::Cleanup {
@@ -527,6 +604,9 @@ fn run(cli: Cli) -> Result<()> {
                 task,
                 rev,
                 sha,
+                agent,
+                model,
+                effort,
                 confirm_workspace,
             } => flow::plan_decide(
                 &mut ctx,
@@ -536,6 +616,10 @@ fn run(cli: Cli) -> Result<()> {
                 true,
                 None,
                 confirm_workspace.as_deref(),
+                flow::Handoff {
+                    agent,
+                    overrides: Overrides { model, effort },
+                },
             ),
             PlanCmd::RequestChanges {
                 task,
@@ -551,6 +635,7 @@ fn run(cli: Cli) -> Result<()> {
                 false,
                 Some(&changes),
                 confirm_workspace.as_deref(),
+                flow::Handoff::default(),
             ),
         },
         Cmd::Review(ReviewCmd::Submit { dispatch, file }) => {
@@ -578,6 +663,23 @@ fn run(cli: Cli) -> Result<()> {
             [task, text] => app::note(&mut ctx, Some(task), text, confirm_workspace.as_deref()),
             _ => unreachable!("clap enforces 1..=2 args"),
         },
+        Cmd::Stats {
+            all,
+            workspace,
+            since,
+            json,
+            backfill,
+        } => sr::stats::run(
+            &mut ctx,
+            sr::stats::StatsArgs {
+                workspace: workspace.as_deref(),
+                all,
+                since: since.as_deref(),
+                json,
+                backfill,
+            },
+        ),
+        Cmd::Config(_) => unreachable!("handled before the database opens"),
         Cmd::Ui { port } => sr::ui::serve(&mut ctx, port),
     }
 }

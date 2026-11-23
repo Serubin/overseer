@@ -160,6 +160,8 @@ Orca error fails at once. Options:
   Cleanup still judges landed against the repo's base, not this one.
 - `--fresh`: after a failed attempt, start a new Orca task instead of retrying the last one
   with `--retry-of`.
+- `--model <id>`, `--effort <level>`: run this worker on another model or effort than its
+  role's setting (see [Models per role](#models-per-role)). `sr task advance` takes them too.
 - `--confirm-workspace <path|orca-id>`: act on a task from another workspace (see
   [Tasks in other workspaces](#tasks-in-other-workspaces)).
 
@@ -203,10 +205,12 @@ Build and debug tasks run plan → build → review → validation gate (D-14). 
 the plain flow above. Every step is a worker in the task worktree, started by `sr`, and every
 state change goes through `sr`.
 
-1. **Plan.** `sr task start T-1` starts the builder with `--keep-open` and a plan-first spec.
-   The builder writes a plan ending in a `## VALIDATION` section that lists the exact commands
+1. **Plan.** `sr task start T-1` starts a planner on the planner model with a plan-only spec.
+   The planner writes a plan ending in a `## VALIDATION` section that lists the exact commands
    and checks that must pass, stores it with `sr plan submit --file plan.md`, asks through
-   Orca, and stops. The task is `waiting` on `plan_approval`.
+   Orca, and stops. The task is `waiting` on `plan_approval`. When the planner and builder
+   settings are the same model and effort, one builder session (kept open) plans and then
+   builds instead, as before.
 2. **Approve.** The coordinator shows the user a summary (`sr plan show T-1 --summary`: the
    revision, sha256 and every VALIDATION step), and the full text on request, then records
    the user's decision:
@@ -220,16 +224,22 @@ state change goes through `sr`.
    so the decision covers exactly the text the user saw. Both are refused from a task
    worktree, with `SR_TASK` set, when Orca's `ORCA_WORKTREE_ID` names a task worktree, or
    when `ORCA_TERMINAL_HANDLE` is a terminal a worker ran in: a worker never decides its own
-   plan. `sr` relays the decision as the answer to the builder's question; the builder
-   confirms with `sr plan status` before it builds. A new revision voids an earlier approval
-   and needs its own. Changes requested after the builder ended leave the task `todo`;
-   `sr task start T-1` restarts the builder to revise the plan.
+   plan. `sr` relays the decision as the answer to the worker's question. After a planner,
+   approve tells it its work is done and at once starts a fresh builder on the builder model,
+   kept open, with the approved plan in its spec; `--agent`, `--model` and `--effort` on
+   `sr plan approve` set up that builder. If the relay fails, approve does not start the
+   builder and prints the `sr answer` and `sr task advance` commands to finish by hand; if
+   the start fails, the decision stands and `sr task advance T-1` starts the build. A builder
+   that wrote the plan confirms with `sr plan status` and builds it. A new revision voids an
+   earlier approval and needs its own. Changes requested after the worker ended leave the
+   task `todo`; `sr task start T-1` restarts it to revise the plan.
 3. **Build.** The builder implements the approved plan, commits, and sends `worker_done`.
 4. **Review.** `sr task advance T-1` checks the worktree is clean and starts a fresh reviewer
    on the commits from the trunk to `HEAD`. The reviewer never edits code. It submits JSON
    findings with `sr review submit --dispatch <id> --file findings.json`; any `blocking`
    finding fails the review. On a fail, the next `sr task advance` sends the findings to the
    builder's terminal (or a fresh builder if that terminal is gone), and the cycle repeats.
+   The review round after a failed one runs on the `re-review` setting.
 5. **Validation gate.** Once a review passes, `sr task advance` starts a fresh validator at the
    reviewed commit. It runs every VALIDATION step and submits one result per step with
    `sr validate submit`. All must pass. A failure goes back to the builder, and review runs
@@ -258,6 +268,68 @@ Plans, findings and step results are untrusted text: each goes into worker specs
 own delimited block below the fixed constraints, and the reviewer reads the diff itself
 rather than from the spec. `sr` cannot authenticate who runs it, so these checks stop role
 confusion and prompt injection, not a worker set on forging an approval.
+
+### Models per role
+
+Every worker start passes `--model` and `--effort` to Orca for its role, and records them on
+the attempt (`sr task show`, and `attempts` in `--json`). The settings live in
+`~/.config/sr/config.toml` (`$XDG_CONFIG_HOME/sr/config.toml` when that is set to an absolute
+path; `$SR_CONFIG` overrides both). A missing file means the defaults; each key falls back on
+its own.
+
+| Role | When | Default model | Effort |
+|---|---|---|---|
+| `planner` | writes the plan of a build or debug task | `claude-opus-5-5` | `medium` |
+| `builder` | builds the approved plan; misc tasks | `claude-sonnet-5-5` | `high` |
+| `reviewer` | first review round, or after a passed one | `claude-opus-5-5` | `high` |
+| `re-review` | a review round after a failed one | `claude-sonnet-5-5` | `high` |
+| `validator` | the validation gate | `claude-haiku-5-5` | `high` |
+
+```toml
+[builder]
+model = "claude-sonnet-5-5"
+effort = "high"
+
+[coordinator]                       # not used by sr; read by the coordinator skill
+subagent_model = "claude-sonnet-5-5"
+code_review_model = "claude-opus-5-5"
+```
+
+```sh
+sr config show                     # every key, its value, and whether it came from the file
+sr config set re-review.effort max # edits the file, keeping comments and other keys
+```
+
+sr does not use the `[coordinator]` keys. The coordinator picks its own subagents' models
+from `sr config show`: `coordinator.subagent_model` for ordinary subagents (research,
+exploration, critique passes) and `coordinator.code_review_model` for code-review subagents.
+
+Efforts are `low`, `medium`, `high`, `xhigh` and `max`. A malformed file, an unknown section
+or key, or a bad value is an error naming the file and the key; it is never ignored. Fix
+rounds after review or validation run in the builder's terminal and keep its model, since Orca
+takes no `--model` with `--terminal`; a build reuses an earlier builder terminal only when its
+model and effort match. If Orca refuses a model and effort pair, the start fails with Orca's
+message and the role and key to change; sr never drops the flag.
+
+### Token usage
+
+When an attempt has settled for a minute, sr reads its Claude transcripts and records the
+input, cache-write, cache-read and output tokens per model. It looks under
+`~/.claude/projects/<worktree path with every non-alphanumeric character replaced by ->/` (and
+the `projects` dir of every Claude config `sr init` registered), takes the session that started
+within two minutes of the attempt, with its `subagents/` transcripts, and counts each
+assistant message once. A fix round that reused the builder's terminal gets its own slice of
+that session. Usage that cannot be found is `unknown`, not zero.
+
+```sh
+sr task show T-1           # per-attempt usage and a task total
+sr stats                   # this workspace by task, role and model; --all, --since 2026-11-01, --json
+sr stats --backfill        # first read attempts that settled before sr tracked usage, or were unknown
+```
+
+The weighted column is input + 1.25 × cache write + 0.1 × cache read + 5 × output, in
+input-token equivalents: relative to the input price, not dollars, and not comparable across
+models with different prices.
 
 ### Close a task
 
@@ -446,6 +518,8 @@ explicit `--port` fails if that port is taken.
 | `SR_ORCA` | the `orca` binary to run |
 | `SR_ORCA_WAIT_MS` | how long `sr init` and `sr task start` wait for Orca to see a worktree, in ms (default 15000) |
 | `SR_GH` | the `gh` binary to run |
+| `SR_CONFIG` | the config file with the model per role (default `$XDG_CONFIG_HOME/sr/config.toml`, else `~/.config/sr/config.toml`) |
+| `SR_USAGE_GRACE_MS` | how long after an attempt settles sr waits before reading its transcripts, in ms (default 60000) |
 | `SR_DETECT_MAX` | tasks automatic done detection checks per command (default 2; 0 turns it off) |
 | `SR_DETECT_BUDGET_MS` | network and Orca time for those checks and their automatic cleanups, per command, in ms (default 4000) |
 | `SR_DETECT_TTL_SECS` | how long a check result is reused, in seconds (default 120, 300 after a failure) |

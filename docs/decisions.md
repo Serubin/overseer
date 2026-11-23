@@ -417,3 +417,40 @@ except to add a `Superseded by` line.
   unseen, and a file present at the start is not listed even if a step changes it. The
   same tripwire limit applies to the restore a validator may run after a step's side effect.
   Plan and verdict text is stored in full in SQLite; the UI shows only the stage.
+
+## D-15: A model per worker role, a separate planner, and token usage per attempt
+
+- **Date:** 2026-11-23
+- **Decision:** Every worker start passes `--model` and `--effort` for its role from a global
+  config, and sr records token usage per attempt from Claude transcripts.
+  - **Config.** `$SR_CONFIG`, else `$XDG_CONFIG_HOME/sr/config.toml` (absolute only), else
+    `~/.config/sr/config.toml`. Roles `planner`, `builder`, `reviewer`, `re-review` (a review
+    round after a failed one) and `validator`, plus a `[coordinator]` section sr only shows.
+    A missing file is the defaults; anything malformed or unknown is an error naming the file
+    and key. `--model`/`--effort` on `task start`, `task advance` and `plan approve` override
+    the setting for that one start. Model ids must start with a letter or digit so Orca never
+    reads one as a flag.
+  - **Recording.** `attempt.config_role`, `model` and `effort`, fixed at insert. A worker
+    placed in a reused terminal records the model of that terminal's attempt, since Orca
+    refuses `--model` with `--terminal`.
+  - **Planner.** When the planner and builder settings differ, `sr task start` starts a planner
+    (a builder-role attempt with `config_role = 'planner'`, plan-only spec, not kept open).
+    Once a plan is approved, planner attempts are ignored by the stage derivation, so its
+    `worker_done` is not a finished build. `sr plan approve` relays "done" to the planner and
+    starts a fresh builder with the approved plan; a failed relay holds the build so the
+    planner is not left waiting on an open question. Equal settings keep the single
+    plan-then-build session of D-14. Fix rounds stay in the builder's terminal whatever the
+    config says now; a build reuses an earlier builder terminal only on the same setting.
+  - **Usage.** A minute after an attempt settles, sr finds the Claude session in the
+    worktree's project dir that started within two minutes of it (one session per chain of
+    attempts sharing a terminal; each attempt in the chain gets the slice up to the next one's
+    start), adds its `subagents/` transcripts, and counts each assistant message id once per
+    model. Not found is `unknown`, never zero. Attempts settled before this migration are
+    `not_collected` until `sr stats --backfill`.
+- **Why:** T-98 brief: nearly every worker ran on Opus and sr could not see what a task cost,
+  so later efficiency work had nothing to measure.
+- **Trade-off accepted:** Matching by start time can pick the wrong session when two workers
+  start in one worktree within seconds of each other, and a session moved to another account
+  directory after start is found only if that directory is registered. The weighted cost uses
+  fixed ratios relative to the input price, so it compares roles and tasks, not models with
+  different prices.

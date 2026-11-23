@@ -24,7 +24,10 @@ case "$1 $2" in
     printf '{"ok":true,"result":{"worktree":{"id":"%s::%s","repoId":"%s","path":"%s","branch":"refs/heads/main"}}}\n' "$repo" "$FAKE_WS" "$repo" "$FAKE_WS" ;;
   "worktree current")
     printf '{"ok":true,"result":{"worktree":{"id":"%s::%s","repoId":"%s","path":"%s","branch":"refs/heads/main"}}}\n' "$repo" "$FAKE_WS" "$repo" "$FAKE_WS" ;;
-  "repo set"|"orchestration reply")
+  "orchestration reply")
+    if [ -f "$FAKE_DIR/reply_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
+    echo '{"ok":true,"result":{}}' ;;
+  "repo set")
     echo '{"ok":true,"result":{}}' ;;
   "orchestration worker-release")
     if [ -f "$FAKE_DIR/release_sleep" ]; then sleep "$(cat "$FAKE_DIR/release_sleep")"; fi
@@ -50,6 +53,12 @@ case "$1 $2" in
       case " $* " in *" --terminal "*)
         rm "$FAKE_DIR/fail_terminal"
         echo '{"ok":false,"error":{"code":"terminal_not_found","message":"terminal is gone"}}'
+        exit 1 ;;
+      esac
+    fi
+    if [ -f "$FAKE_DIR/reject_effort" ]; then
+      case " $* " in *" --effort $(cat "$FAKE_DIR/reject_effort") "*)
+        echo '{"ok":false,"error":{"code":"invalid_argument","message":"effort is not supported by this model"}}'
         exit 1 ;;
       esac
     fi
@@ -105,6 +114,8 @@ eval "cmd=\${$#}"
 verb=${cmd%% *}
 exec git "${verb#git-}" "$origin"
 "#;
+
+const COMBINED_CONFIG: &str = "[planner]\nmodel = \"claude-sonnet-5-5\"\neffort = \"high\"\n";
 
 const GH_ORIGIN: &str = "https://github.example/acme/widgets.git";
 /// Where git fetches [`GH_ORIGIN`] from: an `insteadOf` rewrite to ssh, served by `git-ssh`.
@@ -213,6 +224,8 @@ fn setup(with_remote: bool) -> Env {
     let cfg_untrusted = root.join("home/.claude-work/.claude.json");
     write_cfg(&cfg_trusted, Some(repo_s));
     write_cfg(&cfg_untrusted, None);
+    // Planner = builder keeps one plan-then-build session; split-mode tests use `defaults()`.
+    fs::write(root.join("config.toml"), COMBINED_CONFIG).unwrap();
     Env {
         db: root.join("data/sr.db"),
         _tmp: tmp,
@@ -244,6 +257,10 @@ impl Env {
             .env("SR_SSH", self.root.join("ssh"))
             .env("GIT_SSH_COMMAND", git_ssh_command(&self.root))
             .env("SR_DETECT_MAX", "0")
+            .env("SR_CONFIG", self.root.join("config.toml"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("SR_USAGE_GRACE_MS")
             .env_remove("SR_TASK")
             .env_remove("SR_WORKSPACE")
             .env_remove("ORCA_WORKTREE_ID")
@@ -4460,4 +4477,499 @@ fn cleanup_killed_midway_records_its_steps_and_a_rerun_finishes() {
     assert!(steps(&env, "worktree")[0].starts_with("taken: removed"));
     assert!(steps(&env, "branch")[0].starts_with("taken: deleted sr/t-1"));
     assert!(steps(&env, "trust")[0].starts_with("taken: removed"));
+}
+
+// ---- models per role and token usage ------------------------------------------------------
+
+/// Removes the harness config so the defaults apply: planner and builder differ.
+fn defaults(env: &Env) {
+    fs::remove_file(env.root.join("config.toml")).unwrap();
+}
+
+fn attempt_roles(env: &Env) -> Vec<(String, String, String)> {
+    env.task("T-1")["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            (
+                a["role"].as_str().unwrap().to_owned(),
+                a["model"].as_str().unwrap_or("-").to_owned(),
+                a["effort"].as_str().unwrap_or("-").to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn config_show_and_set() {
+    let env = setup(false);
+    defaults(&env);
+    let cfg = env.root.join("config.toml");
+    let out = env.sr(&["config", "show"]);
+    assert!(out.contains("(not found; defaults apply)"), "{out}");
+    for (key, value) in [
+        ("planner.model", "claude-opus-5-5"),
+        ("planner.effort", "medium"),
+        ("builder.model", "claude-sonnet-5-5"),
+        ("builder.effort", "high"),
+        ("reviewer.model", "claude-opus-5-5"),
+        ("re-review.model", "claude-sonnet-5-5"),
+        ("validator.model", "claude-haiku-5-5"),
+        ("coordinator.subagent_model", "claude-sonnet-5-5"),
+        ("coordinator.code_review_model", "claude-opus-5-5"),
+    ] {
+        let line = out
+            .lines()
+            .find(|l| l.starts_with(&format!("{key} ")))
+            .unwrap();
+        assert!(line.contains(value) && line.ends_with("default"), "{line}");
+    }
+
+    fs::write(&cfg, "# mine\n[builder]\neffort = \"medium\"\n").unwrap();
+    env.sr(&["config", "set", "validator.model", "claude-sonnet-5-5"]);
+    let text = fs::read_to_string(&cfg).unwrap();
+    assert!(
+        text.contains("# mine") && text.contains("effort = \"medium\""),
+        "{text}"
+    );
+    let v: Value = serde_json::from_str(&env.sr(&["config", "show", "--json"])).unwrap();
+    assert_eq!(v["exists"], true);
+    let get = |k: &str| {
+        v["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["key"] == k)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(get("validator.model")["value"], "claude-sonnet-5-5");
+    assert_eq!(get("validator.model")["source"], "file");
+    assert_eq!(get("builder.effort")["source"], "file");
+    assert_eq!(get("builder.model")["source"], "default");
+
+    assert!(
+        env.sr_err(&["config", "set", "planner.modle", "x"])
+            .contains("unknown key `planner.modle`")
+    );
+    assert!(
+        env.sr_err(&["config", "set", "builder.effort", "huge"])
+            .contains("`builder.effort`")
+    );
+    fs::write(&cfg, "[planner]\nfoo = 1\n").unwrap();
+    let e = env.sr_err(&["config", "show"]);
+    assert!(
+        e.contains(&format!("{}: unknown key `planner.foo`", cfg.display())),
+        "{e}"
+    );
+}
+
+#[test]
+fn planner_hands_off_to_a_builder_on_its_own_model() {
+    let env = setup(true);
+    defaults(&env);
+    env.init();
+    env.sr(&[
+        "task",
+        "add",
+        "Build it",
+        "--kind",
+        "build",
+        "--brief",
+        "Build the thing.",
+    ]);
+    let mut p = Pipe::new(&env, "T-1");
+
+    // a. the planner: plan-only spec, planner model, not kept open.
+    let out = env.sr(&["task", "start", "T-1"]);
+    assert!(
+        out.contains("role      planner on claude-opus-5-5 effort medium (default)"),
+        "{out}"
+    );
+    let s = starts(&env);
+    assert!(
+        s[0].contains("--model claude-opus-5-5 --effort medium"),
+        "{}",
+        s[0]
+    );
+    assert!(!s[0].contains("--keep-open"), "{}", s[0]);
+    let spec1 = fs::read_to_string(env.root.join("spec1.md")).unwrap();
+    assert!(spec1.contains("Overseer planner for task T-1") && spec1.contains("You plan only"));
+    p.live("ctx_fake1", "term_p");
+    assert_eq!(p.stage(), "planning");
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, PLAN_MD).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    let sha = out.split("sha256 ").nth(1).unwrap()[..64].to_owned();
+    let q = p.ask("ctx_fake1", "Plan r1 ready");
+
+    // b. approve relays "done" to the planner and starts the builder.
+    let out = env.sr(&[
+        "plan",
+        "approve",
+        "T-1",
+        "--rev",
+        "1",
+        "--sha",
+        &sha[..12],
+        "--effort",
+        "xhigh",
+    ]);
+    assert!(out.contains("answer to Q-1"), "{out}");
+    assert!(
+        out.contains(
+            "build of plan r1 started (a fresh builder on claude-sonnet-5-5 effort xhigh)"
+        ),
+        "{out}"
+    );
+    assert!(env.log().contains(&format!(
+        "orchestration reply --id {q} --body Plan revision 1 (sha256 {}) approved by the user. Your planning task is complete",
+        &sha[..12]
+    )));
+    let s = starts(&env);
+    assert!(
+        s[1].contains("--agent claude --keep-open --model claude-sonnet-5-5 --effort xhigh"),
+        "{}",
+        s[1]
+    );
+    let spec2 = fs::read_to_string(env.root.join("spec2.md")).unwrap();
+    assert!(spec2.contains("The user approved plan revision 1") && spec2.contains("<<<SR-PLAN-"));
+    assert_eq!(p.stage(), "building");
+    p.done("ctx_fake1", "succeeded", false);
+    p.live("ctx_fake2", "term_b");
+    assert_eq!(
+        p.stage(),
+        "building",
+        "the planner finishing is not the build finishing"
+    );
+
+    // c. build, review on the reviewer model, fix round in the builder's terminal.
+    p.commit("one.rs");
+    p.done("ctx_fake2", "succeeded", true);
+    assert_eq!(p.stage(), "awaiting_review");
+    env.sr(&["task", "advance", "T-1"]);
+    let rv = starts(&env).last().unwrap().clone();
+    assert!(
+        rv.contains("--model claude-opus-5-5 --effort high") && !rv.contains("--keep-open"),
+        "{rv}"
+    );
+    p.live("ctx_fake3", "term_r1");
+    ok(&p.submit("review", "ctx_fake3", BLOCKING));
+    p.done("ctx_fake3", "succeeded", false);
+    env.sr(&["task", "advance", "T-1"]);
+    let fix = starts(&env).last().unwrap().clone();
+    assert!(
+        fix.contains("--terminal term_b") && !fix.contains("--model"),
+        "{fix}"
+    );
+    p.live("ctx_fake4", "term_b");
+    p.commit("two.rs");
+    p.done("ctx_fake4", "succeeded", true);
+
+    // d. a re-review after the failed one, then the validator.
+    env.sr(&["task", "advance", "T-1"]);
+    let rr = starts(&env).last().unwrap().clone();
+    assert!(
+        rr.contains("--model claude-sonnet-5-5 --effort high"),
+        "{rr}"
+    );
+    p.live("ctx_fake5", "term_r2");
+    ok(&p.submit("review", "ctx_fake5", CLEAN));
+    p.done("ctx_fake5", "succeeded", false);
+    env.sr(&["task", "advance", "T-1", "--effort", "low"]);
+    let va = starts(&env).last().unwrap().clone();
+    assert!(va.contains("--model claude-haiku-5-5 --effort low"), "{va}");
+
+    let want: Vec<(String, String, String)> = [
+        ("planner", "claude-opus-5-5", "medium"),
+        ("builder", "claude-sonnet-5-5", "xhigh"),
+        ("reviewer", "claude-opus-5-5", "high"),
+        ("builder", "claude-sonnet-5-5", "xhigh"),
+        ("re-review", "claude-sonnet-5-5", "high"),
+        ("validator", "claude-haiku-5-5", "low"),
+    ]
+    .iter()
+    .map(|(a, b, c)| ((*a).into(), (*b).into(), (*c).into()))
+    .collect();
+    assert_eq!(attempt_roles(&env), want);
+    let show = env.sr(&["task", "show", "T-1"]);
+    assert!(
+        show.contains("ctx_fake1      planner   claude-opus-5-5 effort medium"),
+        "{show}"
+    );
+    assert!(
+        db_events(&env, "attempt_started")[0]
+            .contains("model=claude-opus-5-5 effort=medium (planner, default)")
+    );
+    assert!(
+        db_events(&env, "attempt_started")[3].contains("(builder, inherited from the terminal)")
+    );
+}
+
+#[test]
+fn failed_relay_to_the_planner_holds_the_build() {
+    let env = setup(true);
+    defaults(&env);
+    env.init();
+    env.sr(&["task", "add", "Build it", "--kind", "build", "--brief", "b"]);
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_p");
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, PLAN_MD).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    let sha = out.split("sha256 ").nth(1).unwrap()[..12].to_owned();
+    p.ask("ctx_fake1", "Plan r1 ready");
+    fs::write(env.root.join("reply_err"), "").unwrap();
+    let out = env.sr_in(
+        &env.repo,
+        &["plan", "approve", "T-1", "--rev", "1", "--sha", &sha],
+        &[],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("the builder was not started") && err.contains("sr answer Q-1"),
+        "{err}"
+    );
+    assert!(err.contains("sr task advance T-1"), "{err}");
+    assert_eq!(starts(&env).len(), 1);
+    fs::remove_file(env.root.join("reply_err")).unwrap();
+    env.sr(&["answer", "Q-1", "approved; finish"]);
+    env.sr(&["task", "advance", "T-1"]);
+    let b = starts(&env).last().unwrap().clone();
+    assert!(
+        b.contains("--keep-open --model claude-sonnet-5-5 --effort high"),
+        "{b}"
+    );
+}
+
+#[test]
+fn combined_mode_keeps_one_session_and_refuses_handoff_flags() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let sha = {
+        env.init();
+        env.sr(&["task", "add", "Build it", "--kind", "build", "--brief", "b"]);
+        let out = env.sr(&["task", "start", "T-1"]);
+        assert!(
+            out.contains("role      builder on claude-sonnet-5-5 effort high"),
+            "{out}"
+        );
+        p.live("ctx_fake1", "term_b");
+        let plan = env.root.join("plan.md");
+        fs::write(&plan, PLAN_MD).unwrap();
+        let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+        p.ask("ctx_fake1", "Plan r1 ready");
+        out.split("sha256 ").nth(1).unwrap()[..12].to_owned()
+    };
+    let s = starts(&env);
+    assert!(
+        s[0].contains("--keep-open --model claude-sonnet-5-5 --effort high"),
+        "{}",
+        s[0]
+    );
+    assert!(
+        fs::read_to_string(env.root.join("spec1.md"))
+            .unwrap()
+            .contains("Overseer builder")
+    );
+    assert!(
+        env.sr_err(&[
+            "plan", "approve", "T-1", "--rev", "1", "--sha", &sha, "--model", "m"
+        ])
+        .contains("written by a builder")
+    );
+    env.sr(&["plan", "approve", "T-1", "--rev", "1", "--sha", &sha]);
+    assert!(env.log().contains("then build it."));
+    assert_eq!(starts(&env).len(), 1);
+    assert_eq!(p.stage(), "building");
+}
+
+#[test]
+fn start_overrides_and_orca_refusing_an_effort() {
+    let env = setup(false);
+    defaults(&env);
+    env.init();
+    env.sr(&["task", "add", "Chore"]);
+    assert!(
+        env.sr_err(&["task", "start", "T-1", "--effort", "huge"])
+            .contains("--effort")
+    );
+    assert!(
+        env.sr_err(&["task", "start", "T-1", "--model=-x"])
+            .contains("not a model id")
+    );
+    assert_eq!(starts(&env).len(), 0);
+
+    env.sr(&["config", "set", "builder.effort", "xhigh"]);
+    fs::write(env.root.join("reject_effort"), "xhigh").unwrap();
+    let e = env.sr_err(&["task", "start", "T-1"]);
+    assert!(e.contains("effort is not supported by this model"), "{e}");
+    assert!(
+        e.contains("Orca refused the start with --model claude-sonnet-5-5 --effort xhigh (builder setting from model from default, effort from file)"),
+        "{e}"
+    );
+    assert!(e.contains("sr config set builder.effort"), "{e}");
+    assert!(
+        starts(&env)[0].contains("--effort xhigh"),
+        "the flag is passed, never dropped"
+    );
+
+    let out = env.sr(&[
+        "task",
+        "start",
+        "T-1",
+        "--model",
+        "claude-opus-5-5",
+        "--effort",
+        "max",
+    ]);
+    assert!(
+        out.contains("builder on claude-opus-5-5 effort max (flag)"),
+        "{out}"
+    );
+    assert!(
+        starts(&env)
+            .last()
+            .unwrap()
+            .contains("--model claude-opus-5-5 --effort max")
+    );
+}
+
+/// Writes a transcript for the session the worker of T-1 ran, started at `start`.
+fn transcript(env: &Env, name: &str, start: &str, lines: &[(&str, &str, i64)]) {
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    let dir = env
+        .root
+        .join("home/.claude/projects")
+        .join(sr::usage::project_dir_name(wt.to_str().unwrap()));
+    fs::create_dir_all(&dir).unwrap();
+    let mut text = format!("{{\"type\":\"user\",\"timestamp\":\"{start}\"}}\n");
+    for (id, model, out) in lines {
+        for _ in 0..2 {
+            text.push_str(
+                &json!({"type": "assistant", "timestamp": start, "message": {"id": id,
+                    "model": model, "usage": {"input_tokens": 10,
+                    "cache_creation_input_tokens": 100, "cache_read_input_tokens": 1000,
+                    "output_tokens": out}}})
+                .to_string(),
+            );
+            text.push('\n');
+        }
+    }
+    fs::write(dir.join(format!("{name}.jsonl")), text).unwrap();
+}
+
+#[test]
+fn usage_is_recorded_from_transcripts_and_totalled() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "Chore"]);
+    env.sr(&["task", "start", "T-1"]);
+    let conn = rusqlite::Connection::open(&env.db).unwrap();
+    let started: String = conn
+        .query_row("SELECT started_at FROM attempt WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    transcript(
+        &env,
+        "s1",
+        &started,
+        &[
+            ("m1", "claude-sonnet-5-5", 20),
+            ("m2", "claude-haiku-5-5", 4),
+        ],
+    );
+    let t = env.task("T-1");
+    assert_eq!(
+        t["attempts"][0]["usage"]["state"], "pending",
+        "a running worker is not read"
+    );
+
+    env.set_workers(
+        json!([{"dispatchId": "ctx_fake1", "state": "succeeded", "liveness": "exited"}]),
+    );
+    let out = env.sr(&["task", "show", "T-1"]);
+    assert!(
+        out.contains("usage not recorded yet"),
+        "the grace period: {out}"
+    );
+    let out = env.sr_in(
+        &env.repo,
+        &["task", "show", "T-1"],
+        &[("SR_USAGE_GRACE_MS", "0")],
+    );
+    let out = String::from_utf8_lossy(&out.stdout);
+    assert!(out.contains("in 20 cw 200 cr 2.0k out 24 (w 590)"), "{out}");
+    assert!(
+        out.contains("usage total in 20 cw 200 cr 2.0k out 24"),
+        "{out}"
+    );
+    let u = &env.task("T-1")["attempts"][0]["usage"];
+    assert_eq!(u["state"], "known");
+    assert_eq!(u["output_tokens"], 24);
+    assert_eq!(u["models"].as_array().unwrap().len(), 2);
+
+    let v: Value = serde_json::from_str(&env.sr(&["stats", "--json"])).unwrap();
+    assert_eq!(v["total"]["attempts"], 1);
+    assert_eq!(v["total"]["output_tokens"], 24);
+    assert_eq!(v["total"]["weighted"], 590.0);
+    assert_eq!(v["by_role"][0]["key"], "builder");
+    assert_eq!(v["by_task"][0]["key"], "T-1");
+    assert_eq!(v["by_model"][0]["key"], "claude-sonnet-5-5");
+    let text = env.sr(&["stats", "--all"]);
+    assert!(
+        text.contains("relative to the input price, not dollars"),
+        "{text}"
+    );
+    let v: Value =
+        serde_json::from_str(&env.sr(&["stats", "--since", "2999-01-01", "--json"])).unwrap();
+    assert_eq!(v["total"]["attempts"], 0);
+    assert!(
+        env.sr_err(&["stats", "--since", "yesterday"])
+            .contains("YYYY-MM-DD")
+    );
+
+    conn.execute("UPDATE attempt_usage_scan SET state = 'not_collected'", [])
+        .unwrap();
+    conn.execute("DELETE FROM attempt_usage", []).unwrap();
+    assert!(
+        env.sr(&["task", "show", "T-1"])
+            .contains("usage not collected")
+    );
+    let out = env.sr(&["stats", "--backfill"]);
+    assert!(
+        out.contains("backfill: read 1 attempt(s), 1 with usage found"),
+        "{out}"
+    );
+    assert_eq!(env.task("T-1")["usage_total"]["output_tokens"], 24);
+    assert!(env.sr(&["stats", "--help"]).contains("not dollars"));
+}
+
+#[test]
+fn usage_without_a_transcript_is_unknown_not_zero() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "Chore"]);
+    env.sr(&["task", "start", "T-1"]);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "state": "failed", "liveness": "exited"}]));
+    let out = env.sr_in(
+        &env.repo,
+        &["task", "show", "T-1", "--json"],
+        &[("SR_USAGE_GRACE_MS", "0")],
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["attempts"][0]["usage"]["state"], "unknown");
+    assert!(
+        v["attempts"][0]["usage"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("no Claude transcript directory")
+    );
+    assert_eq!(v["usage_total"]["unknown_attempts"], 1);
+    let v: Value = serde_json::from_str(&env.sr(&["stats", "--json"])).unwrap();
+    assert_eq!(v["total"]["without_usage"], 1);
 }
