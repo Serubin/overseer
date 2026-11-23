@@ -97,7 +97,7 @@ keeps the work and says to run `sr repo set --done-when`. A worker that sent `wo
 released even if its terminal is still live, and stops blocking once Orca confirms the
 release; if Orca keeps the terminal (`retained`, `release_pending`), the event says so. Any
 other worker whose terminal is still live, or whose liveness Orca has not reported, stops all
-cleanup; so does an Orca worker list sr could not read. A
+cleanup; so does an Orca worker list sr could not read, which fails the terminals step. A
 worker Orca no longer reports at all also stops cleanup, because Orca forgetting a dispatch, or
 not finding its terminal, does not prove it ended. Check that it has (close a leftover terminal
 with the `orca terminal close --terminal <handle>` the event gives), then rerun with
@@ -106,11 +106,18 @@ with the `orca terminal close --terminal <handle>` the event gives), then rerun 
 worktree is also kept when it holds ignored files other than ignored build directories
 (an ignored `.env` or notes file, even inside a tracked `build/`), or a nested git repo under
 any ignored path (such as `build/_deps/foo`), and the worktree and branch
-are kept when fetching what the rule needs fails or `gh` cannot be asked. The branch is kept while any worktree is rebasing it,
+are kept, with the step failed, when fetching what the rule needs fails or `gh` cannot be asked. The branch is kept while any worktree is rebasing it,
 including as an `--update-refs` target, or when that cannot be checked. `--keep-worktree` keeps the worktree, branch and trust but
 still releases terminals. Each step appears in `sr task show` as a `cleanup_*` event with the
 reason anything was kept; once you have dealt with the reason, rerun it with
 `sr task cleanup T-3`.
+
+A step that kept something on purpose (`skipped`) leaves the exit status at 0. A step that
+errored (`failed`: Orca or `gh` unreachable, a fetch that failed or timed out, a malformed
+done-when, a terminal Orca would not release) makes `sr task done`, `sr task cancel` and
+`sr task cleanup` exit non-zero after every step has run. A non-zero `done` or `cancel` still
+closed the task, and its message names the failed step: fix the cause, then run
+`sr task cleanup T-3`. Never run `done` or `cancel` again to retry cleanup.
 
 ### Tasks that close themselves
 
