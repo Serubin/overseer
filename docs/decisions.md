@@ -637,7 +637,7 @@ except to add a `Superseded by` line.
     re-reviews of the delta (`sr doc diff`) on the re-review role, bounded by
     `pipeline.max_failed_rounds`. Once any revision passes, no review runs again, and approving
     before a pass needs `--skip-review`, which the event records.
-  - **Migration 0007.** Rebuilds `task` (kind `doc`, `review`) and `wait` (`doc_approval`).
+  - **Migration 0008.** Rebuilds `task` (kind `doc`, `review`) and `wait` (`doc_approval`).
     `db::migrate` now runs each migration with foreign keys off and `foreign_key_check` before
     the commit, as SQLite's procedure for rebuilding a table requires; any violation rolls the
     migration back.
