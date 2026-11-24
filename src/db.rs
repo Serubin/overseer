@@ -16,6 +16,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0005_pipeline.sql"),
     include_str!("migrations/0006_models_usage.sql"),
     include_str!("migrations/0007_lean.sql"),
+    include_str!("migrations/0008_doc.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -51,10 +52,9 @@ pub fn open_memory() -> Result<Connection> {
 pub(crate) fn open_memory_at(version: usize) -> Result<Connection> {
     let conn = Connection::open_in_memory()?;
     configure(&conn)?;
-    for sql in &MIGRATIONS[..version] {
-        conn.execute_batch(sql)?;
+    for (i, sql) in MIGRATIONS[..version].iter().enumerate() {
+        apply(&conn, i + 1, sql)?;
     }
-    conn.pragma_update(None, "user_version", version as i64)?;
     Ok(conn)
 }
 
@@ -81,13 +81,38 @@ fn migrate(conn: &Connection) -> Result<()> {
         );
     }
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current) {
-        let tx = conn.unchecked_transaction()?;
-        tx.execute_batch(sql)
-            .with_context(|| format!("applying migration {}", i + 1))?;
-        tx.pragma_update(None, "user_version", (i + 1) as i64)?;
-        tx.commit()?;
+        apply(conn, i + 1, sql)?;
     }
     Ok(())
+}
+
+/// Applies migration `n` by SQLite's procedure for rebuilding a table: foreign keys off (the
+/// pragma is a no-op inside a transaction), the migration, `foreign_key_check` before commit.
+fn apply(conn: &Connection, n: usize, sql: &str) -> Result<()> {
+    let was_on: bool = conn.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
+    conn.pragma_update(None, "foreign_keys", "OFF")?;
+    let res = (|| -> Result<()> {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(sql)
+            .with_context(|| format!("applying migration {n}"))?;
+        let broken: Vec<String> = tx
+            .prepare("PRAGMA foreign_key_check")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if let Some(table) = broken.first() {
+            anyhow::bail!(
+                "migration {n} breaks foreign keys in {table} ({} row(s)); rolled back",
+                broken.len()
+            );
+        }
+        tx.pragma_update(None, "user_version", n as i64)?;
+        tx.commit()?;
+        Ok(())
+    })();
+    if was_on {
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+    }
+    res
 }
 
 /// Creates `dir` (and parents) with owner-only permissions on new directories.
@@ -494,6 +519,287 @@ mod tests {
             "UPDATE attempt SET untracked_at_start = '[\"x\"]'",
         ] {
             assert!(conn.execute(sql, []).is_err(), "{sql}");
+        }
+    }
+
+    fn counts(conn: &Connection, tables: &[&str]) -> Vec<i64> {
+        tables
+            .iter()
+            .map(|t| {
+                conn.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    const V7_TABLES: [&str; 13] = [
+        "repo",
+        "workspace",
+        "workspace_claude_config",
+        "task",
+        "attempt",
+        "task_event",
+        "question",
+        "wait",
+        "plan",
+        "plan_decision",
+        "verdict",
+        "done_probe",
+        "lean_file",
+    ];
+
+    #[test]
+    fn doc_migration_keeps_every_row_trigger_and_foreign_key() {
+        let conn = open_memory_at(7).unwrap();
+        let ev = seed(&conn);
+        conn.execute_batch(
+            "INSERT INTO workspace_claude_config(workspace_id, path) VALUES (1, '/c.json');
+             INSERT INTO task(workspace_id, parent_id, title, kind, legacy, start_sha)
+               VALUES (1, 1, 'legacy build', 'build', 1, 'abc'), (1, 1, 'debug', 'debug', 0, NULL);
+             INSERT INTO attempt(task_id, orca_dispatch_id, role, config_role, model)
+               VALUES (1, 'ctx_1', 'reviewer', 'reviewer', 'm'), (2, 'ctx_2', NULL, 'builder', 'm');
+             INSERT INTO question(task_id, attempt_id, kind, text) VALUES (1, 1, 'question', 'q?');
+             INSERT INTO wait(task_id, kind, opened_event_id) VALUES (1, 'external', 1), (1, 'plan_approval', 1);
+             INSERT INTO plan(task_id, revision, body, sha256, steps, event_id) VALUES (3, 1, 'p', 'abc', '[]', 1);
+             INSERT INTO plan_decision(plan_id, decision, actor, event_id) VALUES (1, 'approved', 'c', 1);
+             INSERT INTO verdict(task_id, attempt_id, role, plan_id, result, head_sha, body, event_id)
+               VALUES (1, 1, 'reviewer', 1, 'pass', 'h', '{}', 1);
+             INSERT INTO done_probe(task_id, checked_at, outcome, detail) VALUES (1, 'now', 'met', 'd');
+             INSERT INTO lean_file(task_id, worktree, path, sha256) VALUES (1, '/w', '/w/s.json', 'abc');",
+        )
+        .unwrap();
+        let before = counts(&conn, &V7_TABLES);
+        type TaskRow = (i64, String, i64, Option<String>, Option<i64>);
+        let rows = |c: &Connection| -> Vec<TaskRow> {
+            c.prepare("SELECT id, kind, legacy, start_sha, parent_id FROM task ORDER BY id")
+                .unwrap()
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let tasks_before = rows(&conn);
+        migrate_for_test(&conn).unwrap();
+
+        assert_eq!(counts(&conn, &V7_TABLES), before);
+        assert_eq!(rows(&conn), tasks_before);
+        assert!(
+            conn.execute("UPDATE attempt SET lean = 'on'", []).is_err(),
+            "the lean column stays append-only"
+        );
+        let broken: i64 = conn
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(broken, 0);
+        let on: i64 = conn
+            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .unwrap();
+        assert_eq!(on, 1, "foreign keys are back on after the rebuild");
+        assert!(
+            conn.execute(
+                "INSERT INTO task(workspace_id, title, kind) VALUES (99, 't', 'misc')",
+                [],
+            )
+            .is_err(),
+            "foreign keys are enforced"
+        );
+
+        // Triggers on the rebuilt tables.
+        if let Some(why) = legacy_guard_missing(&conn) {
+            panic!("{why}");
+        }
+        let err = conn
+            .execute("DELETE FROM task", [])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("never deleted"), "{err}");
+        assert!(conn.execute("DELETE FROM wait", []).is_err());
+        assert!(
+            conn.execute("UPDATE wait SET kind = 'dependency'", [])
+                .is_err()
+        );
+        assert!(conn.execute("UPDATE attempt SET model = 'x'", []).is_err());
+
+        // The new kind, wait kind, review flag and attempt column.
+        for bad in ["spec", "docs", ""] {
+            assert!(
+                conn.execute(
+                    "INSERT INTO task(workspace_id, title, kind) VALUES (1, 't', ?1)",
+                    [bad],
+                )
+                .is_err(),
+                "{bad}"
+            );
+        }
+        conn.execute(
+            "INSERT INTO task(workspace_id, title, kind, review) VALUES (1, 'd', 'doc', 0)",
+            [],
+        )
+        .unwrap();
+        let doc_task = conn.last_insert_rowid();
+        let err = conn
+            .execute("UPDATE task SET review = 1 WHERE id = ?1", [doc_task])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("fixed at creation"), "{err}");
+        assert!(
+            conn.execute(
+                "INSERT INTO task(workspace_id, title, kind, review) VALUES (1, 'b', 'build', 1)",
+                [],
+            )
+            .is_err(),
+            "only doc tasks have a review"
+        );
+        conn.execute(
+            "INSERT INTO task(workspace_id, title, kind, review) VALUES (1, 'r', 'doc', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO wait(task_id, kind, opened_event_id) VALUES (1, 'doc_approval', ?1)",
+            [ev],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO wait(task_id, kind, opened_event_id) VALUES (1, 'bogus', ?1)",
+                [ev],
+            )
+            .is_err()
+        );
+        conn.execute(
+            "INSERT INTO doc(task_id, revision, body, sha256, event_id) VALUES (?1, 1, 'd', 'abc', ?2)",
+            rusqlite::params![doc_task, ev],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id, doc_id) VALUES (?1, 'ctx_d', 1)",
+            [doc_task],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "UPDATE attempt SET doc_id = NULL WHERE orca_dispatch_id = 'ctx_d'",
+                []
+            )
+            .is_err(),
+            "doc_id is part of the attempt's fixed identity"
+        );
+        let open: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'wait_open'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(open, 1);
+    }
+
+    #[test]
+    fn doc_migration_rolls_back_when_it_breaks_a_foreign_key() {
+        let conn = open_memory_at(7).unwrap();
+        seed(&conn);
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        conn.execute(
+            "INSERT INTO question(task_id, kind, text) VALUES (404, 'question', 'orphan')",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        let err = migrate_for_test(&conn).unwrap_err().to_string();
+        assert!(err.contains("breaks foreign keys in question"), "{err}");
+        let v: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 7, "rolled back");
+        let on: i64 = conn
+            .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+            .unwrap();
+        assert_eq!(on, 1, "foreign keys are restored after a failure");
+        let tables: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name IN ('doc', 'task_new')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0);
+    }
+
+    #[test]
+    fn docs_decisions_and_doc_verdicts_are_append_only() {
+        let conn = open_memory().unwrap();
+        let ev = seed(&conn);
+        conn.execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id, role) VALUES (1, 'ctx_r', 'reviewer')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO doc(task_id, revision, body, sha256, event_id) VALUES (1, 1, 'd', 'abc', ?1)",
+            [ev],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO doc(task_id, revision, body, sha256, event_id) VALUES (1, 1, 'd2', 'def', ?1)",
+                [ev],
+            )
+            .is_err(),
+            "one row per revision"
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO doc(task_id, revision, body, sha256, event_id) VALUES (1, 0, 'd', 'x', ?1)",
+                [ev],
+            )
+            .is_err(),
+            "revisions start at 1"
+        );
+        conn.execute(
+            "INSERT INTO doc_decision(doc_id, decision, actor, event_id)
+             VALUES (1, 'approved', 'coordinator', ?1)",
+            [ev],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO doc_decision(doc_id, decision, actor, event_id)
+                 VALUES (1, 'changes_requested', 'coordinator', ?1)",
+                [ev],
+            )
+            .is_err(),
+            "one decision per revision"
+        );
+        conn.execute(
+            "INSERT INTO doc_verdict(task_id, attempt_id, doc_id, result, body, event_id)
+             VALUES (1, 1, 1, 'pass', '{}', ?1)",
+            [ev],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO doc_verdict(task_id, attempt_id, doc_id, result, body, event_id)
+                 VALUES (1, 1, 1, 'fail', '{}', ?1)",
+                [ev],
+            )
+            .is_err(),
+            "one verdict per attempt"
+        );
+        for sql in [
+            "UPDATE doc SET body = 'x'",
+            "DELETE FROM doc",
+            "UPDATE doc_decision SET decision = 'changes_requested'",
+            "DELETE FROM doc_decision",
+            "UPDATE doc_verdict SET result = 'fail'",
+            "DELETE FROM doc_verdict",
+        ] {
+            let err = conn.execute(sql, []).unwrap_err().to_string();
+            assert!(err.contains("append-only"), "{sql}: {err}");
         }
     }
 

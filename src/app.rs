@@ -13,7 +13,7 @@ use crate::lean;
 use crate::orca::{self, Orca};
 use crate::pipeline::{self, Role};
 use crate::status::{self, Status};
-use crate::{cleanup, db, detect, flow, git, ingest, spec, store, trust, usage, view};
+use crate::{cleanup, db, detect, doc, flow, git, ingest, spec, store, trust, usage, view};
 
 pub struct Ctx {
     pub conn: Connection,
@@ -593,16 +593,20 @@ pub fn task_add(
     title: &str,
     kind: &str,
     brief: &str,
+    review: bool,
 ) -> Result<()> {
     ctx.sync(None);
     if title.trim().is_empty() {
         bail!("title is empty");
     }
+    if review && kind != "doc" {
+        bail!("--review is only for doc tasks (--kind doc)");
+    }
     let ws = resolve_workspace(&ctx.conn, workspace)?;
     let tx = ctx.conn.transaction()?;
     tx.execute(
-        "INSERT INTO task(workspace_id, title, kind, brief) VALUES (?1, ?2, ?3, ?4)",
-        params![ws, title.trim(), kind, brief],
+        "INSERT INTO task(workspace_id, title, kind, brief, review) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![ws, title.trim(), kind, brief, review],
     )?;
     let id = tx.last_insert_rowid();
     store::add_event(
@@ -684,6 +688,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     let questions = view::questions(&ctx.conn, Some(id), None, false)?;
     let events = view::events(&ctx.conn, id, 30)?;
     let pipeline = flow::pipeline_view(&ctx.conn, id)?;
+    let doc = doc::view(&ctx.conn, &ctx.data_dir(), id)?;
     let attempts = view::attempts(&ctx.conn, id)?;
     let usage_total = view::usage_total(&attempts);
     let (_, target) = task_title_and_workspace(&ctx.conn, id)?;
@@ -696,6 +701,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
         let v = serde_json::json!({
             "task": row, "brief": brief, "questions": questions, "events": events,
             "pipeline": pipeline,
+            "doc": doc,
             "attempts": attempts, "usage_total": usage_total,
             "workspace": {"path": target.path, "orca_id": target.orca_id},
             "current_workspace": current.as_ref().map(|c| &c.path),
@@ -735,6 +741,9 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     }
     if let Some(p) = &pipeline {
         flow::print_pipeline(p);
+    }
+    if let Some(d) = &doc {
+        doc::print_view(d);
     }
     if !attempts.is_empty() {
         outln!("\nattempts:");
@@ -785,7 +794,11 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
 }
 
 /// The workspace path a cleanup rerun must confirm, when this action crossed into it (D-11).
-fn rerun_workspace(conn: &Connection, id: i64, cross: &Option<String>) -> Result<Option<String>> {
+pub(crate) fn rerun_workspace(
+    conn: &Connection,
+    id: i64,
+    cross: &Option<String>,
+) -> Result<Option<String>> {
     if cross.is_none() {
         return Ok(None);
     }
@@ -823,6 +836,12 @@ pub fn task_finish(
     if matches!(st, Status::Done | Status::Canceled) {
         bail!("T-{id} is already {st}");
     }
+    if kind == "done" && flow::load_task(&ctx.conn, id)?.kind == "doc" {
+        bail!(
+            "T-{id} is a doc task: approve its final revision with `sr doc approve`, or \
+             `sr task cancel` it"
+        );
+    }
     let rerun_workspace = rerun_workspace(&ctx.conn, id, &cross)?;
     record_cross(&ctx.conn, id, "coordinator", cross)?;
     store::add_event(&ctx.conn, id, None, kind, "coordinator", reason, None)?;
@@ -853,7 +872,7 @@ pub fn task_finish(
 }
 
 /// The `--confirm-workspace` a rerun hint needs, if any.
-fn rerun_flag(rerun_workspace: &Option<String>) -> String {
+pub(crate) fn rerun_flag(rerun_workspace: &Option<String>) -> String {
     rerun_workspace
         .as_deref()
         .map_or_else(String::new, |w| format!(" --confirm-workspace {w}"))
@@ -994,7 +1013,7 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
                 let t = flow::load_task(&ctx.conn, id)?;
                 return flow::advance(ctx, &t, &args.agent, false, &args.overrides);
             }
-            Stage::PlanChanges | Stage::StuckNoPlan
+            Stage::PlanChanges | Stage::StuckNoPlan | Stage::DocChanges | Stage::StuckNoDoc
                 if !status::load_facts(&ctx.conn, id)?
                     .attempts
                     .iter()
@@ -1002,10 +1021,14 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
             {
                 args.fresh = true;
             }
-            Stage::Planning | Stage::Building | Stage::Reviewing | Stage::Validating => {
+            Stage::Planning
+            | Stage::Building
+            | Stage::Reviewing
+            | Stage::Validating
+            | Stage::Writing => {
                 bail!("T-{id} already has a worker running (stage {stage})")
             }
-            Stage::PlanApproval | Stage::PlanChanges => {
+            Stage::PlanApproval | Stage::PlanChanges | Stage::DocApproval | Stage::DocChanges => {
                 bail!("T-{id} is at stage {stage}; `sr task show T-{id}` says what it waits for")
             }
             other => bail!(
@@ -1148,12 +1171,14 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
         _ => (None, None),
     };
     let pipeline = pipeline::uses_pipeline(&t.kind, t.legacy);
+    let doc = t.kind == "doc";
 
     *stage = "config";
     let cfg = config::load()?;
     let builder = args.overrides.apply(cfg.role(ConfigRole::Builder))?;
     let setting = match retry_role {
         Some(r) => args.overrides.apply(cfg.role(r))?,
+        None if doc => args.overrides.apply(cfg.role(ConfigRole::Planner))?,
         None if pipeline => {
             let planner = args.overrides.apply(cfg.role(ConfigRole::Planner))?;
             if planner.same_as(&cfg.role(ConfigRole::Builder)) {
@@ -1171,7 +1196,20 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
         Some(_) => None,
         None => {
             *stage = "write_spec";
-            let spec = if plan_only {
+            let spec = if doc {
+                spec::render_doc_writer(
+                    &spec::TaskInfo {
+                        house_rules: rules.as_deref(),
+                        task_ref: &task_ref,
+                        title: &t.title,
+                        kind: &t.kind,
+                        worktree: &worktree,
+                        branch: &branch,
+                        brief: &t.brief,
+                    },
+                    "",
+                )?
+            } else if plan_only {
                 spec::render_planner(&spec::TaskInfo {
                     house_rules: rules.as_deref(),
                     task_ref: &task_ref,
@@ -1215,7 +1253,9 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
             run_id: &run_id,
             role: Role::Builder,
             spec_path: spec.as_deref(),
-            task_title: if plan_only {
+            task_title: if doc {
+                format!("{task_ref}: doc {}", t.title)
+            } else if plan_only {
                 format!("{task_ref}: plan {}", t.title)
             } else {
                 format!("{task_ref}: {}", t.title)
@@ -1226,6 +1266,7 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
                 keep_open: pipeline && !plan_only,
             },
             plan_id: None,
+            doc_id: None,
             base_sha: None,
             head_sha: None,
             untracked_at_start: None,
@@ -1322,6 +1363,8 @@ pub(crate) struct Dispatch<'a> {
     pub retry: Option<(i64, &'a str, &'a str)>,
     pub placement: Placement<'a>,
     pub plan_id: Option<i64>,
+    /// The doc revision a doc reviewer judges.
+    pub doc_id: Option<i64>,
     pub base_sha: Option<&'a str>,
     pub head_sha: Option<&'a str>,
     /// JSON list of loose untracked files when a reviewer or validator starts.
@@ -1417,9 +1460,9 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
         "INSERT INTO attempt(task_id, orca_dispatch_id, orca_task_id, retry_of, agent, spec_path,
                              orca_state, outcome, failed_stage, last_error, role, plan_id,
                              base_sha, head_sha, untracked_at_start, config_role, model, effort,
-                             terminal, lean)
+                             terminal, lean, doc_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20)",
+                 ?18, ?19, ?20, ?21)",
         params![
             d.task_id,
             ws.dispatch_id,
@@ -1444,6 +1487,7 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
                 Placement::Agent { .. } => None,
             },
             lean.label(),
+            d.doc_id,
         ],
     )?;
     let aid = tx.last_insert_rowid();

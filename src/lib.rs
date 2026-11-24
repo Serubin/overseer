@@ -8,6 +8,7 @@ pub mod cleanup;
 pub mod config;
 pub mod db;
 pub mod detect;
+pub mod doc;
 pub mod done;
 pub mod flow;
 pub mod git;

@@ -182,7 +182,9 @@ pub fn derive(f: &TaskFacts) -> Status {
     }
     match f.stage {
         Some(Stage::Ready) => return Status::Ready,
-        Some(Stage::AwaitingBuild | Stage::PlanChanges) => return Status::Todo,
+        Some(Stage::AwaitingBuild | Stage::PlanChanges | Stage::DocChanges) => {
+            return Status::Todo;
+        }
         Some(
             Stage::AwaitingReview
             | Stage::ReviewFailed
@@ -235,7 +237,14 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
         params![task_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let (attempts, stage) = if pipeline::uses_pipeline(&kind, legacy) {
+    let (attempts, stage) = if kind == "doc" {
+        let f = crate::doc::load(conn, task_id)?;
+        let stage = match terminal {
+            Some(_) => None,
+            None => crate::doc::derive_stage(&f),
+        };
+        (f.attempts.into_iter().map(|a| a.facts).collect(), stage)
+    } else if pipeline::uses_pipeline(&kind, legacy) {
         let p = pipeline::load(conn, task_id)?;
         let stage = match terminal {
             Some(_) => None,
@@ -498,6 +507,42 @@ mod tests {
         let mut waiting = f(Stage::PlanApproval, vec![running()]);
         waiting.open_wait_kinds = vec!["plan_approval".into()];
         assert_eq!(derive(&waiting), Status::Waiting);
+    }
+
+    #[test]
+    fn doc_stages_map_onto_statuses() {
+        let f = |stage, attempts: Vec<AttemptFacts>| TaskFacts {
+            stage: Some(stage),
+            attempts,
+            ..Default::default()
+        };
+        let written = vec![ended("succeeded")];
+        assert_eq!(
+            derive(&f(Stage::Writing, vec![running()])),
+            Status::InProgress
+        );
+        assert_eq!(derive(&f(Stage::DocChanges, written.clone())), Status::Todo);
+        assert_eq!(
+            derive(&f(Stage::StuckNoDoc, written.clone())),
+            Status::NeedsAttention
+        );
+        for s in [
+            Stage::AwaitingReview,
+            Stage::ReviewFailed,
+            Stage::ReviewIncomplete,
+        ] {
+            assert_eq!(derive(&f(s, written.clone())), Status::Review, "{s}");
+        }
+        let reviewing = vec![ended("succeeded"), as_role(running(), Role::Reviewer)];
+        assert_eq!(derive(&f(Stage::Reviewing, reviewing)), Status::Review);
+        let mut approval = f(Stage::DocApproval, vec![running()]);
+        approval.open_wait_kinds = vec!["doc_approval".into()];
+        assert_eq!(derive(&approval), Status::Waiting);
+        let closed = TaskFacts {
+            terminal: Some(Terminal::Done),
+            ..approval
+        };
+        assert_eq!(derive(&closed), Status::Done);
     }
 
     #[test]

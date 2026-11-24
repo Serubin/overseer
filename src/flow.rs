@@ -30,6 +30,8 @@ pub(crate) struct TaskRow {
     pub kind: String,
     /// Build or debug task from before the pipeline (migration 0005); it keeps the old flow.
     pub legacy: bool,
+    /// A doc task whose first revision gets one review before the user sees it.
+    pub review: bool,
     pub brief: String,
     pub worktree: Option<String>,
     pub branch: Option<String>,
@@ -41,7 +43,7 @@ pub(crate) struct TaskRow {
 pub(crate) fn load_task(conn: &Connection, id: i64) -> Result<TaskRow> {
     Ok(conn.query_row(
         "SELECT t.title, t.kind, t.brief, t.worktree, t.branch, w.orca_run_id, r.remote,
-                r.default_base, t.legacy
+                r.default_base, t.legacy, t.review
          FROM task t JOIN workspace w ON w.id = t.workspace_id JOIN repo r ON r.id = w.repo_id
          WHERE t.id = ?1",
         params![id],
@@ -58,6 +60,7 @@ pub(crate) fn load_task(conn: &Connection, id: i64) -> Result<TaskRow> {
                 remote: r.get(6)?,
                 default_base: r.get(7)?,
                 legacy: r.get(8)?,
+                review: r.get(9)?,
             })
         },
     )?)
@@ -68,20 +71,24 @@ impl TaskRow {
         pipeline::uses_pipeline(&self.kind, self.legacy)
     }
 
-    fn worktree(&self) -> Result<&str> {
+    pub(crate) fn worktree(&self) -> Result<&str> {
         self.worktree
             .as_deref()
             .filter(|w| Path::new(w).is_dir())
             .with_context(|| format!("{} has no worktree on disk", self.task_ref))
     }
 
-    fn run_id(&self) -> Result<&str> {
+    pub(crate) fn run_id(&self) -> Result<&str> {
         self.run_id
             .as_deref()
             .context("workspace has no Orca run; rerun `sr init`")
     }
 
-    fn info<'a>(&'a self, worktree: &'a str, house_rules: Option<&'a str>) -> spec::TaskInfo<'a> {
+    pub(crate) fn info<'a>(
+        &'a self,
+        worktree: &'a str,
+        house_rules: Option<&'a str>,
+    ) -> spec::TaskInfo<'a> {
         spec::TaskInfo {
             house_rules,
             task_ref: &self.task_ref,
@@ -191,6 +198,13 @@ fn require_pipeline(t: &TaskRow) -> Result<()> {
             t.kind
         );
     }
+    if t.kind == "doc" {
+        bail!(
+            "{} is a doc task; it has no plan, review and validation pipeline. Use `sr doc \
+             submit`, `sr doc show` and `sr doc approve`",
+            t.task_ref
+        );
+    }
     if !pipeline::is_pipeline_kind(&t.kind) {
         bail!(
             "{} is a {} task; only build and debug tasks have the plan, review and validation pipeline",
@@ -201,7 +215,7 @@ fn require_pipeline(t: &TaskRow) -> Result<()> {
     Ok(())
 }
 
-fn require_open(conn: &Connection, t: &TaskRow) -> Result<()> {
+pub(crate) fn require_open(conn: &Connection, t: &TaskRow) -> Result<()> {
     let st = status::task_status(conn, t.id)?;
     if matches!(st, Status::Done | Status::Canceled) {
         bail!("{} is {st}", t.task_ref);
@@ -210,11 +224,11 @@ fn require_open(conn: &Connection, t: &TaskRow) -> Result<()> {
 }
 
 /// Why the caller looks like a worker, if it does.
-fn worker_context(conn: &Connection) -> Result<Option<String>> {
+pub(crate) fn worker_context(conn: &Connection) -> Result<Option<String>> {
     worker::context_at(conn, &app::cwd_top()?)
 }
 
-fn read_input(path: &Path, limit: usize, what: &str) -> Result<String> {
+pub(crate) fn read_input(path: &Path, limit: usize, what: &str) -> Result<String> {
     let raw = app::read_brief(None, Some(path.to_path_buf()))?;
     if raw.len() > limit {
         bail!("the {what} is {} bytes; the limit is {limit}", raw.len());
@@ -227,12 +241,12 @@ fn read_input(path: &Path, limit: usize, what: &str) -> Result<String> {
 
 // ---- git ----------------------------------------------------------------------------------
 
-fn head(worktree: &str) -> Result<String> {
+pub(crate) fn head(worktree: &str) -> Result<String> {
     git::run(Path::new(worktree), &["rev-parse", "HEAD"])
 }
 
 /// Porcelain lines for tracked changes, and for untracked files that no ignore rule covers.
-fn changes(worktree: &str) -> Result<(Vec<String>, Vec<String>)> {
+pub(crate) fn changes(worktree: &str) -> Result<(Vec<String>, Vec<String>)> {
     let out = git::run(Path::new(worktree), &["status", "--porcelain"])?;
     let (untracked, tracked): (Vec<String>, Vec<String>) = out
         .lines()
@@ -262,7 +276,7 @@ fn is_rebuildable(wt: &Path, entry: &str) -> Result<bool> {
 /// covers, and ignored ones that are not [rebuildable](is_rebuildable), such as a
 /// `conftest.py` in an ignored `notes/`. sr's own unchanged lean settings file, per `claim`,
 /// is not loose.
-fn loose_files(worktree: &str, claim: Option<&lean::Claim>) -> Result<BTreeSet<String>> {
+pub(crate) fn loose_files(worktree: &str, claim: Option<&lean::Claim>) -> Result<BTreeSet<String>> {
     let wt = Path::new(worktree);
     let split = |out: String| -> Vec<String> {
         out.split('\0')
@@ -316,7 +330,7 @@ fn loose_files(worktree: &str, claim: Option<&lean::Claim>) -> Result<BTreeSet<S
 }
 
 /// [`loose_files`] as recorded on a reviewer or validator attempt at its start.
-fn loose_snapshot(conn: &Connection, task_id: i64, worktree: &str) -> Result<String> {
+pub(crate) fn loose_snapshot(conn: &Connection, task_id: i64, worktree: &str) -> Result<String> {
     let claim = lean::claim(conn, task_id, worktree)?;
     Ok(serde_json::to_string(&loose_files(
         worktree,
@@ -441,8 +455,8 @@ pub fn plan_submit(ctx: &mut Ctx, file: &Path) -> Result<()> {
     Ok(())
 }
 
-fn decision_line(p: &PlanRow) -> String {
-    match &p.decision {
+pub(crate) fn decision_text(d: Option<&Decision>) -> String {
+    match d {
         None => "awaiting the user's approval".to_owned(),
         Some(d) if d.decision == "approved" => {
             format!("approved (recorded by {} at {})", d.actor, d.decided_at)
@@ -454,6 +468,10 @@ fn decision_line(p: &PlanRow) -> String {
             d.note.as_deref().unwrap_or("")
         ),
     }
+}
+
+fn decision_line(p: &PlanRow) -> String {
+    decision_text(p.decision.as_ref())
 }
 
 pub fn plan_status(ctx: &mut Ctx, task: Option<&str>) -> Result<()> {
@@ -734,7 +752,17 @@ pub fn plan_decide(
 
 /// The builder's open question asked after it submitted `p`, while it still runs.
 fn open_plan_question(conn: &Connection, p: &PlanRow) -> Result<Option<(i64, String)>> {
-    let Some(aid) = p.attempt_id else {
+    open_question_after(conn, p.attempt_id, p.event_id)
+}
+
+/// The open question `attempt` asked after event `after`, while it still runs, with its Orca
+/// message id.
+pub(crate) fn open_question_after(
+    conn: &Connection,
+    attempt: Option<i64>,
+    after: i64,
+) -> Result<Option<(i64, String)>> {
+    let Some(aid) = attempt else {
         return Ok(None);
     };
     let running = conn
@@ -756,7 +784,7 @@ fn open_plan_question(conn: &Connection, p: &PlanRow) -> Result<Option<(i64, Str
                            AND e.kind = 'question' AND e.orca_message_id = q.orca_message_id
                            AND e.id > ?2)
              ORDER BY q.id DESC LIMIT 1",
-            params![aid, p.event_id],
+            params![aid, after],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?)
@@ -785,9 +813,22 @@ pub fn task_advance(ctx: &mut Ctx, task: &str, args: AdvanceArgs<'_>) -> Result<
         },
     )?;
     let t = load_task(&ctx.conn, id)?;
-    require_pipeline(&t)?;
+    if t.kind != "doc" {
+        require_pipeline(&t)?;
+    }
     require_open(&ctx.conn, &t)?;
     args.overrides.validate()?;
+    if t.kind == "doc" {
+        crate::doc::check_can_advance(&t)?;
+        record_cross(&ctx.conn, id, "coordinator", cross)?;
+        return crate::doc::advance(
+            ctx,
+            &t,
+            args.agent,
+            args.allow_another_round,
+            &args.overrides,
+        );
+    }
     record_cross(&ctx.conn, id, "coordinator", cross)?;
     advance(
         ctx,
@@ -979,6 +1020,7 @@ fn start_builder(
             keep_open: true,
         },
         plan_id: Some(plan.id),
+        doc_id: None,
         base_sha: None,
         head_sha: None,
         untracked_at_start: None,
@@ -1176,6 +1218,7 @@ fn start_reviewer(
                 keep_open: false,
             },
             plan_id: Some(plan.id),
+            doc_id: None,
             base_sha: Some(&base),
             head_sha: Some(&head),
             untracked_at_start: Some(&loose),
@@ -1264,6 +1307,7 @@ fn start_validator(
                 keep_open: false,
             },
             plan_id: Some(plan.id),
+            doc_id: None,
             base_sha: None,
             head_sha: Some(&head),
             untracked_at_start: Some(&loose),
@@ -1292,42 +1336,7 @@ fn findings_text(conn: &Connection, attempt_id: i64, prior: bool) -> Result<Stri
     let mut out = String::new();
     if role == "reviewer" {
         let r = ReviewReport::from_stored(&body)?;
-        out.push_str(&format!(
-            "Review of {head}: failed, {} blocker and {} should_fix finding(s).\n",
-            r.count(pipeline::Severity::Blocker),
-            r.count(pipeline::Severity::ShouldFix)
-        ));
-        let mut blocking: Vec<_> = r
-            .findings
-            .iter()
-            .filter(|f| f.severity.is_blocking())
-            .collect();
-        blocking.sort_by_key(|f| f.severity != pipeline::Severity::Blocker);
-        for (i, f) in blocking.iter().enumerate() {
-            out.push_str(&format!(
-                "\n{}. [{}] {} {} - {}\n",
-                i + 1,
-                ser(&f.severity),
-                ser(&f.area),
-                f.location,
-                f.summary
-            ));
-            if !f.detail.trim().is_empty() {
-                for l in f.detail.trim().lines() {
-                    out.push_str(&format!("   {l}\n"));
-                }
-            }
-        }
-        let (minor, follow_up) = (
-            r.count(pipeline::Severity::Minor),
-            r.count(pipeline::Severity::FollowUp),
-        );
-        if !prior && minor + follow_up > 0 {
-            out.push_str(&format!(
-                "\n{minor} minor and {follow_up} follow_up finding(s) not sent: they never need \
-                 fixing in a fix round.\n"
-            ));
-        }
+        out.push_str(&review_findings(&r, &format!("Review of {head}"), prior));
     } else {
         let r: ValidationReport = serde_json::from_str(&body)?;
         let steps: String = conn.query_row(
@@ -1363,7 +1372,49 @@ fn findings_text(conn: &Connection, attempt_id: i64, prior: bool) -> Result<Stri
     Ok(out)
 }
 
-fn ser<T: Serialize>(v: &T) -> String {
+/// A failed review's blocker and should_fix findings as text for a worker; the rest are counted
+/// unless `prior` (a re-reviewer's list of what to check).
+pub(crate) fn review_findings(r: &ReviewReport, what: &str, prior: bool) -> String {
+    let mut out = format!(
+        "{what}: failed, {} blocker and {} should_fix finding(s).\n",
+        r.count(pipeline::Severity::Blocker),
+        r.count(pipeline::Severity::ShouldFix)
+    );
+    let mut blocking: Vec<_> = r
+        .findings
+        .iter()
+        .filter(|f| f.severity.is_blocking())
+        .collect();
+    blocking.sort_by_key(|f| f.severity != pipeline::Severity::Blocker);
+    for (i, f) in blocking.iter().enumerate() {
+        out.push_str(&format!(
+            "\n{}. [{}] {} {} - {}\n",
+            i + 1,
+            ser(&f.severity),
+            ser(&f.area),
+            f.location,
+            f.summary
+        ));
+        if !f.detail.trim().is_empty() {
+            for l in f.detail.trim().lines() {
+                out.push_str(&format!("   {l}\n"));
+            }
+        }
+    }
+    let (minor, follow_up) = (
+        r.count(pipeline::Severity::Minor),
+        r.count(pipeline::Severity::FollowUp),
+    );
+    if !prior && minor + follow_up > 0 {
+        out.push_str(&format!(
+            "\n{minor} minor and {follow_up} follow_up finding(s) not sent: they never need \
+             fixing in a fix round.\n"
+        ));
+    }
+    out
+}
+
+pub(crate) fn ser<T: Serialize>(v: &T) -> String {
     serde_json::to_value(v)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
@@ -1451,6 +1502,14 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
             "no sr attempt has dispatch {dispatch}; pass the dispatch id from your Orca preamble"
         );
     };
+    let is_doc: bool = ctx.conn.query_row(
+        "SELECT kind = 'doc' FROM task WHERE id = ?1",
+        params![task_id],
+        |r| r.get(0),
+    )?;
+    if is_doc {
+        return crate::doc::verdict_submit(ctx, role, dispatch, file);
+    }
     let what = role_what(role);
     if Role::parse(arole.as_deref()) != role {
         bail!(
@@ -1564,6 +1623,57 @@ struct Submission<'a> {
     body: &'a str,
 }
 
+/// Why the worktree no longer matches the judged commit: HEAD moved or a tracked file changed.
+pub(crate) fn judged_state_problem(worktree: &str, head_sha: &str) -> Result<Option<String>> {
+    let now = head(worktree)?;
+    let (tracked, _) = changes(worktree)?;
+    let mut why = Vec::new();
+    if now != head_sha {
+        why.push(format!("HEAD moved from {head_sha} to {now}"));
+    }
+    if !tracked.is_empty() {
+        why.push(format!("tracked files changed: {}", tracked.join("; ")));
+    }
+    Ok((!why.is_empty()).then(|| why.join("; ")))
+}
+
+/// A summary suffix naming untracked files that are new since the attempt started, or "".
+pub(crate) fn new_untracked_note(
+    conn: &Connection,
+    attempt_id: i64,
+    worktree: &str,
+    what: &str,
+) -> Result<String> {
+    let (task_id, at_start): (i64, Option<String>) = conn.query_row(
+        "SELECT task_id, untracked_at_start FROM attempt WHERE id = ?1",
+        params![attempt_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let at_start: BTreeSet<String> = match at_start {
+        Some(json) => {
+            serde_json::from_str(&json).context("reading the attempt's untracked files")?
+        }
+        None => BTreeSet::new(),
+    };
+    let claim = lean::claim(conn, task_id, worktree)?;
+    let new: Vec<String> = loose_files(worktree, claim.as_ref())?
+        .into_iter()
+        .filter(|p| !at_start.contains(p))
+        .collect();
+    if new.is_empty() {
+        return Ok(String::new());
+    }
+    const SHOWN: usize = 20;
+    let mut list: Vec<String> = new.iter().take(SHOWN).map(|p| format!("{p:?}")).collect();
+    if new.len() > SHOWN {
+        list.push(format!("and {} more", new.len() - SHOWN));
+    }
+    Ok(format!(
+        " (untracked files new since the {what} started: {})",
+        list.join(", ")
+    ))
+}
+
 /// Records the verdict, or rejects it when the worktree moved off the judged commit. The
 /// attempt and worktree checks run under the write lock, so a racing submit for the same
 /// attempt sees this one's verdict or rejection. Returns the recorded summary.
@@ -1579,17 +1689,7 @@ fn record_verdict(conn: &mut Connection, v: &Submission) -> Result<String> {
             current.revision
         );
     }
-    let now = head(v.worktree)?;
-    let (tracked, _) = changes(v.worktree)?;
-    if now != v.head_sha || !tracked.is_empty() {
-        let mut why = Vec::new();
-        if now != v.head_sha {
-            why.push(format!("HEAD moved from {} to {now}", v.head_sha));
-        }
-        if !tracked.is_empty() {
-            why.push(format!("tracked files changed: {}", tracked.join("; ")));
-        }
-        let why = why.join("; ");
+    if let Some(why) = judged_state_problem(v.worktree, v.head_sha)? {
         store::add_event(
             &tx,
             v.task_id,
@@ -1610,34 +1710,8 @@ fn record_verdict(conn: &mut Connection, v: &Submission) -> Result<String> {
             v.role.as_str()
         );
     }
-    let at_start: Option<String> = tx.query_row(
-        "SELECT untracked_at_start FROM attempt WHERE id = ?1",
-        params![v.attempt_id],
-        |r| r.get(0),
-    )?;
-    let at_start: BTreeSet<String> = match at_start {
-        Some(json) => {
-            serde_json::from_str(&json).context("reading the attempt's untracked files")?
-        }
-        None => BTreeSet::new(),
-    };
-    let claim = lean::claim(&tx, v.task_id, v.worktree)?;
-    let new: Vec<String> = loose_files(v.worktree, claim.as_ref())?
-        .into_iter()
-        .filter(|p| !at_start.contains(p))
-        .collect();
     let mut summary = v.summary.clone();
-    if !new.is_empty() {
-        const SHOWN: usize = 20;
-        let mut list: Vec<String> = new.iter().take(SHOWN).map(|p| format!("{p:?}")).collect();
-        if new.len() > SHOWN {
-            list.push(format!("and {} more", new.len() - SHOWN));
-        }
-        summary.push_str(&format!(
-            " (untracked files new since the {what} started: {})",
-            list.join(", ")
-        ));
-    }
+    summary.push_str(&new_untracked_note(&tx, v.attempt_id, v.worktree, what)?);
     let ev = store::add_event(
         &tx,
         v.task_id,
@@ -1775,6 +1849,9 @@ fn next_action(
             "show the user the findings history and ask; `sr task advance {r} --allow-another-round` \
              if they want another round, else cancel"
         ),
+        Stage::Writing | Stage::DocApproval | Stage::DocChanges | Stage::StuckNoDoc => {
+            crate::doc::next_action(conn, t, stage)?
+        }
     })
 }
 
@@ -1870,12 +1947,12 @@ pub fn print_pipeline(v: &PipelineView) {
     }
 }
 
-fn short(sha: &str) -> &str {
+pub(crate) fn short(sha: &str) -> &str {
     &sha[..12.min(sha.len())]
 }
 
 /// `s` as one POSIX shell word.
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 

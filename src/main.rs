@@ -8,6 +8,7 @@ use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, Value
 
 use sr::app::{self, Ctx, InitArgs, StartArgs};
 use sr::config::Overrides;
+use sr::doc;
 use sr::done::DoneWhen;
 use sr::flow::{self, AdvanceArgs};
 use sr::{db, errln, pipeline::Role};
@@ -58,6 +59,10 @@ enum Cmd {
     /// user's decision.
     #[command(subcommand)]
     Plan(PlanCmd),
+    /// Doc tasks: specs, plans and designs kept as numbered revisions the user approves, never
+    /// merged.
+    #[command(subcommand)]
+    Doc(DocCmd),
     /// Reviewer workers: submit a review verdict.
     #[command(subcommand)]
     Review(ReviewCmd),
@@ -175,6 +180,8 @@ enum Kind {
     Build,
     Debug,
     Misc,
+    /// A spec, plan, design or decision record: written, approved and stored, never merged.
+    Doc,
 }
 
 impl Kind {
@@ -183,6 +190,7 @@ impl Kind {
             Kind::Build => "build",
             Kind::Debug => "debug",
             Kind::Misc => "misc",
+            Kind::Doc => "doc",
         }
     }
 }
@@ -272,6 +280,85 @@ enum PlanCmd {
 }
 
 #[derive(Subcommand)]
+enum DocCmd {
+    /// Worker: store a new revision of this task's doc (task from SR_TASK or the worktree) and
+    /// mirror it to <data dir>/docs/<repo>/T-<n>-<slug>.md. Refused when the worktree carries
+    /// commits or changes: a doc worker changes nothing in the repo.
+    Submit {
+        /// The markdown file, or `-` for stdin.
+        file: PathBuf,
+    },
+    /// List the workspace's doc tasks with their latest revision, or one task's revisions.
+    List {
+        /// Task id: list its revisions.
+        task: Option<String>,
+        /// Doc tasks of every workspace.
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
+    },
+    /// Print a doc revision with its sha256, decision and the mirror file's path, which a later
+    /// brief can cite.
+    Show {
+        /// Task id; default: SR_TASK or the enclosing task worktree.
+        task: Option<String>,
+        /// Revision to show (default: the latest).
+        #[arg(long)]
+        rev: Option<i64>,
+        /// Leave out the full text.
+        #[arg(long)]
+        summary: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a unified diff between two revisions.
+    Diff {
+        /// Task id; default: SR_TASK or the enclosing task worktree.
+        task: Option<String>,
+        #[arg(long)]
+        from: i64,
+        /// Default: the latest revision.
+        #[arg(long)]
+        to: Option<i64>,
+    },
+    /// Coordinator: record that the user approved the latest revision. That closes the task: a
+    /// doc has no branch to push and no done-when rule. Refused from a task worktree or with
+    /// SR_TASK set.
+    Approve {
+        task: String,
+        /// The revision the user approved; must be the latest.
+        #[arg(long)]
+        rev: i64,
+        /// At least 12 hex characters of the sha256 the user was shown.
+        #[arg(long)]
+        sha: String,
+        /// Approve a --review task whose review has not passed.
+        #[arg(long)]
+        skip_review: bool,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
+    },
+    /// Coordinator: record that the user wants changes to the latest revision, and relay them.
+    RequestChanges {
+        task: String,
+        #[arg(long)]
+        rev: i64,
+        /// At least 12 hex characters of the sha256 the user was shown.
+        #[arg(long)]
+        sha: String,
+        /// The changes the user asked for.
+        changes: String,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum ReviewCmd {
     /// Reviewer: record the verdict. JSON: {"result":"pass|fail","findings":[{"severity":
     /// "blocker|should_fix|minor|follow_up","area":"code|plan|brief","location":"path:line",
@@ -315,6 +402,10 @@ enum TaskCmd {
         /// Read the brief from a file, or `-` for stdin.
         #[arg(long, value_name = "PATH")]
         brief_file: Option<PathBuf>,
+        /// Doc tasks only: one review of the first revision before the user sees it, then
+        /// re-reviews of the changes.
+        #[arg(long)]
+        review: bool,
         /// Workspace path or Orca id [env: SR_WORKSPACE]
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
@@ -358,6 +449,7 @@ enum TaskCmd {
     },
     /// Take the next step of a build or debug task's pipeline: start the build of an approved
     /// plan, a fresh reviewer, the findings follow-up to the builder, or the validation gate.
+    /// On a doc task with --review: start its review, or send the findings to its writer.
     Advance {
         task: String,
         /// Agent for a new reviewer, validator or builder terminal.
@@ -445,6 +537,12 @@ impl Cmd {
                 | PlanCmd::RequestChanges { .. } => true,
                 PlanCmd::Status { .. } | PlanCmd::Show { .. } => false,
             },
+            Cmd::Doc(d) => match d {
+                DocCmd::Submit { .. } | DocCmd::Approve { .. } | DocCmd::RequestChanges { .. } => {
+                    true
+                }
+                DocCmd::List { .. } | DocCmd::Show { .. } | DocCmd::Diff { .. } => false,
+            },
             Cmd::Review(ReviewCmd::Submit { .. }) | Cmd::Validate(ValidateCmd::Submit { .. }) => {
                 true
             }
@@ -499,6 +597,7 @@ fn run(cli: Cli) -> Result<()> {
                 kind,
                 brief,
                 brief_file,
+                review,
                 workspace,
             } => {
                 let brief = app::read_brief(brief, brief_file)?;
@@ -508,6 +607,7 @@ fn run(cli: Cli) -> Result<()> {
                     &title,
                     kind.as_str(),
                     &brief,
+                    review,
                 )
             }
             TaskCmd::List {
@@ -640,6 +740,58 @@ fn run(cli: Cli) -> Result<()> {
                 Some(&changes),
                 confirm_workspace.as_deref(),
                 flow::Handoff::default(),
+            ),
+        },
+        Cmd::Doc(d) => match d {
+            DocCmd::Submit { file } => doc::submit(&mut ctx, &file),
+            DocCmd::List {
+                task,
+                all,
+                json,
+                workspace,
+            } => doc::list(&mut ctx, task.as_deref(), all, json, workspace.as_deref()),
+            DocCmd::Show {
+                task,
+                rev,
+                summary,
+                json,
+            } => doc::show(&mut ctx, task.as_deref(), rev, summary, json),
+            DocCmd::Diff { task, from, to } => doc::diff(&mut ctx, task.as_deref(), from, to),
+            DocCmd::Approve {
+                task,
+                rev,
+                sha,
+                skip_review,
+                confirm_workspace,
+            } => doc::decide(
+                &mut ctx,
+                doc::Decide {
+                    task: &task,
+                    rev,
+                    sha: &sha,
+                    approve: true,
+                    note: None,
+                    skip_review,
+                    confirm: confirm_workspace.as_deref(),
+                },
+            ),
+            DocCmd::RequestChanges {
+                task,
+                rev,
+                sha,
+                changes,
+                confirm_workspace,
+            } => doc::decide(
+                &mut ctx,
+                doc::Decide {
+                    task: &task,
+                    rev,
+                    sha: &sha,
+                    approve: false,
+                    note: Some(&changes),
+                    skip_review: false,
+                    confirm: confirm_workspace.as_deref(),
+                },
             ),
         },
         Cmd::Review(ReviewCmd::Submit { dispatch, file }) => {

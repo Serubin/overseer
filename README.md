@@ -137,7 +137,8 @@ sr task add "Short imperative title" --kind build --brief-file brief.md
 sr task add "Short imperative title" --brief "One-paragraph brief"
 ```
 
-It prints the new task id, `T-n`. `--kind` is `build`, `debug` or `misc` (default `misc`).
+It prints the new task id, `T-n`. `--kind` is `build`, `debug`, `misc` (default `misc`) or `doc`
+(see [Doc tasks](#doc-tasks); `--review` is for those only).
 `--brief-file -` reads the brief from stdin. Write a brief a worker can finish without you:
 the goal, what done looks like, what not to touch, and whether to commit. The brief goes into
 the worker spec as untrusted data; the worker's fixed constraints come from
@@ -192,8 +193,8 @@ sr task show T-1             # brief, worker state, questions, recent events; --
 ```
 
 Status is derived, never set by hand: `todo`, `in_progress`, `review`, `ready`, `waiting`,
-`needs_attention`, `failed`, `done`, `canceled`. Build and debug tasks also show a pipeline
-stage (see [Build and debug pipeline](#build-and-debug-pipeline)). The skill has the
+`needs_attention`, `failed`, `done`, `canceled`. Build, debug and doc tasks also show a stage
+(see [Build and debug pipeline](#build-and-debug-pipeline) and [Doc tasks](#doc-tasks)). The skill has the
 [table of meanings](skills/overseer-coordinator/SKILL.md#status).
 
 Notes: `sr note T-1 "text"` adds a coordinator note. Workers run `sr note "text"` inside their
@@ -286,6 +287,58 @@ own delimited block below the fixed constraints, and the reviewer reads the diff
 rather than from the spec. `sr` cannot authenticate who runs it, so these checks stop role
 confusion and prompt injection, not a worker set on forging an approval.
 
+### Doc tasks
+
+Spec, plan and design work that is reference material, not code, is a `doc` task (D-18): it is
+written, approved and stored, never branched, reviewed like code, or merged.
+
+```sh
+sr task add "Phase 6 spec" --kind doc --brief-file brief.md   # --review adds one review
+sr task start T-5          # a writer on the planner model, in a read-only task worktree
+```
+
+The writer researches the repo, writes markdown outside the worktree (it may not edit,
+create or commit anything there), and stores it with `sr doc submit <file>` (`-` reads stdin;
+256 KiB at most). Each submit is an append-only revision with a sha256, like a plan, and
+refused when the worktree's HEAD is off the task's start commit or has changed or untracked
+files (recorded as `doc_worktree_changed`; the writer reports it, sr never merges it).
+
+```sh
+sr doc list                  # this workspace's doc tasks; --all, --json; `list T-5` per revision
+sr doc show T-5 --summary    # revision, sha256, decision and the path; --rev N, --json
+sr doc diff T-5 --from 1     # unified diff of two revisions (--to, default the latest)
+```
+
+Each submit also mirrors the latest revision to `<data dir>/docs/<repo>/T-<n>-<slug>.md`,
+beside the database (`$SR_DB` or `--db` moves both; `~/.local/share/overseer/docs/...` by
+default). Repos that share a basename get `-<repo id>` on all but the first. `sr doc show`
+prints that path, so a later task's brief can cite it. The file is a cache of the database:
+`sr doc show` and `sr doc list T-n` rewrite it when it is missing or edited.
+
+The coordinator relays a doc like a plan and records the user's decision for an exact
+revision and sha:
+
+```sh
+sr doc approve T-5 --rev 2 --sha 3f2a9c0b71d4
+sr doc request-changes T-5 --rev 2 --sha 3f2a9c0b71d4 "Cut section 4"
+```
+
+Same checks as `sr plan approve`: latest revision, at least 12 hex characters of the sha256,
+once per revision, never from a worker context. **Approving closes the task** (`done`): there
+is no branch to push and no done-when rule, and `sr task done` is refused on a doc task.
+Cleanup removes the worktree and branch only when both are still at the task's start commit
+and clean; the writer is still running when the approval lands, so run
+`sr task cleanup T-5` after its `worker_done`. Commits or changes in a doc worktree are an
+error cleanup reports and keeps (nothing is merged or deleted), so approve, cancel and cleanup
+exit non-zero until you inspect it and rerun with `--keep-worktree` or remove it yourself.
+
+There is no review by default: spec review rounds were the worst thrash. `--review` on
+`sr task add` gives a task one full review of the first revision before the user sees it
+(`sr task advance T-5` starts it); a failed review's blocker and should_fix findings go to
+the writer, and later reviews are re-reviews of the delta between revisions (`sr doc diff`),
+up to `pipeline.max_failed_rounds`. Once a revision passes, no more reviews run. Approving a
+`--review` task whose review has not passed needs `--skip-review`, which the event records.
+
 ### Models per role
 
 Every worker start passes `--model` and `--effort` to Orca for its role, and records them on
@@ -296,10 +349,10 @@ its own.
 
 | Role | When | Default model | Effort |
 |---|---|---|---|
-| `planner` | writes the plan of a build or debug task | `claude-opus-5-5` | `medium` |
+| `planner` | writes the plan of a build or debug task, and every doc task's document | `claude-opus-5-5` | `medium` |
 | `builder` | builds the approved plan; misc tasks | `claude-sonnet-5-5` | `high` |
-| `reviewer` | the first review on an approved plan, and a full review after rewritten history | `claude-opus-5-5` | `high` |
-| `re-review` | any review after the first on the same approved plan | `claude-sonnet-5-5` | `high` |
+| `reviewer` | the first review on an approved plan, and a full review after rewritten history; a doc task's first review | `claude-opus-5-5` | `high` |
+| `re-review` | any review after the first on the same approved plan or doc | `claude-sonnet-5-5` | `high` |
 | `validator` | the validation gate | `claude-haiku-5-5` | `high` |
 
 ```toml

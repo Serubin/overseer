@@ -164,6 +164,121 @@ struct Validator<'a> {
     steps_nonce: &'a str,
 }
 
+#[derive(Template)]
+#[template(path = "doc_writer.md", escape = "none")]
+struct DocWriter<'a> {
+    house_rules: Option<&'a str>,
+    task_ref: &'a str,
+    title: &'a str,
+    worktree: &'a str,
+    branch: &'a str,
+    brief: &'a str,
+    brief_nonce: &'a str,
+    findings: &'a str,
+    findings_nonce: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "doc_reviewer.md", escape = "none")]
+struct DocReviewer<'a> {
+    house_rules: Option<&'a str>,
+    task_ref: &'a str,
+    title: &'a str,
+    worktree: &'a str,
+    round: usize,
+    brief: &'a str,
+    brief_nonce: &'a str,
+    doc_rev: i64,
+    doc_sha: &'a str,
+    doc: &'a str,
+    doc_nonce: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "doc_re_reviewer.md", escape = "none")]
+struct DocReReviewer<'a> {
+    house_rules: Option<&'a str>,
+    task_ref: &'a str,
+    title: &'a str,
+    round: usize,
+    from_rev: i64,
+    to_rev: i64,
+    doc_sha: &'a str,
+    findings: &'a str,
+    findings_nonce: &'a str,
+}
+
+/// A doc revision a spec refers to.
+pub struct DocInfo<'a> {
+    pub rev: i64,
+    pub sha: &'a str,
+    pub body: &'a str,
+}
+
+/// The doc writer's spec; `findings` (a failed review's blocking findings) is empty for a
+/// first or user-requested revision.
+pub fn render_doc_writer(t: &TaskInfo<'_>, findings: &str) -> Result<String> {
+    let [brief_nonce, findings_nonce] = nonces::<2>(&[t.brief, findings])?;
+    let title = one_line(t.title);
+    Ok(DocWriter {
+        house_rules: t.house_rules,
+        task_ref: t.task_ref,
+        title: &title,
+        worktree: t.worktree,
+        branch: t.branch,
+        brief: t.brief,
+        brief_nonce: &brief_nonce,
+        findings,
+        findings_nonce: &findings_nonce,
+    }
+    .render()?)
+}
+
+/// The first review of a doc: the brief and the full revision.
+pub fn render_doc_reviewer(t: &TaskInfo<'_>, d: &DocInfo<'_>, round: usize) -> Result<String> {
+    let [brief_nonce, doc_nonce] = nonces::<2>(&[t.brief, d.body])?;
+    let title = one_line(t.title);
+    Ok(DocReviewer {
+        house_rules: t.house_rules,
+        task_ref: t.task_ref,
+        title: &title,
+        worktree: t.worktree,
+        round,
+        brief: t.brief,
+        brief_nonce: &brief_nonce,
+        doc_rev: d.rev,
+        doc_sha: sha(d.sha)?,
+        doc: d.body,
+        doc_nonce: &doc_nonce,
+    }
+    .render()?)
+}
+
+/// A review after the first: the prior blocking findings and the two revisions to diff, never
+/// the brief or the full text.
+pub fn render_doc_re_reviewer(
+    t: &TaskInfo<'_>,
+    round: usize,
+    prior_findings: &str,
+    from_rev: i64,
+    to: &DocInfo<'_>,
+) -> Result<String> {
+    let [findings_nonce] = nonces::<1>(&[prior_findings])?;
+    let title = one_line(t.title);
+    Ok(DocReReviewer {
+        house_rules: t.house_rules,
+        task_ref: t.task_ref,
+        title: &title,
+        round,
+        from_rev,
+        to_rev: to.rev,
+        doc_sha: sha(to.sha)?,
+        findings: prior_findings,
+        findings_nonce: &findings_nonce,
+    }
+    .render()?)
+}
+
 /// `n` distinct nonces, none of which occurs in any of `inputs`.
 fn nonces<const N: usize>(inputs: &[&str]) -> Result<[String; N]> {
     let mut out: Vec<String> = Vec::with_capacity(N);
@@ -606,12 +721,17 @@ mod tests {
         assert!(out.contains("git status --porcelain --untracked-files=no"));
     }
 
-    fn all_eight(rules: Option<&str>) -> Vec<(&'static str, String)> {
+    fn every_template(rules: Option<&str>) -> Vec<(&'static str, String)> {
         let t = TaskInfo {
             house_rules: rules,
             ..task()
         };
         let p = plan();
+        let d = DocInfo {
+            rev: 2,
+            sha: "3333333",
+            body: "# Doc",
+        };
         let steps = vec!["cargo test".to_owned()];
         vec![
             (
@@ -646,14 +766,20 @@ mod tests {
                 "validator",
                 render_validator(&t, &p, &steps, "2222222").unwrap(),
             ),
+            ("doc_writer", render_doc_writer(&t, "f").unwrap()),
+            ("doc_reviewer", render_doc_reviewer(&t, &d, 1).unwrap()),
+            (
+                "doc_re_reviewer",
+                render_doc_re_reviewer(&t, 2, "f", 1, &d).unwrap(),
+            ),
         ]
     }
 
     #[test]
     fn house_rules_render_in_every_template_after_the_constraints() {
         let rules = "RULE-TEXT-XYZ: no trailers";
-        let with = all_eight(Some(rules));
-        assert_eq!(with.len(), 8);
+        let with = every_template(Some(rules));
+        assert_eq!(with.len(), 11);
         for (name, out) in &with {
             let constraints = out.find("## Fixed constraints").expect(name);
             let heading = out
@@ -672,7 +798,7 @@ mod tests {
 
     #[test]
     fn no_house_rules_changes_nothing() {
-        for (name, out) in all_eight(None) {
+        for (name, out) in every_template(None) {
             assert!(!out.contains("House rules"), "{name}");
             assert!(!out.contains("\n\n\n"), "{name}: stray blank lines");
         }
