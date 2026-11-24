@@ -88,6 +88,8 @@ pub struct Gate {
     branch: String,
     shared: Vec<String>,
     deadline: Option<Instant>,
+    /// A doc task's gate (D-18): met only at this commit, whatever the repo's rule.
+    unchanged: Option<String>,
     trunk_ref: OnceCell<Result<String, String>>,
     remote_ref: OnceCell<Result<Option<(String, String)>, String>>,
     pr: OnceCell<Result<Option<String>, PrError>>,
@@ -153,14 +155,31 @@ impl Gate {
             branch: branch.to_owned(),
             shared,
             deadline,
+            unchanged: None,
             trunk_ref: OnceCell::new(),
             remote_ref: OnceCell::new(),
             pr: OnceCell::new(),
         }
     }
 
+    /// A gate met only while the tip is `start`, for a task whose worktree must carry no work.
+    pub fn unchanged(repo: &Path, branch: &str, start: &str) -> Self {
+        let mut g = Gate::new(repo, DoneWhen::Merged, "", false, branch, Vec::new(), None);
+        g.unchanged = Some(start.to_owned());
+        g
+    }
+
     pub fn done_when(&self) -> DoneWhen {
         self.done_when
+    }
+
+    /// The rule's name in messages: the done-when value, or `unchanged`.
+    pub fn rule_name(&self) -> &'static str {
+        if self.unchanged.is_some() {
+            "unchanged"
+        } else {
+            self.done_when.as_str()
+        }
     }
 
     /// The PR URL the `pr` rule found, if it looked one up and found one.
@@ -187,6 +206,9 @@ impl Gate {
     /// Whether `tip` meets the rule. Landing on the trunk always counts; for `pushed` and
     /// `pr` it is only a fallback, so its errors cannot turn a remote verdict into a failure.
     pub fn check(&self, tip: &str) -> Result<Verdict> {
+        if let Some(start) = &self.unchanged {
+            return self.at_start(tip, start);
+        }
         let primary = match self.done_when {
             DoneWhen::Merged => return self.landed(tip),
             DoneWhen::Pushed => self.on_remote(tip)?,
@@ -202,6 +224,21 @@ impl Gate {
             Ok(v @ Verdict::Met(_)) => Ok(v),
             _ => Ok(primary),
         }
+    }
+
+    fn at_start(&self, tip: &str, start: &str) -> Result<Verdict> {
+        let tip = raw_commit(&self.repo, tip)?;
+        let start = raw_commit(&self.repo, start)?;
+        let short = |s: &str| s[..s.len().min(12)].to_owned();
+        Ok(if tip == start {
+            Verdict::Met(format!("it is at its start commit {}", short(&start)))
+        } else {
+            Verdict::Unmet(format!(
+                "{} is not its start commit {}",
+                short(&tip),
+                short(&start)
+            ))
+        })
     }
 
     fn landed(&self, tip: &str) -> Result<Verdict> {

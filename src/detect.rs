@@ -226,6 +226,12 @@ fn candidates(
 /// A pipeline task only once it is `ready`, past review and the validation gate (D-14); a
 /// legacy or misc task once a worker reported success and nothing waits on the user (`review`).
 fn is_candidate(conn: &Connection, id: i64) -> Result<bool> {
+    let kind: String = conn.query_row("SELECT kind FROM task WHERE id = ?1", params![id], |r| {
+        r.get(0)
+    })?;
+    if kind == "doc" {
+        return Ok(false);
+    }
     let st = status::task_status(conn, id)?;
     Ok(if uses_pipeline(conn, id)? {
         st == Status::Ready

@@ -72,7 +72,7 @@ pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow
                     |kind: &str| facts.open_wait_kinds.iter().filter(|k| *k == kind).count();
                 let open_user_input = count("user_input");
                 let plan_approval = if open_user_input == 0 {
-                    count("plan_approval")
+                    count("plan_approval") + count("doc_approval")
                 } else {
                     0
                 };

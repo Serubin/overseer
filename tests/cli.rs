@@ -5604,3 +5604,1025 @@ fn done_keeps_a_worktree_whose_lean_settings_were_edited() {
     assert!(wt.is_dir());
     assert!(step(&env, "worktree").contains("ignored files that are not build output"));
 }
+
+// ---- doc tasks (D-18) ---------------------------------------------------------------------
+
+const DOC_MD: &str = "# Spec\n\nThe design, in prose.\n";
+const DOC_MD2: &str = "# Spec\n\nThe design, revised.\n";
+
+/// A started doc task T-1 whose writer (ctx_fake1) is live.
+fn doc_started(env: &Env, extra: &[&str]) -> PathBuf {
+    env.init();
+    let mut args = vec![
+        "task",
+        "add",
+        "Phase 6: the Spec!",
+        "--kind",
+        "doc",
+        "--brief",
+        "Write the spec.",
+    ];
+    args.extend_from_slice(extra);
+    env.sr(&args);
+    env.sr(&["task", "start", "T-1"]);
+    env.repo.join(".claude/worktrees/t-1")
+}
+
+fn write_doc(env: &Env, name: &str, body: &str) -> PathBuf {
+    let f = env.root.join(name);
+    fs::write(&f, body).unwrap();
+    f
+}
+
+fn doc_submit(p: &Pipe, file: &Path) -> Output {
+    p.in_wt(&["doc", "submit", file.to_str().unwrap()])
+}
+
+fn sha_of(out: &str) -> String {
+    out.split("sha256 ").nth(1).unwrap()[..64].to_owned()
+}
+
+fn mirror(env: &Env) -> PathBuf {
+    env.root.join("data/docs/repo/T-1-phase-6-the-spec.md")
+}
+
+#[test]
+fn doc_submit_stores_numbered_revisions_with_a_full_sha() {
+    let env = setup(true);
+    let wt = doc_started(&env, &[]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_w");
+
+    // The writer is a planner-role attempt with the doc spec, whatever the builder's setting.
+    assert_eq!(attempt_config_role(&env, "ctx_fake1"), "planner");
+    let spec = fs::read_to_string(env.root.join("spec1.md")).unwrap();
+    assert!(spec.contains("sr doc submit <path>"), "{spec}");
+    assert!(spec.find("## Fixed constraints").unwrap() < spec.find("<<<SR-BRIEF-").unwrap());
+    assert!(!starts(&env)[0].contains("--keep-open"));
+
+    let f = write_doc(&env, "d1.md", DOC_MD);
+    let out = ok(&doc_submit(&p, &f));
+    assert!(out.contains("T-1 doc r1 sha256 "), "{out}");
+    let sha = sha_of(&out);
+    assert_eq!(sha, sr::sha256::hex(DOC_MD.as_bytes()));
+    assert!(
+        out.contains(&format!("mirror {}", mirror(&env).display())),
+        "{out}"
+    );
+    assert_eq!(fs::read_to_string(mirror(&env)).unwrap(), DOC_MD);
+
+    let f2 = write_doc(&env, "d2.md", DOC_MD2);
+    let out = ok(&doc_submit(&p, &f2));
+    assert!(out.contains("T-1 doc r2 sha256 "), "{out}");
+    assert_eq!(fs::read_to_string(mirror(&env)).unwrap(), DOC_MD2);
+
+    // r1 stays in the database and shows by number; the mirror holds the latest.
+    let r1 = ok(&p.in_wt(&["doc", "show", "--rev", "1"]));
+    assert!(r1.contains("T-1 doc r1 (latest r2)"), "{r1}");
+    assert!(
+        r1.contains(&sha) && r1.contains("The design, in prose."),
+        "{r1}"
+    );
+    assert!(r1.contains("holds the latest, r2"), "{r1}");
+    let latest = env.sr(&["doc", "show", "T-1", "--summary"]);
+    assert!(latest.contains("T-1 doc r2 (latest r2)"), "{latest}");
+    assert!(
+        latest.contains(&format!("path      {}", mirror(&env).display())),
+        "{latest}"
+    );
+    assert!(!latest.contains("The design, revised."), "{latest}");
+
+    // Only the writer's own doc work happened in the worktree.
+    assert_eq!(
+        git(&wt, &["rev-parse", "HEAD"]),
+        git(&env.repo, &["rev-parse", "origin/main"])
+    );
+    let t = env.task("T-1");
+    assert_eq!(t["task"]["status"], "waiting");
+    assert_eq!(t["task"]["needs_you"], 1);
+    assert_eq!(t["doc"]["stage"], "doc_approval");
+    assert_eq!(t["doc"]["latest"]["revision"], 2);
+    assert!(
+        t["doc"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("sr doc approve T-1 --rev 2"),
+        "{t}"
+    );
+    // r1's approval wait was superseded by r2: exactly one is open.
+    let open: i64 = db(&env)
+        .query_row(
+            "SELECT count(*) FROM wait WHERE kind = 'doc_approval' AND closed_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(open, 1);
+}
+
+#[test]
+fn doc_submit_input_checks_and_kind_checks() {
+    let env = setup(true);
+    doc_started(&env, &[]);
+    env.sr(&["task", "add", "A build", "--kind", "build"]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_w");
+
+    let empty = write_doc(&env, "empty.md", "  \n");
+    assert!(refused(&doc_submit(&p, &empty)).contains("is empty"));
+    let big = write_doc(&env, "big.md", &"x".repeat(256 * 1024 + 1));
+    assert!(refused(&doc_submit(&p, &big)).contains("the limit is 262144"));
+    let bin = env.root.join("bin.md");
+    fs::write(&bin, [0xff, 0xfe, 0x00]).unwrap();
+    assert!(refused(&doc_submit(&p, &bin)).contains("valid UTF-8"));
+    assert!(
+        env.sr_err(&["doc", "show", "T-1"])
+            .contains("has no doc yet"),
+        "nothing was stored"
+    );
+
+    // stdin, with `-`.
+    let mut cmd = env.cmd_in(&p.wt, &["doc", "submit", "-"], &[]);
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), DOC_MD.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(sha_of(&ok(&out)) == sr::sha256::hex(DOC_MD.as_bytes()));
+
+    // A build task has no docs, and a doc task has no plan.
+    let f = write_doc(&env, "d.md", DOC_MD);
+    let out = env.sr_in(
+        &env.root,
+        &["doc", "submit", f.to_str().unwrap()],
+        &[("SR_TASK", "T-2")],
+    );
+    assert!(refused(&out).contains("only doc tasks have documents"));
+    let plan = write_doc(&env, "plan.md", PLAN_MD);
+    let err = refused(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    assert!(err.contains("is a doc task"), "{err}");
+    assert!(
+        env.sr_err(&["doc", "show", "T-2"])
+            .contains("only doc tasks")
+    );
+}
+
+#[test]
+fn doc_submit_is_refused_while_the_worktree_carries_work() {
+    let env = setup(true);
+    let wt = doc_started(&env, &[]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_w");
+    let f = write_doc(&env, "d.md", DOC_MD);
+    let start = git(&wt, &["rev-parse", "HEAD"]);
+
+    let commit = p.commit("work.txt");
+    let err = refused(&doc_submit(&p, &f));
+    assert!(
+        err.contains("carries work") && err.contains(&commit[..12]),
+        "{err}"
+    );
+    assert!(err.contains("escalation"), "{err}");
+    git(&wt, &["reset", "-q", "--hard", &start]);
+
+    fs::write(wt.join("README"), "changed\n").unwrap();
+    assert!(refused(&doc_submit(&p, &f)).contains("1 changed path(s): M README"));
+    git(&wt, &["checkout", "-q", "README"]);
+
+    fs::write(wt.join("loose.md"), "notes\n").unwrap();
+    assert!(refused(&doc_submit(&p, &f)).contains("?? loose.md"));
+    let events = db_events(&env, "doc_worktree_changed");
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert!(events[0].contains("is not the start commit"));
+    fs::remove_file(wt.join("loose.md")).unwrap();
+
+    let none: i64 = db(&env)
+        .query_row("SELECT count(*) FROM doc", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(none, 0, "a refused submit stores nothing");
+    ok(&doc_submit(&p, &f));
+}
+
+#[test]
+fn doc_mirror_is_a_cache_that_show_repairs() {
+    let env = setup(true);
+    doc_started(&env, &[]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_w");
+    ok(&doc_submit(&p, &write_doc(&env, "d.md", DOC_MD)));
+    let m = mirror(&env);
+    assert_eq!(
+        sr::sha256::hex(&fs::read(&m).unwrap()),
+        sr::sha256::hex(DOC_MD.as_bytes()),
+        "shasum of the file is the revision's sha256"
+    );
+    assert_eq!(
+        fs::metadata(&m).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(m.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+
+    fs::remove_file(&m).unwrap();
+    let out = env.sr_in(&env.repo, &["doc", "show", "T-1"], &[]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("restored the mirror"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_to_string(&m).unwrap(), DOC_MD);
+
+    fs::write(&m, "edited by hand\n").unwrap();
+    ok(&env.sr_in(&env.repo, &["doc", "list", "T-1"], &[]));
+    assert_eq!(fs::read_to_string(&m).unwrap(), DOC_MD);
+
+    // A symlink at the path is replaced, never followed.
+    let victim = env.root.join("victim.txt");
+    fs::write(&victim, "keep\n").unwrap();
+    fs::remove_file(&m).unwrap();
+    std::os::unix::fs::symlink(&victim, &m).unwrap();
+    ok(&env.sr_in(&env.repo, &["doc", "show", "T-1", "--summary"], &[]));
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep\n");
+    assert_eq!(fs::read_to_string(&m).unwrap(), DOC_MD);
+    assert!(!fs::symlink_metadata(&m).unwrap().file_type().is_symlink());
+}
+
+#[test]
+fn doc_decisions_need_the_latest_revision_and_its_sha() {
+    let env = setup(true);
+    doc_started(&env, &[]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_w");
+    let sha1 = sha_of(&ok(&doc_submit(&p, &write_doc(&env, "d1.md", DOC_MD))));
+    let sha2 = sha_of(&ok(&doc_submit(&p, &write_doc(&env, "d2.md", DOC_MD2))));
+    let wrong = format!("{:0<12}", "abc");
+
+    let cases: [(&[&str], &str); 6] = [
+        (
+            &["doc", "approve", "T-1", "--rev", "1", "--sha", &sha1[..12]],
+            "not the latest revision",
+        ),
+        (
+            &["doc", "approve", "T-1", "--rev", "2", "--sha", &sha1[..12]],
+            "does not match",
+        ),
+        (
+            &["doc", "approve", "T-1", "--rev", "2", "--sha", &wrong],
+            "does not match",
+        ),
+        (
+            &["doc", "approve", "T-1", "--rev", "2", "--sha", &sha2[..11]],
+            "at least 12 hex",
+        ),
+        (
+            &[
+                "doc",
+                "approve",
+                "T-1",
+                "--rev",
+                "2",
+                "--sha",
+                "zzzzzzzzzzzz",
+            ],
+            "at least 12 hex",
+        ),
+        (
+            &[
+                "doc",
+                "request-changes",
+                "T-1",
+                "--rev",
+                "2",
+                "--sha",
+                &sha2[..12],
+                "  ",
+            ],
+            "say which changes",
+        ),
+    ];
+    for (args, want) in cases {
+        let err = env.sr_err(args);
+        assert!(err.contains(want), "{args:?}: {err}");
+    }
+    // From a worker's worktree or with SR_TASK set, a decision is refused.
+    let args = ["doc", "approve", "T-1", "--rev", "2", "--sha", &sha2[..12]];
+    assert!(refused(&p.in_wt(&args)).contains("a worker never decides"));
+    let out = env.sr_in(&env.repo, &args, &[("SR_TASK", "T-1")]);
+    assert!(refused(&out).contains("SR_TASK=T-1 is set"));
+    assert!(
+        env.sr_err(&[
+            "doc",
+            "approve",
+            "T-1",
+            "--rev",
+            "2",
+            "--sha",
+            &sha2[..12],
+            "--skip-review"
+        ])
+        .contains("created with --review")
+    );
+    assert!(db_events(&env, "doc_approved").is_empty());
+    let decisions: i64 = db(&env)
+        .query_row("SELECT count(*) FROM doc_decision", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(decisions, 0, "nothing was recorded");
+
+    // A decision is recorded once.
+    env.sr(&[
+        "doc",
+        "request-changes",
+        "T-1",
+        "--rev",
+        "2",
+        "--sha",
+        &sha2[..12],
+        "Shorter.",
+    ]);
+    let err = env.sr_err(&["doc", "approve", "T-1", "--rev", "2", "--sha", &sha2[..12]]);
+    assert!(err.contains("already decided: changes_requested"), "{err}");
+    let t = env.task("T-1");
+    assert_eq!(t["doc"]["stage"], "writing");
+}
+
+#[test]
+fn approving_a_doc_closes_the_task_and_cleanup_needs_no_done_when() {
+    let env = setup(true);
+    let wt = doc_started(&env, &[]);
+    db(&env)
+        .execute("UPDATE repo SET done_when = NULL", [])
+        .unwrap();
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_w");
+    let sha = sha_of(&ok(&doc_submit(&p, &write_doc(&env, "d.md", DOC_MD))));
+    let q = p.ask("ctx_fake1", "Doc r1 (sha256 x) is ready");
+
+    let err = env.sr_err(&["task", "done", "T-1"]);
+    assert!(
+        err.contains("sr doc approve") && err.contains("sr task cancel"),
+        "{err}"
+    );
+
+    let out = env.sr(&["doc", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]]);
+    assert!(out.contains("T-1 doc r1 approved"), "{out}");
+    assert!(
+        out.contains(&format!("mirror {}", mirror(&env).display())),
+        "{out}"
+    );
+    assert!(
+        out.contains("relayed to the writer as the answer to Q-1"),
+        "{out}"
+    );
+    assert!(out.contains("run `sr task cleanup T-1` after"), "{out}");
+    let log = env.log();
+    let reply = log
+        .lines()
+        .find(|l| l.starts_with("orchestration reply"))
+        .unwrap();
+    assert!(reply.contains(&format!("--id {q}")), "{reply}");
+    assert!(reply.contains("Doc revision 1 (sha256"), "{reply}");
+    assert!(
+        reply.contains("send worker_done with --outcome succeeded"),
+        "{reply}"
+    );
+
+    let t = env.task("T-1");
+    assert_eq!(t["task"]["status"], "done");
+    assert_eq!(db_events(&env, "doc_approved").len(), 1);
+    let done = db_events(&env, "done");
+    assert_eq!(done.len(), 1);
+    assert!(
+        done[0].contains("doc r1") && done[0].contains("approved"),
+        "{done:?}"
+    );
+    assert!(
+        wt.is_dir(),
+        "the writer is still running, so the worktree stays"
+    );
+    assert!(
+        env.sr_err(&["doc", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]])
+            .contains("is done")
+    );
+
+    // The writer reports; cleanup then removes the worktree and branch with done-when unset.
+    p.done("ctx_fake1", "succeeded", false);
+    let out = env.sr(&["task", "cleanup", "T-1"]);
+    assert!(out.contains("it is at its start commit"), "{out}");
+    assert!(!wt.exists());
+    assert!(!branch_exists(&env, "sr/t-1"));
+    assert_eq!(
+        fs::read_to_string(mirror(&env)).unwrap(),
+        DOC_MD,
+        "the doc outlives its worktree"
+    );
+    let show = env.sr(&["doc", "show", "T-1", "--summary"]);
+    assert!(show.contains("approved"), "{show}");
+}
+
+#[test]
+fn a_doc_workers_commits_are_reported_never_merged_or_deleted() {
+    let env = setup(true);
+    let wt = doc_started(&env, &[]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_w");
+    let sha = sha_of(&ok(&doc_submit(&p, &write_doc(&env, "d.md", DOC_MD))));
+    let commit = p.commit("sneaky.txt");
+    p.done("ctx_fake1", "succeeded", false);
+
+    let err = env.sr_err(&["doc", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]]);
+    assert!(
+        err.contains("a doc task's worktree must carry no work"),
+        "{err}"
+    );
+    assert!(err.contains(&commit[..12]), "{err}");
+    assert!(err.contains("nothing was merged"), "{err}");
+    assert_eq!(
+        env.task("T-1")["task"]["status"],
+        "done",
+        "the doc itself is approved"
+    );
+    assert!(wt.is_dir() && branch_exists(&env, "sr/t-1"));
+    assert_eq!(git(&env.repo, &["rev-parse", "sr/t-1"]), commit);
+    assert!(!git(&env.repo, &["branch", "--contains", &commit]).contains("main"));
+
+    let err = env.sr_err(&["task", "cleanup", "T-1"]);
+    assert!(err.contains("cleanup of T-1 failed at worktree"), "{err}");
+    assert!(wt.is_dir() && branch_exists(&env, "sr/t-1"));
+    let steps = db_events(&env, "cleanup_worktree");
+    assert!(steps.iter().all(|s| s.starts_with("failed:")), "{steps:?}");
+
+    // Uncommitted changes and untracked files are kept the same way.
+    git(&wt, &["reset", "-q", "--hard", "HEAD~1"]);
+    fs::write(wt.join("loose.txt"), "x\n").unwrap();
+    let err = env.sr_err(&["task", "cleanup", "T-1"]);
+    assert!(err.contains("1 uncommitted or untracked path(s)"), "{err}");
+    assert!(wt.is_dir());
+    fs::remove_file(wt.join("loose.txt")).unwrap();
+    env.sr(&["task", "cleanup", "T-1"]);
+    assert!(!wt.exists() && !branch_exists(&env, "sr/t-1"));
+}
+
+#[test]
+fn canceling_a_doc_task_cleans_up_without_done_when() {
+    let env = setup(true);
+    let wt = doc_started(&env, &[]);
+    db(&env)
+        .execute("UPDATE repo SET done_when = NULL", [])
+        .unwrap();
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "succeeded", "liveness": "exited"}]));
+    let out = env.sr(&["task", "cancel", "T-1", "--reason", "dropped"]);
+    assert!(out.contains("it is at its start commit"), "{out}");
+    assert!(!wt.exists() && !branch_exists(&env, "sr/t-1"));
+    assert_eq!(env.task("T-1")["task"]["status"], "canceled");
+}
+
+#[test]
+fn rerunning_cleanup_on_a_cleaned_doc_task_is_not_an_error() {
+    let env = setup(true);
+    let wt = doc_started(&env, &[]);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "succeeded", "liveness": "exited"}]));
+    env.sr(&["task", "cancel", "T-1", "--reason", "dropped"]);
+    assert!(!wt.exists() && !branch_exists(&env, "sr/t-1"));
+    let out = env.sr(&["task", "cleanup", "T-1"]);
+    assert!(
+        out.contains("it no longer exists") && !out.contains("must carry no work"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_doc_writer_runs_on_the_planner_role_even_when_it_matches_the_builder() {
+    for (cfg, model, effort) in [
+        (COMBINED_CONFIG, "claude-sonnet-5-5", "high"),
+        (
+            "[planner]\nmodel = \"claude-opus-5-5\"\neffort = \"low\"\n",
+            "claude-opus-5-5",
+            "low",
+        ),
+    ] {
+        let env = setup(false);
+        fs::write(env.root.join("config.toml"), cfg).unwrap();
+        doc_started(&env, &[]);
+        let s = starts(&env);
+        assert!(
+            s[0].contains(&format!("--model {model} --effort {effort}")),
+            "{}",
+            s[0]
+        );
+        assert_eq!(attempt_config_role(&env, "ctx_fake1"), "planner");
+    }
+}
+
+#[test]
+fn doc_list_show_and_diff_cover_every_revision() {
+    let env = setup(true);
+    doc_started(&env, &[]);
+    env.sr(&["task", "add", "Second", "--kind", "doc"]);
+    env.sr(&["task", "add", "A chore"]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_w");
+    let sha1 = sha_of(&ok(&doc_submit(&p, &write_doc(&env, "d1.md", DOC_MD))));
+    let sha2 = sha_of(&ok(&doc_submit(&p, &write_doc(&env, "d2.md", DOC_MD2))));
+    env.sr(&[
+        "doc",
+        "request-changes",
+        "T-1",
+        "--rev",
+        "2",
+        "--sha",
+        &sha2[..12],
+        "More.",
+    ]);
+
+    let list = env.sr(&["doc", "list"]);
+    assert!(list.contains("T-1") && list.contains("T-2"), "{list}");
+    assert!(!list.contains("T-3"), "{list}");
+    assert!(
+        list.contains("r2") && list.contains(&sha2[..12]) && list.contains("changes_requested"),
+        "{list}"
+    );
+    assert!(list.contains(&mirror(&env).display().to_string()), "{list}");
+    let rows: Value = serde_json::from_str(&env.sr(&["doc", "list", "--json"])).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows[0]["latest_revision"], 2);
+    assert_eq!(rows[0]["sha256"], sha2);
+    assert_eq!(rows[0]["path"], mirror(&env).display().to_string());
+    assert_eq!(rows[1]["latest_revision"], Value::Null);
+
+    let per = env.sr(&["doc", "list", "T-1"]);
+    assert!(per.contains(&sha1) && per.contains(&sha2), "{per}");
+    assert!(
+        per.contains("undecided") && per.contains("changes_requested"),
+        "{per}"
+    );
+    let per: Value = serde_json::from_str(&env.sr(&["doc", "list", "T-1", "--json"])).unwrap();
+    assert_eq!(per["revisions"].as_array().unwrap().len(), 2);
+    assert_eq!(per["revisions"][0]["sha256"], sha1);
+
+    let shown: Value =
+        serde_json::from_str(&env.sr(&["doc", "show", "T-1", "--rev", "1", "--json"])).unwrap();
+    assert_eq!(shown["revision"], 1);
+    assert_eq!(shown["latest_revision"], 2);
+    assert_eq!(shown["body"], DOC_MD);
+    assert_eq!(shown["decision"], Value::Null);
+    assert!(
+        env.sr_err(&["doc", "show", "T-1", "--rev", "9"])
+            .contains("no doc r9")
+    );
+
+    let diff = env.sr(&["doc", "diff", "T-1", "--from", "1"]);
+    assert!(
+        diff.contains("-The design, in prose.") && diff.contains("+The design, revised."),
+        "{diff}"
+    );
+    assert!(diff.contains("r1.md") && diff.contains("r2.md"), "{diff}");
+    assert!(
+        env.sr(&["doc", "diff", "T-1", "--from", "2", "--to", "2"])
+            .contains("identical")
+    );
+    assert!(
+        env.sr_err(&["doc", "diff", "T-1", "--from", "7"])
+            .contains("no doc r7")
+    );
+}
+
+#[test]
+fn doc_help_lists_every_command_and_the_review_flag() {
+    let env = setup(false);
+    let doc = env.sr(&["doc", "--help"]);
+    for c in [
+        "submit",
+        "list",
+        "show",
+        "diff",
+        "approve",
+        "request-changes",
+    ] {
+        assert!(doc.contains(c), "{doc}");
+    }
+    let add = env.sr(&["task", "add", "--help"]);
+    assert!(add.contains("doc") && add.contains("--review"), "{add}");
+    assert!(
+        env.sr(&["doc", "approve", "--help"])
+            .contains("--skip-review")
+    );
+}
+
+#[test]
+fn automatic_done_detection_never_touches_a_doc_task() {
+    let env = setup(true);
+    env.init_as("pushed");
+    env.sr(&["task", "add", "Spec", "--kind", "doc", "--review"]);
+    env.sr(&["task", "start", "T-1"]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_w");
+    ok(&doc_submit(&p, &write_doc(&env, "d.md", DOC_MD)));
+    p.done("ctx_fake1", "succeeded", false);
+    // A misbehaving worker commits and pushes; the task still looks `review` to done detection.
+    p.commit("sneaky.txt");
+    env.push_branch(&p.wt);
+    ok(&env.sr_detect(&["task", "list"], &[("SR_DETECT_TTL_SECS", "0")]));
+    assert_ne!(env.task("T-1")["task"]["status"], "done");
+    let probes: i64 = db(&env)
+        .query_row("SELECT count(*) FROM done_probe", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(probes, 0);
+    assert!(p.wt.is_dir());
+}
+
+/// A review task with r1 submitted by the live writer, which has asked about it (message id
+/// returned).
+fn reviewed_doc(env: &Env, p: &mut Pipe) -> String {
+    doc_started(env, &["--review"]);
+    p.live("ctx_fake1", "term_w");
+    ok(&doc_submit(p, &write_doc(env, "d1.md", DOC_MD)));
+    p.ask("ctx_fake1", "Doc r1 is ready")
+}
+
+fn doc_stage(env: &Env) -> String {
+    env.task("T-1")["doc"]["stage"]
+        .as_str()
+        .unwrap_or("-")
+        .to_owned()
+}
+
+#[test]
+fn the_review_flag_is_for_doc_tasks_and_advance_needs_it() {
+    let env = setup(false);
+    env.init();
+    let err = env.sr_err(&["task", "add", "Build", "--kind", "build", "--review"]);
+    assert!(err.contains("--review is only for doc tasks"), "{err}");
+    env.sr(&["task", "add", "Plain", "--kind", "doc"]);
+    let err = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(err.contains("without --review"), "{err}");
+    let err = env.sr_err(&[
+        "doc",
+        "approve",
+        "T-1",
+        "--rev",
+        "1",
+        "--sha",
+        "abcdef012345",
+        "--skip-review",
+    ]);
+    assert!(
+        err.contains("no doc to decide") || err.contains("created with --review"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_reviewed_doc_gets_one_review_then_only_re_reviews_of_the_delta() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let q1 = reviewed_doc(&env, &mut p);
+
+    // Not shown to the user yet: no approval wait, and approving is refused.
+    assert_eq!(doc_stage(&env), "awaiting_review");
+    let open: i64 = db(&env)
+        .query_row(
+            "SELECT count(*) FROM wait WHERE kind = 'doc_approval'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(open, 0);
+    let sha1 = sr::sha256::hex(DOC_MD.as_bytes());
+    let err = env.sr_err(&["doc", "approve", "T-1", "--rev", "1", "--sha", &sha1[..12]]);
+    assert!(
+        err.contains("review that has not passed") && err.contains("--skip-review"),
+        "{err}"
+    );
+
+    // Full review: the doc sits in a nonce block; the reviewer role runs it.
+    let out = env.sr(&["task", "advance", "T-1"]);
+    assert!(
+        out.contains("review round 1 of doc r1 started (reviewer"),
+        "{out}"
+    );
+    p.live("ctx_fake2", "term_r1");
+    assert_eq!(attempt_config_role(&env, "ctx_fake2"), "reviewer");
+    let spec = fs::read_to_string(env.root.join("spec2.md")).unwrap();
+    let open = spec.find("<<<SR-DOC-").unwrap();
+    assert!(spec.find("## Fixed constraints").unwrap() < open);
+    assert!(spec[open..].contains("The design, in prose."), "{spec}");
+    assert!(spec.contains("<<<SR-BRIEF-") && spec.contains("Write the spec."));
+    let attempt_doc: Option<i64> = db(&env)
+        .query_row(
+            "SELECT doc_id FROM attempt WHERE orca_dispatch_id = 'ctx_fake2'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(attempt_doc, Some(1));
+    assert_eq!(doc_stage(&env), "reviewing");
+
+    // A failed verdict goes to the writer's open question.
+    ok(&p.submit("review", "ctx_fake2", BLOCKING));
+    p.done("ctx_fake2", "succeeded", false);
+    assert_eq!(doc_stage(&env), "review_failed");
+    let out = env.sr(&["task", "advance", "T-1"]);
+    assert!(
+        out.contains("sent to the writer as the answer to Q-1"),
+        "{out}"
+    );
+    let log = env.log();
+    let reply = &log[log.rfind("orchestration reply").unwrap()..];
+    assert!(
+        reply.contains(&format!("--id {q1}")) && reply.contains("UNIQUE-FINDING"),
+        "{reply}"
+    );
+    assert!(
+        !reply.contains("[minor]"),
+        "minor findings are not sent: {reply}"
+    );
+    assert_eq!(db_events(&env, "findings_sent").len(), 1);
+    assert_eq!(doc_stage(&env), "writing");
+    assert!(
+        env.sr_err(&["task", "advance", "T-1"])
+            .contains("nothing to advance")
+    );
+
+    // The writer revises: a re-review of the delta, on the re-review role, without the brief.
+    ok(&doc_submit(&p, &write_doc(&env, "d2.md", DOC_MD2)));
+    p.ask("ctx_fake1", "Doc r2 is ready");
+    assert_eq!(doc_stage(&env), "awaiting_review");
+    let out = env.sr(&["task", "advance", "T-1"]);
+    assert!(
+        out.contains("review round 2 of doc r2 started (re-review"),
+        "{out}"
+    );
+    p.live("ctx_fake3", "term_r2");
+    assert_eq!(attempt_config_role(&env, "ctx_fake3"), "re-review");
+    let spec = fs::read_to_string(env.root.join("spec3.md")).unwrap();
+    assert!(spec.contains("sr doc diff T-1 --from 1 --to 2"), "{spec}");
+    assert!(spec.contains("UNIQUE-FINDING"), "{spec}");
+    assert!(
+        !spec.contains("SR-BRIEF") && !spec.contains("Write the spec."),
+        "{spec}"
+    );
+    assert!(
+        !spec.contains("The design, revised."),
+        "no full text: {spec}"
+    );
+
+    // A pass opens the approval wait; the user sees r2, and no further review runs.
+    ok(&p.submit("review", "ctx_fake3", CLEAN));
+    p.done("ctx_fake3", "succeeded", false);
+    assert_eq!(doc_stage(&env), "doc_approval");
+    let t = env.task("T-1");
+    assert_eq!(t["task"]["waits"], json!(["user_input", "doc_approval"]));
+    assert_eq!(t["task"]["status"], "waiting");
+    let sha2 = sr::sha256::hex(DOC_MD2.as_bytes());
+    let out = env.sr(&["doc", "approve", "T-1", "--rev", "2", "--sha", &sha2[..12]]);
+    assert!(out.contains("T-1 doc r2 approved"), "{out}");
+    assert_eq!(env.task("T-1")["task"]["status"], "done");
+    let shown = env.sr(&["doc", "show", "T-1", "--rev", "1", "--summary"]);
+    assert!(shown.contains("review    fail"), "{shown}");
+}
+
+#[test]
+fn skip_review_approves_an_unreviewed_doc_and_says_so() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reviewed_doc(&env, &mut p);
+    let sha1 = sr::sha256::hex(DOC_MD.as_bytes());
+    env.sr(&[
+        "doc",
+        "approve",
+        "T-1",
+        "--rev",
+        "1",
+        "--sha",
+        &sha1[..12],
+        "--skip-review",
+    ]);
+    let ev = db_events(&env, "doc_approved");
+    assert!(
+        ev[0].contains("review skipped by the coordinator"),
+        "{ev:?}"
+    );
+    assert_eq!(env.task("T-1")["task"]["status"], "done");
+}
+
+#[test]
+fn a_review_verdict_for_a_superseded_revision_is_void() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reviewed_doc(&env, &mut p);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_r1");
+    ok(&doc_submit(&p, &write_doc(&env, "d2.md", DOC_MD2)));
+    let err = refused(&p.submit("review", "ctx_fake2", CLEAN));
+    assert!(
+        err.contains("doc changed since this review started (now r2)"),
+        "{err}"
+    );
+    assert!(err.contains("void"), "{err}");
+    let verdicts: i64 = db(&env)
+        .query_row("SELECT count(*) FROM doc_verdict", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(verdicts, 0);
+    p.done("ctx_fake2", "succeeded", false);
+    assert_eq!(doc_stage(&env), "review_incomplete");
+    assert!(
+        env.sr("task advance T-1".split(' ').collect::<Vec<_>>().as_slice())
+            .contains("round 1 of doc r2")
+    );
+}
+
+#[test]
+fn a_review_verdict_for_a_decided_revision_is_void() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reviewed_doc(&env, &mut p);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_r1");
+    let sha: String = db(&env)
+        .query_row("SELECT sha256 FROM doc WHERE revision = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    env.sr(&[
+        "doc",
+        "request-changes",
+        "T-1",
+        "--rev",
+        "1",
+        "--sha",
+        &sha[..12],
+        "Cover the rollback",
+    ]);
+    let err = refused(&p.submit("review", "ctx_fake2", CLEAN));
+    assert!(
+        err.contains("already decided") && err.contains("void"),
+        "{err}"
+    );
+    let (verdicts, waits): (i64, i64) = db(&env)
+        .query_row(
+            "SELECT (SELECT count(*) FROM doc_verdict),
+                    (SELECT count(*) FROM wait WHERE kind = 'doc_approval' AND closed_at IS NULL)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((verdicts, waits), (0, 0));
+    assert_ne!(env.task("T-1")["task"]["status"], "waiting");
+}
+
+#[test]
+fn a_reviewer_that_changes_the_worktree_is_rejected() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reviewed_doc(&env, &mut p);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_r1");
+    fs::write(p.wt.join("README"), "tampered\n").unwrap();
+    let err = refused(&p.submit("review", "ctx_fake2", CLEAN));
+    assert!(
+        err.contains("verdict rejected") && err.contains("M README"),
+        "{err}"
+    );
+    assert_eq!(db_events(&env, "verdict_rejected").len(), 1);
+    git(&p.wt, &["checkout", "-q", "README"]);
+    assert!(refused(&p.submit("review", "ctx_fake2", CLEAN)).contains("had a verdict rejected"));
+}
+
+#[test]
+fn doc_reviews_stop_at_the_failed_round_cap() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reviewed_doc(&env, &mut p);
+    for (n, doc) in [(2, DOC_MD), (3, DOC_MD2)] {
+        env.sr(&["task", "advance", "T-1"]);
+        let d = format!("ctx_fake{n}");
+        p.live(&d, "term_r");
+        ok(&p.submit("review", &d, BLOCKING));
+        p.done(&d, "succeeded", false);
+        if n == 2 {
+            env.sr(&["task", "advance", "T-1"]);
+            ok(&doc_submit(
+                &p,
+                &write_doc(&env, "d2.md", &format!("{doc}\nmore\n")),
+            ));
+            p.ask("ctx_fake1", "Doc r2 is ready");
+        }
+    }
+    assert_eq!(doc_stage(&env), "stuck_round_limit");
+    assert_eq!(env.task("T-1")["task"]["status"], "needs_attention");
+    let err = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(err.contains("--allow-another-round"), "{err}");
+    env.sr(&["task", "advance", "T-1", "--allow-another-round"]);
+    assert_eq!(db_events(&env, "round_limit_override").len(), 1);
+}
+
+#[test]
+fn findings_start_a_fresh_writer_when_none_is_running() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reviewed_doc(&env, &mut p);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_r1");
+    ok(&p.submit("review", "ctx_fake2", BLOCKING));
+    p.done("ctx_fake2", "succeeded", false);
+    p.done("ctx_fake1", "succeeded", false);
+    let out = env.sr(&["task", "advance", "T-1"]);
+    assert!(out.contains("sent to a fresh writer"), "{out}");
+    p.live("ctx_fake3", "term_w2");
+    assert_eq!(attempt_config_role(&env, "ctx_fake3"), "planner");
+    let spec = fs::read_to_string(env.root.join("spec3.md")).unwrap();
+    assert!(
+        spec.contains("## Review findings to fix") && spec.contains("UNIQUE-FINDING"),
+        "{spec}"
+    );
+    assert_eq!(doc_stage(&env), "writing");
+}
+
+#[test]
+fn a_failed_relay_still_records_the_approval_and_prints_the_retry() {
+    let env = setup(true);
+    doc_started(&env, &[]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_w");
+    let sha = sha_of(&ok(&doc_submit(&p, &write_doc(&env, "d.md", DOC_MD))));
+    p.ask("ctx_fake1", "Doc r1 is ready");
+    fs::write(env.root.join("reply_err"), "").unwrap();
+    let out = env.sr_in(
+        &env.repo,
+        &["doc", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]],
+        &[],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("relaying it to the writer failed"), "{err}");
+    assert!(err.contains("sr answer Q-1 'Doc revision 1"), "{err}");
+    assert_eq!(env.task("T-1")["task"]["status"], "done");
+}
+
+#[test]
+fn a_doc_with_requested_changes_or_no_doc_restarts_a_fresh_writer() {
+    let env = setup(true);
+    doc_started(&env, &[]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_w");
+    let sha = sha_of(&ok(&doc_submit(&p, &write_doc(&env, "d.md", DOC_MD))));
+
+    // Waiting for the user: no second writer.
+    let err = env.sr_err(&["task", "start", "T-1"]);
+    assert!(err.contains("is at stage doc_approval"), "{err}");
+    p.done("ctx_fake1", "succeeded", false);
+    let err = env.sr_err(&["task", "start", "T-1"]);
+    assert!(err.contains("is at stage doc_approval"), "{err}");
+
+    // The writer is gone: the change request says how to restart one.
+    let out = env.sr(&[
+        "doc",
+        "request-changes",
+        "T-1",
+        "--rev",
+        "1",
+        "--sha",
+        &sha[..12],
+        "Shorter",
+    ]);
+    assert!(
+        out.contains("No writer is waiting") && out.contains("sr task start T-1"),
+        "{out}"
+    );
+    let t = env.task("T-1");
+    assert_eq!(t["task"]["status"], "todo");
+    assert_eq!(t["doc"]["stage"], "doc_changes");
+    let out = env.sr(&["task", "start", "T-1"]);
+    assert!(out.contains("ctx_fake2"), "{out}");
+    assert_eq!(attempt_config_role(&env, "ctx_fake2"), "planner");
+    assert!(
+        fs::read_to_string(env.root.join("spec2.md"))
+            .unwrap()
+            .contains("sr doc show")
+    );
+    p.live("ctx_fake2", "term_w2");
+    assert_eq!(doc_stage(&env), "writing");
+
+    // A writer that ends without ever submitting is `stuck_no_doc`; start restarts it.
+    let env = setup(true);
+    doc_started(&env, &[]);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "succeeded", "liveness": "exited"}]));
+    let t = env.task("T-1");
+    assert_eq!(t["doc"]["stage"], "stuck_no_doc");
+    assert_eq!(t["task"]["status"], "needs_attention");
+    assert!(
+        env.sr("task start T-1".split(' ').collect::<Vec<_>>().as_slice())
+            .contains("ctx_fake2")
+    );
+}

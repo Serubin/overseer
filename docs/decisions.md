@@ -605,3 +605,47 @@ except to add a `Superseded by` line.
      `ENABLE_CLAUDEAI_MCP_SERVERS=false` and drop the connectors' instructions too.
   3. Optionally move the "When you are an Orca-dispatched worker" section of the global
      CLAUDE.md into the worker-rules file; it is dead weight in sessions that are not workers.
+
+## D-18: Doc tasks for spec and plan-only work
+
+- **Date:** 2026-11-23
+- **Decision:** A fourth task kind, `doc`, keeps spec and plan-only work out of the repo's
+  branch, review and merge flow.
+  - **Writer.** `sr task start` runs a writer on the planner role (never the builder, even
+    when their settings match) in an ordinary task worktree it must leave untouched. It
+    writes markdown outside the worktree and stores it with `sr doc submit <file>`: an
+    append-only `doc` row per revision with a sha256, like `sr plan submit`. A submit is
+    refused, and recorded as `doc_worktree_changed`, when HEAD is off the task's `start_sha`
+    or the worktree has changed or untracked files.
+  - **Storage.** Revisions live in the database, with append-only `doc`, `doc_decision` and
+    `doc_verdict` tables. Each submit mirrors the latest revision to
+    `<data dir>/docs/<repo>/T-<n>-<slug>.md`, where the data dir is the database's directory
+    (the dir `specs/` already uses). The mirror is a cache: it is written after the commit, a
+    failed write is a warning, and `sr doc show` and `sr doc list T-n` rewrite it when it is
+    missing or its sha differs. `sr doc list|show|diff` read; `show` prints the path so a brief
+    can cite it.
+  - **Approval closes the task.** The coordinator records `sr doc approve|request-changes`
+    with the revision and a 12-hex sha prefix, with the plan checks. Approving writes
+    `doc_approved` and `done` in one transaction, relays to the writer, then runs cleanup.
+    `sr task done` is refused on a doc task. There is no done-when rule: cleanup uses a gate
+    met only when the tip is the task's `start_sha`, and a worktree or branch that carries
+    work is kept, recorded as a failed step and made to exit non-zero, never merged or
+    deleted. The writer is still running at approval, so the coordinator runs
+    `sr task cleanup` after its `worker_done`.
+  - **No review by default.** `sr task add --kind doc --review` gives one full review of the
+    first revision, before the user sees it, on the reviewer role; later reviews are D-16
+    re-reviews of the delta (`sr doc diff`) on the re-review role, bounded by
+    `pipeline.max_failed_rounds`. Once any revision passes, no review runs again, and approving
+    before a pass needs `--skip-review`, which the event records.
+  - **Migration 0007.** Rebuilds `task` (kind `doc`, `review`) and `wait` (`doc_approval`).
+    `db::migrate` now runs each migration with foreign keys off and `foreign_key_check` before
+    the commit, as SQLite's procedure for rebuilding a table requires; any violation rolls the
+    migration back.
+- **Why:** The T-34 → T-37 → T-38 → T-39 chain (the Phase 6 spec, four review rounds) took the
+  spec through branch, review, merge and cleanup like code, though it is reference material
+  later tasks only read. Review rounds on prose were the worst thrash.
+- **Trade-off accepted:** The docs dir follows `SR_DB` (and `--db`), not `XDG_DATA_HOME`:
+  `db::default_path` does not read it, and teaching it would silently move the database of
+  anyone who sets it. A doc worker that breaks the read-only rule is an error to report, not
+  something sr undoes. Cleanup after approval is a second command. Without a review, the
+  user is the only check on a doc.

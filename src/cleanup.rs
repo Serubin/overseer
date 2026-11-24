@@ -160,6 +160,8 @@ impl Step<'_> {
 }
 
 struct TaskRow {
+    kind: String,
+    start_sha: Option<String>,
     worktree: Option<String>,
     branch: Option<String>,
     trunk: String,
@@ -171,8 +173,10 @@ struct TaskRow {
 }
 
 fn load(conn: &Connection, id: i64) -> Result<TaskRow> {
-    let (worktree, branch, trunk, repo_path, remote, done_when, ws_id) = conn.query_row(
-        "SELECT t.worktree, t.branch, r.default_base, r.path, r.remote, r.done_when, w.id
+    let (worktree, branch, trunk, repo_path, remote, done_when, ws_id, kind, start_sha) = conn
+        .query_row(
+        "SELECT t.worktree, t.branch, r.default_base, r.path, r.remote, r.done_when, w.id, t.kind,
+                t.start_sha
          FROM task t JOIN workspace w ON w.id = t.workspace_id JOIN repo r ON r.id = w.repo_id
          WHERE t.id = ?1",
         params![id],
@@ -185,6 +189,8 @@ fn load(conn: &Connection, id: i64) -> Result<TaskRow> {
                 r.get(4)?,
                 r.get(5)?,
                 r.get::<_, i64>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         },
     )?;
@@ -194,6 +200,8 @@ fn load(conn: &Connection, id: i64) -> Result<TaskRow> {
         .collect::<rusqlite::Result<_>>()?;
     let shared = shared_branches(conn, id)?;
     Ok(TaskRow {
+        kind,
+        start_sha,
         worktree,
         branch,
         trunk,
@@ -365,10 +373,13 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
                     }
                     (Outcome::Taken, d)
                 }
-                Ok(Err(h)) => (
-                    step.held("worktree", &h),
-                    format!("kept {worktree}: {}", h.why()),
-                ),
+                Ok(Err(h)) => {
+                    let h = doc_hold(&t, id, h);
+                    (
+                        step.held("worktree", &h),
+                        format!("kept {worktree}: {}", h.why()),
+                    )
+                }
                 Err(e) => (Outcome::Failed, format!("kept {worktree}: {e:#}")),
             },
         }
@@ -401,7 +412,10 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
         (Some(b), Ok(gate), true) => match delete_branch(repo, b, gate, opts.expect_tip.as_deref())
         {
             Ok(Ok(d)) => (Outcome::Taken, d),
-            Ok(Err(h)) => (step.held("branch", &h), format!("kept {b}: {}", h.why())),
+            Ok(Err(h)) => {
+                let h = doc_hold(&t, id, h);
+                (step.held("branch", &h), format!("kept {b}: {}", h.why()))
+            }
             Err(e) => (Outcome::Failed, format!("kept {b}: {e:#}")),
         },
     };
@@ -428,6 +442,23 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
         untrust(&t, &worktree)
     };
     step.record("trust", outcome, &detail);
+}
+
+/// For a doc task, work in its worktree or branch is an error to report, not a rule's keep.
+fn doc_hold(t: &TaskRow, id: i64, h: Hold) -> Hold {
+    match h {
+        Hold::Keep(why)
+            if t.kind == "doc"
+                && why != "it no longer exists"
+                && why != "another worktree has it checked out" =>
+        {
+            Hold::Error(format!(
+                "a doc task's worktree must carry no work: {why}; nothing was merged; inspect it, \
+             then `sr task cleanup T-{id} --keep-worktree` or remove it yourself"
+            ))
+        }
+        h => h,
+    }
 }
 
 enum Released {
@@ -887,6 +918,16 @@ fn unreported(
 /// The gate for the repo's done-when rule; `Err` keeps the work while the rule is unset and
 /// fails the step when it does not parse.
 fn gate_for(repo: &Path, t: &TaskRow, deadline: Option<Instant>) -> Result<Gate, Hold> {
+    if t.kind == "doc" {
+        let branch = t.branch.as_deref().unwrap_or_default();
+        return match &t.start_sha {
+            Some(start) => Ok(Gate::unchanged(repo, branch, start)),
+            None => Err(Hold::Keep(
+                "the task recorded no start commit, so sr cannot tell whether it carries work"
+                    .to_owned(),
+            )),
+        };
+    }
     let Some(dw) = t.done_when.as_deref() else {
         return Err(Hold::Keep(format!(
             "done-when is not set for {}; {}",
@@ -1202,9 +1243,10 @@ fn list_some(paths: &[String]) -> String {
 
 /// The detail when a tip meets the gate; `Err` when it does not, or could not be checked.
 fn gate_says(gate: &Gate, tip: &str) -> Result<Result<String, Hold>> {
-    let rule = gate.done_when().as_str();
+    let rule = gate.rule_name();
     Ok(match gate.check(tip)? {
         Verdict::Met(d) => Ok(d),
+        Verdict::Unmet(d) if rule == "unchanged" => Err(Hold::Keep(d)),
         Verdict::Unmet(d) => Err(Hold::Keep(format!("{d} (done when {rule})"))),
         Verdict::Unknown(d) => {
             let why = format!("{d} (done when {rule})");

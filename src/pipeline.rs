@@ -75,6 +75,11 @@ pub enum Stage {
     StuckNoPlan,
     StuckRoundLimit,
     StuckNoVerdict,
+    /// Doc tasks (D-18): the writer is writing or revising the doc.
+    Writing,
+    DocApproval,
+    DocChanges,
+    StuckNoDoc,
 }
 
 impl Stage {
@@ -97,6 +102,10 @@ impl Stage {
             Stage::StuckNoPlan => "stuck_no_plan",
             Stage::StuckRoundLimit => "stuck_round_limit",
             Stage::StuckNoVerdict => "stuck_no_verdict",
+            Stage::Writing => "writing",
+            Stage::DocApproval => "doc_approval",
+            Stage::DocChanges => "doc_changes",
+            Stage::StuckNoDoc => "stuck_no_doc",
         }
     }
 
@@ -120,13 +129,17 @@ impl Stage {
             Stage::StuckNoPlan => "no plan",
             Stage::StuckRoundLimit => "round limit",
             Stage::StuckNoVerdict => "no verdicts",
+            Stage::Writing => "writing",
+            Stage::DocApproval => "doc approval",
+            Stage::DocChanges => "doc changes",
+            Stage::StuckNoDoc => "no doc",
         }
     }
 
     pub fn is_stuck(self) -> bool {
         matches!(
             self,
-            Stage::StuckNoPlan | Stage::StuckRoundLimit | Stage::StuckNoVerdict
+            Stage::StuckNoPlan | Stage::StuckRoundLimit | Stage::StuckNoVerdict | Stage::StuckNoDoc
         )
     }
 
