@@ -71,6 +71,8 @@ pub enum Stage {
     Validating,
     ValidationFailed,
     ValidationIncomplete,
+    /// A validator reported a wrong plan step; the user decides before anything else runs.
+    StepInvalid,
     Ready,
     StuckNoPlan,
     StuckRoundLimit,
@@ -98,6 +100,7 @@ impl Stage {
             Stage::Validating => "validating",
             Stage::ValidationFailed => "validation_failed",
             Stage::ValidationIncomplete => "validation_incomplete",
+            Stage::StepInvalid => "step_invalid",
             Stage::Ready => "ready",
             Stage::StuckNoPlan => "stuck_no_plan",
             Stage::StuckRoundLimit => "stuck_round_limit",
@@ -125,6 +128,7 @@ impl Stage {
             Stage::Validating => "validating",
             Stage::ValidationFailed => "validation failed",
             Stage::ValidationIncomplete => "validation incomplete",
+            Stage::StepInvalid => "step invalid",
             Stage::Ready => "ready",
             Stage::StuckNoPlan => "no plan",
             Stage::StuckRoundLimit => "round limit",
@@ -175,11 +179,58 @@ pub struct PlanFacts {
     pub decision: Option<(bool, i64)>,
 }
 
+/// The user's answer to a validation verdict that reported `step_invalid`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepInvalidDecision {
+    /// The steps stay as they are; only real failures go to the builder.
+    Accepted,
+    /// The plan gets a new revision.
+    Revise,
+}
+
+impl StepInvalidDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StepInvalidDecision::Accepted => "accepted",
+            StepInvalidDecision::Revise => "revise",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "accepted" => Some(StepInvalidDecision::Accepted),
+            "revise" => Some(StepInvalidDecision::Revise),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct VerdictFacts {
     pub pass: bool,
     pub plan_id: i64,
     pub event_id: i64,
+    /// Validator verdicts only; `None` for reviews and rows from before `step_invalid`.
+    pub failed_steps: Option<usize>,
+    pub invalid_steps: usize,
+    pub decision: Option<StepInvalidDecision>,
+}
+
+impl VerdictFacts {
+    /// Whether it uses up a failed round. With `step_invalid` steps it counts only once the user
+    /// accepted them and a real failure remains.
+    pub fn counts_as_failed_round(&self) -> bool {
+        !self.pass
+            && (self.invalid_steps == 0
+                || (self.failed_steps.unwrap_or(0) > 0
+                    && self.decision == Some(StepInvalidDecision::Accepted)))
+    }
+
+    /// A validation the user accepted as passing: every non-passing step was `step_invalid`.
+    fn accepted_as_passing(&self) -> bool {
+        self.decision == Some(StepInvalidDecision::Accepted) && self.failed_steps == Some(0)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -237,7 +288,7 @@ impl PipelineFacts {
         self.attempts
             .iter()
             .filter_map(|a| a.verdict.as_ref())
-            .filter(|v| v.plan_id == plan.id && !v.pass && v.event_id > since)
+            .filter(|v| v.plan_id == plan.id && v.counts_as_failed_round() && v.event_id > since)
             .count()
     }
 
@@ -278,14 +329,34 @@ pub fn derive_stage(p: &PipelineFacts) -> Option<Stage> {
         Some((false, _)) => return Some(Stage::PlanChanges),
         Some((true, ev)) => ev,
     };
+    // Once a plan is approved, a planner's attempt is neither the build nor its progress.
+    let build: Vec<&RoleAttempt> = p.attempts.iter().filter(|a| !a.plan_only).collect();
+    // A revision request holds the plan open whatever attempt follows, such as the re-planning
+    // builder of combined mode, until a new revision exists.
+    if p.attempts
+        .iter()
+        .filter_map(|a| a.verdict.as_ref())
+        .any(|v| v.plan_id == plan.id && v.decision == Some(StepInvalidDecision::Revise))
+    {
+        return Some(Stage::PlanChanges);
+    }
+    // Ahead of the caps: the user answers a wrong step before anything else runs.
+    if let Some(last) = build.last()
+        && last.role == Role::Validator
+        && !last.facts.is_running()
+        && last
+            .verdict
+            .as_ref()
+            .is_some_and(|v| v.plan_id == plan.id && v.invalid_steps > 0 && v.decision.is_none())
+    {
+        return Some(Stage::StepInvalid);
+    }
     if p.failed_rounds() >= p.max_failed_rounds {
         return Some(Stage::StuckRoundLimit);
     }
     if p.trailing_no_verdict() >= MAX_NO_VERDICT {
         return Some(Stage::StuckNoVerdict);
     }
-    // Once a plan is approved, a planner's attempt is neither the build nor its progress.
-    let build: Vec<&RoleAttempt> = p.attempts.iter().filter(|a| !a.plan_only).collect();
     let running = build.iter().rev().find(|a| a.facts.is_running());
     if let Some(r) = running {
         return Some(match r.role {
@@ -318,8 +389,10 @@ pub fn derive_stage(p: &PipelineFacts) -> Option<Stage> {
             None => Stage::ReviewIncomplete,
         },
         Role::Validator => match &last.verdict {
-            Some(v) if v.pass && p.moved_after(v.event_id) => Stage::AwaitingReview,
-            Some(v) if v.pass => Stage::Ready,
+            Some(v) if (v.pass || v.accepted_as_passing()) && p.moved_after(v.event_id) => {
+                Stage::AwaitingReview
+            }
+            Some(v) if v.pass || v.accepted_as_passing() => Stage::Ready,
             Some(_) => Stage::ValidationFailed,
             None => Stage::ValidationIncomplete,
         },
@@ -349,8 +422,10 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 (SELECT min(e.id) FROM task_event e WHERE e.attempt_id = a.id),
                 (SELECT min(e.id) FROM task_event e WHERE e.attempt_id = a.id AND e.kind = 'worker_done'),
                 (SELECT max(e.id) FROM task_event e WHERE e.attempt_id = a.id),
-                v.result, v.plan_id, v.event_id, a.config_role
+                v.result, v.plan_id, v.event_id, a.config_role, v.failed_steps, v.invalid_steps,
+                d.decision
          FROM attempt a LEFT JOIN verdict v ON v.attempt_id = a.id
+              LEFT JOIN verdict_decision d ON d.verdict_id = v.id
          WHERE a.task_id = ?1",
     )?;
     let mut attempts = stmt
@@ -381,6 +456,12 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                     pass: res == "pass",
                     plan_id,
                     event_id,
+                    failed_steps: r.get::<_, Option<i64>>(13)?.map(|n| n as usize),
+                    invalid_steps: r.get::<_, Option<i64>>(14)?.unwrap_or(0) as usize,
+                    decision: r
+                        .get::<_, Option<String>>(15)?
+                        .as_deref()
+                        .and_then(StepInvalidDecision::parse),
                 }),
                 _ => None,
             };
@@ -698,6 +779,8 @@ impl ReviewReport {
 pub enum StepOutcome {
     Pass,
     Fail,
+    /// The step itself is wrong or cannot be run as written; it says nothing about the code.
+    StepInvalid,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -706,6 +789,9 @@ pub struct StepResult {
     pub step: usize,
     pub result: StepOutcome,
     pub evidence: String,
+    /// What the validator saw when it ran the step correctly; `step_invalid` steps only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -720,10 +806,24 @@ impl ValidationReport {
     }
 
     pub fn failed(&self) -> usize {
+        self.count(StepOutcome::Fail)
+    }
+
+    pub fn invalid(&self) -> usize {
+        self.count(StepOutcome::StepInvalid)
+    }
+
+    /// The numbers of the `step_invalid` steps, in order.
+    pub fn invalid_steps(&self) -> Vec<usize> {
         self.steps
             .iter()
-            .filter(|s| s.result == StepOutcome::Fail)
-            .count()
+            .filter(|s| s.result == StepOutcome::StepInvalid)
+            .map(|s| s.step)
+            .collect()
+    }
+
+    fn count(&self, outcome: StepOutcome) -> usize {
+        self.steps.iter().filter(|s| s.result == outcome).count()
     }
 }
 
@@ -777,7 +877,7 @@ pub fn parse_validation(raw: &str, step_count: usize) -> Result<ValidationReport
     check_size(raw)?;
     let r: ValidationReport = serde_json::from_str(raw).map_err(|e| {
         anyhow::anyhow!(
-            "not a validation report ({e}); want {{\"steps\":[{{\"step\":1,\"result\":\"pass|fail\",\"evidence\":\"...\"}}]}}"
+            "not a validation report ({e}); want {{\"steps\":[{{\"step\":1,\"result\":\"pass|fail|step_invalid\",\"evidence\":\"...\",\"observed\":\"... (step_invalid only, optional)\"}}]}}"
         )
     })?;
     let mut seen = vec![false; step_count];
@@ -796,6 +896,27 @@ pub fn parse_validation(raw: &str, step_count: usize) -> Result<ValidationReport
                 "step {} evidence is over {MAX_EVIDENCE_BYTES} bytes",
                 s.step
             );
+        }
+        if s.result == StepOutcome::StepInvalid && s.evidence.trim().is_empty() {
+            bail!(
+                "step {} is step_invalid and needs evidence: quote the step and name the plan \
+                 fact it contradicts, or why it cannot be run as written",
+                s.step
+            );
+        }
+        if let Some(o) = &s.observed {
+            if s.result != StepOutcome::StepInvalid {
+                bail!(
+                    "step {} has `observed`, which only a step_invalid step may carry",
+                    s.step
+                );
+            }
+            if o.len() > MAX_EVIDENCE_BYTES {
+                bail!(
+                    "step {} observed is over {MAX_EVIDENCE_BYTES} bytes",
+                    s.step
+                );
+            }
         }
     }
     let missing: Vec<String> = seen
@@ -856,6 +977,7 @@ mod tests {
             pass,
             plan_id,
             event_id: ev,
+            ..Default::default()
         });
         a
     }
@@ -1330,5 +1452,169 @@ mod tests {
             "x".repeat(MAX_EVIDENCE_BYTES + 1)
         );
         assert!(parse_validation(&big, 1).is_err());
+    }
+
+    #[test]
+    fn step_invalid_reports_parse_and_reject_misuse() {
+        let one = |step: &str| format!(r#"{{"steps":[{step}]}}"#);
+        let ok = parse_validation(
+            &one(r#"{"step":1,"result":"step_invalid","evidence":"expects #21-#29","observed":"only #27-#29"}"#),
+            1,
+        )
+        .unwrap();
+        assert!(!ok.pass() && ok.failed() == 0 && ok.invalid() == 1);
+        assert_eq!(ok.invalid_steps(), [1]);
+        assert_eq!(ok.steps[0].observed.as_deref(), Some("only #27-#29"));
+        let no_observed = parse_validation(
+            &one(r#"{"step":1,"result":"step_invalid","evidence":"cannot run"}"#),
+            1,
+        )
+        .unwrap();
+        assert!(no_observed.steps[0].observed.is_none());
+        assert!(
+            !serde_json::to_string(&no_observed)
+                .unwrap()
+                .contains("observed"),
+            "an absent observed is not stored"
+        );
+        for (bad, why) in [
+            (
+                one(r#"{"step":1,"result":"pass","evidence":"ok","observed":"x"}"#),
+                "only a step_invalid step",
+            ),
+            (
+                one(r#"{"step":1,"result":"fail","evidence":"no","observed":"x"}"#),
+                "only a step_invalid step",
+            ),
+            (
+                one(r#"{"step":1,"result":"step_invalid","evidence":"  "}"#),
+                "needs evidence",
+            ),
+            (
+                one(&format!(
+                    r#"{{"step":1,"result":"step_invalid","evidence":"e","observed":"{}"}}"#,
+                    "x".repeat(MAX_EVIDENCE_BYTES + 1)
+                )),
+                "observed is over",
+            ),
+        ] {
+            let e = parse_validation(&bad, 1).unwrap_err().to_string();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        let mixed = parse_validation(
+            r#"{"steps":[{"step":1,"result":"pass","evidence":""},{"step":2,"result":"fail","evidence":"x"},{"step":3,"result":"step_invalid","evidence":"y"}]}"#,
+            3,
+        )
+        .unwrap();
+        assert!(!mixed.pass());
+        assert_eq!((mixed.failed(), mixed.invalid()), (1, 1));
+        assert!(
+            parse_validation("{}", 1)
+                .unwrap_err()
+                .to_string()
+                .contains("pass|fail|step_invalid")
+        );
+    }
+
+    fn validated(
+        pass: bool,
+        failed: usize,
+        invalid: usize,
+        decision: Option<StepInvalidDecision>,
+        start: i64,
+    ) -> RoleAttempt {
+        let mut a = with_verdict(
+            ended(Role::Validator, "succeeded", start, start + 2),
+            pass,
+            1,
+            start + 1,
+        );
+        let v = a.verdict.as_mut().unwrap();
+        v.failed_steps = Some(failed);
+        v.invalid_steps = invalid;
+        v.decision = decision;
+        a
+    }
+
+    fn at_validation(last: RoleAttempt) -> PipelineFacts {
+        let mut p = approved();
+        p.attempts.push(with_verdict(
+            ended(Role::Reviewer, "succeeded", 11, 13),
+            true,
+            1,
+            12,
+        ));
+        p.attempts.push(last);
+        p
+    }
+
+    #[test]
+    fn step_invalid_stage_and_round_counting() {
+        use StepInvalidDecision::{Accepted, Revise};
+        // Unresolved: the user answers first, even when the verdict would hit the cap.
+        let mut p = at_validation(validated(false, 1, 2, None, 14));
+        assert_eq!(derive_stage(&p), Some(Stage::StepInvalid));
+        assert_eq!(p.failed_rounds(), 0, "not counted until the user answers");
+        p.max_failed_rounds = 1;
+        assert_eq!(derive_stage(&p), Some(Stage::StepInvalid));
+        let only_invalid = at_validation(validated(false, 0, 2, None, 14));
+        assert_eq!(derive_stage(&only_invalid), Some(Stage::StepInvalid));
+        assert_eq!(only_invalid.failed_rounds(), 0, "invalid-only never counts");
+
+        // Accepted with a real failure: the builder gets it, and the cap applies as usual.
+        let mut p = at_validation(validated(false, 1, 2, Some(Accepted), 14));
+        assert_eq!(derive_stage(&p), Some(Stage::ValidationFailed));
+        assert_eq!(p.failed_rounds(), 1, "the real failure counts once");
+        p.max_failed_rounds = 1;
+        assert_eq!(derive_stage(&p), Some(Stage::StuckRoundLimit));
+
+        // Accepted with none: ready, or back to review once HEAD moved.
+        let mut p = at_validation(validated(false, 0, 2, Some(Accepted), 14));
+        assert_eq!(derive_stage(&p), Some(Stage::Ready));
+        assert_eq!(p.failed_rounds(), 0);
+        p.head_moved.push(20);
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingReview));
+
+        // A revision request reopens the plan, and counts nothing against the builder.
+        let mut p = at_validation(validated(false, 1, 1, Some(Revise), 14));
+        assert_eq!(derive_stage(&p), Some(Stage::PlanChanges));
+        // The re-planning builder of combined mode does not retire the request.
+        p.attempts.push(running(Role::Builder, 30));
+        assert_eq!(derive_stage(&p), Some(Stage::PlanChanges));
+        p.attempts.pop();
+        p.attempts.push(ended(Role::Builder, "succeeded", 30, 31));
+        assert_eq!(derive_stage(&p), Some(Stage::PlanChanges));
+        // The new revision voids the old verdict.
+        let mut p = at_validation(validated(false, 1, 1, Some(Revise), 14));
+        p.plans.push(plan(2, 30, None));
+        assert_eq!(derive_stage(&p), Some(Stage::PlanApproval));
+        p.plans[1].decision = Some((true, 31));
+        assert_eq!(p.failed_rounds(), 0);
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingBuild));
+
+        // Rows from before step_invalid count as they always did.
+        let mut legacy = with_verdict(ended(Role::Validator, "succeeded", 14, 16), false, 1, 15);
+        assert_eq!(legacy.verdict.as_ref().unwrap().failed_steps, None);
+        let p = at_validation(legacy.clone());
+        assert_eq!(p.failed_rounds(), 1);
+        assert_eq!(derive_stage(&p), Some(Stage::ValidationFailed));
+        // Invalid steps with no failed count recorded never count.
+        legacy.verdict.as_mut().unwrap().invalid_steps = 1;
+        assert_eq!(at_validation(legacy).failed_rounds(), 0);
+
+        // A running worker after the verdict, or a later builder, is no longer waiting on it.
+        let mut p = at_validation(validated(false, 1, 1, None, 14));
+        p.attempts.push(running(Role::Builder, 30));
+        assert_eq!(derive_stage(&p), Some(Stage::Building));
+    }
+
+    #[test]
+    fn a_reviewers_verdict_never_reads_as_step_invalid() {
+        let mut p = approved();
+        let mut r = with_verdict(ended(Role::Reviewer, "succeeded", 11, 13), false, 1, 12);
+        r.verdict.as_mut().unwrap().invalid_steps = 0;
+        p.attempts.push(r);
+        assert_eq!(derive_stage(&p), Some(Stage::ReviewFailed));
+        assert_eq!(p.failed_rounds(), 1);
     }
 }

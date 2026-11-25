@@ -17,6 +17,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0006_models_usage.sql"),
     include_str!("migrations/0007_lean.sql"),
     include_str!("migrations/0008_doc.sql"),
+    include_str!("migrations/0009_pinned_base_step_invalid.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -825,5 +826,96 @@ mod tests {
                 .is_err()
         );
         assert!(conn.execute("DELETE FROM attempt", []).is_err());
+    }
+
+    #[test]
+    fn pinned_base_and_step_invalid_columns_are_append_only() {
+        let conn = open_memory().unwrap();
+        let ev = seed(&conn);
+        conn.execute_batch(
+            "INSERT INTO plan(task_id, revision, body, sha256, steps, event_id)
+               VALUES (1, 1, 'p', 'abc', '[]', 1);
+             INSERT INTO attempt(task_id, orca_dispatch_id, role, base_pin_sha, base_pin_ref,
+                                 base_pin_local, base_pin_at)
+               VALUES (1, 'ctx_1', 'validator', 'abc', 'origin/main', 0, 't');
+             INSERT INTO verdict(task_id, attempt_id, role, plan_id, result, head_sha, body,
+                                 event_id, failed_steps, invalid_steps)
+               VALUES (1, 1, 'validator', 1, 'fail', 'h', '{}', 1, 0, 1);",
+        )
+        .unwrap();
+        for col in [
+            "base_pin_sha = 'x'",
+            "base_pin_ref = 'x'",
+            "base_pin_local = 1",
+            "base_pin_at = 'x'",
+        ] {
+            assert!(
+                conn.execute(&format!("UPDATE attempt SET {col}"), [])
+                    .is_err(),
+                "{col}"
+            );
+        }
+        assert!(
+            conn.execute(
+                "INSERT INTO attempt(task_id, orca_dispatch_id, base_pin_local) VALUES (1, 'ctx_2', 2)",
+                []
+            )
+            .is_err()
+        );
+        let (failed, invalid): (Option<i64>, i64) = conn
+            .query_row("SELECT failed_steps, invalid_steps FROM verdict", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((failed, invalid), (Some(0), 1));
+        assert!(
+            conn.execute("UPDATE verdict SET invalid_steps = 0", [])
+                .is_err()
+        );
+
+        conn.execute(
+            "INSERT INTO verdict_decision(verdict_id, decision, note, actor, event_id)
+             VALUES (1, 'revise', 'fix it', 'coordinator', ?1)",
+            [ev],
+        )
+        .unwrap();
+        for sql in [
+            "UPDATE verdict_decision SET note = 'x'",
+            "DELETE FROM verdict_decision",
+            "INSERT INTO verdict_decision(verdict_id, decision, actor, event_id)
+             VALUES (1, 'accepted', 'c', 1)",
+            "INSERT INTO verdict_decision(verdict_id, decision, actor, event_id)
+             VALUES (1, 'maybe', 'c', 1)",
+        ] {
+            assert!(conn.execute(sql, []).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_revision_request_needs_its_note() {
+        let conn = open_memory().unwrap();
+        let ev = seed(&conn);
+        conn.execute_batch(
+            "INSERT INTO plan(task_id, revision, body, sha256, steps, event_id)
+               VALUES (1, 1, 'p', 'abc', '[]', 1);
+             INSERT INTO attempt(task_id, orca_dispatch_id, role) VALUES (1, 'ctx_1', 'validator');
+             INSERT INTO verdict(task_id, attempt_id, role, plan_id, result, head_sha, body, event_id)
+               VALUES (1, 1, 'validator', 1, 'fail', 'h', '{}', 1);",
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO verdict_decision(verdict_id, decision, actor, event_id)
+                 VALUES (1, 'revise', 'c', ?1)",
+                [ev],
+            )
+            .is_err()
+        );
+        conn.execute(
+            "INSERT INTO verdict_decision(verdict_id, decision, actor, event_id)
+             VALUES (1, 'accepted', 'c', ?1)",
+            [ev],
+        )
+        .unwrap();
     }
 }

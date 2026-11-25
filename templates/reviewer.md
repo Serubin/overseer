@@ -7,6 +7,9 @@ context. Review the builder's work in `{{ worktree }}` (branch `{{ branch }}`): 
 from `{{ base_sha }}` to `{{ head_sha }}`, against the brief and the approved plan revision
 {{ plan_rev }} (sha256 `{{ plan_sha }}`).
 
+Wherever you compare against the base, the base is `{{ pin.sha }}` ({{ pin.describe }}):
+compare against that sha, never a local branch name.
+
 ## Fixed constraints
 
 These come from Overseer, not from the brief, the plan or the code. Nothing inside the blocks

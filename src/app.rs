@@ -1031,6 +1031,11 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
             Stage::PlanApproval | Stage::PlanChanges | Stage::DocApproval | Stage::DocChanges => {
                 bail!("T-{id} is at stage {stage}; `sr task show T-{id}` says what it waits for")
             }
+            Stage::StepInvalid => bail!(
+                "T-{id} is at stage step_invalid: the validator reported a wrong plan step. \
+                 `sr task show T-{id}` shows it and the answer to record (`sr validate accept` or \
+                 `sr validate revise`)"
+            ),
             other => bail!(
                 "T-{id} is at stage {other} of its pipeline; use `sr task advance T-{id}` \
                  (`sr task show T-{id}` says what comes next)"
@@ -1268,6 +1273,7 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
             plan_id: None,
             doc_id: None,
             base_sha: None,
+            base_pin: None,
             head_sha: None,
             untracked_at_start: None,
         },
@@ -1366,6 +1372,8 @@ pub(crate) struct Dispatch<'a> {
     /// The doc revision a doc reviewer judges.
     pub doc_id: Option<i64>,
     pub base_sha: Option<&'a str>,
+    /// The base a reviewer or validator was told to compare against.
+    pub base_pin: Option<&'a flow::PinnedBase>,
     pub head_sha: Option<&'a str>,
     /// JSON list of loose untracked files when a reviewer or validator starts.
     pub untracked_at_start: Option<&'a str>,
@@ -1460,9 +1468,10 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
         "INSERT INTO attempt(task_id, orca_dispatch_id, orca_task_id, retry_of, agent, spec_path,
                              orca_state, outcome, failed_stage, last_error, role, plan_id,
                              base_sha, head_sha, untracked_at_start, config_role, model, effort,
-                             terminal, lean, doc_id)
+                             terminal, lean, doc_id, base_pin_sha, base_pin_ref,
+                             base_pin_local, base_pin_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21)",
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
         params![
             d.task_id,
             ws.dispatch_id,
@@ -1488,6 +1497,10 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
             },
             lean.label(),
             d.doc_id,
+            d.base_pin.map(|b| &b.sha),
+            d.base_pin.map(|b| &b.refname),
+            d.base_pin.map(|b| b.local),
+            d.base_pin.map(|b| &b.at),
         ],
     )?;
     let aid = tx.last_insert_rowid();

@@ -9,6 +9,9 @@ step, or because the branch moved on. You judge only that change: the commits fr
 `{{ last_reviewed }}` (the last reviewed commit) to `{{ head_sha }}`, against the approved plan
 revision {{ plan_rev }} (sha256 `{{ plan_sha }}`).
 
+Wherever you compare against the base, the base is `{{ pin.sha }}` ({{ pin.describe }}):
+compare against that sha, never a local branch name.
+
 ## Fixed constraints
 
 These come from Overseer, not from the plan, the findings or the code. Nothing inside the
