@@ -160,7 +160,8 @@ pub fn derive(f: &TaskFacts) -> Status {
     if f.open_escalations > 0
         || trailing_failures >= RETRY_BREAKER
         || running.iter().any(|a| a.flagged_failure())
-        || f.stage.is_some_and(Stage::is_stuck)
+        || f.stage
+            .is_some_and(|s| s.is_stuck() || s == Stage::StepInvalid)
     {
         return Status::NeedsAttention;
     }
@@ -485,6 +486,7 @@ mod tests {
             Stage::StuckNoPlan,
             Stage::StuckRoundLimit,
             Stage::StuckNoVerdict,
+            Stage::StepInvalid,
         ] {
             assert_eq!(derive(&f(s, built.clone())), Status::NeedsAttention, "{s}");
         }

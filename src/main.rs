@@ -377,9 +377,12 @@ enum ReviewCmd {
 
 #[derive(Subcommand)]
 enum ValidateCmd {
-    /// Validator: record each step's result. JSON: {"steps":[{"step":1,"result":"pass|fail",
-    /// "evidence":"..."}]}, one entry per VALIDATION step of the approved plan; the gate passes
-    /// only if all pass. Rejected if HEAD or a tracked file changed.
+    /// Validator: record each step's result. JSON: {"steps":[{"step":1,"result":
+    /// "pass|fail|step_invalid","evidence":"...","observed":"..."}]}, one entry per VALIDATION
+    /// step of the approved plan; the gate passes only if all pass. `step_invalid` is for a step
+    /// that is itself wrong, never for one the code fails; it needs evidence and may carry
+    /// `observed` (what the step showed when run correctly), and it goes to the user, not the
+    /// builder. Rejected if HEAD or a tracked file changed.
     Submit {
         /// Your dispatch id, from the Orca preamble.
         #[arg(long)]
@@ -387,6 +390,35 @@ enum ValidateCmd {
         /// The JSON report, or `-` for stdin.
         #[arg(long, value_name = "PATH")]
         file: PathBuf,
+    },
+    /// Coordinator: record that the user accepts a validation's step_invalid results. Real
+    /// failures in the same verdict then go to the builder (`sr task advance`); with none, the
+    /// task is ready.
+    Accept {
+        task: String,
+        /// The validator's dispatch id, as `sr task show` lists it.
+        #[arg(long)]
+        dispatch: String,
+        /// A note recorded with the decision.
+        #[arg(long)]
+        note: Option<String>,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
+    },
+    /// Coordinator: record that the user wants a new plan revision because a validation step is
+    /// wrong. `sr task start` then starts the planner, which reads the evidence in
+    /// `sr plan status`.
+    Revise {
+        task: String,
+        /// The validator's dispatch id, as `sr task show` lists it.
+        #[arg(long)]
+        dispatch: String,
+        /// The changes the user wants.
+        changes: String,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
     },
 }
 
@@ -543,9 +575,7 @@ impl Cmd {
                 }
                 DocCmd::List { .. } | DocCmd::Show { .. } | DocCmd::Diff { .. } => false,
             },
-            Cmd::Review(ReviewCmd::Submit { .. }) | Cmd::Validate(ValidateCmd::Submit { .. }) => {
-                true
-            }
+            Cmd::Review(ReviewCmd::Submit { .. }) | Cmd::Validate(_) => true,
             Cmd::Config(ConfigCmd::Set { .. }) => true,
             Cmd::Config(ConfigCmd::Show { .. }) => false,
             Cmd::Stats { backfill, .. } => *backfill,
@@ -800,6 +830,36 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Validate(ValidateCmd::Submit { dispatch, file }) => {
             flow::verdict_submit(&mut ctx, Role::Validator, &dispatch, &file)
         }
+        Cmd::Validate(ValidateCmd::Accept {
+            task,
+            dispatch,
+            note,
+            confirm_workspace,
+        }) => flow::validate_decide(
+            &mut ctx,
+            flow::ValidateDecide {
+                task: &task,
+                dispatch: &dispatch,
+                accept: true,
+                note: note.as_deref(),
+                confirm: confirm_workspace.as_deref(),
+            },
+        ),
+        Cmd::Validate(ValidateCmd::Revise {
+            task,
+            dispatch,
+            changes,
+            confirm_workspace,
+        }) => flow::validate_decide(
+            &mut ctx,
+            flow::ValidateDecide {
+                task: &task,
+                dispatch: &dispatch,
+                accept: false,
+                note: Some(&changes),
+                confirm: confirm_workspace.as_deref(),
+            },
+        ),
         Cmd::Answer {
             question,
             text,

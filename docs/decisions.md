@@ -426,6 +426,8 @@ except to add a `Superseded by` line.
   Plan and verdict text is stored in full in SQLite; the UI shows only the stage.
 - **Superseded by:** D-16 in part: the failed-round limit is configurable (default 2, not 3),
   and a review after the first on one plan is a re-review of the fix only.
+- **Superseded by:** D-19 in part: a validator step may report `step_invalid`, which goes to
+  the user, not the builder; reviewers and validators compare against a pinned base commit.
 
 ## D-15: A model per worker role, a separate planner, and token usage per attempt
 
@@ -511,6 +513,8 @@ except to add a `Superseded by` line.
   costs a full review. In-flight reviewers started from the old spec have their old-format
   report rejected with the new shape. The config value is re-read when the file's mtime or
   size changes, so a long-running `sr ui` follows edits.
+- **Superseded by:** D-19 in part: a verdict whose only non-passing steps are `step_invalid`
+  never counts toward `max_failed_rounds`.
 
 ## D-17: Lean launch for every worker
 
@@ -649,3 +653,49 @@ except to add a `Superseded by` line.
   anyone who sets it. A doc worker that breaks the read-only rule is an error to report, not
   something sr undoes. Cleanup after approval is a second command. Without a review, the
   user is the only check on a doc.
+
+## D-19: Pinned review and validation base, and a `step_invalid` validator result
+
+- **Date:** 2026-11-24
+- **Decision:** A reviewer or validator is told the exact commit to compare against, and a
+  validator can say a plan step is itself wrong.
+  - **Pinned base.** Every reviewer, re-reviewer and validator start fetches the task's base
+    (`coalesce(task.base, repo.default_base)`, so a stacked task pins its own base) with
+    `git fetch origin +refs/heads/<base>:refs/remotes/origin/<base>` under a 60 s deadline,
+    reads `origin/<base>` and writes it into the spec: "the base is `<sha>` (origin/<base>
+    at <time>); compare against that sha, never a local branch name". The sha, ref and time
+    are recorded on the attempt (`base_pin_*`) and shown by `sr task show`. A repo with no
+    origin pins the local branch, and the spec says it was not fetched. A failed or timed-out
+    fetch fails `sr task advance` before anything is written or started, records a
+    `base_fetch_failed` event, and never falls back to a stale tracking ref or a local
+    branch. The base name must pass `git check-ref-format` as `refs/heads/<base>` and not
+    start with `-`, since it ends up in a refspec. A full review's range now starts at the
+    merge-base with the pinned sha (it was the repo default's tracking ref).
+  - **`step_invalid`.** A validator step may report `step_invalid` with evidence, and
+    optionally `observed`: what the step showed when run correctly. It is for a step that
+    contradicts the plan's own facts or cannot be run as written, never for one the code
+    fails; the template says so and that doubt means `fail`. A verdict with any
+    `step_invalid` step is stage `step_invalid` (`needs_attention`) and goes to the user.
+    The coordinator records the answer with `sr validate accept|revise --dispatch <validator>`,
+    refused in a worker context, for a verdict other than the pending one, or twice. Accept
+    sends the real failures to the builder, or makes the task `ready` when there are none;
+    the builder is told the `step_invalid` steps are not its to fix. Revise reopens the plan
+    (`plan_changes`); `sr plan status` shows the validator's evidence for the planner, and the
+    new revision goes through approval, build, full review and validation (D-16).
+  - **Rounds.** `verdict.result` stays `pass|fail`, so every reader that trusts only `pass`
+    is unchanged. A verdict with `step_invalid` steps counts as a failed round only once
+    accepted, and only if a real failure remains. One with only `step_invalid` steps never
+    counts. The stage is derived before the round cap, so the user answers first.
+  - **Storage.** Migration 0009: `attempt.base_pin_*`, `verdict.failed_steps` and
+    `invalid_steps`, and an append-only `verdict_decision` table (not attempt events, since
+    `pipeline::load` takes an attempt's last event as its end).
+- **Why:** A yab validation round failed 5 of 12 steps without a code fault. Three steps diffed
+  against a stale local `canary` (e823e88, origin at 8991844); two steps expected PR numbers
+  and a version the plan's own facts contradicted. The validator could only say `fail`, which
+  sent the builder a fix round it could not do.
+- **Trade-off accepted:** A fetch on every reviewer and validator start costs a round-trip and
+  blocks an advance while offline, by design. A revise costs a full build and review on the
+  new revision (D-16), even when only steps changed. A validator, possibly steered by the code
+  it runs, can still mislabel a real failure `step_invalid`; that reaches the user and never
+  passes the gate or skips the cap. `sr` cannot authenticate its caller, so the accept and
+  revise checks stop role confusion, not a worker set on forging a decision (as in D-14).

@@ -3475,6 +3475,16 @@ fn planned_and_approved(env: &Env, p: &mut Pipe) -> String {
 }
 
 fn planned_and_approved_as(env: &Env, p: &mut Pipe, done_when: &str) -> String {
+    planned_and_approved_with(env, p, done_when, &[])
+}
+
+/// As [`planned_and_approved_as`], starting T-1 with `start_args` (such as `--base side`).
+fn planned_and_approved_with(
+    env: &Env,
+    p: &mut Pipe,
+    done_when: &str,
+    start_args: &[&str],
+) -> String {
     env.init_as(done_when);
     env.sr(&[
         "task",
@@ -3485,7 +3495,9 @@ fn planned_and_approved_as(env: &Env, p: &mut Pipe, done_when: &str) -> String {
         "--brief",
         "Build the thing.",
     ]);
-    env.sr(&["task", "start", "T-1"]);
+    let mut start = vec!["task", "start", "T-1"];
+    start.extend_from_slice(start_args);
+    env.sr(&start);
     p.live("ctx_fake1", "term_b");
     let plan = env.root.join("plan.md");
     fs::write(&plan, PLAN_MD).unwrap();
@@ -4212,6 +4224,18 @@ fn pipeline_commands_have_help() {
     assert!(
         env.sr(&["validate", "submit", "--help"])
             .contains("VALIDATION step")
+    );
+    let validate = env.sr(&["validate", "--help"]);
+    for c in ["submit", "accept", "revise"] {
+        assert!(validate.contains(c), "{validate}");
+    }
+    assert!(
+        env.sr(&["validate", "submit", "--help"])
+            .contains("pass|fail|step_invalid")
+    );
+    assert!(
+        env.sr(&["validate", "accept", "--help"])
+            .contains("--dispatch")
     );
 }
 
@@ -6625,4 +6649,631 @@ fn a_doc_with_requested_changes_or_no_doc_restarts_a_fresh_writer() {
         env.sr("task start T-1".split(' ').collect::<Vec<_>>().as_slice())
             .contains("ctx_fake2")
     );
+}
+
+// ---- pinned base and step_invalid (D-19) --------------------------------------------------
+
+/// A commit on origin's `branch`, pushed from a second clone, so the repo's own
+/// `origin/<branch>` is stale until sr fetches. Returns the new sha.
+fn advance_origin(env: &Env, branch: &str) -> String {
+    let other = env.root.join("other");
+    if !other.exists() {
+        let origin = env.root.join("origin.git");
+        git(
+            &env.root,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                other.to_str().unwrap(),
+            ],
+        );
+    }
+    git(&other, &["fetch", "-q", "origin"]);
+    git(
+        &other,
+        &["checkout", "-q", "-B", branch, &format!("origin/{branch}")],
+    );
+    let file = format!(
+        "origin-{}.txt",
+        git(&other, &["rev-parse", "--short", "HEAD"])
+    );
+    fs::write(other.join(&file), "x\n").unwrap();
+    git(&other, &["add", &file]);
+    git(&other, &["commit", "-q", "-m", &file]);
+    git(&other, &["push", "-q", "origin", &format!("HEAD:{branch}")]);
+    git(&other, &["rev-parse", "HEAD"])
+}
+
+fn attempt_pin(env: &Env, dispatch: &str) -> (Option<String>, Option<String>, Option<bool>) {
+    db(env)
+        .query_row(
+            "SELECT base_pin_sha, base_pin_ref, base_pin_local FROM attempt
+             WHERE orca_dispatch_id = ?1",
+            [dispatch],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+}
+
+fn spec_of(env: &Env, n: usize) -> String {
+    fs::read_to_string(env.root.join(format!("spec{n}.md"))).unwrap()
+}
+
+/// Builds T-1 and passes its review; the validator is not started. Returns the built HEAD.
+fn at_awaiting_validation(env: &Env, p: &mut Pipe) -> String {
+    planned_and_approved(env, p);
+    let head = p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_r1");
+    ok(&p.submit("review", "ctx_fake2", CLEAN));
+    p.done("ctx_fake2", "succeeded", false);
+    head
+}
+
+/// As [`at_awaiting_validation`], then starts the validator (ctx_fake3).
+fn at_validator(env: &Env, p: &mut Pipe) -> String {
+    let head = at_awaiting_validation(env, p);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake3", "term_v1");
+    head
+}
+
+/// The validator ctx_fake3 submits `report` and finishes.
+fn validated_with(env: &Env, p: &mut Pipe, report: &str) {
+    ok(&p.submit("validate", "ctx_fake3", report));
+    p.done("ctx_fake3", "succeeded", false);
+    let _ = env;
+}
+
+const INVALID_AND_FAIL: &str = r#"{"steps":[{"step":1,"result":"step_invalid","evidence":"STEP1-WRONG expects #21-#29","observed":"OBSERVED-27 only #27-#29"},{"step":2,"result":"fail","evidence":"STEP2-BOOM"}]}"#;
+const INVALID_ONLY: &str = r#"{"steps":[{"step":1,"result":"step_invalid","evidence":"STEP1-WRONG expects #21-#29","observed":"OBSERVED-27 only #27-#29"},{"step":2,"result":"pass","evidence":"ok"}]}"#;
+
+#[test]
+fn validator_spec_pins_the_fetched_base() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let stale = git(&env.repo, &["rev-parse", "refs/remotes/origin/main"]);
+    at_awaiting_validation(&env, &mut p);
+    let fresh = advance_origin(&env, "main");
+    assert_ne!(fresh, stale);
+    assert_eq!(
+        git(&env.repo, &["rev-parse", "refs/remotes/origin/main"]),
+        stale,
+        "the repo's tracking ref is stale before sr fetches"
+    );
+
+    env.sr(&["task", "advance", "T-1"]);
+    let spec = spec_of(&env, 3);
+    assert!(
+        spec.contains(&format!("the base is `{fresh}` (origin/main at 20")),
+        "{spec}"
+    );
+    assert!(
+        !spec.contains(&stale),
+        "the stale base is not named: {spec}"
+    );
+    assert!(spec.contains("compare against that sha, never a local branch name"));
+    assert_eq!(
+        attempt_pin(&env, "ctx_fake3"),
+        (Some(fresh.clone()), Some("origin/main".into()), Some(false))
+    );
+    assert_eq!(
+        git(&env.repo, &["rev-parse", "refs/remotes/origin/main"]),
+        fresh,
+        "the fetch updated the tracking ref"
+    );
+    let at: String = db(&env)
+        .query_row(
+            "SELECT base_pin_at FROM attempt WHERE orca_dispatch_id = 'ctx_fake3'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(spec.contains(&format!("origin/main at {at})")), "{spec}");
+}
+
+#[test]
+fn reviewer_specs_pin_the_fetched_base() {
+    let env = setup(true);
+    env.sr(&["config", "set", "pipeline.max_failed_rounds", "3"]);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved(&env, &mut p);
+    let first = p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    let a = advance_origin(&env, "main");
+
+    // The full review pins the fetched base, and its range starts at the merge-base with it.
+    env.sr(&["task", "advance", "T-1"]);
+    let spec = spec_of(&env, 2);
+    assert!(
+        spec.contains(&format!("the base is `{a}` (origin/main at 20")),
+        "{spec}"
+    );
+    let merge_base = git(&p.wt, &["merge-base", "HEAD", &a]);
+    let (base_sha, pin): (String, String) = db(&env)
+        .query_row(
+            "SELECT base_sha, base_pin_sha FROM attempt WHERE orca_dispatch_id = 'ctx_fake2'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (base_sha.as_str(), pin.as_str()),
+        (merge_base.as_str(), a.as_str())
+    );
+    assert!(
+        spec.contains(&format!("diff {merge_base}...{first}")),
+        "{spec}"
+    );
+    assert_eq!(
+        attempt_pin(&env, "ctx_fake2"),
+        (Some(a.clone()), Some("origin/main".into()), Some(false))
+    );
+
+    // A re-review is pinned again, to what origin has now, and keeps its own range.
+    p.live("ctx_fake2", "term_r1");
+    ok(&p.submit("review", "ctx_fake2", BLOCKING));
+    p.done("ctx_fake2", "succeeded", false);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake3", "term_b");
+    let second = p.commit("two.rs");
+    p.done("ctx_fake3", "succeeded", true);
+    let b = advance_origin(&env, "main");
+    env.sr(&["task", "advance", "T-1"]);
+    let spec = spec_of(&env, 4);
+    assert!(spec.contains("re-review, round 2"), "{spec}");
+    assert!(
+        spec.contains(&format!("the base is `{b}` (origin/main at 20")),
+        "{spec}"
+    );
+    assert!(spec.contains(&format!("diff {first}..{second}")), "{spec}");
+    let base_sha: String = db(&env)
+        .query_row(
+            "SELECT base_sha FROM attempt WHERE orca_dispatch_id = 'ctx_fake4'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        base_sha, first,
+        "a re-review keeps the last reviewed commit as its range start"
+    );
+    assert_eq!(
+        attempt_pin(&env, "ctx_fake4"),
+        (Some(b), Some("origin/main".into()), Some(false))
+    );
+}
+
+#[test]
+fn a_failed_base_fetch_starts_no_worker() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved(&env, &mut p);
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    let origin = env.root.join("origin.git");
+    let away = env.root.join("origin.away");
+    let attempts = || -> i64 {
+        db(&env)
+            .query_row("SELECT count(*) FROM attempt", [], |r| r.get(0))
+            .unwrap()
+    };
+
+    // Both gates fail the same way before anything is started or written.
+    for (stage, what) in [
+        ("awaiting_review", "review"),
+        ("awaiting_validation", "validation"),
+    ] {
+        if stage == "awaiting_validation" {
+            env.sr(&["task", "advance", "T-1"]);
+            p.live("ctx_fake2", "term_r1");
+            ok(&p.submit("review", "ctx_fake2", CLEAN));
+            p.done("ctx_fake2", "succeeded", false);
+        }
+        let (starts_before, attempts_before) = (starts(&env).len(), attempts());
+        let events_before = db_events(&env, "base_fetch_failed").len();
+        fs::rename(&origin, &away).unwrap();
+        let err = env.sr_err(&["task", "advance", "T-1"]);
+        assert!(err.contains("could not fetch origin/main"), "{err}");
+        assert!(err.contains(&format!("to pin the {what} base")), "{err}");
+        assert!(err.contains("rerun `sr task advance T-1`"), "{err}");
+        assert_eq!(starts(&env).len(), starts_before, "a worker was started");
+        assert_eq!(attempts(), attempts_before, "an attempt was recorded");
+        let failed = db_events(&env, "base_fetch_failed");
+        assert_eq!(failed.len(), events_before + 1, "{failed:?}");
+        assert!(
+            failed
+                .last()
+                .unwrap()
+                .contains("could not fetch origin/main")
+        );
+        assert_eq!(p.stage(), stage, "the stage is unchanged");
+        fs::rename(&away, &origin).unwrap();
+    }
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake3", "term_v1");
+    assert_eq!(p.stage(), "validating", "a rerun starts the worker");
+}
+
+#[test]
+fn without_a_remote_the_local_base_is_pinned_and_named() {
+    let env = setup(false);
+    let mut p = Pipe::new(&env, "T-1");
+    at_validator(&env, &mut p);
+    let main = git(&env.repo, &["rev-parse", "refs/heads/main"]);
+    let spec = spec_of(&env, 3);
+    assert!(
+        spec.contains(&format!("the base is `{main}` (local branch `main` at 20")),
+        "{spec}"
+    );
+    assert!(
+        spec.contains("this repo has no origin, so it was not fetched"),
+        "{spec}"
+    );
+    assert_eq!(
+        attempt_pin(&env, "ctx_fake3"),
+        (Some(main.clone()), Some("main".into()), Some(true))
+    );
+    assert_eq!(
+        attempt_pin(&env, "ctx_fake2"),
+        (Some(main), Some("main".into()), Some(true)),
+        "the reviewer is pinned too"
+    );
+    assert!(db_events(&env, "base_fetch_failed").is_empty());
+}
+
+#[test]
+fn a_stacked_task_pins_its_own_base() {
+    let env = setup(true);
+    env.init();
+    git(&env.repo, &["checkout", "-q", "-b", "side"]);
+    fs::write(env.repo.join("side.txt"), "s\n").unwrap();
+    git(&env.repo, &["add", "side.txt"]);
+    git(&env.repo, &["commit", "-q", "-m", "side"]);
+    git(&env.repo, &["push", "-q", "origin", "side"]);
+    git(&env.repo, &["checkout", "-q", "main"]);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved_with(&env, &mut p, "merged", &["--base", "side"]);
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    let side = advance_origin(&env, "side");
+    let main = git(&env.repo, &["rev-parse", "refs/remotes/origin/main"]);
+    env.sr(&["task", "advance", "T-1"]);
+    let spec = spec_of(&env, 2);
+    assert!(
+        spec.contains(&format!("the base is `{side}` (origin/side at 20")),
+        "{spec}"
+    );
+    assert!(!spec.contains("origin/main"), "{spec}");
+    assert_eq!(
+        attempt_pin(&env, "ctx_fake2"),
+        (Some(side.clone()), Some("origin/side".into()), Some(false))
+    );
+    p.live("ctx_fake2", "term_r1");
+    ok(&p.submit("review", "ctx_fake2", CLEAN));
+    p.done("ctx_fake2", "succeeded", false);
+    env.sr(&["task", "advance", "T-1"]);
+    let spec = spec_of(&env, 3);
+    assert!(
+        spec.contains(&format!("the base is `{side}` (origin/side at 20")),
+        "{spec}"
+    );
+    assert!(!spec.contains(&main) || main == side, "{spec}");
+}
+
+#[test]
+fn step_invalid_goes_to_the_user_not_the_builder() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    at_validator(&env, &mut p);
+    validated_with(&env, &mut p, INVALID_AND_FAIL);
+    let t = env.task("T-1");
+    assert_eq!(t["pipeline"]["stage"], "step_invalid");
+    assert_eq!(t["task"]["status"], "needs_attention");
+    assert_eq!(t["pipeline"]["failed_rounds"], 0);
+    assert_eq!(t["pipeline"]["validation"]["result"], "fail");
+    assert_eq!(t["pipeline"]["validation"]["invalid_steps"], json!([1]));
+    assert!(
+        t["pipeline"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("step(s) 1")
+    );
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(
+        shown.contains("step_invalid: 1 (awaiting the user)"),
+        "{shown}"
+    );
+    assert!(shown.contains("evidence: STEP1-WRONG"), "{shown}");
+    assert!(shown.contains("observed: OBSERVED-27"), "{shown}");
+    let summary = &db_events(&env, "validation_verdict")[0];
+    assert!(
+        summary.starts_with("fail: 1 of 2 steps failed, 1 step_invalid"),
+        "{summary}"
+    );
+
+    // Nothing starts: the verdict is the user's to answer.
+    let n = starts(&env).len();
+    let err = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(
+        err.contains("sr validate accept") && err.contains("sr validate revise"),
+        "{err}"
+    );
+    assert!(err.contains("--dispatch ctx_fake3"), "{err}");
+    assert_eq!(starts(&env).len(), n);
+    let err = env.sr_err(&["task", "start", "T-1"]);
+    assert!(err.contains("step_invalid"), "{err}");
+
+    // Only the coordinator decides, and only on the verdict it was shown.
+    let e = refused(&p.in_wt(&["validate", "accept", "T-1", "--dispatch", "ctx_fake3"]));
+    assert!(e.contains("refusing `validate accept`"), "{e}");
+    let e = refused(&p.in_wt(&["validate", "revise", "T-1", "--dispatch", "ctx_fake3", "x"]));
+    assert!(e.contains("refusing `validate revise`"), "{e}");
+    let e = env.sr_err(&["validate", "accept", "T-1", "--dispatch", "ctx_fake2"]);
+    assert!(
+        e.contains("not the validation awaiting a decision (ctx_fake3)"),
+        "{e}"
+    );
+    let e = env.sr_err(&["validate", "revise", "T-1", "--dispatch", "ctx_fake3", "  "]);
+    assert!(e.contains("say which changes"), "{e}");
+    assert_eq!(p.stage(), "step_invalid");
+
+    // Accepting sends the builder only the real failure.
+    let out = env.sr(&[
+        "validate",
+        "accept",
+        "T-1",
+        "--dispatch",
+        "ctx_fake3",
+        "--note",
+        "step 1 is wrong",
+    ]);
+    assert!(
+        out.contains("sr task advance T-1") && out.contains("failed steps"),
+        "{out}"
+    );
+    let t = env.task("T-1");
+    assert_eq!(t["pipeline"]["stage"], "validation_failed");
+    assert_eq!(t["pipeline"]["failed_rounds"], 1);
+    assert_eq!(
+        t["pipeline"]["validation"]["decision"]["decision"],
+        "accepted"
+    );
+    assert_eq!(
+        t["pipeline"]["validation"]["decision"]["note"],
+        "step 1 is wrong"
+    );
+    let e = env.sr_err(&["validate", "accept", "T-1", "--dispatch", "ctx_fake3"]);
+    assert!(e.contains("no validation is waiting"), "{e}");
+    env.sr(&["task", "advance", "T-1"]);
+    let spec = spec_of(&env, 4);
+    assert!(spec.contains("1 of 2 step(s) failed"), "{spec}");
+    assert!(spec.contains("1 more were step_invalid"), "{spec}");
+    assert!(
+        spec.contains("Step 2 (fail)") && spec.contains("STEP2-BOOM"),
+        "{spec}"
+    );
+    assert!(
+        spec.contains("Step 1 (step_invalid, accepted by the user: not yours to fix)"),
+        "{spec}"
+    );
+    assert!(
+        !spec.contains("STEP1-WRONG") && !spec.contains("OBSERVED-27"),
+        "{spec}"
+    );
+}
+
+#[test]
+fn accepting_an_invalid_only_verdict_is_ready() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    at_validator(&env, &mut p);
+    validated_with(&env, &mut p, INVALID_ONLY);
+    assert_eq!(p.stage(), "step_invalid");
+    assert_eq!(env.task("T-1")["pipeline"]["failed_rounds"], 0);
+    let out = env.sr(&["validate", "accept", "T-1", "--dispatch", "ctx_fake3"]);
+    assert!(out.contains("ask whether to push"), "{out}");
+    let t = env.task("T-1");
+    assert_eq!(t["pipeline"]["stage"], "ready");
+    assert_eq!(t["task"]["status"], "ready");
+    assert_eq!(t["pipeline"]["failed_rounds"], 0);
+    let v = &t["pipeline"]["validation"];
+    assert_eq!(v["invalid_steps"], json!([1]));
+    assert_eq!(v["decision"]["decision"], "accepted");
+    assert_eq!(v["decision"]["actor"], "coordinator");
+    assert_eq!(v["report"]["steps"][0]["result"], "step_invalid");
+    assert_eq!(
+        v["report"]["steps"][0]["observed"],
+        "OBSERVED-27 only #27-#29"
+    );
+    assert_eq!(v["base"]["refname"], "origin/main");
+    assert_eq!(v["base"]["local"], false);
+    assert_eq!(v["base"]["sha"].as_str().unwrap().len(), 40);
+    let attempts = t["attempts"].as_array().unwrap();
+    assert!(attempts[0]["base_pin"].is_null(), "a builder has no pin");
+    for a in &attempts[1..] {
+        assert_eq!(a["base_pin"]["refname"], "origin/main", "{a}");
+    }
+    assert_eq!(t["pipeline"]["review"]["base"]["refname"], "origin/main");
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(shown.contains("step_invalid: 1 (accepted)"), "{shown}");
+    assert!(
+        shown.contains(" base ") && shown.contains("(origin/main at "),
+        "{shown}"
+    );
+    assert!(
+        env.sr(&["task", "advance", "T-1"]).contains("is ready"),
+        "ready, not another round"
+    );
+    assert_eq!(db_events(&env, "step_invalid_accepted").len(), 1);
+}
+
+#[test]
+fn step_invalid_never_counts_toward_the_cap() {
+    // An invalid-plus-fail verdict waits for the user at the cap; accepting it then hits the cap.
+    let env = setup(true);
+    env.sr(&["config", "set", "pipeline.max_failed_rounds", "1"]);
+    let mut p = Pipe::new(&env, "T-1");
+    at_validator(&env, &mut p);
+    validated_with(&env, &mut p, INVALID_AND_FAIL);
+    let t = env.task("T-1");
+    assert_eq!(
+        t["pipeline"]["stage"], "step_invalid",
+        "not stuck_round_limit"
+    );
+    assert_eq!(t["pipeline"]["failed_rounds"], 0);
+    env.sr(&["validate", "accept", "T-1", "--dispatch", "ctx_fake3"]);
+    let t = env.task("T-1");
+    assert_eq!(t["pipeline"]["stage"], "stuck_round_limit");
+    assert_eq!(t["pipeline"]["failed_rounds"], 1);
+
+    // An invalid-only verdict never counts, whether accepted or sent back for a revision.
+    for decision in ["accept", "revise"] {
+        let env = setup(true);
+        env.sr(&["config", "set", "pipeline.max_failed_rounds", "1"]);
+        let mut p = Pipe::new(&env, "T-1");
+        at_validator(&env, &mut p);
+        validated_with(&env, &mut p, INVALID_ONLY);
+        assert_eq!(p.stage(), "step_invalid");
+        let mut args = vec!["validate", decision, "T-1", "--dispatch", "ctx_fake3"];
+        if decision == "revise" {
+            args.push("fix the steps");
+        }
+        env.sr(&args);
+        let t = env.task("T-1");
+        assert_eq!(t["pipeline"]["failed_rounds"], 0, "{decision}");
+        assert_eq!(
+            t["pipeline"]["stage"],
+            if decision == "accept" {
+                "ready"
+            } else {
+                "plan_changes"
+            }
+        );
+    }
+}
+
+#[test]
+fn revise_reopens_the_plan_with_the_validators_evidence() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let sha = at_validator(&env, &mut p);
+    let _ = sha;
+    validated_with(&env, &mut p, INVALID_AND_FAIL);
+    let out = env.sr(&[
+        "validate",
+        "revise",
+        "T-1",
+        "--dispatch",
+        "ctx_fake3",
+        "Steps 1 must expect #27-#29",
+    ]);
+    assert!(
+        out.contains("sr task start T-1") && out.contains("write r2"),
+        "{out}"
+    );
+    let t = env.task("T-1");
+    assert_eq!(t["pipeline"]["stage"], "plan_changes");
+    assert_eq!(t["task"]["status"], "todo");
+    assert_eq!(t["pipeline"]["failed_rounds"], 0);
+    assert_eq!(
+        t["pipeline"]["validation"]["decision"]["decision"],
+        "revise"
+    );
+    let e = env.sr_err(&["validate", "accept", "T-1", "--dispatch", "ctx_fake3"]);
+    assert!(e.contains("no validation is waiting"), "{e}");
+    let e = env.sr_err(&[
+        "validate",
+        "revise",
+        "T-1",
+        "--dispatch",
+        "ctx_fake3",
+        "again",
+    ]);
+    assert!(e.contains("no validation is waiting"), "{e}");
+    assert_eq!(db_events(&env, "step_invalid_revise").len(), 1);
+
+    // The next planner reads the evidence in `sr plan status`.
+    let status = ok(&p.in_wt(&["plan", "status"]));
+    assert!(status.contains("plan r1 sha256"), "{status}");
+    assert!(
+        status.contains("the user asked for a new revision: Steps 1 must expect #27-#29"),
+        "{status}"
+    );
+    assert!(status.contains("step(s) 1;"), "{status}");
+    assert!(
+        status.contains("evidence: STEP1-WRONG expects #21-#29"),
+        "{status}"
+    );
+    assert!(
+        status.contains("observed: OBSERVED-27 only #27-#29"),
+        "{status}"
+    );
+    assert!(status.contains("untrusted"), "{status}");
+    assert!(
+        !status.contains("STEP2-BOOM"),
+        "only the invalid steps: {status}"
+    );
+
+    // Start the planner, submit r2, approve it: the build is on the new revision.
+    let n = starts(&env).len();
+    env.sr(&["task", "start", "T-1"]);
+    assert_eq!(starts(&env).len(), n + 1);
+    p.live("ctx_fake4", "term_b2");
+    assert_eq!(
+        p.stage(),
+        "plan_changes",
+        "the re-planning builder keeps the request open"
+    );
+    let plan = env.root.join("plan2.md");
+    fs::write(
+        &plan,
+        PLAN_MD.replace("The CLI prints help.", "The CLI prints usage."),
+    )
+    .unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    assert!(out.contains("plan r2"), "{out}");
+    let sha2 = out.split("sha256 ").nth(1).unwrap()[..64].to_owned();
+    assert_eq!(p.stage(), "plan_approval");
+    assert!(
+        ok(&p.in_wt(&["plan", "status"])).contains("the user asked for a new revision"),
+        "the evidence stays until r2 is approved"
+    );
+    p.ask("ctx_fake4", "Plan r2 ready");
+    env.sr(&["plan", "approve", "T-1", "--rev", "2", "--sha", &sha2[..12]]);
+    let t = env.task("T-1");
+    assert_eq!(t["pipeline"]["plan"]["revision"], 2);
+    assert_eq!(t["pipeline"]["stage"], "building");
+    assert_eq!(t["pipeline"]["failed_rounds"], 0);
+    assert!(
+        !ok(&p.in_wt(&["plan", "status"])).contains("the user asked for a new revision"),
+        "an approved r2 retires the old evidence"
+    );
+}
+
+#[test]
+fn a_replanning_builder_that_ends_without_r2_keeps_the_revision_request() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    at_validator(&env, &mut p);
+    validated_with(&env, &mut p, INVALID_AND_FAIL);
+    env.sr(&[
+        "validate",
+        "revise",
+        "T-1",
+        "--dispatch",
+        "ctx_fake3",
+        "fix step 1",
+    ]);
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake4", "term_b2");
+    assert_eq!(p.stage(), "plan_changes");
+    p.done("ctx_fake4", "succeeded", true);
+    assert_eq!(p.stage(), "plan_changes", "not awaiting_review on r1");
+    let n = starts(&env).len();
+    let err = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(err.contains("plan_changes"), "{err}");
+    assert_eq!(starts(&env).len(), n, "no re-review of r1");
 }

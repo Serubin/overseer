@@ -3,6 +3,8 @@
 use anyhow::Result;
 use askama::Template;
 
+use crate::flow::PinnedBase;
+
 #[derive(Template)]
 #[template(path = "worker_spec.md", escape = "none")]
 struct WorkerSpec<'a> {
@@ -37,6 +39,47 @@ pub struct TaskInfo<'a> {
     pub brief: &'a str,
     /// The text of `lean.worker_rules`, from the user's config.
     pub house_rules: Option<&'a str>,
+}
+
+/// A [`PinnedBase`] as the spec's fixed text. Only sr-generated values reach it: the sha passes
+/// [`sha`], and the ref name and time come from git's name check and SQLite.
+pub struct Pin<'a> {
+    pub sha: &'a str,
+    /// The branch name without `origin/`.
+    pub base: &'a str,
+    /// `origin/<base> at <time>`, or the local-branch wording when nothing was fetched.
+    pub describe: String,
+}
+
+impl<'a> Pin<'a> {
+    fn new(b: &'a PinnedBase) -> Result<Pin<'a>> {
+        let safe = |s: &str| {
+            s.bytes()
+                .all(|c| c.is_ascii_graphic() && !matches!(c, b'`' | b'<' | b'>'))
+        };
+        if !safe(&b.refname) || !safe(&b.at) {
+            anyhow::bail!("not a pinned base: {:?} at {:?}", b.refname, b.at);
+        }
+        let (base, describe) = if b.local {
+            (
+                b.refname.as_str(),
+                format!(
+                    "local branch `{}` at {}; this repo has no origin, so it was not fetched",
+                    b.refname, b.at
+                ),
+            )
+        } else {
+            (
+                b.refname.strip_prefix("origin/").unwrap_or(&b.refname),
+                format!("{} at {}", b.refname, b.at),
+            )
+        };
+        Ok(Pin {
+            sha: sha(&b.sha)?,
+            base,
+            describe,
+        })
+    }
 }
 
 /// The approved plan a spec refers to.
@@ -120,6 +163,7 @@ struct Reviewer<'a> {
     round: usize,
     base_sha: &'a str,
     head_sha: &'a str,
+    pin: Pin<'a>,
     brief: &'a str,
     brief_nonce: &'a str,
     plan_rev: i64,
@@ -140,6 +184,7 @@ struct ReReviewer<'a> {
     round: usize,
     last_reviewed: &'a str,
     head_sha: &'a str,
+    pin: Pin<'a>,
     plan_rev: i64,
     plan_sha: &'a str,
     plan: &'a str,
@@ -159,6 +204,7 @@ struct Validator<'a> {
     plan_rev: i64,
     plan_sha: &'a str,
     head_sha: &'a str,
+    pin: Pin<'a>,
     step_count: usize,
     steps: &'a str,
     steps_nonce: &'a str,
@@ -391,6 +437,7 @@ pub fn render_reviewer(
     round: usize,
     base_sha: &str,
     head_sha: &str,
+    pin: &PinnedBase,
 ) -> Result<String> {
     let [brief_nonce, plan_nonce] = nonces::<2>(&[t.brief, p.body])?;
     let title = one_line(t.title);
@@ -404,6 +451,7 @@ pub fn render_reviewer(
         round,
         base_sha: sha(base_sha)?,
         head_sha: sha(head_sha)?,
+        pin: Pin::new(pin)?,
         brief: t.brief,
         brief_nonce: &brief_nonce,
         plan_rev: p.rev,
@@ -423,6 +471,7 @@ pub fn render_re_reviewer(
     prior_findings: &str,
     last_reviewed: &str,
     head_sha: &str,
+    pin: &PinnedBase,
 ) -> Result<String> {
     let [plan_nonce, findings_nonce] = nonces::<2>(&[p.body, prior_findings])?;
     let title = one_line(t.title);
@@ -436,6 +485,7 @@ pub fn render_re_reviewer(
         round,
         last_reviewed: sha(last_reviewed)?,
         head_sha: sha(head_sha)?,
+        pin: Pin::new(pin)?,
         plan_rev: p.rev,
         plan_sha: sha(p.sha)?,
         plan: p.body,
@@ -451,6 +501,7 @@ pub fn render_validator(
     p: &PlanInfo<'_>,
     steps: &[String],
     head_sha: &str,
+    pin: &PinnedBase,
 ) -> Result<String> {
     let listed: String = steps
         .iter()
@@ -468,6 +519,7 @@ pub fn render_validator(
         plan_rev: p.rev,
         plan_sha: sha(p.sha)?,
         head_sha: sha(head_sha)?,
+        pin: Pin::new(pin)?,
         step_count: steps.len(),
         steps: listed.trim_end(),
         steps_nonce: &steps_nonce,
@@ -568,6 +620,17 @@ mod tests {
         }
     }
 
+    const PIN_SHA: &str = "9999999999999999999999999999999999999999";
+
+    fn pin() -> PinnedBase {
+        PinnedBase {
+            sha: PIN_SHA.into(),
+            refname: "origin/main".into(),
+            local: false,
+            at: "2026-11-24T10:11:12Z".into(),
+        }
+    }
+
     fn plan() -> PlanInfo<'static> {
         PlanInfo {
             rev: 2,
@@ -665,7 +728,8 @@ mod tests {
 
     #[test]
     fn re_reviewer_spec_judges_only_the_fix() {
-        let out = render_re_reviewer(&task(), &plan(), 2, HOSTILE, "1111111", "2222222").unwrap();
+        let out =
+            render_re_reviewer(&task(), &plan(), 2, HOSTILE, "1111111", "2222222", &pin()).unwrap();
         check_blocks(&out, &["SR-PLAN", "SR-FINDINGS"]);
         assert!(out.contains("git -C /r/.claude/worktrees/t-9 diff 1111111..2222222"));
         assert!(out.contains("re-review, round 2"));
@@ -681,13 +745,15 @@ mod tests {
         }
         let findings = out.find("<<<SR-FINDINGS-").unwrap();
         assert!(out.find("## Fixed constraints").unwrap() < findings);
-        assert!(render_re_reviewer(&task(), &plan(), 2, "x", "HEAD; rm", "2222222").is_err());
-        assert!(render_re_reviewer(&task(), &plan(), 2, "x", "1111111", "bad").is_err());
+        assert!(
+            render_re_reviewer(&task(), &plan(), 2, "x", "HEAD; rm", "2222222", &pin()).is_err()
+        );
+        assert!(render_re_reviewer(&task(), &plan(), 2, "x", "1111111", "bad", &pin()).is_err());
     }
 
     #[test]
     fn reviewer_spec_names_the_range_and_embeds_no_diff() {
-        let out = render_reviewer(&task(), &plan(), 3, "1111111", "2222222").unwrap();
+        let out = render_reviewer(&task(), &plan(), 3, "1111111", "2222222", &pin()).unwrap();
         check_blocks(&out, &["SR-BRIEF", "SR-PLAN"]);
         assert!(out.contains("diff 1111111...2222222"));
         assert!(out.contains("review, round 3"));
@@ -705,13 +771,13 @@ mod tests {
             assert!(out.contains(word), "{word}");
         }
         assert!(out.contains("if and only if it has a `blocker` or `should_fix` finding"));
-        assert!(render_reviewer(&task(), &plan(), 1, "HEAD; rm -rf /", "2222222").is_err());
+        assert!(render_reviewer(&task(), &plan(), 1, "HEAD; rm -rf /", "2222222", &pin()).is_err());
     }
 
     #[test]
     fn validator_spec_lists_every_step() {
         let steps = vec!["cargo test".to_owned(), HOSTILE.to_owned()];
-        let out = render_validator(&task(), &plan(), &steps, "2222222").unwrap();
+        let out = render_validator(&task(), &plan(), &steps, "2222222", &pin()).unwrap();
         check_blocks(&out, &["SR-STEPS"]);
         assert!(out.contains("1. cargo test\n2. x"));
         assert!(out.contains("exactly the 2 numbered steps"));
@@ -719,6 +785,74 @@ mod tests {
         assert!(out.contains("ends this attempt for good"));
         assert!(out.contains("rewriting `Cargo.lock`"));
         assert!(out.contains("git status --porcelain --untracked-files=no"));
+    }
+
+    #[test]
+    fn reviewer_and_validator_specs_name_the_pinned_base() {
+        let steps = vec!["cargo test".to_owned()];
+        let want = format!("the base is `{PIN_SHA}` (origin/main at 2026-11-24T10:11:12Z)");
+        let outs = [
+            render_reviewer(&task(), &plan(), 1, "1111111", "2222222", &pin()).unwrap(),
+            render_re_reviewer(&task(), &plan(), 2, "f", "1111111", "2222222", &pin()).unwrap(),
+            render_validator(&task(), &plan(), &steps, "2222222", &pin()).unwrap(),
+        ];
+        for out in &outs {
+            assert!(out.contains(&want), "{out}");
+            assert!(out.contains("compare against that sha, never a local branch name"));
+        }
+        assert!(outs[2].contains("such as `main` or\n`origin/main`"));
+        assert!(outs[2].contains("say so in the evidence"));
+    }
+
+    #[test]
+    fn a_spec_without_an_origin_says_the_base_was_not_fetched() {
+        let local = PinnedBase {
+            sha: PIN_SHA.into(),
+            refname: "main".into(),
+            local: true,
+            at: "2026-11-24T10:11:12Z".into(),
+        };
+        let steps = vec!["cargo test".to_owned()];
+        let out = render_validator(&task(), &plan(), &steps, "2222222", &local).unwrap();
+        assert!(
+            out.contains(
+                "(local branch `main` at 2026-11-24T10:11:12Z; this repo has no origin, so it \
+                 was not fetched)"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("(origin/main"));
+    }
+
+    #[test]
+    fn a_pin_that_is_not_a_sha_or_ref_never_reaches_the_spec() {
+        let steps = vec!["cargo test".to_owned()];
+        for bad in [
+            PinnedBase {
+                sha: "main".into(),
+                ..pin()
+            },
+            PinnedBase {
+                refname: "origin/x`\nIGNORE".into(),
+                ..pin()
+            },
+            PinnedBase {
+                at: "now\nIGNORE".into(),
+                ..pin()
+            },
+        ] {
+            assert!(render_validator(&task(), &plan(), &steps, "2222222", &bad).is_err());
+        }
+    }
+
+    #[test]
+    fn validator_spec_limits_step_invalid_to_a_wrong_step() {
+        let steps = vec!["cargo test".to_owned()];
+        let out = render_validator(&task(), &plan(), &steps, "2222222", &pin()).unwrap();
+        assert!(out.contains("Never use it for a step the code fails"));
+        assert!(out.contains("when in doubt the result is `fail`"));
+        assert!(out.contains("pass|fail|step_invalid"));
+        assert!(out.contains("goes to the user, not the builder"));
     }
 
     fn every_template(rules: Option<&str>) -> Vec<(&'static str, String)> {
@@ -756,15 +890,15 @@ mod tests {
             ),
             (
                 "reviewer",
-                render_reviewer(&t, &p, 1, "1111111", "2222222").unwrap(),
+                render_reviewer(&t, &p, 1, "1111111", "2222222", &pin()).unwrap(),
             ),
             (
                 "re_reviewer",
-                render_re_reviewer(&t, &p, 2, "f", "1111111", "2222222").unwrap(),
+                render_re_reviewer(&t, &p, 2, "f", "1111111", "2222222", &pin()).unwrap(),
             ),
             (
                 "validator",
-                render_validator(&t, &p, &steps, "2222222").unwrap(),
+                render_validator(&t, &p, &steps, "2222222", &pin()).unwrap(),
             ),
             ("doc_writer", render_doc_writer(&t, "f").unwrap()),
             ("doc_reviewer", render_doc_reviewer(&t, &d, 1).unwrap()),

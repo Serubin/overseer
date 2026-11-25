@@ -236,8 +236,9 @@ state change goes through `sr`.
    earlier approval and needs its own. Changes requested after the worker ended leave the
    task `todo`; `sr task start T-1` restarts it to revise the plan.
 3. **Build.** The builder implements the approved plan, commits, and sends `worker_done`.
-4. **Review.** `sr task advance T-1` checks the worktree is clean and starts a fresh reviewer
-   on the commits from the trunk to `HEAD`, judged against the plan's Scope. The reviewer never
+4. **Review.** `sr task advance T-1` checks the worktree is clean, pins the base (below) and
+   starts a fresh reviewer on the commits from the merge-base with it to `HEAD`, judged against
+   the plan's Scope. The reviewer never
    edits code. It submits JSON with `sr review submit --dispatch <id> --file report.json`:
    `{"result":"pass|fail","findings":[...]}`, each finding rated `blocker`, `should_fix`,
    `minor` or `follow_up`. A review fails if and only if it has a `blocker` or `should_fix`
@@ -258,15 +259,49 @@ state change goes through `sr`.
    `follow_up`. If the last reviewed commit is no longer an ancestor of `HEAD` (the builder
    amended or rebased), sr prints that and runs a full review on the `reviewer` setting.
 5. **Validation gate.** Once a review passes, `sr task advance` starts a fresh validator at the
-   reviewed commit. It runs every VALIDATION step and submits one result per step with
-   `sr validate submit`. All must pass. A failure goes back to the builder, and review runs
-   again before the gate.
+   reviewed commit, with the base pinned (below). It runs every VALIDATION step and submits one
+   result per step with `sr validate submit`: `pass`, `fail` or `step_invalid`. All must pass.
+   A failure goes back to the builder, and review runs again before the gate. `step_invalid`
+   goes to the user instead (below).
 6. **Ready.** A passed gate makes the task `ready`. Ask the user about push and PR. A commit
    after the gate (seen by `sr task show` or `sr task advance`) sends the task back to review.
 
+**Pinned base.** Before it starts a reviewer, re-reviewer or validator, `sr task advance`
+fetches the task's base (`--base` at `sr task start`, else the repo's default) from origin
+and puts the exact commit in the spec: "the base is `<sha>` (origin/main at 2026-11-24T10:11:12Z);
+compare against that sha, never a local branch name". A validator step that says "diff against
+`main`" is judged against that sha, not a stale local branch. The sha is recorded on the attempt
+and shown by `sr task show` (and in `--json`, as `base` on the review and validation and
+`base_pin` on each attempt). A repo with no origin pins the local branch, and the spec says it
+was not fetched. If the fetch fails or takes over 60 seconds, `sr task advance` fails with
+`could not fetch origin/<base>`, records `base_fetch_failed`, and starts nothing: fix the
+remote and rerun it. There is no fallback to a stale tracking ref.
+
+**`step_invalid`.** A validator marks a step `step_invalid` only when the step itself is
+wrong: it expects something the plan's own facts contradict, or cannot be run as written
+(never for a step the code fails). Its evidence says which, and an optional `observed` holds
+what the step showed when run correctly. A verdict with a `step_invalid` step is stage
+`step_invalid` (`needs_attention`) and never goes to the builder. The coordinator shows the
+user each step, its evidence and `observed`, and any real failures in the same verdict, then
+records the answer for that validator:
+
+```sh
+sr validate accept T-1 --dispatch ctx_abc [--note "step 9's range is wrong"]
+sr validate revise T-1 --dispatch ctx_abc "Steps 9 and 10 must expect #27-#29"
+```
+
+Accept leaves the plan as it is: real failures in the verdict go to the builder at the next
+`sr task advance` (which tells it the `step_invalid` steps are not its to fix), or, with none,
+the task is `ready`. Revise puts the task at `plan_changes`: `sr task start T-1` starts the
+planner, whose `sr plan status` shows the validator's evidence and the user's note, and the new
+revision goes through approval, build, review and validation as usual. Both are refused from a
+worker context, for a verdict other than the pending one, and a second time. `step_invalid`
+never counts toward `pipeline.max_failed_rounds`; a real failure in the same verdict counts
+once accepted.
+
 `sr task advance T-1` always does the one next step, or says what the task waits for;
-`sr task show T-1` prints the stage, the next action, the plan, the failed-round count and the
-latest findings and step results. `sr` never starts a worker on its own.
+`sr task show T-1` prints the stage, the next action, the plan, the failed-round count, the
+pinned base and the latest findings and step results. `sr` never starts a worker on its own.
 
 A verdict is rejected when the worktree's `HEAD` or a tracked file changed under the
 reviewer or validator, including a step's own side effect such as a rewritten `Cargo.lock`;

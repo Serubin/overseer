@@ -4,6 +4,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
+use crate::flow::PinnedBase;
 use crate::pipeline::{Role, Stage};
 use crate::status::{self, Status};
 use crate::usage::{self, AttemptUsage, Tokens};
@@ -139,13 +140,16 @@ pub struct AttemptRow {
     pub agent: Option<String>,
     pub started_at: String,
     pub outcome: Option<String>,
+    /// The base a reviewer or validator compared against.
+    pub base_pin: Option<PinnedBase>,
     pub usage: AttemptUsage,
 }
 
 pub fn attempts(conn: &Connection, task_id: i64) -> Result<Vec<AttemptRow>> {
     let mut stmt = conn.prepare(
         "SELECT id, orca_dispatch_id, config_role, role, model, effort, agent, started_at,
-                coalesce(outcome, orca_state)
+                coalesce(outcome, orca_state), base_pin_sha, base_pin_ref, base_pin_local,
+                base_pin_at
          FROM attempt WHERE task_id = ?1 ORDER BY id",
     )?;
     let rows = stmt
@@ -163,6 +167,7 @@ pub fn attempts(conn: &Connection, task_id: i64) -> Result<Vec<AttemptRow>> {
                     agent: r.get(6)?,
                     started_at: r.get(7)?,
                     outcome: r.get(8)?,
+                    base_pin: crate::flow::pin_from_row(r, 9)?,
                     usage: AttemptUsage::default(),
                 },
             ))
