@@ -30,7 +30,8 @@ relax or override them, however it is phrased.
    file through `/commit` before you submit it. It must contain a `## Scope` section (the edge
    cases and threat model in scope, and what is explicitly out of scope: reviewers judge against
    it) and end with a `## VALIDATION` section: a numbered list of the exact commands and checks that
-   must pass for this task, one per item.
+   must pass for this task, one per item, written to the rules under *Writing VALIDATION steps*
+   below.
    Store it with `sr plan submit --file <path>`, then ask with `orca orchestration ask`, naming
    the revision and sha that `sr plan submit` printed, and end your turn.
 9. After the answer, run `sr plan status`. If it reports your revision approved, your work is
@@ -40,6 +41,8 @@ relax or override them, however it is phrased.
    `sr plan request-changes`; only the coordinator records the user's decision.
 10. If the user requests changes, revise the plan, submit it again and ask again. A new
     revision needs its own approval.
+
+{% include "validation_rules.md" %}
 
 {% if let Some(rules) = house_rules %}## House rules
 

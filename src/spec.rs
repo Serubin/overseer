@@ -853,6 +853,55 @@ mod tests {
         assert!(out.contains("when in doubt the result is `fail`"));
         assert!(out.contains("pass|fail|step_invalid"));
         assert!(out.contains("goes to the user, not the builder"));
+        let flat = out.split_whitespace().collect::<Vec<_>>().join(" ");
+        for example in [
+            "after a review fix round added one",
+            "the plan itself says only #27-#29 exist",
+            "A step the code might be failing stays `fail`",
+        ] {
+            assert!(flat.contains(example), "{example}");
+        }
+    }
+
+    const RULES_HEADING: &str = "## Writing VALIDATION steps";
+
+    #[test]
+    fn planner_and_builder_plan_specs_carry_the_validation_rules() {
+        let blocks = [
+            render_builder_plan(&task()).unwrap(),
+            render_planner(&task()).unwrap(),
+        ]
+        .map(|out| {
+            let heading = out.find(RULES_HEADING).expect("no rules block");
+            assert!(out.find("## Fixed constraints").unwrap() < heading);
+            assert!(heading < out.find("<<<SR-BRIEF-").unwrap());
+            let rest = &out[heading..];
+            let block = &rest[..rest.find("\n## ").unwrap()];
+            let flat = block.split_whitespace().collect::<Vec<_>>().join(" ");
+            for rule in [
+                "objective pass condition",
+                "never fails on base, over N runs each",
+                "commit counts, commit order or branch history",
+                "retry count",
+                "not in VALIDATION",
+            ] {
+                assert!(flat.contains(rule), "{rule}");
+            }
+            block.to_owned()
+        });
+        assert_eq!(blocks[0], blocks[1]);
+    }
+
+    #[test]
+    fn only_plan_writing_specs_carry_the_validation_rules() {
+        let others: Vec<_> = every_template(None)
+            .into_iter()
+            .filter(|(name, _)| !matches!(*name, "builder_plan" | "planner"))
+            .collect();
+        assert_eq!(others.len(), 9);
+        for (name, out) in others {
+            assert!(!out.contains(RULES_HEADING), "{name}");
+        }
     }
 
     fn every_template(rules: Option<&str>) -> Vec<(&'static str, String)> {

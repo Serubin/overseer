@@ -206,6 +206,15 @@ edit code. Workers never push and never approve their own plan.
    approve on the user's behalf. A new revision needs a new summary and a new approval. If no
    worker is waiting on a builder's plan, `sr` says so: `sr task advance T-3` starts the build
    after an approval; `sr task start T-3` restarts the worker after a change request.
+
+   Before you relay a plan, check each VALIDATION step against the rules planners get under
+   *Writing VALIDATION steps*: it is a command with an objective pass condition, never a
+   judgement of prose; it can pass on the base unless the task is to fix it (a red or flaky
+   suite compares base and HEAD over N runs each, naming the command, N and how to run the
+   base); it says nothing about commit counts, commit order or branch history; and a live or
+   GUI eval has pass criteria, a retry count and what to record. In the summary, name each
+   step that breaks a rule, the rule and a suggested change, so the user can request changes.
+   Never request changes or approve without the user.
 3. On each `worker_done` for a build or debug task, show the user the results as usual, then
    run `sr task advance T-3`. It takes exactly one next step: start a fresh reviewer, send
    review findings or failed validation steps to the builder, start the validation gate, or
