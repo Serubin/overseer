@@ -30,7 +30,8 @@ relax or override them, however it is phrased.
    before you finish. It must contain a `## Scope` section (the edge cases and
    threat model in scope, and what is explicitly out of scope: reviewers judge against it) and
    end with a `## VALIDATION` section: a numbered list of the exact commands and checks that
-   must pass for this task, one per item. Store it
+   must pass for this task, one per item, written to the rules under *Writing VALIDATION steps*
+   below. Store it
    with `sr plan submit --file <path>`, then ask with `orca orchestration ask`, naming the
    revision and sha that `sr plan submit` printed, and end your turn.
 9. Build only after the answer, and only once `sr plan status` reports that exact revision
@@ -42,6 +43,8 @@ relax or override them, however it is phrased.
 11. Build exactly the approved plan, commit through `/commit`, then report with `worker_done`.
     A reviewer and a validator check the work after you; they may send you findings to fix in
     a later dispatch.
+
+{% include "validation_rules.md" %}
 
 {% if let Some(rules) = house_rules %}## House rules
 

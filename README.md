@@ -235,6 +235,12 @@ state change goes through `sr`.
    that wrote the plan confirms with `sr plan status` and builds it. A new revision voids an
    earlier approval and needs its own. Changes requested after the worker ended leave the
    task `todo`; `sr task start T-1` restarts it to revise the plan.
+
+   **VALIDATION rules.** Both specs that write a plan carry a *Writing VALIDATION steps* block
+   ([`templates/validation_rules.md`](templates/validation_rules.md)): objective commands only,
+   able to pass on the base (or compared with it), nothing about pipeline shape, and live or
+   GUI evals only with explicit pass criteria. The coordinator checks a plan's VALIDATION
+   against these rules before relaying it for approval.
 3. **Build.** The builder implements the approved plan, commits, and sends `worker_done`.
 4. **Review.** `sr task advance T-1` checks the worktree is clean, pins the base (below) and
    starts a fresh reviewer on the commits from the merge-base with it to `HEAD`, judged against
