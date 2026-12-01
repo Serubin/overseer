@@ -4,6 +4,7 @@
 pub mod out;
 
 pub mod app;
+pub mod bind;
 pub mod cleanup;
 pub mod config;
 pub mod db;

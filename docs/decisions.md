@@ -699,3 +699,45 @@ except to add a `Superseded by` line.
   it runs, can still mislabel a real failure `step_invalid`; that reaches the user and never
   passes the gate or skips the cap. `sr` cannot authenticate its caller, so the accept and
   revise checks stop role confusion, not a worker set on forging a decision (as in D-14).
+
+## D-20: Tasks can bind to the calling chat's run
+
+- **Date:** 2026-12-01
+- **Decision:** Amends D-2 (one Run per coordinator workspace) and D-5 (the coordinator is
+  the workspace's only chat); neither is superseded. A task dispatches on its workspace's run
+  unless it is bound to another with `--local-bind`.
+  - **Binding.** `sr task start|add T-n --local-bind` and `sr task bind T-n [--take]` resolve
+    the calling chat's run with `orca orchestration run-current` and reuse it; a chat with no
+    run gets one from `run-create`, which also binds the chat. The run is stored on
+    `task.orca_run_id` (NULL: the workspace run), printed as reused or created, and recorded
+    as a `run_bound` event. The binding is sticky: every dispatch path reads
+    `coalesce(task.orca_run_id, workspace.orca_run_id)`. `sr task unbind` clears it
+    (`run_unbound`). `--local-bind` on a task bound to another run needs `--take`.
+  - **Attempts.** `attempt.orca_run_id` records the run each dispatch started on and is fixed
+    (migration 0010, no backfill: NULL means the workspace run). A worker already running
+    keeps its run after a take or unbind, and replies go on the run of the question's message.
+  - **Ingest.** Inbox messages are kept for the workspace runs, bound task runs and every
+    attempt run. `worker-list` is called per workspace run and per run with an unsettled
+    attempt, so a bound run with nothing in flight costs no call.
+  - **Guard.** A dispatch or reply on a run other than the workspace's refuses unless the
+    caller's `run-current` is that run, naming the run and `--take`, before sr changes
+    anything. Outside Orca it refuses too: Orca refuses every dispatch and reply without a
+    sender terminal (`no_active_sender_terminal`), so skipping the guard would only leave
+    partial side effects before Orca's error. `--local-bind` is refused from a worker, which
+    could otherwise `run-create` and bind its own terminal. Orca's `consumer_fenced` stays the
+    enforcement; the guard is a usability check.
+  - **Retries.** A retry across runs is refused by Orca, so a start whose run differs from the
+    last attempt's is fresh, and a builder terminal is reused only within one run.
+  - **Listing.** `sr task list` shows `@run_x` for bound tasks; `task list --mine` and
+    `questions --mine` filter to the caller's run; `task show` and `--json` carry the run and
+    whether its chat is connected, from `run-show` and `terminal show`.
+- **Why:** One coordinator chat received every task's messages and became hard to follow; a
+  short-lived chat wants only its own tasks.
+- **Spike (Orca 0.1.0, 2026-12-01):** two chats bound to different runs at once, and a worker
+  on run A woke only chat A; `worker-start --retry-of <dispatch on A> --run B` failed with
+  `task_not_found`; `run-current` returns `{"runId":null}` from an unbound terminal, worker
+  terminals included, and `no_active_sender_terminal` outside Orca; a closed coordinator
+  leaves `run-show` unchanged, and only `terminal show` reports `connected:false`.
+- **Trade-off accepted:** A chat bound to a local run cannot dispatch unbound tasks (Orca
+  fences the workspace run), and a task whose chat closed needs `unbind` or `bind --take`.
+  Nothing detects a closed chat on its own.

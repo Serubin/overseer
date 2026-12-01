@@ -72,8 +72,9 @@ settings and hooks run under every configured account, not only the one you trus
 
 ## Quickstart
 
-Run these in the coordinator workspace: the Orca workspace whose only chat is the
-coordinator.
+Run these in the coordinator workspace: the Orca workspace the coordinator chat works in.
+By default every task's workers wake that chat; [Local binding](#local-binding) lets a
+shorter-lived chat coordinate chosen tasks instead.
 
 ### Register the workspace
 
@@ -168,6 +169,40 @@ Orca error fails at once. Options:
 
 After starting workers, end the coordinator's turn. Orca wakes it when a worker asks or
 finishes; do not poll.
+
+### Local binding
+
+By default a task dispatches on the workspace's single Orca run, so one coordinator chat
+receives every task's messages. `--local-bind` binds a task to the calling chat's own run
+instead, and that task's workers (planner, builder, reviewer, validator, doc writer) wake only
+this chat (D-20).
+
+```sh
+sr task start T-3 --local-bind      # bind T-3 to this chat's run, then start it
+sr task add "Title" --local-bind    # add a task already bound to this chat's run
+sr task bind T-3 --take             # bind without starting; --take moves it from another chat
+sr task unbind T-3                  # back to the workspace run
+sr task list --mine                 # tasks on this chat's run
+sr questions --mine                 # questions this chat can answer
+```
+
+- The run is `orca orchestration run-current`. A chat with no run gets a new one from
+  `run-create`, which also binds the chat. `sr` prints the run and whether it was reused or
+  created. A reused run may already carry this chat's other Orca work, whose messages then
+  mix with the task's.
+- The binding is sticky: `task advance`, `plan approve`, `doc` decisions, `answer` and a
+  restart use the task's run without the flag, and they refuse unless the calling chat is the
+  one bound to it, naming the run and `--take`. Run them from the same chat. Outside an Orca
+  terminal they refuse too, since Orca cannot dispatch without one.
+- `--local-bind` on a task bound to another run is refused unless `--take` is given. A worker
+  already running keeps its run until it ends (Orca fixes the run per dispatch), so its
+  questions are answered from the chat bound to that run; `sr` still ingests its messages.
+- A failed attempt on another run than the next start's is not retried with `--retry-of` (Orca
+  refuses a retry across runs); the start is a fresh one.
+- `sr task show` prints the bound run and whether its chat is still connected. If a chat
+  closed, `sr task unbind` or `sr task bind --take` from a live chat moves the task.
+- `--local-bind` is refused from a worker. Tasks that never use it behave as before and make no
+  extra Orca calls.
 
 ### Answer questions
 

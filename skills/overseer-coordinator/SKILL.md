@@ -69,7 +69,7 @@ dollars. `sr stats --backfill` reads usage for attempts from before sr tracked i
 
 ## Set up once per workspace
 
-Run in the coordinator workspace (the Orca workspace whose only chat is you):
+Run in the coordinator workspace (the Orca workspace you coordinate from):
 
 ```sh
 sr init --done-when pushed|pr|merged
@@ -342,6 +342,29 @@ Status is derived, never set by hand:
 The NEED column in `sr task list` counts what is waiting on a person, including a plan to
 approve and a `ready` task's push decision. The STAGE column shows a build or debug task's
 pipeline stage.
+
+## Local binding
+
+Use `--local-bind` when you are a short-lived chat coordinating a few tasks and do not want
+every other task's messages. It binds a task to your own Orca run, so its workers wake only
+you.
+
+```sh
+sr task start T-3 --local-bind   # or: sr task add "Title" --local-bind; sr task bind T-3
+sr task list --mine              # tasks on your run
+sr questions --mine              # questions you can answer
+```
+
+- `sr` prints the run and whether it was reused (you already coordinated other Orca work, so
+  those messages mix with this task's) or created. Tell the user when it was reused.
+- The binding is sticky, and the bound chat must run every later command for that task
+  (`advance`, `plan approve`, `doc approve`, `answer`, restarts). From another chat or a plain
+  shell `sr` refuses and names the run.
+- Do not use it from a worker; `sr` refuses.
+- When a chat closes, `sr task show T-n` reports `chat closed`. From a live chat run
+  `sr task bind T-n --take` (or `sr task unbind T-n` for the workspace run). A worker already
+  running keeps its old run and its questions are answered only from that run's chat.
+- Without the flag nothing changes: the task uses the workspace run.
 
 ## Questions and escalations
 

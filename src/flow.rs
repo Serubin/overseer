@@ -36,7 +36,10 @@ pub(crate) struct TaskRow {
     pub brief: String,
     pub worktree: Option<String>,
     pub branch: Option<String>,
+    /// The run the task dispatches on: its bound run, else the workspace's.
     pub run_id: Option<String>,
+    /// The workspace's run, which unbound tasks use.
+    pub ws_run: Option<String>,
     pub remote: Option<String>,
     /// The task's own base, else the repo's default.
     pub base: String,
@@ -44,8 +47,9 @@ pub(crate) struct TaskRow {
 
 pub(crate) fn load_task(conn: &Connection, id: i64) -> Result<TaskRow> {
     Ok(conn.query_row(
-        "SELECT t.title, t.kind, t.brief, t.worktree, t.branch, w.orca_run_id, r.remote,
-                t.legacy, t.review, coalesce(t.base, r.default_base)
+        "SELECT t.title, t.kind, t.brief, t.worktree, t.branch,
+                coalesce(t.orca_run_id, w.orca_run_id), r.remote,
+                t.legacy, t.review, coalesce(t.base, r.default_base), w.orca_run_id
          FROM task t JOIN workspace w ON w.id = t.workspace_id JOIN repo r ON r.id = w.repo_id
          WHERE t.id = ?1",
         params![id],
@@ -63,12 +67,21 @@ pub(crate) fn load_task(conn: &Connection, id: i64) -> Result<TaskRow> {
                 legacy: r.get(7)?,
                 review: r.get(8)?,
                 base: r.get(9)?,
+                ws_run: r.get(10)?,
             })
         },
     )?)
 }
 
 impl TaskRow {
+    /// The run a dispatch for this task needs the caller bound to: its own run when that is
+    /// not the workspace's.
+    pub(crate) fn bound_run(&self) -> Option<&str> {
+        self.run_id
+            .as_deref()
+            .filter(|r| Some(*r) != self.ws_run.as_deref())
+    }
+
     pub(crate) fn uses_pipeline(&self) -> bool {
         pipeline::uses_pipeline(&self.kind, self.legacy)
     }
@@ -748,6 +761,14 @@ pub fn plan_decide(
         );
     }
     handoff.overrides.validate()?;
+    if approve && planner {
+        crate::bind::guard_task(ctx, &t)?;
+    }
+    let open_question = open_plan_question(&ctx.conn, &p)?;
+    let reply_run = match &open_question {
+        Some((_, msg)) => crate::bind::checked_reply_run(ctx, &t, p.attempt_id, msg)?,
+        None => None,
+    };
     let short = &p.sha256[..SHA_PREFIX_MIN];
     let (kind, decision) = if approve {
         ("plan_approved", "approved")
@@ -797,7 +818,7 @@ pub fn plan_decide(
         )
     };
     let mut relayed = true;
-    match open_plan_question(&ctx.conn, &p)? {
+    match open_question {
         Some((qid, msg)) => {
             let mut cmd = vec![
                 "orchestration",
@@ -808,7 +829,7 @@ pub fn plan_decide(
                 text.as_str(),
                 "--json",
             ];
-            if let Some(r) = t.run_id.as_deref() {
+            if let Some(r) = reply_run.as_deref() {
                 cmd.extend(["--run", r]);
             }
             match ctx.orca.run(&cmd) {
@@ -927,6 +948,7 @@ pub fn task_advance(ctx: &mut Ctx, task: &str, args: AdvanceArgs<'_>) -> Result<
     }
     require_open(&ctx.conn, &t)?;
     args.overrides.validate()?;
+    crate::bind::guard_task(ctx, &t)?;
     if t.kind == "doc" {
         crate::doc::check_can_advance(&t)?;
         record_cross(&ctx.conn, id, "coordinator", cross)?;
@@ -1096,8 +1118,9 @@ fn start_builder(
             "SELECT terminal, model, effort FROM attempt
              WHERE task_id = ?1 AND coalesce(role, 'builder') = 'builder'
                AND coalesce(config_role, 'builder') <> 'planner'
+               AND coalesce(orca_run_id, ?3) = ?2
                AND terminal IS NOT NULL ORDER BY id DESC LIMIT 1",
-            params![t.id],
+            params![t.id, run_id, t.ws_run],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;

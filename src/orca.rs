@@ -430,6 +430,28 @@ pub fn parse_worker_start(stdout: &str) -> Result<WorkerStart> {
     Ok(ws)
 }
 
+/// The Orca run the calling terminal coordinates, per `orchestration run-current`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Caller {
+    Bound(String),
+    /// An Orca terminal that coordinates no run.
+    Unbound,
+    /// Not an Orca terminal: Orca has no sender to resolve.
+    OutsideOrca,
+}
+
+/// Resolves the calling chat's run. Any failure other than "no Orca terminal" propagates.
+pub fn current_run(orca: &Orca) -> Result<Caller> {
+    match orca.json(["orchestration", "run-current", "--json"]) {
+        Ok(v) => Ok(match v.get("runId").and_then(Value::as_str) {
+            Some(r) if r.starts_with("run_") => Caller::Bound(r.to_owned()),
+            _ => Caller::Unbound,
+        }),
+        Err(e) if failure_code(&e) == Some("no_active_sender_terminal") => Ok(Caller::OutsideOrca),
+        Err(e) => Err(e.context("resolving this chat's Orca run")),
+    }
+}
+
 /// Extracts the run id from `run-create --json` output.
 pub fn parse_run_id(result: &Value) -> Result<String> {
     find_key(result, "runId")
@@ -602,6 +624,15 @@ mod tests {
         .unwrap_err();
         assert_eq!((n, e.to_string().as_str()), (1, "fatal"));
         assert!(t.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn outside_orca_is_the_no_sender_error() {
+        let e = envelope_result(serde_json::json!(
+            {"ok":false,"error":{"code":"no_active_sender_terminal","message":"x"}}
+        ))
+        .unwrap_err();
+        assert_eq!(failure_code(&e), Some("no_active_sender_terminal"));
     }
 
     #[test]

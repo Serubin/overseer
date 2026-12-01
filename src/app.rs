@@ -13,7 +13,7 @@ use crate::lean;
 use crate::orca::{self, Orca};
 use crate::pipeline::{self, Role};
 use crate::status::{self, Status};
-use crate::{cleanup, db, detect, doc, flow, git, ingest, spec, store, trust, usage, view};
+use crate::{bind, cleanup, db, detect, doc, flow, git, ingest, spec, store, trust, usage, view};
 
 pub struct Ctx {
     pub conn: Connection,
@@ -594,6 +594,7 @@ pub fn task_add(
     kind: &str,
     brief: &str,
     review: bool,
+    local_bind: bool,
 ) -> Result<()> {
     ctx.sync(None);
     if title.trim().is_empty() {
@@ -603,6 +604,10 @@ pub fn task_add(
         bail!("--review is only for doc tasks (--kind doc)");
     }
     let ws = resolve_workspace(&ctx.conn, workspace)?;
+    // Resolved before the insert, so a failed resolve adds no task.
+    let resolved = local_bind
+        .then(|| bind::resolve_for_new_task(ctx, title.trim()))
+        .transpose()?;
     let tx = ctx.conn.transaction()?;
     tx.execute(
         "INSERT INTO task(workspace_id, title, kind, brief, review) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -618,19 +623,38 @@ pub fn task_add(
         Some(title.trim()),
         None,
     )?;
+    let bound = resolved
+        .map(|res| bind::apply_bind(&tx, id, res, false))
+        .transpose()?;
     tx.commit()?;
     outln!("T-{id}");
+    if let Some(b) = &bound {
+        bind::print_bound(&format!("T-{id}"), b);
+    }
     Ok(())
 }
 
-pub fn task_list(ctx: &mut Ctx, workspace: Option<&str>, all: bool, json: bool) -> Result<()> {
+pub fn task_list(
+    ctx: &mut Ctx,
+    workspace: Option<&str>,
+    all: bool,
+    mine: bool,
+    json: bool,
+) -> Result<()> {
     ctx.sync(None);
-    let ws = if all {
+    let ws = if all || (mine && workspace.is_none()) {
         None
     } else {
         Some(resolve_workspace(&ctx.conn, workspace)?)
     };
-    let rows = view::tasks(&ctx.conn, ws)?;
+    let mut rows = view::tasks(&ctx.conn, ws)?;
+    if mine {
+        let ids: Vec<String> = bind::mine_tasks(&ctx.conn, &bind::mine_run(ctx)?)?
+            .into_iter()
+            .map(|id| format!("T-{id}"))
+            .collect();
+        rows.retain(|r| ids.contains(&r.id));
+    }
     if json {
         outln!("{}", serde_json::to_string_pretty(&rows)?);
         return Ok(());
@@ -657,6 +681,10 @@ pub fn task_list(ctx: &mut Ctx, workspace: Option<&str>, all: bool, json: bool) 
             r.needs_you.to_string()
         } else {
             "-".into()
+        };
+        let waits = match &r.run {
+            Some(run) => format!("{waits}  @{run}"),
+            None => waits,
         };
         outln!(
             "{:<6} {:<16} {:<6} {:<20} {:<5} {}{}",
@@ -685,7 +713,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             .query_row("SELECT brief FROM task WHERE id = ?1", params![id], |r| {
                 r.get(0)
             })?;
-    let questions = view::questions(&ctx.conn, Some(id), None, false)?;
+    let questions = view::questions(&ctx.conn, Some(id), None, false, None)?;
     let events = view::events(&ctx.conn, id, 30)?;
     let pipeline = flow::pipeline_view(&ctx.conn, id)?;
     let doc = doc::view(&ctx.conn, &ctx.data_dir(), id)?;
@@ -697,9 +725,10 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
         None
     });
     let elsewhere = current.as_ref().is_none_or(|c| c.id != target.id);
+    let run_chat = row.run.as_deref().map(|r| bind::chat_status(ctx, r));
     if json {
         let v = serde_json::json!({
-            "task": row, "brief": brief, "questions": questions, "events": events,
+            "task": row, "run_chat": run_chat, "brief": brief, "questions": questions, "events": events,
             "pipeline": pipeline,
             "doc": doc,
             "attempts": attempts, "usage_total": usage_total,
@@ -720,6 +749,9 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     }
     outln!("{}  {}  [{}] {}", row.id, row.status, row.kind, row.title);
     outln!("workspace  {target}");
+    if let (Some(run), Some(chat)) = (&row.run, run_chat) {
+        outln!("run       {run} (bound with --local-bind; chat {chat})");
+    }
     if let Some(w) = &row.worktree {
         outln!("worktree   {w} ({})", row.branch.as_deref().unwrap_or("-"));
     }
@@ -967,11 +999,16 @@ pub struct StartArgs {
     pub agent: String,
     pub base: Option<String>,
     pub fresh: bool,
+    /// Bind the task to this chat's Orca run first (`--local-bind`).
+    pub local_bind: bool,
+    /// Allow `local_bind` to replace a run another chat bound.
+    pub take: bool,
     pub confirm_workspace: Option<String>,
     pub overrides: config::Overrides,
 }
 
 struct StartRow {
+    ws_run: Option<String>,
     title: String,
     kind: String,
     legacy: bool,
@@ -1009,6 +1046,7 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
         use crate::pipeline::Stage;
         match stage {
             Stage::AwaitingBuild => {
+                bind_and_guard(ctx, id, &args)?;
                 record_cross(&ctx.conn, id, "coordinator", cross)?;
                 let t = flow::load_task(&ctx.conn, id)?;
                 return flow::advance(ctx, &t, &args.agent, false, &args.overrides);
@@ -1042,6 +1080,7 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
             ),
         }
     }
+    bind_and_guard(ctx, id, &args)?;
     record_cross(&ctx.conn, id, "coordinator", cross)?;
     let mut stage = "load";
     let res = start_steps(ctx, id, &args, &mut stage);
@@ -1056,16 +1095,27 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
     res
 }
 
+/// `--local-bind`, then the guard for a task bound to another chat's run; both before sr
+/// changes anything else.
+fn bind_and_guard(ctx: &mut Ctx, id: i64, args: &StartArgs) -> Result<()> {
+    if args.local_bind {
+        bind::bind_local(ctx, id, args.take)?;
+    }
+    bind::guard_task(ctx, &flow::load_task(&ctx.conn, id)?)
+}
+
 /// The steps of `task start`; `stage` names the step in progress for the failure event.
 fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static str) -> Result<()> {
     let t = ctx.conn.query_row(
-        "SELECT t.title, t.kind, t.brief, t.worktree, t.branch, w.path, w.orca_run_id, w.id,
-                r.path, r.remote, r.default_base, t.legacy
+        "SELECT t.title, t.kind, t.brief, t.worktree, t.branch, w.path,
+                coalesce(t.orca_run_id, w.orca_run_id), w.id,
+                r.path, r.remote, r.default_base, t.legacy, w.orca_run_id
          FROM task t JOIN workspace w ON w.id = t.workspace_id JOIN repo r ON r.id = w.repo_id
          WHERE t.id = ?1",
         params![id],
         |r| {
             Ok(StartRow {
+                ws_run: r.get(12)?,
                 legacy: r.get(11)?,
                 title: r.get(0)?,
                 kind: r.get(1)?,
@@ -1147,11 +1197,13 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
         Option<String>,
         status::AttemptFacts,
         Option<String>,
+        Option<String>,
     );
     let prev: Option<Prev> = ctx
         .conn
         .query_row(
-            "SELECT id, orca_dispatch_id, orca_task_id, outcome, orca_state, liveness, config_role
+            "SELECT id, orca_dispatch_id, orca_task_id, outcome, orca_state, liveness, config_role,
+                    orca_run_id
              FROM attempt WHERE task_id = ?1 ORDER BY id DESC LIMIT 1",
             params![id],
             |r| {
@@ -1161,12 +1213,27 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
                     r.get(2)?,
                     status::AttemptFacts::from_columns(r, 3)?,
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             },
         )
         .optional()?;
     let (retry, retry_role) = match prev {
-        Some((aid, dispatch, Some(orca_task), facts, role)) if !args.fresh && facts.is_failed() => {
+        Some((_, _, Some(_), facts, _, prev_run))
+            if !args.fresh
+                && facts.is_failed()
+                && prev_run.as_ref().or(t.ws_run.as_ref()) != Some(&run_id) =>
+        {
+            let was = prev_run.or_else(|| t.ws_run.clone()).unwrap_or_default();
+            outln!(
+                "fresh     run changed since the last attempt ({was} -> {run_id}); Orca cannot \
+                 retry across runs"
+            );
+            (None, None)
+        }
+        Some((aid, dispatch, Some(orca_task), facts, role, _))
+            if !args.fresh && facts.is_failed() =>
+        {
             let role = role
                 .as_deref()
                 .and_then(ConfigRole::parse)
@@ -1469,9 +1536,9 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
                              orca_state, outcome, failed_stage, last_error, role, plan_id,
                              base_sha, head_sha, untracked_at_start, config_role, model, effort,
                              terminal, lean, doc_id, base_pin_sha, base_pin_ref,
-                             base_pin_local, base_pin_at)
+                             base_pin_local, base_pin_at, orca_run_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
         params![
             d.task_id,
             ws.dispatch_id,
@@ -1501,6 +1568,7 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
             d.base_pin.map(|b| &b.refname),
             d.base_pin.map(|b| b.local),
             d.base_pin.map(|b| &b.at),
+            d.run_id,
         ],
     )?;
     let aid = tx.last_insert_rowid();
@@ -1710,10 +1778,12 @@ pub(crate) fn write_spec(data_dir: &Path, task_ref: &str, spec: &str) -> Result<
 pub fn answer(ctx: &mut Ctx, question: &str, text: &str, confirm: Option<&str>) -> Result<()> {
     ctx.sync(None);
     let qid = store::parse_question_id(question)?;
-    let row: Option<(i64, String, Option<String>, Option<String>)> = ctx
+    type QuestionRef = (i64, String, Option<String>, Option<String>, Option<i64>);
+    let row: Option<QuestionRef> = ctx
         .conn
         .query_row(
-            "SELECT q.task_id, q.orca_message_id, q.answer, w.orca_run_id FROM question q
+            "SELECT q.task_id, q.orca_message_id, q.answer, w.orca_run_id, q.attempt_id
+             FROM question q
              JOIN task t ON t.id = q.task_id JOIN workspace w ON w.id = t.workspace_id
              WHERE q.id = ?1",
             params![qid],
@@ -1723,11 +1793,12 @@ pub fn answer(ctx: &mut Ctx, question: &str, text: &str, confirm: Option<&str>) 
                     r.get::<_, Option<String>>(1)?.unwrap_or_default(),
                     r.get(2)?,
                     r.get(3)?,
+                    r.get(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((task_id, msg_id, existing, run)) = row else {
+    let Some((task_id, msg_id, existing, ws_run, attempt)) = row else {
         bail!("no such question Q-{qid}")
     };
     let action = format!("answer Q-{qid}");
@@ -1758,7 +1829,9 @@ pub fn answer(ctx: &mut Ctx, question: &str, text: &str, confirm: Option<&str>) 
         text,
         "--json",
     ];
+    let run = bind::reply_run(&ctx.conn, &msg_id, attempt, ws_run.as_deref())?;
     if let Some(r) = run.as_deref() {
+        bind::guard_reply(ctx, &format!("T-{task_id}"), r, ws_run.as_deref())?;
         cmd.extend(["--run", r]);
     }
     record_cross(&ctx.conn, task_id, "coordinator", cross)?;
@@ -1797,15 +1870,17 @@ pub fn questions(
     workspace: Option<&str>,
     all_workspaces: bool,
     all: bool,
+    mine: bool,
     json: bool,
 ) -> Result<()> {
     ctx.sync(None);
-    let ws = if all_workspaces {
+    let ws = if all_workspaces || (mine && workspace.is_none()) {
         None
     } else {
         Some(resolve_workspace(&ctx.conn, workspace)?)
     };
-    let qs = view::questions(&ctx.conn, None, ws, !all)?;
+    let run = mine.then(|| bind::mine_run(ctx)).transpose()?;
+    let qs = view::questions(&ctx.conn, None, ws, !all, run.as_deref())?;
     if json {
         outln!("{}", serde_json::to_string_pretty(&qs)?);
         return Ok(());
@@ -1818,7 +1893,7 @@ pub fn questions(
             .options
             .map(|o| format!("  options: {o}"))
             .unwrap_or_default();
-        let place = if all_workspaces {
+        let place = if all_workspaces || mine {
             format!(" [{}]", q.workspace)
         } else {
             String::new()
