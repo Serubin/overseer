@@ -86,6 +86,10 @@ enum Cmd {
         /// Questions from every workspace, each labelled with its workspace path.
         #[arg(long)]
         all_workspaces: bool,
+        /// Only questions asked on this chat's Orca run, from every workspace unless
+        /// --workspace is given.
+        #[arg(long, conflicts_with_all = ["all_workspaces"])]
+        mine: bool,
         #[arg(long)]
         json: bool,
         /// Workspace path or Orca id.
@@ -438,6 +442,10 @@ enum TaskCmd {
         /// re-reviews of the changes.
         #[arg(long)]
         review: bool,
+        /// Bind the task to this chat's Orca run (created if the chat has none), so its
+        /// workers wake only this chat.
+        #[arg(long)]
+        local_bind: bool,
         /// Workspace path or Orca id [env: SR_WORKSPACE]
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
@@ -447,6 +455,9 @@ enum TaskCmd {
         /// All workspaces.
         #[arg(long)]
         all: bool,
+        /// Only tasks on this chat's Orca run, in every workspace unless --workspace is given.
+        #[arg(long, conflicts_with = "all")]
+        mine: bool,
         #[arg(long)]
         json: bool,
         #[arg(long, env = "SR_WORKSPACE")]
@@ -469,6 +480,13 @@ enum TaskCmd {
         /// Start a new Orca task even if the last attempt failed (no --retry-of).
         #[arg(long)]
         fresh: bool,
+        /// Bind the task to this chat's Orca run (created if the chat has none) first; the
+        /// binding is sticky for later commands on the task.
+        #[arg(long)]
+        local_bind: bool,
+        /// With --local-bind, replace a run another chat bound; running workers keep their run.
+        #[arg(long, requires = "local_bind")]
+        take: bool,
         /// Model for this start instead of the role's configured one (`sr config show`).
         #[arg(long)]
         model: Option<String>,
@@ -479,6 +497,16 @@ enum TaskCmd {
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
     },
+    /// Bind a task to this chat's Orca run without starting anything: its workers wake only
+    /// this chat. A run is created if the chat has none.
+    Bind {
+        task: String,
+        /// Replace a run another chat bound; running workers keep their run.
+        #[arg(long)]
+        take: bool,
+    },
+    /// Return a task to the workspace's Orca run. Running workers keep their run.
+    Unbind { task: String },
     /// Take the next step of a build or debug task's pipeline: start the build of an approved
     /// plan, a fresh reviewer, the findings follow-up to the builder, or the validation gate.
     /// On a doc task with --review: start its review, or send the findings to its writer.
@@ -560,6 +588,8 @@ impl Cmd {
                 | TaskCmd::Done { .. }
                 | TaskCmd::Cancel { .. }
                 | TaskCmd::Cleanup { .. }
+                | TaskCmd::Bind { .. }
+                | TaskCmd::Unbind { .. }
                 | TaskCmd::Advance { .. } => true,
                 TaskCmd::List { .. } | TaskCmd::Show { .. } => false,
             },
@@ -628,6 +658,7 @@ fn run(cli: Cli) -> Result<()> {
                 brief,
                 brief_file,
                 review,
+                local_bind,
                 workspace,
             } => {
                 let brief = app::read_brief(brief, brief_file)?;
@@ -638,19 +669,25 @@ fn run(cli: Cli) -> Result<()> {
                     kind.as_str(),
                     &brief,
                     review,
+                    local_bind,
                 )
             }
             TaskCmd::List {
                 all,
+                mine,
                 json,
                 workspace,
-            } => app::task_list(&mut ctx, workspace.as_deref(), all, json),
+            } => app::task_list(&mut ctx, workspace.as_deref(), all, mine, json),
+            TaskCmd::Bind { task, take } => sr::bind::bind(&mut ctx, &task, take),
+            TaskCmd::Unbind { task } => sr::bind::unbind(&mut ctx, &task),
             TaskCmd::Show { task, json } => app::task_show(&mut ctx, &task, json),
             TaskCmd::Start {
                 task,
                 agent,
                 base,
                 fresh,
+                local_bind,
+                take,
                 model,
                 effort,
                 confirm_workspace,
@@ -661,6 +698,8 @@ fn run(cli: Cli) -> Result<()> {
                     agent,
                     base,
                     fresh,
+                    local_bind,
+                    take,
                     confirm_workspace,
                     overrides: Overrides { model, effort },
                 },
@@ -868,9 +907,17 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Questions {
             all,
             all_workspaces,
+            mine,
             json,
             workspace,
-        } => app::questions(&mut ctx, workspace.as_deref(), all_workspaces, all, json),
+        } => app::questions(
+            &mut ctx,
+            workspace.as_deref(),
+            all_workspaces,
+            all,
+            mine,
+            json,
+        ),
         Cmd::Note {
             args,
             confirm_workspace,

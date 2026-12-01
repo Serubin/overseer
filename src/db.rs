@@ -18,6 +18,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0007_lean.sql"),
     include_str!("migrations/0008_doc.sql"),
     include_str!("migrations/0009_pinned_base_step_invalid.sql"),
+    include_str!("migrations/0010_local_bind.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -917,5 +918,39 @@ mod tests {
             [ev],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn local_bind_migration_keeps_old_rows_and_fixes_attempt_run() {
+        let conn = open_memory_at(9).unwrap();
+        seed(&conn);
+        conn.execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id) VALUES (1, 'ctx_old')",
+            [],
+        )
+        .unwrap();
+        migrate_for_test(&conn).unwrap();
+        let runs = |sql: &str| -> Option<String> { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(runs("SELECT orca_run_id FROM task"), None);
+        assert_eq!(runs("SELECT orca_run_id FROM attempt"), None);
+
+        conn.execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id, orca_run_id) VALUES (1, 'ctx_new', 'run_a')",
+            [],
+        )
+        .unwrap();
+        for sql in [
+            "UPDATE attempt SET orca_run_id = 'run_b' WHERE orca_dispatch_id = 'ctx_new'",
+            "UPDATE attempt SET orca_run_id = 'run_b' WHERE orca_dispatch_id = 'ctx_old'",
+        ] {
+            let err = conn.execute(sql, []).unwrap_err().to_string();
+            assert!(err.contains("append-only"), "{sql}: {err}");
+        }
+        conn.execute("UPDATE attempt SET orca_state = 'ready'", [])
+            .unwrap();
+        conn.execute("UPDATE task SET orca_run_id = 'run_a'", [])
+            .unwrap();
+        conn.execute("UPDATE task SET orca_run_id = NULL", [])
+            .unwrap();
     }
 }

@@ -953,6 +953,9 @@ pub fn decide(ctx: &mut Ctx, a: Decide<'_>) -> Result<()> {
             t.task_ref
         );
     }
+    if let Some((_, msg)) = open_question_after(&ctx.conn, d.attempt_id, d.event_id)? {
+        crate::bind::checked_reply_run(ctx, &t, d.attempt_id, &msg)?;
+    }
     let short = &d.sha256[..SHA_PREFIX_MIN];
     let (kind, decision) = if a.approve {
         ("doc_approved", "approved")
@@ -1029,7 +1032,8 @@ fn relay(ctx: &mut Ctx, t: &TaskRow, d: &DocRow, text: &str) -> Result<bool> {
         text,
         "--json",
     ];
-    if let Some(r) = t.run_id.as_deref() {
+    let run = crate::bind::reply_run(&ctx.conn, &msg, d.attempt_id, t.ws_run.as_deref())?;
+    if let Some(r) = run.as_deref() {
         cmd.extend(["--run", r]);
     }
     match ctx.orca.run(&cmd) {
@@ -1291,6 +1295,7 @@ fn send_findings(ctx: &mut Ctx, t: &TaskRow, agent: &str, ov: &Overrides) -> Res
              below, resubmit with \"sr doc submit\", then ask again.\n\n{findings}",
             doc.revision
         );
+        let run = crate::bind::checked_reply_run(ctx, t, doc.attempt_id, &msg)?;
         let mut cmd = vec![
             "orchestration",
             "reply",
@@ -1300,7 +1305,7 @@ fn send_findings(ctx: &mut Ctx, t: &TaskRow, agent: &str, ov: &Overrides) -> Res
             text.as_str(),
             "--json",
         ];
-        if let Some(r) = t.run_id.as_deref() {
+        if let Some(r) = run.as_deref() {
             cmd.extend(["--run", r]);
         }
         ctx.orca.run(&cmd)?;

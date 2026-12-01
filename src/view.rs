@@ -17,6 +17,8 @@ pub struct TaskRow {
     pub status: Status,
     pub repo: String,
     pub workspace: String,
+    /// The run the task is bound to with `--local-bind`; `None` for the workspace's run.
+    pub run: Option<String>,
     pub worktree: Option<String>,
     pub branch: Option<String>,
     /// The PR the `pr` done-when rule found for the branch (D-13).
@@ -47,7 +49,8 @@ pub struct WorkerRow {
 
 pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow>> {
     let mut stmt = conn.prepare(
-        "SELECT t.id, t.title, t.kind, r.path, w.path, t.worktree, t.branch, t.pr_url
+        "SELECT t.id, t.title, t.kind, r.path, w.path, t.worktree, t.branch, t.pr_url,
+                t.orca_run_id
          FROM task t JOIN workspace w ON w.id = t.workspace_id JOIN repo r ON r.id = w.repo_id
          WHERE ?1 IS NULL OR t.workspace_id = ?1 ORDER BY t.id",
     )?;
@@ -62,12 +65,13 @@ pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     base.into_iter()
         .map(
-            |(id, title, kind, repo, workspace, worktree, branch, pr_url)| {
+            |(id, title, kind, repo, workspace, worktree, branch, pr_url, run)| {
                 let facts = status::load_facts(conn, id)?;
                 let count =
                     |kind: &str| facts.open_wait_kinds.iter().filter(|k| *k == kind).count();
@@ -89,6 +93,7 @@ pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow
                     status,
                     repo,
                     workspace,
+                    run,
                     worktree,
                     branch,
                     pr_url,
@@ -220,22 +225,27 @@ pub struct QuestionRow {
     pub answer: Option<String>,
 }
 
-/// Questions filtered by task and by workspace; `None` for either means any.
+/// Questions filtered by task, workspace and the run they were asked on (the message's run,
+/// else the attempt's, else the workspace's); `None` for any filter means any.
 pub fn questions(
     conn: &Connection,
     task_id: Option<i64>,
     workspace_id: Option<i64>,
     open_only: bool,
+    run: Option<&str>,
 ) -> Result<Vec<QuestionRow>> {
     let mut stmt = conn.prepare(
         "SELECT q.id, q.task_id, w.path, q.kind, q.text, q.options, q.asked_at, q.answer
          FROM question q JOIN task t ON t.id = q.task_id JOIN workspace w ON w.id = t.workspace_id
+         LEFT JOIN orca_message m ON m.id = q.orca_message_id
+         LEFT JOIN attempt a ON a.id = q.attempt_id
          WHERE (?1 IS NULL OR q.task_id = ?1) AND (?2 IS NULL OR t.workspace_id = ?2)
            AND (?3 = 0 OR q.answer IS NULL)
+           AND (?4 IS NULL OR coalesce(m.run_id, a.orca_run_id, w.orca_run_id) = ?4)
          ORDER BY q.id",
     )?;
     let rows = stmt
-        .query_map(params![task_id, workspace_id, open_only], |r| {
+        .query_map(params![task_id, workspace_id, open_only, run], |r| {
             Ok(QuestionRow {
                 id: format!("Q-{}", r.get::<_, i64>(0)?),
                 task: format!("T-{}", r.get::<_, i64>(1)?),

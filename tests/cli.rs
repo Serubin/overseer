@@ -36,7 +36,16 @@ case "$1 $2" in
     if [ -f "$FAKE_DIR/release_reason" ]; then reason=",\"reason\":\"$(cat "$FAKE_DIR/release_reason")\""; fi
     printf '{"ok":true,"result":{"dispatchId":"%s","state":"%s"%s}}\n' "$4" "$(cat "$FAKE_DIR/release_state" 2>/dev/null || echo released)" "$reason" ;;
   "orchestration run-create")
-    echo '{"ok":true,"result":{"run":{"id":"run_fake","objective":"x"}}}' ;;
+    if [ "$(cat "$FAKE_DIR/run_current" 2>/dev/null)" = outside ]; then echo '{"ok":false,"error":{"code":"no_active_sender_terminal","message":"Could not determine the calling terminal"}}'; exit 1; fi
+    id=$(cat "$FAKE_DIR/run_create_id" 2>/dev/null || echo run_fake)
+    echo "$id" > "$FAKE_DIR/run_current"
+    printf '{"ok":true,"result":{"run":{"id":"%s","objective":"x"}}}\n' "$id" ;;
+  "orchestration run-current")
+    cur=$(cat "$FAKE_DIR/run_current" 2>/dev/null || echo null)
+    if [ "$cur" = outside ]; then echo '{"ok":false,"error":{"code":"no_active_sender_terminal","message":"Could not determine the calling terminal"}}'; exit 1; fi
+    if [ "$cur" = null ]; then echo '{"ok":true,"result":{"runId":null}}'; else printf '{"ok":true,"result":{"runId":"%s"}}\n' "$cur"; fi ;;
+  "orchestration run-show")
+    printf '{"ok":true,"result":{"run":{"id":"%s","coordinator_handle":"term_chat"}}}\n' "$4" ;;
   "orchestration inbox")
     if [ -f "$FAKE_DIR/inbox.json" ]; then cat "$FAKE_DIR/inbox.json"; else echo '{"ok":true,"result":{"messages":[]}}'; fi ;;
   "orchestration worker-list")
@@ -67,6 +76,14 @@ case "$1 $2" in
         echo '{"ok":false,"error":{"code":"invalid_argument","message":"effort is not supported by this model"}}'
         exit 1 ;;
       esac
+    fi
+    if [ -f "$FAKE_DIR/fence" ]; then
+      want=""; prev=""
+      for a in "$@"; do [ "$prev" = "--run" ] && want="$a"; prev="$a"; done
+      if [ "$want" != "$(cat "$FAKE_DIR/run_current" 2>/dev/null || echo null)" ]; then
+        echo '{"ok":false,"error":{"code":"consumer_fenced","message":"This caller does not coordinate the Run"}}'
+        exit 1
+      fi
     fi
     if [ -f "$FAKE_DIR/fail_start" ]; then
       rm "$FAKE_DIR/fail_start"
@@ -3349,6 +3366,8 @@ struct Pipe<'a> {
     inbox: Vec<Value>,
     workers: serde_json::Map<String, Value>,
     msg: usize,
+    /// The run its messages are on.
+    run: String,
 }
 
 impl<'a> Pipe<'a> {
@@ -3360,7 +3379,13 @@ impl<'a> Pipe<'a> {
             inbox: Vec::new(),
             workers: serde_json::Map::new(),
             msg: 0,
+            run: "run_fake".into(),
         }
+    }
+
+    fn on_run(mut self, run: &str) -> Self {
+        self.run = run.into();
+        self
     }
 
     fn flush(&self) {
@@ -3380,8 +3405,8 @@ impl<'a> Pipe<'a> {
     /// `worker_done`; a builder's terminal stays open, other workers exit.
     fn done(&mut self, dispatch: &str, outcome: &str, keep_open: bool) {
         self.msg += 1;
-        self.inbox.push(json!({"id": format!("msg_done{}", self.msg), "run_id": "run_fake",
-            "type": "worker_done", "from_handle": "term_x", "to_handle": "run:run_fake",
+        self.inbox.push(json!({"id": format!("msg_done{}", self.msg), "run_id": self.run,
+            "type": "worker_done", "from_handle": "term_x", "to_handle": format!("run:{}", self.run),
             "subject": outcome, "body": "finished", "created_at": format!("2026-11-21T10:{:02}:00Z", self.msg),
             "payload": json!({"dispatchId": dispatch, "outcome": outcome}).to_string()}));
         let mut w = self
@@ -3400,6 +3425,8 @@ impl<'a> Pipe<'a> {
         let id = format!("msg_q{}", self.msg);
         let mut q = question(&id, dispatch, text);
         q["created_at"] = json!(format!("2026-11-21T10:{:02}:00Z", self.msg));
+        q["run_id"] = json!(self.run);
+        q["to_handle"] = json!(format!("run:{}", self.run));
         self.inbox.push(q);
         self.flush();
         id
@@ -7276,4 +7303,616 @@ fn a_replanning_builder_that_ends_without_r2_keeps_the_revision_request() {
     let err = env.sr_err(&["task", "advance", "T-1"]);
     assert!(err.contains("plan_changes"), "{err}");
     assert_eq!(starts(&env).len(), n, "no re-review of r1");
+}
+
+// ---- --local-bind (D-20) --------------------------------------------------------------------
+
+/// What `orca orchestration run-current` answers: a run id, `null` or `outside`.
+fn caller(env: &Env, run: &str) {
+    fs::write(env.root.join("run_current"), run).unwrap();
+}
+
+fn run_creates(env: &Env) -> usize {
+    env.log()
+        .lines()
+        .filter(|l| l.starts_with("orchestration run-create"))
+        .count()
+}
+
+fn count_in_log(env: &Env, needle: &str) -> usize {
+    env.log().lines().filter(|l| l.contains(needle)).count()
+}
+
+fn task_run(env: &Env, id: i64) -> Option<String> {
+    let conn = rusqlite::Connection::open(&env.db).unwrap();
+    conn.query_row("SELECT orca_run_id FROM task WHERE id = ?1", [id], |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
+fn attempt_run(env: &Env, dispatch: &str) -> Option<String> {
+    let conn = rusqlite::Connection::open(&env.db).unwrap();
+    conn.query_row(
+        "SELECT orca_run_id FROM attempt WHERE orca_dispatch_id = ?1",
+        [dispatch],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn add_misc(env: &Env, title: &str) {
+    env.sr(&["task", "add", title]);
+}
+
+/// A question from `dispatch` on `run`.
+fn question_on(run: &str, id: &str, dispatch: &str, text: &str) -> Value {
+    let mut q = question(id, dispatch, text);
+    q["run_id"] = json!(run);
+    q["to_handle"] = json!(format!("run:{run}"));
+    q
+}
+
+#[test]
+fn local_bind_reuses_the_calling_chats_run() {
+    let env = setup(false);
+    env.init();
+    add_misc(&env, "Chat task");
+    caller(&env, "run_chat");
+    let out = env.sr(&["task", "start", "T-1", "--local-bind"]);
+    assert!(out.contains("run       run_chat (reused"), "{out}");
+    assert!(out.contains("will mix"), "{out}");
+    assert_eq!(run_creates(&env), 1, "only init created a run");
+    assert!(
+        starts(&env)[0].contains("--run run_chat"),
+        "{:?}",
+        starts(&env)
+    );
+    assert_eq!(task_run(&env, 1).as_deref(), Some("run_chat"));
+    assert_eq!(attempt_run(&env, "ctx_fake1").as_deref(), Some("run_chat"));
+    let t = env.task("T-1");
+    assert_eq!(t["task"]["run"], "run_chat");
+    assert_eq!(t["run_chat"], "connected");
+    assert!(
+        env.sr(&["task", "show", "T-1"])
+            .contains("run       run_chat")
+    );
+    assert_eq!(db_events(&env, "run_bound"), ["run_chat (reused)"]);
+
+    // This chat coordinates the workspace run: nothing to bind.
+    add_misc(&env, "Workspace task");
+    caller(&env, "run_fake");
+    let out = env.sr(&["task", "start", "T-2", "--local-bind"]);
+    assert!(out.contains("stays on it"), "{out}");
+    assert_eq!(task_run(&env, 2), None);
+}
+
+#[test]
+fn local_bind_creates_a_run_when_the_chat_has_none() {
+    let env = setup(false);
+    env.init();
+    add_misc(&env, "Chat task");
+    caller(&env, "null");
+    fs::write(env.root.join("run_create_id"), "run_new").unwrap();
+    let out = env.sr(&["task", "start", "T-1", "--local-bind"]);
+    assert!(
+        out.contains("run       run_new (created and bound to this chat)"),
+        "{out}"
+    );
+    assert_eq!(run_creates(&env), 2);
+    assert!(
+        env.log()
+            .contains("run-create --objective Overseer chat for T-1: Chat task --json"),
+        "{}",
+        env.log()
+    );
+    assert!(starts(&env)[0].contains("--run run_new"));
+    assert_eq!(task_run(&env, 1).as_deref(), Some("run_new"));
+    assert_eq!(db_events(&env, "run_bound"), ["run_new (created)"]);
+}
+
+#[test]
+fn local_bind_is_sticky_across_advance_and_plan_approve() {
+    let env = setup(true);
+    defaults(&env);
+    env.init();
+    env.sr(&[
+        "task",
+        "add",
+        "Build it",
+        "--kind",
+        "build",
+        "--brief",
+        "Build the thing.",
+    ]);
+    caller(&env, "run_chat");
+    let mut p = Pipe::new(&env, "T-1").on_run("run_chat");
+
+    env.sr(&["task", "start", "T-1", "--local-bind"]);
+    assert!(starts(&env)[0].contains("--run run_chat"));
+    p.live("ctx_fake1", "term_p");
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, PLAN_MD).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    let sha = out.split("sha256 ").nth(1).unwrap()[..64].to_owned();
+    let q = p.ask("ctx_fake1", "Plan r1 ready");
+
+    // No flag from here on.
+    env.sr(&["plan", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]]);
+    assert!(
+        env.log().contains(&format!(
+            "orchestration reply --id {q} --body Plan revision 1"
+        )),
+        "{}",
+        env.log()
+    );
+    assert!(
+        env.log()
+            .lines()
+            .any(|l| l.starts_with("orchestration reply") && l.contains("--run run_chat")),
+        "the reply goes on the question's run"
+    );
+    let s = starts(&env);
+    assert!(
+        s[1].contains("--keep-open") && s[1].contains("--run run_chat"),
+        "{}",
+        s[1]
+    );
+    assert_eq!(attempt_run(&env, "ctx_fake2").as_deref(), Some("run_chat"));
+
+    p.done("ctx_fake1", "succeeded", false);
+    p.live("ctx_fake2", "term_b");
+    p.commit("one.rs");
+    p.done("ctx_fake2", "succeeded", true);
+    assert_eq!(p.stage(), "awaiting_review");
+    env.sr(&["task", "advance", "T-1"]);
+    let s = starts(&env);
+    assert!(s[2].contains("--run run_chat"), "{}", s[2]);
+    assert_eq!(attempt_run(&env, "ctx_fake3").as_deref(), Some("run_chat"));
+    assert!(starts(&env).iter().all(|l| l.contains("--run run_chat")));
+}
+
+#[test]
+fn local_bind_on_add_marks_the_task_for_its_first_start() {
+    let env = setup(false);
+    env.init();
+    caller(&env, "run_chat");
+    let out = env.sr(&["task", "add", "Chat task", "--local-bind"]);
+    assert!(out.starts_with("T-1\n"), "{out}");
+    assert!(out.contains("run_chat (reused"), "{out}");
+    assert_eq!(task_run(&env, 1).as_deref(), Some("run_chat"));
+    assert!(starts(&env).is_empty(), "add dispatches nothing");
+
+    env.sr(&["task", "start", "T-1"]);
+    assert!(starts(&env)[0].contains("--run run_chat"));
+
+    // A failed resolve adds no task.
+    caller(&env, "outside");
+    let err = env.sr_err(&["task", "add", "Nope", "--local-bind"]);
+    assert!(err.contains("no Orca terminal"), "{err}");
+    assert_eq!(
+        env.sr(&["task", "list", "--json"])
+            .matches("\"title\"")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn unbind_returns_the_task_to_the_workspace_run() {
+    let env = setup(false);
+    env.init();
+    add_misc(&env, "Chat task");
+    caller(&env, "run_chat");
+    env.sr(&["task", "start", "T-1", "--local-bind"]);
+    let out = env.sr(&["task", "unbind", "T-1"]);
+    assert!(
+        out.contains("unbound from run_chat") && out.contains("run_fake"),
+        "{out}"
+    );
+    assert!(out.contains("ctx_fake1 stays on run_chat"), "{out}");
+    assert_eq!(task_run(&env, 1), None);
+    assert_eq!(db_events(&env, "run_unbound"), ["run_chat"]);
+    assert!(env.task("T-1")["task"]["run"].is_null());
+
+    caller(&env, "outside");
+    env.sr(&["task", "start", "T-1"]);
+    assert!(
+        starts(&env)[1].contains("--run run_fake"),
+        "{:?}",
+        starts(&env)
+    );
+    assert_eq!(attempt_run(&env, "ctx_fake2").as_deref(), Some("run_fake"));
+    assert!(env.sr(&["task", "unbind", "T-1"]).contains("is not bound"));
+}
+
+#[test]
+fn local_bind_on_a_task_bound_elsewhere_needs_take() {
+    let env = setup(false);
+    env.init();
+    add_misc(&env, "Chat task");
+    caller(&env, "run_a");
+    env.sr(&["task", "add", "Other", "--local-bind"]);
+    assert_eq!(task_run(&env, 2).as_deref(), Some("run_a"));
+    caller(&env, "run_b");
+    for args in [
+        ["task", "start", "T-2", "--local-bind"],
+        ["task", "bind", "T-2", "x"],
+    ] {
+        let args: Vec<&str> = args.into_iter().filter(|a| *a != "x").collect();
+        let err = env.sr_err(&args);
+        assert!(err.contains("run_a") && err.contains("--take"), "{err}");
+    }
+    assert_eq!(task_run(&env, 2).as_deref(), Some("run_a"));
+    assert!(starts(&env).is_empty());
+
+    // A chat with no run is refused before sr creates one.
+    caller(&env, "null");
+    let n = run_creates(&env);
+    assert!(env.sr_err(&["task", "bind", "T-2"]).contains("--take"));
+    assert_eq!(run_creates(&env), n);
+
+    caller(&env, "run_b");
+    let out = env.sr(&["task", "bind", "T-2", "--take"]);
+    assert!(out.contains("run_b (reused"), "{out}");
+    assert_eq!(task_run(&env, 2).as_deref(), Some("run_b"));
+    assert_eq!(
+        db_events(&env, "run_bound").last().unwrap(),
+        "run_b (reused) took over from run_a"
+    );
+    assert!(starts(&env).is_empty(), "bind alone dispatches nothing");
+
+    caller(&env, "run_c");
+    env.sr(&["task", "start", "T-2", "--local-bind", "--take"]);
+    assert_eq!(task_run(&env, 2).as_deref(), Some("run_c"));
+    assert!(starts(&env)[0].contains("--run run_c"));
+    assert!(
+        env.sr_err(&["task", "start", "T-1", "--take"])
+            .contains("--local-bind"),
+        "--take needs --local-bind"
+    );
+
+    // Taking while a worker runs: it stays on its run.
+    caller(&env, "run_d");
+    let out = env.sr(&["task", "bind", "T-2", "--take"]);
+    assert!(out.contains("ctx_fake1 stays on run_c"), "{out}");
+}
+
+#[test]
+fn dispatch_for_a_task_bound_to_another_chat_is_refused() {
+    let env = setup(true);
+    env.init();
+    env.sr(&[
+        "task",
+        "add",
+        "Build it",
+        "--kind",
+        "build",
+        "--brief",
+        "Build the thing.",
+    ]);
+    caller(&env, "run_chat");
+    let mut p = Pipe::new(&env, "T-1").on_run("run_chat");
+    env.sr(&["task", "start", "T-1", "--local-bind"]);
+    p.live("ctx_fake1", "term_b");
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, PLAN_MD).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    let sha = out.split("sha256 ").nth(1).unwrap()[..64].to_owned();
+    p.ask("ctx_fake1", "Plan r1 ready");
+    env.sr(&["task", "add", "Not started", "--local-bind"]);
+
+    caller(&env, "run_other");
+    let n = starts(&env).len();
+    let approve = ["plan", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]];
+    for args in [
+        &approve[..],
+        &["task", "start", "T-2"][..],
+        &["task", "advance", "T-1"][..],
+    ] {
+        let err = env.sr_err(args);
+        assert!(
+            err.contains("bound to run_chat")
+                && err.contains("--take")
+                && err.contains("run_other"),
+            "{args:?}: {err}"
+        );
+    }
+    assert!(
+        db_events(&env, "plan_approved").is_empty(),
+        "no decision recorded"
+    );
+    assert!(!env.log().contains("orchestration reply"), "no relay");
+    assert_eq!(starts(&env).len(), n, "no worker-start");
+    assert!(
+        !env.repo.join(".claude/worktrees/t-2").exists(),
+        "no worktree"
+    );
+    assert!(db_events(&env, "start_failed").is_empty());
+    assert!(db_events(&env, "plan_changes_requested").is_empty());
+    let err = env.sr_err(&[
+        "plan",
+        "request-changes",
+        "T-1",
+        "--rev",
+        "1",
+        "--sha",
+        &sha[..12],
+        "no",
+    ]);
+    assert!(err.contains("run_chat"), "{err}");
+
+    // A chat with no run is refused too; the bound chat is not.
+    caller(&env, "null");
+    assert!(env.sr_err(&approve).contains("(none)"));
+    caller(&env, "run_chat");
+    env.sr(&approve);
+    assert_eq!(db_events(&env, "plan_approved").len(), 1);
+}
+
+#[test]
+fn dispatch_for_a_bound_task_outside_orca_is_refused() {
+    let env = setup(false);
+    env.init();
+    add_misc(&env, "Unbound");
+    caller(&env, "run_chat");
+    env.sr(&["task", "add", "Bound", "--local-bind"]);
+    caller(&env, "outside");
+    let err = env.sr_err(&["task", "start", "T-2"]);
+    assert!(
+        err.contains("bound to run_chat") && err.contains("not an Orca terminal"),
+        "{err}"
+    );
+    assert!(starts(&env).is_empty());
+    assert!(!env.repo.join(".claude/worktrees/t-2").exists());
+    // Unbound tasks never needed a chat to be identified.
+    env.sr(&["task", "start", "T-1"]);
+    assert!(starts(&env)[0].contains("--run run_fake"));
+}
+
+#[test]
+fn local_bind_is_refused_from_a_worker() {
+    let env = setup(false);
+    env.init();
+    add_misc(&env, "One");
+    add_misc(&env, "Two");
+    caller(&env, "run_chat");
+    let w = [("SR_TASK", "T-1")];
+    for args in [
+        &["task", "start", "T-2", "--local-bind"][..],
+        &["task", "add", "Three", "--local-bind"][..],
+        &["task", "bind", "T-2"][..],
+    ] {
+        let err = refused(&env.sr_in(&env.repo, args, &w));
+        assert!(
+            err.contains("not a worker") && err.contains("SR_TASK=T-1"),
+            "{args:?}: {err}"
+        );
+    }
+    assert_eq!(task_run(&env, 2), None);
+    assert!(starts(&env).is_empty());
+}
+
+#[test]
+fn retry_across_runs_starts_fresh() {
+    let env = setup(false);
+    env.init();
+    add_misc(&env, "Flaky");
+    caller(&env, "run_a");
+    fs::write(env.root.join("fail_receipt"), FAILED_RECEIPT).unwrap();
+    fs::write(env.root.join("fail_start"), "").unwrap();
+    env.sr_err(&["task", "start", "T-1", "--local-bind"]);
+    assert_eq!(
+        attempt_run(&env, "ctx_6d267b89331f").as_deref(),
+        Some("run_a")
+    );
+
+    caller(&env, "run_b");
+    let out = env.sr(&["task", "start", "T-1", "--local-bind", "--take"]);
+    assert!(
+        out.contains("run changed since the last attempt (run_a -> run_b)"),
+        "{out}"
+    );
+    let s = starts(&env);
+    assert!(
+        !s[1].contains("--retry-of") && s[1].contains("--spec-file"),
+        "{}",
+        s[1]
+    );
+    assert!(s[1].contains("--run run_b"));
+
+    // On the same run the failed attempt is retried as before.
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1", "state": "failed", "liveness": "exited"}]));
+    let out = env.sr(&["task", "start", "T-1"]);
+    assert!(!out.contains("run changed"), "{out}");
+    let s = starts(&env);
+    assert!(
+        s[2].contains("--task task_fake1 --retry-of ctx_fake1") && s[2].contains("--run run_b"),
+        "{}",
+        s[2]
+    );
+}
+
+#[test]
+fn answer_replies_on_the_questions_run() {
+    let env = setup(false);
+    env.init();
+    add_misc(&env, "Chat task");
+    caller(&env, "run_old");
+    env.sr(&["task", "start", "T-1", "--local-bind"]);
+    env.set_inbox(json!([question_on(
+        "run_old",
+        "msg_q1",
+        "ctx_fake1",
+        "Which way?"
+    )]));
+    assert!(env.sr(&["questions"]).contains("Q-1"));
+
+    caller(&env, "run_new");
+    env.sr(&["task", "bind", "T-1", "--take"]);
+    let err = env.sr_err(&["answer", "Q-1", "left"]);
+    assert!(
+        err.contains("run_old") && err.contains("keeps its run until it ends"),
+        "{err}"
+    );
+    assert!(!env.log().contains("orchestration reply"));
+
+    caller(&env, "run_old");
+    env.sr(&["answer", "Q-1", "left"]);
+    assert!(
+        env.log()
+            .contains("orchestration reply --id msg_q1 --body left --json --run run_old"),
+        "{}",
+        env.log()
+    );
+}
+
+#[test]
+fn ingest_reads_bound_and_in_flight_attempt_runs() {
+    let env = setup(false);
+    env.init();
+    add_misc(&env, "Chat task");
+    caller(&env, "run_x");
+    env.sr(&["task", "start", "T-1", "--local-bind"]);
+    let listed = |env: &Env| count_in_log(env, "worker-list --json --run run_x");
+
+    env.set_inbox(json!([question_on(
+        "run_x",
+        "msg_q1",
+        "ctx_fake1",
+        "Which way?"
+    )]));
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1", "state": "ready", "liveness": "live"}]));
+    env.sr(&["task", "list"]);
+    assert!(listed(&env) >= 1, "{}", env.log());
+    assert!(
+        env.sr(&["questions"]).contains("Q-1"),
+        "a message on a bound run is applied"
+    );
+
+    // The worker settles: the next ingest reads it, and the one after calls no worker-list.
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1", "state": "succeeded", "liveness": "exited"}]));
+    env.sr(&["task", "list"]);
+    fs::remove_file(env.root.join("orca.log")).unwrap();
+    env.sr(&["task", "list"]);
+    assert_eq!(listed(&env), 0, "{}", env.log());
+    assert!(count_in_log(&env, "worker-list --json --run run_fake") >= 1);
+
+    // A worker_done that arrives after the attempt settled is still applied.
+    assert!(db_events(&env, "worker_done").is_empty());
+    env.set_inbox(json!([
+        question_on("run_x", "msg_q1", "ctx_fake1", "Which way?"),
+        {"id": "msg_late", "run_id": "run_x", "type": "worker_done", "from_handle": "term_x",
+         "to_handle": "run:run_x", "subject": "succeeded", "body": "finished",
+         "created_at": "2026-11-21T11:00:00Z",
+         "payload": json!({"dispatchId": "ctx_fake1", "outcome": "succeeded"}).to_string()}
+    ]));
+    env.sr(&["task", "list"]);
+    assert_eq!(db_events(&env, "worker_done"), ["succeeded: finished"]);
+}
+
+#[test]
+fn task_list_and_questions_mine_filter_to_the_chats_run() {
+    let env = setup(false);
+    env.init();
+    add_misc(&env, "Workspace task");
+    caller(&env, "run_chat");
+    env.sr(&["task", "add", "Chat task", "--local-bind"]);
+    caller(&env, "run_other");
+    env.sr(&["task", "add", "Other chat task", "--local-bind"]);
+    env.sr(&["task", "start", "T-1"]);
+    caller(&env, "run_chat");
+    env.sr(&["task", "start", "T-2"]);
+    caller(&env, "run_other");
+    env.sr(&["task", "start", "T-3"]);
+    env.set_inbox(json!([
+        question_on("run_fake", "msg_q1", "ctx_fake1", "ws question"),
+        question_on("run_chat", "msg_q2", "ctx_fake2", "chat question"),
+        question_on("run_other", "msg_q3", "ctx_fake3", "other question"),
+    ]));
+
+    caller(&env, "run_chat");
+    let all = env.sr(&["task", "list"]);
+    assert!(
+        all.contains("@run_chat") && all.contains("@run_other"),
+        "{all}"
+    );
+    let ws_row = all.lines().find(|l| l.starts_with("T-1")).unwrap();
+    assert!(!ws_row.contains("@run_"), "{ws_row}");
+    let rows: Value = serde_json::from_str(&env.sr(&["task", "list", "--json"])).unwrap();
+    assert_eq!(rows[0]["run"], Value::Null);
+    assert_eq!(rows[1]["run"], "run_chat");
+
+    let mine = env.sr(&["task", "list", "--mine"]);
+    assert!(
+        mine.contains("T-2") && !mine.contains("T-1 ") && !mine.contains("T-3"),
+        "{mine}"
+    );
+    let qs = env.sr(&["questions", "--mine"]);
+    assert!(
+        qs.contains("chat question")
+            && !qs.contains("ws question")
+            && !qs.contains("other question"),
+        "{qs}"
+    );
+
+    caller(&env, "run_fake");
+    let mine = env.sr(&["task", "list", "--mine"]);
+    assert!(mine.contains("T-1") && !mine.contains("T-2"), "{mine}");
+    assert!(env.sr(&["questions", "--mine"]).contains("ws question"));
+
+    for run in ["outside", "null"] {
+        caller(&env, run);
+        let err = env.sr_err(&["task", "list", "--mine"]);
+        assert!(err.contains("--mine needs an Orca chat"), "{err}");
+        assert!(
+            env.sr_err(&["questions", "--mine"])
+                .contains("--mine needs")
+        );
+    }
+
+    fs::write(env.root.join("terminal_closed"), "").unwrap();
+    assert_eq!(env.task("T-2")["run_chat"], "closed");
+    assert!(env.task("T-1")["run_chat"].is_null());
+}
+
+#[test]
+fn unbound_tasks_never_call_run_current() {
+    let env = setup(true);
+    env.init();
+    env.sr(&[
+        "task",
+        "add",
+        "Build it",
+        "--kind",
+        "build",
+        "--brief",
+        "Build the thing.",
+    ]);
+    add_misc(&env, "Chore");
+    caller(&env, "outside");
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    env.sr(&["task", "start", "T-2"]);
+    p.live("ctx_fake1", "term_b");
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, PLAN_MD).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    let sha = out.split("sha256 ").nth(1).unwrap()[..64].to_owned();
+    p.ask("ctx_fake1", "Plan r1 ready");
+    env.sr(&["plan", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]]);
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    env.set_inbox(json!([question("msg_x", "ctx_fake2", "Which way?"),]));
+    env.sr(&["answer", "Q-2", "left"]);
+    env.sr(&["task", "list"]);
+    env.sr(&["questions"]);
+    env.sr(&["task", "show", "T-1"]);
+    let log = env.log();
+    assert!(
+        !log.contains("run-current") && !log.contains("run-show"),
+        "{log}"
+    );
+    assert!(log.contains("orchestration reply --id msg_x --body left --json --run run_fake"));
 }

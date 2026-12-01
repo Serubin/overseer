@@ -436,6 +436,7 @@ mod tests {
             status,
             repo: "/r".into(),
             workspace: "/r".into(),
+            run: None,
             worktree: None,
             branch: None,
             pr_url: None,

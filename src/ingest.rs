@@ -24,7 +24,7 @@ pub struct Stats {
 /// Reads Orca state for every run `sr` knows and applies it.
 pub fn ingest(conn: &mut Connection, orca: &Orca) -> Result<Stats> {
     let runs = known_runs(conn)?;
-    if runs.is_empty() {
+    if runs.messages.is_empty() {
         return Ok(Stats::default());
     }
     let inbox = orca.json([
@@ -36,7 +36,7 @@ pub fn ingest(conn: &mut Connection, orca: &Orca) -> Result<Stats> {
         INBOX_LIMIT,
     ])?;
     let mut workers = Vec::new();
-    for run in &runs {
+    for run in &runs.listed {
         let mut cursor: Option<String> = None;
         loop {
             let mut args = vec![
@@ -66,16 +66,41 @@ pub fn ingest(conn: &mut Connection, orca: &Orca) -> Result<Stats> {
             }
         }
     }
-    apply(conn, &inbox, &workers, &runs)
+    apply(conn, &inbox, &workers, &runs.messages)
 }
 
-fn known_runs(conn: &Connection) -> Result<BTreeSet<String>> {
-    let mut stmt =
-        conn.prepare("SELECT DISTINCT orca_run_id FROM workspace WHERE orca_run_id IS NOT NULL")?;
-    let runs = stmt
+/// The runs `sr` dispatched on, as two sets.
+struct Runs {
+    /// Runs whose inbox messages are kept: every run sr ever dispatched on.
+    messages: BTreeSet<String>,
+    /// Runs whose workers are listed: the workspace runs, plus the runs of attempts in flight.
+    listed: BTreeSet<String>,
+}
+
+fn run_set(conn: &Connection, sql: &str) -> Result<BTreeSet<String>> {
+    Ok(conn
+        .prepare(sql)?
         .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<BTreeSet<String>>>()?;
-    Ok(runs)
+        .collect::<rusqlite::Result<BTreeSet<String>>>()?)
+}
+
+fn known_runs(conn: &Connection) -> Result<Runs> {
+    let messages = run_set(
+        conn,
+        "SELECT orca_run_id FROM workspace WHERE orca_run_id IS NOT NULL
+         UNION SELECT orca_run_id FROM task WHERE orca_run_id IS NOT NULL
+         UNION SELECT orca_run_id FROM attempt WHERE orca_run_id IS NOT NULL",
+    )?;
+    let listed = run_set(
+        conn,
+        &format!(
+            "SELECT orca_run_id FROM workspace WHERE orca_run_id IS NOT NULL
+             UNION SELECT orca_run_id FROM attempt
+               WHERE orca_run_id IS NOT NULL AND {}",
+            crate::bind::RUNNING_SQL
+        ),
+    )?;
+    Ok(Runs { messages, listed })
 }
 
 #[derive(Debug)]
