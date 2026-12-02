@@ -11,7 +11,20 @@ rules are in [skills/overseer-coordinator/SKILL.md](skills/overseer-coordinator/
 
 ## Install
 
-Build and install the binary. `cargo install` puts it in `~/.cargo/bin`; link it into
+Install with Homebrew (prebuilt for Apple silicon and Intel):
+
+```sh
+brew install serubin/tap/overseer
+```
+
+Or build the current `main` from source (needs Rust, which Homebrew installs):
+
+```sh
+brew install --HEAD serubin/tap/overseer
+brew upgrade --fetch-HEAD serubin/tap/overseer
+```
+
+Or build from a checkout. `cargo install` puts the binary in `~/.cargo/bin`; link it into
 `~/.local/bin` if that is the directory on your `PATH`:
 
 ```sh

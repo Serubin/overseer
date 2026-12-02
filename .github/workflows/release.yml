@@ -1,0 +1,141 @@
+name: release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the tag against Cargo.toml
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          scripts/check-release-version.sh "$TAG"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Require the tagged commit to be on main
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "::error::$GITHUB_SHA is not an ancestor of origin/main; only merged code ships"; exit 1; }
+      - name: Refuse to overwrite an existing release
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh api --paginate "repos/$GH_REPO/releases" --jq '.[].tag_name' | grep -Fxq -- "$TAG"; then
+            echo "::error::a release for $TAG already exists"
+            exit 1
+          fi
+
+  build:
+    needs: verify
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal -t x86_64-apple-darwin
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Build and package
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir dist
+          for entry in aarch64-apple-darwin:arm64 x86_64-apple-darwin:x86_64; do
+            triple=${entry%%:*}
+            arch=${entry##*:}
+            cargo build --release --locked --target "$triple"
+            bin="target/$triple/release/sr"
+            [[ "$(lipo -archs "$bin")" == "$arch" ]] \
+              || { echo "::error::$bin is not $arch"; exit 1; }
+            if [[ $arch == "$(uname -m)" ]]; then
+              [[ "$("$bin" --version)" == "sr $VERSION" ]] \
+                || { echo "::error::$bin --version does not report $VERSION"; exit 1; }
+            fi
+            name="sr-$VERSION-$triple"
+            mkdir "dist/$name"
+            cp "$bin" LICENSE README.md "dist/$name/"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+            rm -r "dist/$name"
+          done
+          (cd dist && shasum -a 256 -- *.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt)
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download and verify the build artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" --name dist --dir dist
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          [[ "$(wc -l < SHA256SUMS.txt)" -eq 2 ]] \
+            || { echo "::error::SHA256SUMS.txt must list exactly two tarballs"; exit 1; }
+      - name: Create the draft release
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh api --paginate "repos/$GH_REPO/releases" --jq '.[].tag_name' | grep -Fxq -- "$TAG"; then
+            echo "::error::a release for $TAG already exists"
+            exit 1
+          fi
+          cat > notes.md <<'NOTES'
+          Install with Homebrew once this release is published:
+
+              brew install serubin/tap/overseer
+
+          Verify a manual download with `shasum -a 256 -c SHA256SUMS.txt`.
+          NOTES
+          gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file notes.md \
+            dist/*.tar.gz dist/SHA256SUMS.txt
+          {
+            echo "### Draft release $TAG created"
+            echo
+            echo "Review it, then publish to trigger the Homebrew tap bump."
+          } >> "$GITHUB_STEP_SUMMARY"
