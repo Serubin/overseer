@@ -1,4 +1,5 @@
-//! Cleanup after `sr task done|cancel` (D-12, D-13): terminals, worktree, branch, trust.
+//! Cleanup after `sr task done|cancel` (D-12, D-13, D-21): terminals, worktree, build output,
+//! branch, trust.
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -9,6 +10,7 @@ use rusqlite::{Connection, params};
 
 use crate::done::{self, DoneWhen, Gate, Uncheckable, Verdict};
 use crate::orca::Orca;
+use crate::reclaim::{self, Inodes, is_build_output, list_some, nested_repos};
 use crate::status::AttemptFacts;
 use crate::{git, lean, orca, store, trust};
 
@@ -21,7 +23,6 @@ const IN_PROGRESS: [&str; 6] = [
     "REVERT_HEAD",
     "BISECT_LOG",
 ];
-const IGNORED_SHOWN: usize = 5;
 
 pub struct Options {
     pub keep_worktree: bool,
@@ -275,7 +276,7 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
         }
     };
     let skip_rest = |why: &str| {
-        for s in ["worktree", "branch", "trust"] {
+        for s in ["worktree", "build", "branch", "trust"] {
             step.record(s, Outcome::Skipped, why);
         }
     };
@@ -386,10 +387,28 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
     };
     step.record("worktree", outcome, &detail);
     let worktree_failed = outcome == Outcome::Failed;
+    let worktree_removed = outcome == Outcome::Taken;
     let (worktree_gone, gone_err) = match Path::new(&worktree).try_exists() {
         Ok(exists) => (!exists, None),
         Err(e) => (false, Some(unknown(&e))),
     };
+
+    let (outcome, detail) = if let Some(why) = &gone_err {
+        (Outcome::Skipped, why.clone())
+    } else if worktree_removed {
+        (Outcome::Skipped, "the worktree was removed".to_owned())
+    } else if worktree_gone {
+        (Outcome::Skipped, format!("{worktree} is already gone"))
+    } else {
+        match managed_by_sr(conn, &t.repo_path, &worktree) {
+            Ok(()) => delete_build_output(&worktree),
+            Err(why) => (
+                Outcome::Skipped,
+                format!("kept {worktree}: not a worktree sr manages ({why})"),
+            ),
+        }
+    };
+    step.record("build", outcome, &detail);
 
     let (outcome, detail) = match (&t.branch, &gate, worktree_gone) {
         (None, _, _) => (Outcome::Skipped, "the task has no branch".to_owned()),
@@ -442,6 +461,38 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
         untrust(&t, &worktree)
     };
     step.record("trust", outcome, &detail);
+}
+
+/// Whether `worktree` is registered with the task's repo, so a directory that merely sits at
+/// the recorded path is never emptied.
+fn managed_by_sr(conn: &Connection, repo: &str, worktree: &str) -> Result<(), String> {
+    let off_limits = reclaim::off_limits(conn).map_err(|e| format!("{e:#}"))?;
+    reclaim::managed(worktree, &reclaim::worktrees_of(repo), &off_limits)
+}
+
+/// Deletes the build output of a worktree cleanup kept, whatever the reason.
+fn delete_build_output(worktree: &str) -> (Outcome, String) {
+    let r = reclaim::build_output(Path::new(worktree), false, &mut Inodes::new());
+    let mut parts = Vec::new();
+    if !r.deleted.is_empty() {
+        parts.push(format!(
+            "deleted {} ({} freed)",
+            list_some(&r.deleted),
+            reclaim::size(r.bytes)
+        ));
+    }
+    if !r.skipped.is_empty() {
+        parts.push(format!("kept {}", r.skipped.join("; ")));
+    }
+    if let Some(e) = r.error {
+        parts.push(e);
+        return (Outcome::Failed, parts.join("; "));
+    }
+    match (r.deleted.is_empty(), r.skipped.is_empty()) {
+        (true, true) => (Outcome::Skipped, "no build output".to_owned()),
+        (true, false) => (Outcome::Skipped, format!("nothing deleted; {}", parts[0])),
+        (false, _) => (Outcome::Taken, parts.join("; ")),
+    }
 }
 
 /// For a doc task, work in its worktree or branch is an error to report, not a rule's keep.
@@ -1124,123 +1175,6 @@ fn clean_git_env(mut cmd: std::process::Command) -> std::process::Command {
     cmd
 }
 
-/// Directory names whose ignored contents count as rebuildable build output.
-const BUILD_OUTPUT: [&str; 15] = [
-    "target",
-    "node_modules",
-    "dist",
-    "build",
-    ".venv",
-    "venv",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    ".next",
-    ".turbo",
-    ".gradle",
-    ".tox",
-    "coverage",
-];
-const IGNORED_JUNK: [&str; 1] = [".DS_Store"];
-
-/// Whether an ignored entry from `git status --ignored=matching` is build output: a junk file,
-/// or anything under an allowlisted directory that an ignore rule matches itself and that holds
-/// no tracked file. A directory whose files merely match a rule like `*.local` is not one.
-pub(crate) fn is_build_output(wt: &Path, entry: &str) -> Result<bool> {
-    let name = entry.rsplit('/').next().unwrap_or_default();
-    if !entry.ends_with('/') && IGNORED_JUNK.contains(&name) {
-        return Ok(true);
-    }
-    let parts: Vec<&str> = entry.trim_end_matches('/').split('/').collect();
-    let dirs = if entry.ends_with('/') {
-        parts.len()
-    } else {
-        parts.len() - 1
-    };
-    for i in 0..dirs {
-        if !BUILD_OUTPUT.contains(&parts[i]) {
-            continue;
-        }
-        let dir = format!("{}/", parts[..=i].join("/"));
-        let (ignored, _) = git::run_status(wt, &["check-ignore", "-q", "--", &dir])?;
-        let tracked = git::run(wt, &["ls-files", "-z", "--", &dir])?;
-        if ignored && tracked.is_empty() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Every directory under the ignored `entries` that holds a `.git` (dir, file or link, any
-/// case) or is itself a bare repo: a nested repo, which `git worktree remove` deletes without
-/// looking. Symlinks are not followed. `Err` names a directory that could not be read, since a
-/// repo in it cannot be ruled out.
-fn nested_repos(wt: &Path, entries: &[&str]) -> Result<Vec<String>, String> {
-    let mut found = Vec::new();
-    let mut stack: Vec<String> = Vec::new();
-    for e in entries {
-        let rel = e.trim_end_matches('/');
-        if rel.rsplit('/').next().is_some_and(is_dot_git) {
-            found.push(rel.rsplit_once('/').map_or(".", |(d, _)| d).to_owned());
-            continue;
-        }
-        match std::fs::symlink_metadata(wt.join(rel)) {
-            Ok(m) if m.is_dir() => stack.push(rel.to_owned()),
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("could not scan {rel} for nested git repos: {e}")),
-        }
-    }
-    while let Some(dir) = stack.pop() {
-        let unreadable =
-            |e: std::io::Error| format!("could not scan {dir} for nested git repos: {e}");
-        if is_bare_repo(&wt.join(&dir)).map_err(unreadable)? {
-            found.push(dir);
-            continue;
-        }
-        for entry in std::fs::read_dir(wt.join(&dir)).map_err(unreadable)? {
-            let entry = entry.map_err(unreadable)?;
-            let name = entry.file_name();
-            let rel = format!("{dir}/{}", name.to_string_lossy());
-            if name.to_str().is_some_and(is_dot_git) {
-                found.push(dir.clone());
-            } else if entry.file_type().map_err(unreadable)?.is_dir() {
-                stack.push(rel);
-            }
-        }
-    }
-    found.sort();
-    Ok(found)
-}
-
-/// Case-insensitive, as git on a case-insensitive filesystem opens `.GIT` as `.git`.
-fn is_dot_git(name: &str) -> bool {
-    name.eq_ignore_ascii_case(".git")
-}
-
-/// Whether `dir` has the `HEAD`, `objects` and `refs` git looks for in a repo directory. Any
-/// entry of those names counts, links included, so a repo is never ruled out by its layout.
-fn is_bare_repo(dir: &Path) -> std::io::Result<bool> {
-    for name in ["HEAD", "objects", "refs"] {
-        match std::fs::symlink_metadata(dir.join(name)) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(true)
-}
-
-fn list_some(paths: &[String]) -> String {
-    let more = paths.len().saturating_sub(IGNORED_SHOWN);
-    let mut s = paths[..paths.len().min(IGNORED_SHOWN)].join(", ");
-    if more > 0 {
-        s.push_str(&format!(" and {more} more"));
-    }
-    s
-}
-
 /// The detail when a tip meets the gate; `Err` when it does not, or could not be checked.
 fn gate_says(gate: &Gate, tip: &str) -> Result<Result<String, Hold>> {
     let rule = gate.rule_name();
@@ -1300,20 +1234,8 @@ fn remove_worktree(
         Ok(d) => d,
         Err(why) => return Ok(Err(why)),
     };
-    let status = git::run(
-        wt,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--ignored=matching",
-            "--untracked-files=normal",
-        ],
-    )?;
-    let ignored: Vec<&str> = status
-        .split('\0')
-        .filter_map(|l| l.strip_prefix("!! "))
-        .collect();
+    let status = reclaim::ignored(wt)?;
+    let ignored: Vec<&str> = status.iter().map(String::as_str).collect();
     match nested_repos(wt, &ignored) {
         Ok(repos) if repos.is_empty() => {}
         Ok(repos) => {

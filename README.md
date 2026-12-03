@@ -571,8 +571,15 @@ closing. The steps run in order:
    cannot be read, nothing else runs. Close a `retained` worker's terminal, then rerun with
    `--worker-ended`; see below.
 2. **Worktree:** `git worktree remove` without `--force`.
-3. **Branch:** delete `sr/t-<n>` once its worktree is gone.
-4. **Trust:** drop the worktree's trust entries from each recorded `.claude.json`.
+3. **Build output:** when the worktree is still there, whatever kept it, delete its ignored
+   build output (`target/`, `node_modules/`, `dist/` and the other directories listed under
+   Worktree below) and report what went and how much space it freed (D-21). A removed worktree
+   takes its build output with it, so this step is then `skipped`. It never runs while a
+   worker may still be running, and never touches ignored files that are not build output, a
+   directory with a nested git repo under it, anything behind a symlink, or a directory at the
+   task's path that its repo does not list as a worktree.
+4. **Branch:** delete `sr/t-<n>` once its worktree is gone.
+5. **Trust:** drop the worktree's trust entries from each recorded `.claude.json`.
 
 Only work that meets the repo's done-when rule is removed. For `pushed` and `pr` the task's
 remote branch is fetched first, and the tip must equal it or be one of its ancestors; the
@@ -586,7 +593,8 @@ on purpose (the step is `skipped`, and the command exits 0) when:
 - the tree has uncommitted or untracked paths, or a rebase, merge, cherry-pick, revert or
   bisect in progress;
 - it holds ignored files other than build output (`target/`, `node_modules/`, `.DS_Store`
-  and the like): an ignored `.env` or notes file keeps it;
+  and the like): an ignored `.env` or notes file keeps it, though its build output is still
+  deleted;
 - a nested or bare git repo sits under an ignored path (a `build/_deps/<dep>` checkout, say);
 - any worker that has not reported `worker_done` may still be running, including one Orca
   answers with a stale terminal handle until you pass `--worker-ended`;
@@ -612,13 +620,16 @@ and the command exits 1:
 - git fails while checking that the task's branch still exists;
 - an in-progress marker (`rebase-merge`, `MERGE_HEAD` and the like) cannot be checked, or a
   directory under an ignored path cannot be read while scanning for nested git repos;
+- build output of a kept worktree cannot be scanned or deleted (the build step fails, and
+  what it deleted before the error is still reported);
 - a rebase or bisect state file, or the `worktrees/` directory, exists but cannot be read
   (the branch step fails);
 - fetching the trunk or the branch the rule needs fails or times out, `gh` cannot be asked
   about PRs, or the rule cannot be checked at all (no `origin` remote for `pushed` or `pr`);
 - the repo's done-when rule is malformed.
-`--keep-worktree` (on done, cancel and cleanup) skips steps 2 to 4 and still releases
-terminals.
+`--keep-worktree` (on done, cancel and cleanup) skips the worktree, branch and trust steps,
+and still releases terminals and deletes build output: the worktree, its branch and every
+non-build file stay, and the next build starts from scratch.
 
 Each step is recorded on the task as a `cleanup_<step>` event whose body starts `taken`,
 `skipped` or `failed` and says why anything was kept; `sr task show` lists them. Once you
@@ -639,11 +650,11 @@ every command exit 1 once it has finished; stderr says which kind it was:
 
 - A command that changes state (`init`, `repo set`, `task add`, `start`, `advance`, `done`,
   `cancel`, `cleanup`, `plan submit`, `plan approve`, `plan request-changes`,
-  `review submit`, `validate submit`, `answer`, `note`) prints
+  `review submit`, `validate submit`, `answer`, `note`, `gc` without `--dry-run`) prints
   `` sr: `sr task cancel` completed; only its output was lost ``. It did run: check
   `sr task show T-1` instead of running it again.
 - A read-only command (`task list`, `task show`, `plan status`, `plan show`, `questions`,
-  `repo show`, `ui`) prints `` sr: `sr task list` lost its output ``, and is safe to run
+  `repo show`, `gc --dry-run`, `ui`) prints `` sr: `sr task list` lost its output ``, and is safe to run
   again. An automatic done it made on the way is not repeated.
 
 A command that failed reports its own error instead, never "completed". Stderr write errors
@@ -665,6 +676,45 @@ with `--worker-ended`: sr asks Orca about the terminal (the recorded one, or the
 sr makes no extra Orca call and the message says to close the terminal and rerun. `release_pending`
 still waits for Orca. Each override is recorded as a `worker_ended_confirmed` event; pass the
 flag only once you know the worker is gone.
+
+### Reclaim disk space
+
+Build output of tasks that are never closed, or whose worktree cleanup keeps, adds up (tens of
+GB in a busy week). `sr gc` deletes it without closing anything (D-21):
+
+```sh
+sr gc --dry-run              # per-worktree sizes and the total; deletes nothing
+sr gc                        # delete build output in this workspace's task worktrees
+sr gc --all                  # every workspace, not only the current one
+sr gc --status done --status canceled   # only closed tasks
+```
+
+- **What goes:** the same build output cleanup deletes: ignored, untracked entries under
+  `target`, `node_modules`, `dist`, `build`, `.venv` and the other allowlisted directories,
+  and `.DS_Store` files. Other ignored files (`.env`, notes, `*.local`), tracked files, nested
+  git repos, symlinks and what they point at, and anything on another filesystem are never
+  touched. A repo checked out under build output is kept, and the line says so.
+- **Which tasks:** those with a worktree on disk in status `todo`, `review`, `ready`,
+  `failed`, `done` or `canceled`. `in_progress`, `waiting` and `needs_attention` are left
+  alone, since their output is likely to be used soon. `--status` (repeatable) replaces that
+  set and refuses `in_progress`.
+- **Live workers:** a task is skipped, and the line names the dispatch, when any of its
+  workers may still be running, judged as cleanup judges it. If Orca's worker list cannot be
+  read, gc stops before deleting anything.
+- **Worktrees sr manages:** only a task's recorded worktree that its repo lists as a worktree.
+  A different directory at that path, the repo checkout and a workspace path are skipped.
+- **Scope:** the current workspace, resolved as `sr task list` does; `--all` or
+  `--workspace` picks others. `--all` needs no confirmation: gc only deletes rebuildable
+  output and never closes or starts a task.
+- **Output:** one line per task, then a total. `--dry-run` says `would free`. A real run
+  records a `gc_build` event on each task it deleted from, shown by `sr task show`. A
+  worktree that failed makes gc exit 1 after the rest are done.
+- **Cost:** the next worker, reviewer or validator on a reclaimed task rebuilds from scratch.
+  That costs time, never correctness. Use `--dry-run` first, or `--status done --status
+  canceled` to leave open tasks alone.
+
+Not covered: a shared cargo target directory for workers and deleting output when a task
+reaches `ready`; D-21 says why.
 
 ### Automatic done
 

@@ -1546,12 +1546,20 @@ fn ignored_files_keep_the_worktree_but_build_output_does_not() {
     assert!(!w.contains("target"), "{w}");
     assert!(out.contains(".env"), "{out}");
     assert!(branch_exists(&env, "sr/t-1"));
+    assert!(step(&env, "build").starts_with("taken: deleted target/"));
+    assert!(!wt.join("target").exists());
 
     fs::remove_file(wt.join(".env")).unwrap();
+    fs::create_dir(wt.join("target")).unwrap();
+    fs::write(wt.join("target/out.o"), "x").unwrap();
     env.sr(&["task", "cleanup", "T-1"]);
     assert!(!wt.exists());
     let w = steps(&env, "worktree").pop().unwrap();
     assert!(w.contains("build output deleted: target/"), "{w}");
+    assert_eq!(
+        steps(&env, "build").pop().unwrap(),
+        "skipped: the worktree was removed"
+    );
     assert!(!branch_exists(&env, "sr/t-1"));
 }
 
@@ -7915,4 +7923,300 @@ fn unbound_tasks_never_call_run_current() {
         "{log}"
     );
     assert!(log.contains("orchestration reply --id msg_x --body left --json --run run_fake"));
+}
+
+// ---- build output of kept and open worktrees (D-21) --------------------------------------
+
+/// Commits an ignore rule for `rules` in `wt`.
+fn ignore_in(wt: &Path, rules: &str) {
+    fs::write(wt.join(".gitignore"), rules).unwrap();
+    git(wt, &["add", ".gitignore"]);
+    git(wt, &["commit", "-q", "-m", "ignore"]);
+}
+
+/// Writes `n` bytes of build output at `wt/<rel>`.
+fn output_at(wt: &Path, rel: &str, n: usize) {
+    let p = wt.join(rel);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, vec![1u8; n]).unwrap();
+}
+
+/// `settled_task` with `target/` ignored and some output in it.
+fn task_with_output(env: &Env) -> PathBuf {
+    let wt = settled_task(env);
+    ignore_in(&wt, "target/\n");
+    output_at(&wt, "target/debug/x", 32 * 1024);
+    wt
+}
+
+fn gc_event(env: &Env, task: &str) -> Vec<String> {
+    events_of(env, task, "gc_build")
+}
+
+#[test]
+fn kept_worktree_loses_its_build_output() {
+    let env = setup(false);
+    let wt = task_with_output(&env);
+    env.sr(&["task", "done", "T-1"]);
+    assert!(wt.is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
+    assert!(wt.join("feature.txt").exists());
+    assert!(!wt.join("target").exists());
+    let b = step(&env, "build");
+    assert!(b.starts_with("taken: deleted target/"), "{b}");
+    assert!(b.contains("KiB freed"), "{b}");
+}
+
+#[test]
+fn keep_worktree_flag_still_deletes_build_output() {
+    let env = setup(false);
+    let wt = task_with_output(&env);
+    git(&env.repo, &["cherry-pick", "main..sr/t-1"]);
+    env.sr(&["task", "done", "T-1", "--keep-worktree"]);
+    assert_eq!(step(&env, "worktree"), "skipped: --keep-worktree");
+    assert!(wt.is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
+    assert!(!wt.join("target").exists());
+    assert!(step(&env, "build").starts_with("taken: deleted target/"));
+    assert_eq!(
+        step(&env, "trust"),
+        "skipped: --keep-worktree; the worktree remains"
+    );
+}
+
+#[test]
+fn build_output_survives_a_live_worker() {
+    let env = setup(false);
+    let wt = task_with_output(&env);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "ready", "liveness": "live"}]));
+    env.sr(&["task", "done", "T-1"]);
+    assert!(wt.join("target/debug/x").exists());
+    assert_eq!(step(&env, "build"), "skipped: a worker is still running");
+
+    let out = env.sr(&["gc"]);
+    assert!(
+        out.contains("worker ctx_fake1 may still be running"),
+        "{out}"
+    );
+    assert!(wt.join("target/debug/x").exists());
+    assert!(gc_event(&env, "T-1").is_empty());
+}
+
+#[test]
+fn non_build_ignored_files_are_untouched() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    ignore_in(&wt, ".env\nnotes.local\ntarget/\n");
+    fs::write(wt.join(".env"), "SECRET=1\n").unwrap();
+    fs::write(wt.join("notes.local"), "mine\n").unwrap();
+    output_at(&wt, "target/out.o", 4096);
+    let lean = wt.join(".claude/settings.local.json");
+    assert!(lean.exists());
+    let settings = fs::read(&lean).unwrap();
+
+    env.sr(&["task", "done", "T-1"]);
+    assert!(wt.is_dir());
+    assert_eq!(fs::read_to_string(wt.join(".env")).unwrap(), "SECRET=1\n");
+    assert_eq!(
+        fs::read_to_string(wt.join("notes.local")).unwrap(),
+        "mine\n"
+    );
+    assert_eq!(fs::read(&lean).unwrap(), settings);
+    assert!(!wt.join("target").exists());
+    assert!(step(&env, "build").starts_with("taken: deleted target/"));
+}
+
+#[test]
+fn build_output_deletion_never_follows_symlinks() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    ignore_in(&wt, "target/\nnode_modules\n");
+    let (out_a, out_b) = (env.root.join("outside_a"), env.root.join("outside_b"));
+    for d in [&out_a, &out_b] {
+        output_at(d, "precious.txt", 1024);
+    }
+    output_at(&wt, "target/debug/x", 4096);
+    std::os::unix::fs::symlink(&out_a, wt.join("target/link")).unwrap();
+    std::os::unix::fs::symlink(&out_b, wt.join("node_modules")).unwrap();
+
+    let out = env.sr(&["gc"]);
+    assert!(!wt.join("target").exists(), "{out}");
+    assert!(
+        fs::symlink_metadata(wt.join("node_modules"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    for d in [&out_a, &out_b] {
+        assert!(d.join("precious.txt").exists(), "{out}");
+    }
+}
+
+#[test]
+fn nested_repo_under_build_output_is_kept_by_gc() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    ignore_in(&wt, "build/\ntarget/\n");
+    let dep = wt.join("build/_deps/dep");
+    fs::create_dir_all(&dep).unwrap();
+    git(&dep, &["init", "-q", "-b", "main"]);
+    fs::write(dep.join("patch.c"), "int x;\n").unwrap();
+    git(&dep, &["add", "patch.c"]);
+    git(&dep, &["commit", "-q", "-m", "unpushed"]);
+    output_at(&wt, "target/out.o", 4096);
+
+    let out = env.sr(&["gc"]);
+    assert!(dep.join("patch.c").exists(), "{out}");
+    assert!(!wt.join("target").exists(), "{out}");
+    assert!(
+        out.contains("nested git repo") && out.contains("build/_deps/dep"),
+        "{out}"
+    );
+}
+
+/// T-1 whose worker reported, so it is in review, with `target/` ignored and some output.
+fn review_task_with_output(env: &Env) -> PathBuf {
+    let wt = reported_live_task(env);
+    ignore_in(&wt, "target/\n");
+    output_at(&wt, "target/debug/x", 64 * 1024);
+    wt
+}
+
+#[test]
+fn gc_dry_run_reports_without_deleting() {
+    let env = setup(false);
+    let wt = review_task_with_output(&env);
+    assert_eq!(env.task("T-1")["task"]["status"], "review");
+
+    let out = env.sr(&["gc", "--dry-run"]);
+    assert!(out.contains("T-1") && out.contains("review"), "{out}");
+    assert!(out.contains("would free") && out.contains("KiB"), "{out}");
+    assert!(out.contains("target/"), "{out}");
+    assert!(out.contains("total would free"), "{out}");
+    assert!(out.contains("nothing deleted"), "{out}");
+    assert!(wt.join("target/debug/x").exists());
+    assert!(gc_event(&env, "T-1").is_empty());
+
+    let out = env.sr(&["gc"]);
+    assert!(
+        out.contains("total ") && out.contains("1 worktree(s)"),
+        "{out}"
+    );
+    assert!(!out.contains("would free"), "{out}");
+    assert!(!wt.join("target").exists());
+    let ev = gc_event(&env, "T-1");
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert!(ev[0].starts_with("taken: deleted target/"), "{ev:?}");
+    assert!(wt.join("feature.txt").exists());
+    assert_eq!(env.task("T-1")["task"]["status"], "review");
+
+    let out = env.sr(&["gc"]);
+    assert!(out.contains("no build output"), "{out}");
+    assert_eq!(gc_event(&env, "T-1").len(), 1);
+}
+
+#[test]
+fn gc_covers_other_workspaces_only_with_all() {
+    let (env, other) = two_workspaces();
+    env.set_workers(json!([
+        {"dispatchId": "ctx_fake1", "taskId": "task_fake1", "state": "succeeded", "liveness": "exited"},
+        {"dispatchId": "ctx_fake2", "taskId": "task_fake2", "state": "succeeded", "liveness": "exited"}
+    ]));
+    let wts = [
+        env.repo.join(".claude/worktrees/t-1"),
+        other.join(".claude/worktrees/t-2"),
+    ];
+    for wt in &wts {
+        fs::write(wt.join(".gitignore"), "target/\n").unwrap();
+        output_at(wt, "target/out.o", 16 * 1024);
+    }
+
+    let out = env.sr(&["gc"]);
+    assert!(!wts[0].join("target").exists(), "{out}");
+    assert!(wts[1].join("target/out.o").exists(), "{out}");
+    assert!(!out.contains("T-2"), "{out}");
+
+    let out = env.sr(&["gc", "--all"]);
+    assert!(!wts[1].join("target").exists(), "{out}");
+    let t2 = out.lines().find(|l| l.starts_with("T-2")).unwrap();
+    assert!(t2.contains(other.to_str().unwrap()), "{out}");
+    assert_eq!(gc_event(&env, "T-2").len(), 1);
+}
+
+#[test]
+fn gc_skips_a_directory_sr_does_not_manage() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(
+        &env.repo,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
+    fs::create_dir_all(&wt).unwrap();
+    fs::write(wt.join(".gitignore"), "target/\n").unwrap();
+    output_at(&wt, "target/out.o", 4096);
+
+    let out = env.sr(&["gc"]);
+    assert!(out.contains("not a worktree sr manages"), "{out}");
+    assert!(wt.join("target/out.o").exists());
+    assert!(gc_event(&env, "T-1").is_empty());
+}
+
+#[test]
+fn cleanup_keeps_build_output_of_a_repo_that_is_not_the_tasks_worktree() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(
+        &env.repo,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
+    fs::create_dir_all(&wt).unwrap();
+    git(&wt, &["init", "-q", "-b", "main"]);
+    ignore_in(&wt, "target/\n");
+    output_at(&wt, "target/out.o", 4096);
+
+    env.sr(&["task", "done", "T-1", "--keep-worktree"]);
+    assert!(wt.join("target/out.o").exists());
+    let b = step(&env, "build");
+    assert!(
+        b.starts_with("skipped: kept") && b.contains("not a worktree sr manages"),
+        "{b}"
+    );
+}
+
+#[test]
+fn gc_refuses_when_orca_cannot_be_read() {
+    let env = setup(false);
+    let wt = task_with_output(&env);
+    fs::write(env.root.join("fail_workers"), "").unwrap();
+    let err = env.sr_err(&["gc"]);
+    fs::remove_file(env.root.join("fail_workers")).unwrap();
+    assert!(err.contains("could not read Orca"), "{err}");
+    assert!(wt.join("target/debug/x").exists());
+}
+
+#[test]
+fn gc_status_filter_limits_the_tasks() {
+    let env = setup(false);
+    let first = review_task_with_output(&env);
+    env.sr(&["task", "add", "Second"]);
+    env.sr(&["task", "start", "T-2"]);
+    env.set_workers(json!([
+        {"dispatchId": "ctx_fake1", "taskId": "task_fake1", "state": "succeeded", "liveness": "live"},
+        {"dispatchId": "ctx_fake2", "taskId": "task_fake2", "state": "succeeded", "liveness": "exited"}
+    ]));
+    env.sr(&["task", "done", "T-2", "--keep-worktree"]);
+    let second = env.repo.join(".claude/worktrees/t-2");
+    fs::write(second.join(".gitignore"), "target/\n").unwrap();
+    output_at(&second, "target/out.o", 16 * 1024);
+    assert_eq!(env.task("T-2")["task"]["status"], "done");
+
+    let err = env.sr_err(&["gc", "--status", "in_progress"]);
+    assert!(err.contains("in_progress"), "{err}");
+    assert!(first.join("target").exists() && second.join("target").exists());
+
+    let out = env.sr(&["gc", "--status", "done"]);
+    assert!(!second.join("target").exists(), "{out}");
+    assert!(first.join("target").exists(), "{out}");
+    assert!(!out.contains("T-1"), "{out}");
 }
