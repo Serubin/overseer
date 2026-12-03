@@ -177,6 +177,8 @@ pub struct PlanFacts {
     pub event_id: i64,
     /// `(approved, decision event id)`.
     pub decision: Option<(bool, i64)>,
+    /// The revision this one amends: it differs from it only in the VALIDATION section (D-22).
+    pub amends: Option<i64>,
 }
 
 /// The user's answer to a validation verdict that reported `step_invalid`.
@@ -245,6 +247,8 @@ pub struct RoleAttempt {
     pub verdict: Option<VerdictFacts>,
     /// A planner: it writes the plan and never builds it.
     pub plan_only: bool,
+    /// The approved revision the attempt started on; `None` for builders from before the pipeline.
+    pub plan_id: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -272,32 +276,99 @@ impl Default for PipelineFacts {
 }
 
 impl PipelineFacts {
-    /// The latest revision, if it is approved.
+    /// The revision in force, if it is approved. Declined amendments are not in `plans`.
     pub fn approved_plan(&self) -> Option<&PlanFacts> {
         self.plans
             .last()
             .filter(|p| matches!(p.decision, Some((true, _))))
     }
 
-    /// Failed verdicts against the approved plan since the last round-limit override.
-    pub fn failed_rounds(&self) -> usize {
-        let Some(plan) = self.approved_plan() else {
-            return 0;
-        };
-        let since = self.last_override.unwrap_or(0);
+    /// `plan` and the revisions it amends, newest first; the last is the chain's root.
+    pub fn chain<'a>(&'a self, plan: &'a PlanFacts) -> Vec<&'a PlanFacts> {
+        let mut out = vec![plan];
+        let mut cur = plan;
+        while let Some(parent) = cur
+            .amends
+            .and_then(|id| self.plans.iter().find(|p| p.id == id))
+        {
+            out.push(parent);
+            cur = parent;
+        }
+        out
+    }
+
+    /// Ids of `chain(plan)`.
+    pub fn chain_ids(&self, plan: &PlanFacts) -> Vec<i64> {
+        self.chain(plan).iter().map(|p| p.id).collect()
+    }
+
+    /// The event the build counts from: the approval of the chain's root, so approving an
+    /// amendment never sends a built task back to `awaiting_build`.
+    fn build_approved_at(&self, plan: &PlanFacts) -> Option<i64> {
+        match self.chain(plan).last()?.decision {
+            Some((true, ev)) => Some(ev),
+            _ => None,
+        }
+    }
+
+    /// Whether `a` is a validator attempt that ended on a revision of `plan`'s chain other than
+    /// `plan`: its verdict judged steps that are no longer in force.
+    fn superseded_gate(&self, a: &RoleAttempt, plan: &PlanFacts) -> bool {
+        a.role == Role::Validator
+            && !a.facts.is_running()
+            && a.plan_id
+                .is_some_and(|id| id != plan.id && self.chain(plan).iter().any(|p| p.id == id))
+    }
+
+    /// The attempts that count toward the stage of the revision in force: no planner's, and no
+    /// finished gate on a superseded revision of the chain.
+    pub fn build_attempts(&self, plan: &PlanFacts) -> Vec<&RoleAttempt> {
         self.attempts
             .iter()
+            .filter(|a| !a.plan_only && !self.superseded_gate(a, plan))
+            .collect()
+    }
+
+    /// Verdicts that count for the revision in force: a review on any revision of its chain, a
+    /// validation only on the revision itself.
+    pub fn verdicts_in_force(&self, role: Role) -> Vec<&VerdictFacts> {
+        let Some(plan) = self.approved_plan() else {
+            return Vec::new();
+        };
+        let chain = self.chain_ids(plan);
+        self.attempts
+            .iter()
+            .filter(|a| a.role == role)
             .filter_map(|a| a.verdict.as_ref())
-            .filter(|v| v.plan_id == plan.id && v.counts_as_failed_round() && v.event_id > since)
+            .filter(|v| match role {
+                Role::Validator => v.plan_id == plan.id,
+                _ => chain.contains(&v.plan_id),
+            })
+            .collect()
+    }
+
+    /// Failed verdicts against the approved plan since the last round-limit override.
+    pub fn failed_rounds(&self) -> usize {
+        let since = self.last_override.unwrap_or(0);
+        [Role::Reviewer, Role::Validator]
+            .into_iter()
+            .flat_map(|r| self.verdicts_in_force(r))
+            .filter(|v| v.counts_as_failed_round() && v.event_id > since)
             .count()
     }
 
     /// Reviewer and validator attempts at the end of the timeline that ended without a verdict.
     pub fn trailing_no_verdict(&self) -> usize {
         let since = self.last_override.unwrap_or(0);
+        let superseded = |a: &RoleAttempt| {
+            self.plans
+                .last()
+                .is_some_and(|plan| self.superseded_gate(a, plan))
+        };
         self.attempts
             .iter()
             .rev()
+            .filter(|a| !superseded(a))
             .take_while(|a| {
                 a.role != Role::Builder
                     && a.start_event > since
@@ -327,10 +398,10 @@ pub fn derive_stage(p: &PipelineFacts) -> Option<Stage> {
     let approved_at = match plan.decision {
         None => return Some(Stage::PlanApproval),
         Some((false, _)) => return Some(Stage::PlanChanges),
-        Some((true, ev)) => ev,
+        Some((true, _)) => p.build_approved_at(plan)?,
     };
     // Once a plan is approved, a planner's attempt is neither the build nor its progress.
-    let build: Vec<&RoleAttempt> = p.attempts.iter().filter(|a| !a.plan_only).collect();
+    let build = p.build_attempts(plan);
     // A revision request holds the plan open whatever attempt follows, such as the re-planning
     // builder of combined mode, until a new revision exists.
     if p.attempts
@@ -401,9 +472,10 @@ pub fn derive_stage(p: &PipelineFacts) -> Option<Stage> {
 
 pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
     let mut stmt = conn.prepare_cached(
-        "SELECT p.id, p.revision, p.event_id, d.decision, d.event_id
+        "SELECT p.id, p.revision, p.event_id, d.decision, d.event_id, p.amends
          FROM plan p LEFT JOIN plan_decision d ON d.plan_id = p.id
-         WHERE p.task_id = ?1 ORDER BY p.revision",
+         WHERE p.task_id = ?1 AND NOT (p.amends IS NOT NULL AND coalesce(d.decision, '') = 'changes_requested')
+         ORDER BY p.revision",
     )?;
     let plans = stmt
         .query_map(params![task_id], |r| {
@@ -414,6 +486,7 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 revision: r.get(1)?,
                 event_id: r.get(2)?,
                 decision: decision.zip(ev).map(|(d, e)| (d == "approved", e)),
+                amends: r.get(5)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -423,7 +496,7 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 (SELECT min(e.id) FROM task_event e WHERE e.attempt_id = a.id AND e.kind = 'worker_done'),
                 (SELECT max(e.id) FROM task_event e WHERE e.attempt_id = a.id),
                 v.result, v.plan_id, v.event_id, a.config_role, v.failed_steps, v.invalid_steps,
-                d.decision
+                d.decision, a.plan_id
          FROM attempt a LEFT JOIN verdict v ON v.attempt_id = a.id
               LEFT JOIN verdict_decision d ON d.verdict_id = v.id
          WHERE a.task_id = ?1",
@@ -474,6 +547,7 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 facts,
                 verdict,
                 plan_only,
+                plan_id: r.get(16)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -544,59 +618,113 @@ fn is_validation_heading(text: &str) -> bool {
         .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
 }
 
-/// The steps of the plan's VALIDATION section: its top-level list items, each with its
-/// continuation lines.
-pub fn validation_steps(body: &str) -> Result<Vec<String>> {
-    let lines: Vec<&str> = body.lines().collect();
+/// A line without its terminator, as `str::lines` yields it.
+fn bare(line: &str) -> &str {
+    let l = line.strip_suffix('\n').unwrap_or(line);
+    l.strip_suffix('\r').unwrap_or(l)
+}
+
+/// Where the VALIDATION section sits: `body[..section_start]` ends with the heading line and its
+/// terminator, and the body is that, the section and `body[section_end..]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidationSpan {
+    pub section_start: usize,
+    pub section_end: usize,
+    pub level: usize,
+}
+
+impl ValidationSpan {
+    pub fn section<'a>(&self, body: &'a str) -> &'a str {
+        &body[self.section_start..self.section_end]
+    }
+
+    pub fn suffix<'a>(&self, body: &'a str) -> &'a str {
+        &body[self.section_end..]
+    }
+}
+
+/// Splits the plan body around its VALIDATION section: the first heading named VALIDATION outside
+/// a code fence, up to the next heading at its level or above outside a fence.
+pub fn validation_span(body: &str) -> Result<ValidationSpan> {
+    let mut offset = 0;
     let mut fenced = false;
     let mut start = None;
-    for (i, l) in lines.iter().enumerate() {
-        if is_fence(l) {
+    for raw in body.split_inclusive('\n') {
+        let l = bare(raw);
+        let end = offset + raw.len();
+        if let Some((_, level)) = start {
+            if is_fence(l) {
+                fenced = !fenced;
+            } else if !fenced
+                && let Some((lv, _)) = heading(l)
+                && lv <= level
+            {
+                let (section_start, _) = start.expect("set above");
+                return Ok(ValidationSpan {
+                    section_start,
+                    section_end: offset,
+                    level,
+                });
+            }
+        } else if is_fence(l) {
             fenced = !fenced;
-            continue;
-        }
-        if !fenced
+        } else if !fenced
             && let Some((level, text)) = heading(l)
             && is_validation_heading(text)
         {
-            start = Some((i, level));
-            break;
+            start = Some((end, level));
+            fenced = false;
         }
+        offset = end;
     }
-    let Some((start, level)) = start else {
-        bail!(
+    match start {
+        Some((section_start, level)) => Ok(ValidationSpan {
+            section_start,
+            section_end: body.len(),
+            level,
+        }),
+        None => bail!(
             "the plan has no VALIDATION section (a heading named VALIDATION with a list of steps)"
-        );
-    };
+        ),
+    }
+}
+
+/// The lines before the first step, and the steps with their continuation lines.
+fn parse_section(section: &str) -> (Vec<&str>, Vec<Vec<&str>>) {
+    let mut intro: Vec<&str> = Vec::new();
     let mut steps: Vec<Vec<&str>> = Vec::new();
     let mut base_indent: Option<usize> = None;
     let mut fenced = false;
-    for l in &lines[start + 1..] {
+    for l in section.lines() {
         if is_fence(l) {
             fenced = !fenced;
-            if let Some(s) = steps.last_mut() {
-                s.push(l);
+            match steps.last_mut() {
+                Some(s) => s.push(l),
+                None => intro.push(l),
             }
             continue;
         }
-        if !fenced {
-            if let Some((lv, _)) = heading(l)
-                && lv <= level
-            {
-                break;
-            }
-            if let Some((indent, text)) = list_item(l)
-                && base_indent.is_none_or(|b| indent <= b)
-            {
-                base_indent.get_or_insert(indent);
-                steps.push(vec![text]);
-                continue;
-            }
+        if !fenced
+            && let Some((indent, text)) = list_item(l)
+            && base_indent.is_none_or(|b| indent <= b)
+        {
+            base_indent.get_or_insert(indent);
+            steps.push(vec![text]);
+            continue;
         }
-        if let Some(s) = steps.last_mut() {
-            s.push(l);
+        match steps.last_mut() {
+            Some(s) => s.push(l),
+            None => intro.push(l),
         }
     }
+    (intro, steps)
+}
+
+/// The steps of the plan's VALIDATION section: its top-level list items, each with its
+/// continuation lines.
+pub fn validation_steps(body: &str) -> Result<Vec<String>> {
+    let span = validation_span(body)?;
+    let (_, steps) = parse_section(span.section(body));
     let steps: Vec<String> = steps
         .into_iter()
         .map(|s| s.join("\n").trim_end().to_owned())
@@ -612,6 +740,121 @@ pub fn validation_steps(body: &str) -> Result<Vec<String>> {
         );
     }
     Ok(steps)
+}
+
+/// The text of the VALIDATION section before its first step, without surrounding blank lines.
+pub fn validation_intro(body: &str) -> Result<String> {
+    let span = validation_span(body)?;
+    let (intro, _) = parse_section(span.section(body));
+    Ok(intro.join("\n").trim().to_owned())
+}
+
+/// Whether `child` differs from `parent` only inside the VALIDATION section: the text before it,
+/// its heading and the text after it are byte-identical.
+pub fn validation_only_change(parent: &str, child: &str) -> Result<()> {
+    let (p, c) = (validation_span(parent)?, validation_span(child)?);
+    if parent[..p.section_start] != child[..c.section_start] || p.suffix(parent) != c.suffix(child)
+    {
+        bail!(
+            "the amended text changes the plan outside its VALIDATION section; an amendment \
+             replaces only the lines under the VALIDATION heading"
+        );
+    }
+    Ok(())
+}
+
+/// The parent with its VALIDATION section replaced by `section`; refuses a `section` that moves
+/// the section's end (a heading at or above its level outside a fence, or an unclosed fence).
+pub fn splice_validation(parent: &str, section: &str) -> Result<String> {
+    let span = validation_span(parent)?;
+    let heading_end = &parent[..span.section_start];
+    let suffix = span.suffix(parent);
+    if section.lines().filter(|l| is_fence(l)).count() % 2 == 1 {
+        bail!("a code fence in the new VALIDATION text is never closed");
+    }
+    let mut body = String::with_capacity(heading_end.len() + section.len() + suffix.len() + 2);
+    body.push_str(heading_end);
+    body.push_str(section);
+    if !suffix.is_empty() && !section.ends_with('\n') {
+        body.push_str(if heading_end.ends_with("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        });
+    }
+    body.push_str(suffix);
+    validation_only_change(parent, &body).map_err(|_| {
+        anyhow::anyhow!(
+            "the new VALIDATION text would change the plan outside its section: it holds a \
+             heading at or above the VALIDATION heading's level (pass only the lines under the \
+             heading, not the heading itself), or a code fence it never closes"
+        )
+    })?;
+    Ok(body)
+}
+
+/// What changed between two VALIDATION sections, by whole steps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ValidationDiff {
+    /// Steps of the old section with no equal step left in the new one: `(old number, text)`.
+    pub removed: Vec<(usize, String)>,
+    /// Steps of the new section with no equal step in the old one: `(new number, text)`.
+    pub added: Vec<(usize, String)>,
+    /// Unchanged steps that moved: `(old number, new number)`.
+    pub renumbered: Vec<(usize, usize)>,
+    /// The section text before the first step, old and new, when it changed.
+    pub intro: Option<(String, String)>,
+}
+
+impl ValidationDiff {
+    pub fn is_empty(&self) -> bool {
+        self.removed.is_empty()
+            && self.added.is_empty()
+            && self.renumbered.is_empty()
+            && self.intro.is_none()
+    }
+}
+
+/// A longest-common-subsequence diff over whole steps (at most [`MAX_STEPS`] each, so the table
+/// stays small).
+pub fn validation_diff(
+    old_steps: &[String],
+    new_steps: &[String],
+    old_intro: &str,
+    new_intro: &str,
+) -> ValidationDiff {
+    let (n, m) = (old_steps.len(), new_steps.len());
+    let mut lcs = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i][j] = if old_steps[i] == new_steps[j] {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    let mut d = ValidationDiff::default();
+    let (mut i, mut j) = (0, 0);
+    while i < n || j < m {
+        if i < n && j < m && old_steps[i] == new_steps[j] {
+            if i != j {
+                d.renumbered.push((i + 1, j + 1));
+            }
+            i += 1;
+            j += 1;
+        } else if j == m || (i < n && lcs[i + 1][j] >= lcs[i][j + 1]) {
+            d.removed.push((i + 1, old_steps[i].clone()));
+            i += 1;
+        } else {
+            d.added.push((j + 1, new_steps[j].clone()));
+            j += 1;
+        }
+    }
+    if old_intro != new_intro {
+        d.intro = Some((old_intro.to_owned(), new_intro.to_owned()));
+    }
+    d
 }
 
 /// Requires a `Scope` section with content: the edge cases and threat model in scope, and what
@@ -952,6 +1195,7 @@ mod tests {
             },
             verdict: None,
             plan_only: false,
+            plan_id: None,
         }
     }
 
@@ -969,6 +1213,7 @@ mod tests {
             },
             verdict: None,
             plan_only: false,
+            plan_id: None,
         }
     }
 
@@ -988,6 +1233,7 @@ mod tests {
             revision: id,
             event_id: ev,
             decision,
+            amends: None,
         }
     }
 
@@ -1616,5 +1862,276 @@ mod tests {
         p.attempts.push(r);
         assert_eq!(derive_stage(&p), Some(Stage::ReviewFailed));
         assert_eq!(p.failed_rounds(), 1);
+    }
+
+    #[test]
+    fn validation_section_split_is_byte_exact() {
+        let eof_plan = "# P\n\n## Scope\n\nx\n\n## VALIDATION\n\n1. a\n2. b\n";
+        let cases = [
+            (PLAN.to_owned(), "## After\n\n- not a step\n"),
+            (
+                PLAN.replace('\n', "\r\n"),
+                "## After\r\n\r\n- not a step\r\n",
+            ),
+            (eof_plan.to_owned(), ""),
+            (eof_plan.trim_end().to_owned(), ""),
+            (
+                "```\n## VALIDATION\n1. fake\n```\n## VALIDATION\n1. real\n## Next\nx".to_owned(),
+                "## Next\nx",
+            ),
+        ];
+        for (body, suffix) in cases {
+            let span = validation_span(&body).unwrap();
+            let heading_end = &body[..span.section_start];
+            assert_eq!(
+                format!("{heading_end}{}{}", span.section(&body), span.suffix(&body)),
+                body
+            );
+            assert_eq!(span.suffix(&body), suffix, "{body:?}");
+            assert!(
+                bare(heading_end.lines().last().unwrap())
+                    .to_ascii_uppercase()
+                    .contains("VALIDATION"),
+                "the prefix ends with the heading line: {heading_end:?}"
+            );
+            assert_eq!(
+                splice_validation(&body, span.section(&body)).unwrap(),
+                body,
+                "splicing the section back is the identity"
+            );
+        }
+        let fenced =
+            validation_span("```\n## VALIDATION\n1. fake\n```\n## VALIDATION\n1. real\n").unwrap();
+        assert!(fenced.section_start > 20, "the fenced heading is skipped");
+        let crlf = PLAN.replace('\n', "\r\n");
+        let steps = validation_steps(&crlf).unwrap();
+        assert_eq!(steps, validation_steps(PLAN).unwrap());
+    }
+
+    #[test]
+    fn validation_only_change_rejects_edits_outside_the_section() {
+        let ok = splice_validation(
+            PLAN,
+            "1. new step\n2. other\n\n### Notes\n\n- deeper heading\n",
+        )
+        .unwrap();
+        validation_only_change(PLAN, &ok).unwrap();
+        let steps = validation_steps(&ok).unwrap();
+        assert_eq!(steps[0], "new step");
+        assert!(ok.ends_with("## After\n\n- not a step\n"));
+        assert!(ok.starts_with(&PLAN[..PLAN.find("## VALIDATION").unwrap()]));
+
+        // The section may lack a final newline: sr adds one before the suffix.
+        let no_nl = splice_validation(PLAN, "1. only").unwrap();
+        assert!(no_nl.contains("1. only\n## After"), "{no_nl:?}");
+        let crlf = PLAN.replace('\n', "\r\n");
+        let no_nl = splice_validation(&crlf, "1. only").unwrap();
+        assert!(no_nl.contains("1. only\r\n## After"), "{no_nl:?}");
+
+        for (bad, why) in [
+            ("1. a\n\n## Design\n\nsneaky\n", "outside its section"),
+            ("1. a\n# Top\n", "outside its section"),
+            ("1. a\n```sh\ncargo test\n", "never closed"),
+            ("1. a\n~~~\n", "never closed"),
+        ] {
+            let e = splice_validation(PLAN, bad).unwrap_err().to_string();
+            assert!(e.contains(why), "{bad:?}: {e}");
+        }
+        // A heading inside a closed fence is content.
+        splice_validation(PLAN, "1. a\n```\n## Design\n```\n").unwrap();
+        // With nothing after the section, an unclosed fence is still refused.
+        let eof = "## Scope\n\nx\n\n## VALIDATION\n\n1. a\n";
+        assert!(splice_validation(eof, "1. a\n```\n").is_err());
+
+        // The check itself: edits outside the section fail, edits inside pass.
+        let edited = PLAN.replace("Intro.", "Changed intro.");
+        assert!(validation_only_change(PLAN, &edited).is_err());
+        let edited = PLAN.replace("- not a step\n", "- a different tail\n");
+        assert!(validation_only_change(PLAN, &edited).is_err());
+        let edited = PLAN.replace("## VALIDATION —", "## VALIDATION -");
+        assert!(
+            validation_only_change(PLAN, &edited).is_err(),
+            "the heading line is outside the section"
+        );
+        let edited = PLAN.replace("`cargo test` passes.", "`cargo test` runs.");
+        validation_only_change(PLAN, &edited).unwrap();
+    }
+
+    fn on_plan(mut a: RoleAttempt, plan_id: i64) -> RoleAttempt {
+        a.plan_id = Some(plan_id);
+        a
+    }
+
+    /// r1 approved at event 3 and built; r2 amends r1 (event 40, approved at 41).
+    fn amended(approve: bool) -> PipelineFacts {
+        let mut p = approved();
+        p.attempts[0].plan_id = Some(1);
+        p.plans.push(PlanFacts {
+            id: 2,
+            revision: 2,
+            event_id: 40,
+            decision: approve.then_some((true, 41)),
+            amends: Some(1),
+        });
+        p
+    }
+
+    #[test]
+    fn an_amendment_keeps_the_build_and_review_but_not_the_gate() {
+        // A pending amendment is a plan awaiting approval, as any revision.
+        let mut p = amended(false);
+        p.attempts.push(on_plan(
+            with_verdict(ended(Role::Reviewer, "succeeded", 11, 13), true, 1, 12),
+            1,
+        ));
+        assert_eq!(derive_stage(&p), Some(Stage::PlanApproval));
+        // Approved: the build and the passed review carry over.
+        p.plans[1].decision = Some((true, 41));
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingValidation));
+        p.head_moved.push(45);
+        assert_eq!(
+            derive_stage(&p),
+            Some(Stage::AwaitingReview),
+            "HEAD moved after the review: it is reviewed again"
+        );
+        p.head_moved.clear();
+
+        // A planner's own new revision starts a new chain and rebuilds.
+        let mut fresh = p.clone();
+        fresh.plans.push(plan(3, 50, Some((true, 51))));
+        assert_eq!(derive_stage(&fresh), Some(Stage::AwaitingBuild));
+
+        // A gate that ran on r1 is dropped, whatever it said.
+        let gates: [(bool, usize, usize, Option<StepInvalidDecision>); 3] = [
+            (false, 1, 0, None),
+            (false, 0, 1, None),
+            (false, 1, 1, Some(StepInvalidDecision::Accepted)),
+        ];
+        for (pass, failed, invalid, decision) in gates {
+            let mut q = p.clone();
+            let mut gate = on_plan(validated(pass, failed, invalid, decision, 14), 1);
+            gate.verdict.as_mut().unwrap().plan_id = 1;
+            q.attempts.push(gate);
+            assert_eq!(
+                derive_stage(&q),
+                Some(Stage::AwaitingValidation),
+                "{failed} failed, {invalid} invalid"
+            );
+            assert_eq!(
+                q.failed_rounds(),
+                0,
+                "a round on an amended-away step is free"
+            );
+            // Before the amendment is approved the same gate stands as it did.
+            q.plans[1].decision = None;
+            q.plans.truncate(1);
+            assert_ne!(derive_stage(&q), Some(Stage::AwaitingValidation));
+        }
+        // An unanswered step_invalid on r1 no longer asks the user.
+        let mut q = p.clone();
+        q.attempts
+            .push(on_plan(validated(false, 0, 1, None, 14), 1));
+        assert_eq!(derive_stage(&q), Some(Stage::AwaitingValidation));
+        // Validator attempts without a verdict on r1 are dropped too.
+        let mut q = p.clone();
+        q.attempts
+            .push(on_plan(ended(Role::Validator, "failed", 14, 15), 1));
+        assert_eq!(derive_stage(&q), Some(Stage::AwaitingValidation));
+        assert_eq!(q.trailing_no_verdict(), 0);
+
+        // A gate on r2 is the one in force.
+        let mut q = p.clone();
+        q.attempts
+            .push(on_plan(validated(false, 1, 0, None, 60), 2));
+        q.attempts
+            .last_mut()
+            .unwrap()
+            .verdict
+            .as_mut()
+            .unwrap()
+            .plan_id = 2;
+        assert_eq!(derive_stage(&q), Some(Stage::ValidationFailed));
+        assert_eq!(q.failed_rounds(), 1);
+        q.attempts
+            .last_mut()
+            .unwrap()
+            .verdict
+            .as_mut()
+            .unwrap()
+            .pass = true;
+        assert_eq!(derive_stage(&q), Some(Stage::Ready));
+        // A running validator on r1 is still validating until it ends.
+        let mut q = p.clone();
+        q.attempts.push(on_plan(running(Role::Validator, 14), 1));
+        assert_eq!(derive_stage(&q), Some(Stage::Validating));
+    }
+
+    #[test]
+    fn an_amendment_cannot_reset_the_review_failed_round_cap() {
+        let mut p = amended(true);
+        for i in 0..p.max_failed_rounds as i64 {
+            let s = 20 + i * 10;
+            p.attempts.push(on_plan(
+                with_verdict(
+                    ended(Role::Reviewer, "succeeded", s, s + 2),
+                    false,
+                    1,
+                    s + 1,
+                ),
+                1,
+            ));
+            p.attempts
+                .push(ended(Role::Builder, "succeeded", s + 3, s + 4));
+        }
+        assert_eq!(p.failed_rounds(), p.max_failed_rounds);
+        assert_eq!(derive_stage(&p), Some(Stage::StuckRoundLimit));
+        assert_eq!(
+            p.verdicts_in_force(Role::Reviewer).len(),
+            p.max_failed_rounds
+        );
+        // A chain of three counts the same way.
+        p.plans.push(PlanFacts {
+            id: 3,
+            revision: 3,
+            event_id: 90,
+            decision: Some((true, 91)),
+            amends: Some(2),
+        });
+        assert_eq!(p.chain_ids(p.plans.last().unwrap()), [3, 2, 1]);
+        assert_eq!(p.failed_rounds(), p.max_failed_rounds);
+        // A builder that ended before the first approval is not the amended build.
+        let mut late = amended(true);
+        late.plans[0].decision = Some((true, 50));
+        late.plans[1].event_id = 60;
+        late.plans[1].decision = Some((true, 61));
+        assert_eq!(derive_stage(&late), Some(Stage::AwaitingBuild));
+    }
+
+    #[test]
+    fn validation_diff_lists_added_removed_and_renumbered_steps() {
+        let old: Vec<String> = ["a", "b", "c", "d"].map(String::from).into();
+        let new: Vec<String> = ["a", "new", "c", "extra", "d"].map(String::from).into();
+        let d = validation_diff(&old, &new, "", "");
+        assert_eq!(d.removed, [(2, "b".to_owned())]);
+        assert_eq!(d.added, [(2, "new".to_owned()), (4, "extra".to_owned())]);
+        assert_eq!(d.renumbered, [(4, 5)]);
+        assert!(d.intro.is_none() && !d.is_empty());
+        assert!(validation_diff(&old, &old, "x", "x").is_empty());
+        let d = validation_diff(&old, &old, "Run from the root.", "Run from /srv.");
+        assert_eq!(
+            d.intro,
+            Some(("Run from the root.".to_owned(), "Run from /srv.".to_owned()))
+        );
+        assert!(d.removed.is_empty() && d.added.is_empty());
+        let d = validation_diff(&old, &[], "", "");
+        assert_eq!(d.removed.len(), 4);
+        let d = validation_diff(&[], &old, "", "");
+        assert_eq!(d.added.len(), 4);
+        // Swapped steps: one is kept, the other moves.
+        let swapped: Vec<String> = ["b", "a"].map(String::from).into();
+        let d = validation_diff(&["a".to_owned(), "b".to_owned()], &swapped, "", "");
+        assert_eq!(d.removed.len() + d.added.len(), 2, "{d:?}");
+        let intro = validation_intro(PLAN).unwrap();
+        assert_eq!(intro, "Run from the root.");
     }
 }
