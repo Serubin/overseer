@@ -151,7 +151,10 @@ worktree is also kept when it holds ignored files other than ignored build direc
 any ignored path (such as `build/_deps/foo`), and the worktree and branch
 are kept, with the step failed, when fetching what the rule needs fails or `gh` cannot be asked. The branch is kept while any worktree is rebasing it,
 including as an `--update-refs` target, or when that cannot be checked. `--keep-worktree` keeps the worktree, branch and trust but
-still releases terminals. Each step appears in `sr task show` as a `cleanup_*` event with the
+still releases terminals and deletes build output. Whenever the worktree is kept and no worker
+may be running, the `build` step deletes its ignored build output (`target/`, `node_modules/`
+and the like; never other ignored files) and reports the space freed; the next build there
+starts from scratch. Each step appears in `sr task show` as a `cleanup_*` event with the
 reason anything was kept; once you have dealt with the reason, rerun it with
 `sr task cleanup T-3`.
 
@@ -161,6 +164,16 @@ done-when, a terminal Orca would not release) makes `sr task done`, `sr task can
 `sr task cleanup` exit non-zero after every step has run. A non-zero `done` or `cancel` still
 closed the task, and its message names the failed step: fix the cause, then run
 `sr task cleanup T-3`. Never run `done` or `cancel` again to retry cleanup.
+
+### Reclaiming disk space
+
+`sr gc --dry-run` lists the build output in task worktrees with no live worker and the space
+it would free; `sr gc` deletes it without closing any task. Run the dry run first and report
+its total to the user before the real run. It covers this workspace's `todo`, `review`,
+`ready`, `failed`, `done` and `canceled` tasks; the next worker on a reclaimed task rebuilds
+from scratch. `sr gc --status done --status canceled` limits it to closed tasks. Use `--all`
+(every workspace) only when the user asks. A task whose worker may still be running is
+skipped, and a non-zero exit means a worktree failed: read its line.
 
 ### Tasks that close themselves
 

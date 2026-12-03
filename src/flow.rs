@@ -18,7 +18,7 @@ use crate::pipeline::{
     self, MAX_PLAN_BYTES, PipelineFacts, ReviewReport, Role, Stage, StepOutcome, ValidationReport,
 };
 use crate::status::{self, Status};
-use crate::{cleanup, git, lean, sha256, spec, store, worker};
+use crate::{git, lean, sha256, spec, store, worker};
 
 const SHA_PREFIX_MIN: usize = 12;
 
@@ -284,7 +284,7 @@ fn is_rebuildable(wt: &Path, entry: &str) -> Result<bool> {
     {
         return Ok(true);
     }
-    cleanup::is_build_output(wt, entry)
+    crate::reclaim::is_build_output(wt, entry)
 }
 
 /// Untracked files a validation step could pick up, one per file: those no ignore rule
