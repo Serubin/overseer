@@ -1,6 +1,6 @@
 //! `sr gc` (D-21): delete build output from task worktrees without closing any task.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
@@ -9,7 +9,7 @@ use rusqlite::{Connection, params};
 use crate::app::{self, Ctx};
 use crate::reclaim::{self, Inodes, Reclaim};
 use crate::status::{AttemptFacts, Status};
-use crate::{git, store, view};
+use crate::{store, view};
 
 /// What gc may touch when `--status` is not given: tasks nobody is mid-round on.
 const DEFAULT: [Status; 6] = [
@@ -41,7 +41,7 @@ pub fn run(ctx: &mut Ctx, args: Args) -> Result<()> {
             "could not read Orca's worker list, so a running worker cannot be ruled out; nothing was deleted"
         );
     }
-    let off_limits = off_limits(&ctx.conn)?;
+    let off_limits = reclaim::off_limits(&ctx.conn)?;
     let mut lists: HashMap<String, Result<Vec<PathBuf>, String>> = HashMap::new();
     let mut seen = Inodes::new();
     let (mut bytes, mut cleared, mut failed) = (0, 0, 0);
@@ -65,8 +65,8 @@ pub fn run(ctx: &mut Ctx, args: Args) -> Result<()> {
         }
         let list = lists
             .entry(row.repo.clone())
-            .or_insert_with(|| worktrees_of(&row.repo));
-        if let Err(why) = managed(wt, list, &off_limits) {
+            .or_insert_with(|| reclaim::worktrees_of(&row.repo));
+        if let Err(why) = reclaim::managed(wt, list, &off_limits) {
             outln!("{head}  skipped: not a worktree sr manages ({why})");
             continue;
         }
@@ -178,54 +178,4 @@ fn live_worker(conn: &Connection, task_id: i64) -> Result<Option<String>> {
         }
     }
     Ok(None)
-}
-
-/// Every repo and workspace checkout, which gc never touches even if a task records it.
-fn off_limits(conn: &Connection) -> Result<HashSet<PathBuf>> {
-    let mut stmt = conn.prepare("SELECT path FROM repo UNION SELECT path FROM workspace")?;
-    let paths = stmt
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(paths
-        .into_iter()
-        .map(|p| std::fs::canonicalize(&p).unwrap_or_else(|_| PathBuf::from(p)))
-        .collect())
-}
-
-/// The worktrees git lists for `repo`, canonical; `Err` says why they could not be listed.
-fn worktrees_of(repo: &str) -> Result<Vec<PathBuf>, String> {
-    let out = git::run(Path::new(repo), &["worktree", "list", "--porcelain"])
-        .map_err(|e| format!("{e:#}"))?;
-    Ok(out
-        .lines()
-        .filter_map(|l| l.strip_prefix("worktree "))
-        .filter_map(|p| std::fs::canonicalize(p).ok())
-        .collect())
-}
-
-/// Whether `wt` is a worktree sr manages: a real directory that is not a repo or workspace
-/// checkout, is one of the task's repo's registered worktrees, and is the top of its own tree.
-fn managed(
-    wt: &str,
-    listed: &Result<Vec<PathBuf>, String>,
-    off_limits: &HashSet<PathBuf>,
-) -> Result<(), String> {
-    let path = Path::new(wt);
-    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !meta.is_dir() {
-        return Err("not a real directory".to_owned());
-    }
-    let canon = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
-    if off_limits.contains(&canon) {
-        return Err("it is a repo or workspace checkout".to_owned());
-    }
-    let listed = listed
-        .as_ref()
-        .map_err(|e| format!("git could not list the repo's worktrees: {e}"))?;
-    if !listed.contains(&canon) {
-        return Err("the repo does not list it as a worktree".to_owned());
-    }
-    reclaim::worktree_dev(path)
-        .map(drop)
-        .map_err(|e| format!("{e:#}"))
 }

@@ -400,7 +400,13 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
     } else if worktree_gone {
         (Outcome::Skipped, format!("{worktree} is already gone"))
     } else {
-        delete_build_output(&worktree)
+        match managed_by_sr(conn, &t.repo_path, &worktree) {
+            Ok(()) => delete_build_output(&worktree),
+            Err(why) => (
+                Outcome::Skipped,
+                format!("kept {worktree}: not a worktree sr manages ({why})"),
+            ),
+        }
     };
     step.record("build", outcome, &detail);
 
@@ -455,6 +461,13 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
         untrust(&t, &worktree)
     };
     step.record("trust", outcome, &detail);
+}
+
+/// Whether `worktree` is registered with the task's repo, so a directory that merely sits at
+/// the recorded path is never emptied.
+fn managed_by_sr(conn: &Connection, repo: &str, worktree: &str) -> Result<(), String> {
+    let off_limits = reclaim::off_limits(conn).map_err(|e| format!("{e:#}"))?;
+    reclaim::managed(worktree, &reclaim::worktrees_of(repo), &off_limits)
 }
 
 /// Deletes the build output of a worktree cleanup kept, whatever the reason.

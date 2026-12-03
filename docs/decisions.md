@@ -767,7 +767,9 @@ except to add a `Superseded by` line.
     repos, a moved `HEAD`) except a worker that may be running, an unreadable worker list or a
     terminals error. It is recorded as `cleanup_build`: `taken` with the entries and space freed,
     `skipped` when there is nothing to delete or the worktree is gone, `failed` on an error,
-    which exits non-zero like any step. `--keep-worktree` still deletes build output.
+    which exits non-zero like any step. `--keep-worktree` still deletes build output. The step
+    runs gc's managed-worktree check first and is `skipped` for a path the task's repo does not
+    list as a worktree.
   - **`sr gc [--dry-run] [--all | --workspace W] [--status S]...`.** Candidates are tasks with a
     worktree on disk, by default in `todo`, `review`, `ready`, `failed`, `done` and
     `canceled`; `--status` replaces that and refuses `in_progress`. gc ingests Orca's state

@@ -5,6 +5,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use rusqlite::Connection;
 
 use crate::git;
 
@@ -68,6 +69,54 @@ pub(crate) fn ignored(wt: &Path) -> Result<Vec<String>> {
         .filter_map(|l| l.strip_prefix("!! "))
         .map(str::to_owned)
         .collect())
+}
+
+/// Every repo and workspace checkout, which sr never touches even if a task records it.
+pub(crate) fn off_limits(conn: &Connection) -> Result<HashSet<PathBuf>> {
+    let mut stmt = conn.prepare("SELECT path FROM repo UNION SELECT path FROM workspace")?;
+    let paths = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(paths
+        .into_iter()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or_else(|_| PathBuf::from(p)))
+        .collect())
+}
+
+/// The worktrees git lists for `repo`, canonical; `Err` says why they could not be listed.
+pub(crate) fn worktrees_of(repo: &str) -> Result<Vec<PathBuf>, String> {
+    let out = git::run(Path::new(repo), &["worktree", "list", "--porcelain"])
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(out
+        .lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect())
+}
+
+/// Whether `wt` is a worktree sr manages: a real directory that is not a repo or workspace
+/// checkout, is one of the task's repo's registered worktrees, and is the top of its own tree.
+pub(crate) fn managed(
+    wt: &str,
+    listed: &Result<Vec<PathBuf>, String>,
+    off_limits: &HashSet<PathBuf>,
+) -> Result<(), String> {
+    let path = Path::new(wt);
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_dir() {
+        return Err("not a real directory".to_owned());
+    }
+    let canon = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+    if off_limits.contains(&canon) {
+        return Err("it is a repo or workspace checkout".to_owned());
+    }
+    let listed = listed
+        .as_ref()
+        .map_err(|e| format!("git could not list the repo's worktrees: {e}"))?;
+    if !listed.contains(&canon) {
+        return Err("the repo does not list it as a worktree".to_owned());
+    }
+    worktree_dev(path).map(drop).map_err(|e| format!("{e:#}"))
 }
 
 fn reclaim(wt: &Path, dry_run: bool, seen: &mut Inodes, out: &mut Reclaim) -> Result<()> {

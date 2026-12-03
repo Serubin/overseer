@@ -576,7 +576,8 @@ closing. The steps run in order:
    Worktree below) and report what went and how much space it freed (D-21). A removed worktree
    takes its build output with it, so this step is then `skipped`. It never runs while a
    worker may still be running, and never touches ignored files that are not build output, a
-   directory with a nested git repo under it, or anything behind a symlink.
+   directory with a nested git repo under it, anything behind a symlink, or a directory at the
+   task's path that its repo does not list as a worktree.
 4. **Branch:** delete `sr/t-<n>` once its worktree is gone.
 5. **Trust:** drop the worktree's trust entries from each recorded `.claude.json`.
 

@@ -8163,6 +8163,28 @@ fn gc_skips_a_directory_sr_does_not_manage() {
 }
 
 #[test]
+fn cleanup_keeps_build_output_of_a_repo_that_is_not_the_tasks_worktree() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(
+        &env.repo,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
+    fs::create_dir_all(&wt).unwrap();
+    git(&wt, &["init", "-q", "-b", "main"]);
+    ignore_in(&wt, "target/\n");
+    output_at(&wt, "target/out.o", 4096);
+
+    env.sr(&["task", "done", "T-1", "--keep-worktree"]);
+    assert!(wt.join("target/out.o").exists());
+    let b = step(&env, "build");
+    assert!(
+        b.starts_with("skipped: kept") && b.contains("not a worktree sr manages"),
+        "{b}"
+    );
+}
+
+#[test]
 fn gc_refuses_when_orca_cannot_be_read() {
     let env = setup(false);
     let wt = task_with_output(&env);
