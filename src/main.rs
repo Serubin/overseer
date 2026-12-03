@@ -69,6 +69,23 @@ enum Cmd {
     /// Validator workers: submit the validation gate's results.
     #[command(subcommand)]
     Validate(ValidateCmd),
+    /// Delete build output (target/, node_modules/, ...) from task worktrees with no live
+    /// worker, without closing any task. Skips a task whose worker may still be running.
+    Gc {
+        /// Show what would be deleted and how much space it would free; delete nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Every workspace, not only the current one.
+        #[arg(long)]
+        all: bool,
+        /// Workspace path or Orca id [env: SR_WORKSPACE]
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
+        /// Only tasks in this status; repeatable. Replaces the default: todo, review, ready,
+        /// failed, done and canceled. in_progress is always refused.
+        #[arg(long = "status", value_name = "STATUS")]
+        statuses: Vec<String>,
+    },
     /// Answer a worker's question (or escalation) and reply through Orca.
     Answer {
         /// Question id, Q-n.
@@ -609,6 +626,7 @@ impl Cmd {
             Cmd::Config(ConfigCmd::Set { .. }) => true,
             Cmd::Config(ConfigCmd::Show { .. }) => false,
             Cmd::Stats { backfill, .. } => *backfill,
+            Cmd::Gc { dry_run, .. } => !dry_run,
             Cmd::Questions { .. } | Cmd::Ui { .. } => false,
         }
     }
@@ -940,6 +958,20 @@ fn run(cli: Cli) -> Result<()> {
                 since: since.as_deref(),
                 json,
                 backfill,
+            },
+        ),
+        Cmd::Gc {
+            dry_run,
+            all,
+            workspace,
+            statuses,
+        } => sr::gc::run(
+            &mut ctx,
+            sr::gc::Args {
+                dry_run,
+                all,
+                workspace: workspace.as_deref(),
+                statuses: &statuses,
             },
         ),
         Cmd::Config(_) => unreachable!("handled before the database opens"),

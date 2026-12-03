@@ -199,7 +199,7 @@ except to add a `Superseded by` line.
      config, notes) keeps the worktree, and the event and output list it. Build output that
      removal deletes is named in the event. A marker that cannot be checked keeps the
      worktree.
-  3. `branch`: deletes `sr/t-<n>` only once its worktree is gone, no other worktree has it
+  3. `branch` (after D-21's `build` step): deletes `sr/t-<n>` only once its worktree is gone, no other worktree has it
      checked out, no worktree is rebasing it or bisecting from it (those show as detached, so
      each worktree's `rebase-merge/head-name`, `rebase-apply/head-name` and `BISECT_START`
      are read, and `rebase-merge/update-refs` and `git-rebase-todo` for a `rebase
@@ -741,3 +741,63 @@ except to add a `Superseded by` line.
 - **Trade-off accepted:** A chat bound to a local run cannot dispatch unbound tasks (Orca
   fences the workspace run), and a task whose chat closed needs `unbind` or `bind --take`.
   Nothing detects a closed chat on its own.
+
+## D-21: Reclaiming build output from kept and open worktrees
+
+- **Date:** 2026-12-03
+- **Decision:** Extends D-12; nothing in it is superseded. Build output (D-12's allowlist:
+  ignored, untracked, no tracked file under it, an allowlisted directory an ignore rule matches
+  itself, plus `.DS_Store`) is deleted from worktrees sr keeps, and by a new `sr gc` from
+  worktrees of tasks that are never closed. One deleter, `reclaim::build_output`, serves both;
+  `is_build_output`, `nested_repos` and the `git status` invocation moved there so there is one
+  definition of build output.
+  - **Deleter.** It refuses unless the path is a real directory that is the top of a git
+    worktree. It keeps only entries `is_build_output` accepts, so every other ignored file,
+    lean settings included, stays. An entry that is or contains a nested or bare repo is
+    skipped and reported; an unreadable directory fails the worktree with nothing deleted.
+    An entry with a symlink anywhere in its path, or one that is not a directory (or, for
+    junk, a regular file), is skipped. Sizes are allocated blocks (`du`), with a hard-linked
+    file counted once per run; an entry with a directory on another device is skipped.
+    Deletion is `remove_dir_all` / `remove_file`, which remove links instead of following
+    them and resist a symlink swapped in during the walk. A deletion error fails the
+    worktree, and what went before it stays reported.
+  - **Cleanup.** A new `build` step runs between `worktree` and `branch` whenever the
+    `terminals` step let cleanup continue and the worktree still exists, so for every keep
+    (`--keep-worktree`, the done-when gate, untracked paths, ignored non-build files, nested
+    repos, a moved `HEAD`) except a worker that may be running, an unreadable worker list or a
+    terminals error. It is recorded as `cleanup_build`: `taken` with the entries and space freed,
+    `skipped` when there is nothing to delete or the worktree is gone, `failed` on an error,
+    which exits non-zero like any step. `--keep-worktree` still deletes build output.
+  - **`sr gc [--dry-run] [--all | --workspace W] [--status S]...`.** Candidates are tasks with a
+    worktree on disk, by default in `todo`, `review`, `ready`, `failed`, `done` and
+    `canceled`; `--status` replaces that and refuses `in_progress`. gc ingests Orca's state
+    (not done detection, so it closes nothing) and fails before deleting anything if the
+    worker list cannot be read. A task is skipped when an attempt may still be working:
+    liveness not `exited`, not released, not a failed start, and not reported. The worktree
+    must be a real directory, not a repo or workspace path, listed by `git worktree list` for
+    the task's repo, and its own toplevel; otherwise it is skipped, never failed. A real run
+    records `gc_build` on each task it deleted from or failed on. It exits non-zero when any
+    worktree failed.
+- **Why:** About 180 GB of build output sat in task worktrees on one machine. Cleanup deleted
+  it only along with a removed worktree, and tasks in `review`, `ready`, `failed` or `todo`
+  that are never closed were never cleaned at all.
+- **Trade-off accepted:** Reclaiming from `review`, `todo` and `ready` makes the next
+  reviewer, validator or builder rebuild from scratch; those tasks hold the space today. That
+  costs time, never correctness. A running step is never touched, `--dry-run` shows the cost
+  first, and `--status done --status canceled` limits gc to closed tasks. `in_progress`,
+  `waiting` and `needs_attention` are excluded by default because their output is likely to
+  be used soon.
+- **Race accepted:** A worker started between gc's liveness check and its deletion can lose
+  output mid-build. That fails or slows a build and loses no work, since only ignored,
+  untracked, allowlisted output is deleted. No lock is added.
+- **Out of scope, deliberately:**
+  - *Deleting output when a task reaches `ready`.* Status is derived (D-3), so there is no
+    transition to hook but `sr validate submit`, whose validator terminal is still live. A
+    ready task is usually pushed and closed next, which reclaims through cleanup; one left
+    in `ready` is reclaimed by `sr gc`.
+  - *A shared per-repo `CARGO_TARGET_DIR`.* Workers on one directory serialize on cargo's
+    lock and overwrite each other's incremental artifacts across branches, and a directory
+    outside every worktree cannot be vouched for by the checks above. It covers only Rust. A
+    per-worker `sccache` is the better follow-up if rebuild time bites.
+  - *A `--keep-build-output` flag* for `--keep-worktree`.
+  - Locking against a worker starting during gc, scheduling gc, and `--json` output.
