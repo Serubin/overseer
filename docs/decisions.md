@@ -741,3 +741,75 @@ except to add a `Superseded by` line.
 - **Trade-off accepted:** A chat bound to a local run cannot dispatch unbound tasks (Orca
   fences the workspace run), and a task whose chat closed needs `unbind` or `bind --take`.
   Nothing detects a closed chat on its own.
+
+## D-22: VALIDATION-only plan amendments and suspect steps
+
+- **Date:** 2026-12-03
+- **Decision:** Amends D-14 (a new plan revision voids the build) and D-19 (a wrong step
+  needs a planner revision, a rebuild and a re-review); neither is superseded. The
+  coordinator can replace only the VALIDATION section of the approved plan, and builders and
+  reviewers can flag a step they believe is wrong.
+  - **Amendment.** `sr plan amend-validation T-n --file steps.md` takes the new lines under
+    the VALIDATION heading. `pipeline::validation_span` splits the parent body byte-exactly
+    into the text up to and including the heading line, the section and the rest, using the
+    heading and fence rules of `validation_steps`. `splice_validation` builds the child and
+    splits it again, and refuses unless the text before the section and after it is
+    byte-identical to the parent's. That refuses a heading at or above the section's level
+    outside a fence (it would end the section early) and an unclosed fence (it would swallow
+    what follows). sr also refuses no steps, more than 50, a body over the size limit, text
+    identical to the current section, and a plan whose Scope section no longer passes.
+    Migration 0011: `plan.amends` names the revision amended; the existing append-only trigger
+    keeps it fixed. The revision is recorded with a `plan_amended` event and a `plan_approval`
+    wait, and the user approves it with `sr plan approve --rev --sha` under the same worker
+    refusal as any revision. `--agent`, `--model` and `--effort` are refused: no worker starts.
+  - **Chain and revision in force.** The chain of a revision is that revision, the one it
+    amends and so on back to a revision with `amends` NULL, its root. A declined amendment is
+    one whose decision is `changes_requested`; the revision in force is the latest that is not
+    a declined amendment, and `pipeline::load` leaves declined amendments out. Declining
+    leaves the parent in force and the stage where it was. A planner's or builder's new
+    revision starts a new chain and voids the build as before.
+  - **Stage derivation.** The build counts from the approval of the chain's root, so approving
+    an amendment never sends a built task to `awaiting_build`. A reviewer verdict on any
+    revision of the chain counts as a review of the revision in force, in the stage, the
+    failed rounds, the round numbers and the incremental re-review. A validator attempt that
+    ended on another revision of the chain is dropped, since its verdict judged steps no
+    longer in force, and validator verdicts count for rounds only on the revision in force.
+    A task whose chain has one revision takes exactly the old path.
+  - **Verdict acceptance.** A validation is accepted only on the revision in force, approved:
+    unchanged. A review is accepted when its attempt's revision is an approved member of the
+    chain of the latest non-declined revision, even while an amendment waits, so a review
+    already running is not wasted. A planner revision still voids a running review.
+  - **HEAD.** Approving an amendment keeps a passed review only while the worktree's HEAD is
+    the reviewed commit. Otherwise sr records `head_moved` and the task goes back to review.
+    `start_validator` keeps its own check as the backstop, and an unreadable worktree records
+    the approval with a warning.
+  - **Allowed and refused stages.** Accepted at `building`, `reviewing`, `awaiting_review`,
+    `review_failed`, `review_incomplete`, `awaiting_validation`, `validation_incomplete`,
+    `validation_failed` and `step_invalid`, with the stage re-derived inside an IMMEDIATE
+    transaction. Refused at `validating` (the gate runs on the current steps; amend at its
+    verdict), `ready` (a passed gate is not reopened), `planning`, `plan_approval`,
+    `plan_changes` and `awaiting_build` (no approved build to protect; use a normal revision),
+    `stuck_*` (the user answers first), doc stages, and while another amendment waits.
+  - **Suspect steps.** `sr validate suspect --dispatch --step --evidence` records an
+    append-only `step_suspect` row against the revision in force and an event with no attempt
+    id (so an attempt's end is unchanged). It is accepted from a running builder or reviewer,
+    not a planner or validator (validators have `step_invalid`), once per dispatch, revision
+    and step, with evidence up to 4 KiB. A flag is open while its revision is the latest
+    approved one; an approved amendment or revision closes it. `sr task show`, `task list` and
+    their JSON show the open flags as untrusted worker text. A flag changes no stage; at
+    `awaiting_validation` and `validation_incomplete` `sr task advance` refuses until the
+    coordinator amends or passes `--despite-suspect`, which records `suspect_overridden`.
+- **Why:** In helm3-platform T-44 the builder's `worker_done` said plan r1's step 4 printed
+  `null` from `yq` operator precedence, and that bracketing the paths fixed it. The step was
+  known to be wrong before review started, but sr could only correct it after a validator
+  spent a run on it, and then through a planner revision, a rebuild and a re-review.
+- **Why review carries over and validation does not:** A review judged the code against the
+  plan's design and Scope, which an amendment does not touch. A gate verdict judged the code
+  against the steps, which are what changed, so it is dropped and the gate reruns.
+- **Trade-offs accepted:** A validator round on an amended-away step no longer counts toward
+  the failed-round limit, so an amendment can spend the user's approval to reset gate rounds;
+  review failures still count across the chain. A review or builder already running keeps the
+  old step text in its spec: nothing is relayed. `sr` cannot authenticate its caller (as in
+  D-14 and D-19), so refusing amendments and approvals from a worker context stops role
+  confusion, not a forged call. Flag evidence is worker text; it is size-capped, shown as
+  untrusted and only ever holds the gate until the coordinator acts.

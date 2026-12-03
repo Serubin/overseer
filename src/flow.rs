@@ -139,9 +139,21 @@ pub struct PlanRow {
     pub event_id: i64,
     pub submitted_at: String,
     pub decision: Option<Decision>,
+    /// The revision this one amends (VALIDATION only); `None` for a planner's or builder's.
+    pub amends: Option<i64>,
+    #[serde(skip)]
+    pub amends_id: Option<i64>,
+    /// An amendment the user declined: its parent stays in force.
+    pub declined: bool,
 }
 
 impl PlanRow {
+    pub(crate) fn is_approved(&self) -> bool {
+        self.decision
+            .as_ref()
+            .is_some_and(|d| d.decision == "approved")
+    }
+
     fn info(&self) -> spec::PlanInfo<'_> {
         spec::PlanInfo {
             rev: self.revision,
@@ -151,23 +163,42 @@ impl PlanRow {
     }
 }
 
-/// The task's plan at `rev`, else its latest revision.
+/// The task's plan at `rev`, else its latest revision (a declined amendment included).
 pub(crate) fn plan_row(
     conn: &Connection,
     task_id: i64,
     rev: Option<i64>,
 ) -> Result<Option<PlanRow>> {
+    plan_query(conn, task_id, rev, false)
+}
+
+/// The revision in force: the latest one that is not a declined amendment.
+pub(crate) fn plan_in_force(conn: &Connection, task_id: i64) -> Result<Option<PlanRow>> {
+    plan_query(conn, task_id, None, true)
+}
+
+fn plan_query(
+    conn: &Connection,
+    task_id: i64,
+    rev: Option<i64>,
+    in_force: bool,
+) -> Result<Option<PlanRow>> {
     let row = conn
         .query_row(
             "SELECT p.id, p.revision, p.sha256, p.steps, p.body, p.attempt_id, p.event_id,
-                    p.submitted_at, d.decision, d.note, d.actor, d.decided_at
+                    p.submitted_at, d.decision, d.note, d.actor, d.decided_at, p.amends,
+                    (SELECT a.revision FROM plan a WHERE a.id = p.amends)
              FROM plan p LEFT JOIN plan_decision d ON d.plan_id = p.id
              WHERE p.task_id = ?1 AND (?2 IS NULL OR p.revision = ?2)
+               AND (?3 = 0 OR NOT (p.amends IS NOT NULL AND coalesce(d.decision, '') = 'changes_requested'))
              ORDER BY p.revision DESC LIMIT 1",
-            params![task_id, rev],
+            params![task_id, rev, in_force],
             |r| {
                 let steps: String = r.get(3)?;
                 let decision: Option<String> = r.get(8)?;
+                let amends_id: Option<i64> = r.get(12)?;
+                let declined =
+                    amends_id.is_some() && decision.as_deref() == Some("changes_requested");
                 Ok(PlanRow {
                     id: r.get(0)?,
                     revision: r.get(1)?,
@@ -186,6 +217,9 @@ pub(crate) fn plan_row(
                         }),
                         None => None,
                     },
+                    amends: r.get(13)?,
+                    amends_id,
+                    declined,
                 })
             },
         )
@@ -193,13 +227,10 @@ pub(crate) fn plan_row(
     Ok(row)
 }
 
+/// The revision in force, which must be approved.
 fn approved_plan(conn: &Connection, task_id: i64) -> Result<PlanRow> {
-    plan_row(conn, task_id, None)?
-        .filter(|p| {
-            p.decision
-                .as_ref()
-                .is_some_and(|d| d.decision == "approved")
-        })
+    plan_in_force(conn, task_id)?
+        .filter(PlanRow::is_approved)
         .context("the task has no approved plan")
 }
 
@@ -574,6 +605,267 @@ pub fn plan_submit(ctx: &mut Ctx, file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `sr plan amend-validation`: records a revision that replaces only the VALIDATION section of the
+/// revision in force, for the user to approve.
+pub fn plan_amend_validation(
+    ctx: &mut Ctx,
+    task: &str,
+    file: &Path,
+    confirm: Option<&str>,
+) -> Result<()> {
+    ctx.ingest();
+    if let Some(why) = worker_context(&ctx.conn)? {
+        bail!(
+            "refusing `plan amend-validation`: {why}. Amending VALIDATION is the coordinator's, \
+             approved by the user; a worker never amends its own plan"
+        );
+    }
+    let id = store::parse_task_id(task)?;
+    require_task(&ctx.conn, id)?;
+    let cross = check_workspace(
+        &ctx.conn,
+        id,
+        &CrossWorkspace {
+            action: "plan amend-validation",
+            confirm,
+            implicit: false,
+        },
+    )?;
+    let t = load_task(&ctx.conn, id)?;
+    require_pipeline(&t)?;
+    require_open(&ctx.conn, &t)?;
+    let section = read_input(file, MAX_PLAN_BYTES, "VALIDATION section")?;
+    // The stage is read under the write lock, so a concurrent advance cannot start a gate between
+    // this check and the insert.
+    let tx = ctx
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let facts = pipeline::load(&tx, id)?;
+    let stage = pipeline::derive_stage(&facts);
+    let parent = plan_in_force(&tx, id)?;
+    if let Some(why) = amend_refusal(&t, stage, parent.as_ref()) {
+        bail!("{why}");
+    }
+    let parent = parent.context("internal: no plan in force")?;
+    let body = pipeline::splice_validation(&parent.body, &section)?;
+    if body == parent.body {
+        bail!(
+            "the new VALIDATION text is the current section of {} plan r{}; there is nothing to amend",
+            t.task_ref,
+            parent.revision
+        );
+    }
+    if body.len() > MAX_PLAN_BYTES {
+        bail!(
+            "the amended plan is {} bytes; the limit is {MAX_PLAN_BYTES}",
+            body.len()
+        );
+    }
+    let steps = pipeline::validation_steps(&body)?;
+    pipeline::scope_section(&body)?;
+    let diff = pipeline::validation_diff(
+        &parent.steps,
+        &steps,
+        &pipeline::validation_intro(&parent.body)?,
+        &pipeline::validation_intro(&body)?,
+    );
+    let sha = sha256::hex(body.as_bytes());
+    record_cross(&tx, id, "coordinator", cross)?;
+    let rev: i64 = tx.query_row(
+        "SELECT coalesce(max(revision), 0) + 1 FROM plan WHERE task_id = ?1",
+        params![id],
+        |r| r.get(0),
+    )?;
+    let ev = store::add_event(
+        &tx,
+        id,
+        None,
+        "plan_amended",
+        "coordinator",
+        Some(&format!(
+            "r{rev} amends r{} (VALIDATION only) sha256 {}: {} validation steps",
+            parent.revision,
+            &sha[..SHA_PREFIX_MIN],
+            steps.len()
+        )),
+        None,
+    )?;
+    tx.execute(
+        "INSERT INTO plan(task_id, revision, body, sha256, steps, attempt_id, event_id, amends)
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)",
+        params![
+            id,
+            rev,
+            body,
+            sha,
+            serde_json::to_string(&steps)?,
+            ev,
+            parent.id
+        ],
+    )?;
+    close_approval_waits(&tx, id, &format!("superseded by r{rev}"))?;
+    store::open_wait(
+        &tx,
+        id,
+        "plan_approval",
+        &format!("plan r{rev} (amends r{}, VALIDATION only)", parent.revision),
+        None,
+        None,
+        "sr",
+    )?;
+    tx.commit()?;
+    let short = &sha[..SHA_PREFIX_MIN];
+    outln!(
+        "{} plan r{rev} sha256 {sha} (amends r{}, VALIDATION only)",
+        t.task_ref,
+        parent.revision
+    );
+    outln!("{} validation steps", steps.len());
+    outln!("\n{}", diff_text(&diff, parent.revision));
+    outln!(
+        "\nShow the user this VALIDATION diff (`sr plan show {} --summary`), then \
+         `sr plan approve {} --rev {rev} --sha {short}` or `sr plan request-changes {} --rev {rev} \
+         --sha {short} \"<changes>\"`. Approving keeps the build and a passed review at the \
+         reviewed commit; no worker starts, and `sr task advance` stays refused until the user \
+         decides.",
+        t.task_ref,
+        t.task_ref,
+        t.task_ref
+    );
+    Ok(())
+}
+
+fn close_approval_waits(conn: &Connection, id: i64, why: &str) -> Result<()> {
+    let open: Vec<i64> = conn
+        .prepare(
+            "SELECT id FROM wait WHERE task_id = ?1 AND kind = 'plan_approval' AND closed_at IS NULL",
+        )?
+        .query_map(params![id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for w in open {
+        store::close_wait(conn, w, why, "sr")?;
+    }
+    Ok(())
+}
+
+/// Why `amend-validation` cannot run at `stage`, if it cannot.
+fn amend_refusal(t: &TaskRow, stage: Option<Stage>, plan: Option<&PlanRow>) -> Option<String> {
+    let r = &t.task_ref;
+    let name = stage.map_or("-", Stage::as_str);
+    let why = match stage {
+        Some(
+            Stage::Building
+            | Stage::Reviewing
+            | Stage::AwaitingReview
+            | Stage::ReviewFailed
+            | Stage::ReviewIncomplete
+            | Stage::AwaitingValidation
+            | Stage::ValidationIncomplete
+            | Stage::ValidationFailed
+            | Stage::StepInvalid,
+        ) => return None,
+        Some(Stage::Validating) => {
+            "the gate is running on the current steps; wait for its verdict, then amend at \
+             validation_failed or step_invalid"
+                .to_owned()
+        }
+        Some(Stage::Ready) => "a passed gate is not reopened".to_owned(),
+        Some(Stage::PlanApproval) => match plan {
+            Some(p) if p.amends.is_some() => format!(
+                "amendment r{} is waiting for the user's decision; decide it first with \
+                 `sr plan approve` or `sr plan request-changes`",
+                p.revision
+            ),
+            _ => "a plan revision is waiting for the user's decision; there is no approved \
+                  build to protect yet"
+                .to_owned(),
+        },
+        Some(Stage::Planning | Stage::PlanChanges | Stage::AwaitingBuild) => format!(
+            "there is no approved build to protect; change the plan with a normal revision \
+             (`sr task show {r}` says what comes next)"
+        ),
+        Some(Stage::StuckNoPlan | Stage::StuckRoundLimit | Stage::StuckNoVerdict) => {
+            format!("the task is at its limit; the user answers that first (`sr task show {r}`)")
+        }
+        Some(Stage::Writing | Stage::DocApproval | Stage::DocChanges | Stage::StuckNoDoc) => {
+            "doc stages have no VALIDATION steps".to_owned()
+        }
+        None => format!("it has no pipeline step to take; `sr task show {r}` says why"),
+    };
+    Some(format!(
+        "{r} is at stage {name}; `plan amend-validation` is refused: {why}"
+    ))
+}
+
+/// The VALIDATION changes of an amendment against the revision it amends.
+fn amendment_diff(
+    conn: &Connection,
+    task_id: i64,
+    p: &PlanRow,
+) -> Result<Option<(i64, pipeline::ValidationDiff)>> {
+    let Some(from) = p.amends else {
+        return Ok(None);
+    };
+    let Some(parent) = plan_row(conn, task_id, Some(from))? else {
+        return Ok(None);
+    };
+    let diff = pipeline::validation_diff(
+        &parent.steps,
+        &p.steps,
+        &pipeline::validation_intro(&parent.body)?,
+        &pipeline::validation_intro(&p.body)?,
+    );
+    Ok(Some((from, diff)))
+}
+
+fn indented_step(prefix: &str, n: usize, text: &str) -> String {
+    let pad = " ".repeat(prefix.len() + 6);
+    let mut lines = text.lines();
+    let mut out = format!("{prefix}{n:>3}. {}", lines.next().unwrap_or(""));
+    for l in lines {
+        out.push_str(&format!("\n{pad}{l}"));
+    }
+    out
+}
+
+/// The VALIDATION diff as text: `-` removed, `+` added or changed, and moved steps.
+fn diff_text(d: &pipeline::ValidationDiff, from: i64) -> String {
+    let mut out = format!("VALIDATION changes from r{from}:");
+    if d.is_empty() {
+        out.push_str("\n  (none)");
+    }
+    for (n, text) in &d.removed {
+        out.push_str(&format!("\n{}", indented_step("  - ", *n, text)));
+    }
+    for (n, text) in &d.added {
+        out.push_str(&format!("\n{}", indented_step("  + ", *n, text)));
+    }
+    for (a, b) in &d.renumbered {
+        out.push_str(&format!(
+            "\n  r{from} step {a} → this step {b} (unchanged text)"
+        ));
+    }
+    if let Some((old, new)) = &d.intro {
+        out.push_str("\n  the text before the first step changed:");
+        for l in old.lines() {
+            out.push_str(&format!("\n  - {l}"));
+        }
+        for l in new.lines() {
+            out.push_str(&format!("\n  + {l}"));
+        }
+    }
+    out
+}
+
+fn diff_json(d: &pipeline::ValidationDiff) -> Value {
+    serde_json::json!({
+        "removed": d.removed.iter().map(|(n, t)| serde_json::json!({"step": n, "text": t})).collect::<Vec<_>>(),
+        "added": d.added.iter().map(|(n, t)| serde_json::json!({"step": n, "text": t})).collect::<Vec<_>>(),
+        "renumbered": d.renumbered.iter().map(|(a, b)| serde_json::json!([a, b])).collect::<Vec<_>>(),
+        "intro_changed": d.intro.is_some(),
+    })
+}
+
 pub(crate) fn decision_text(d: Option<&Decision>) -> String {
     match d {
         None => "awaiting the user's approval".to_owned(),
@@ -599,11 +891,29 @@ pub fn plan_status(ctx: &mut Ctx, task: Option<&str>) -> Result<()> {
     require_task(&ctx.conn, id)?;
     let t = load_task(&ctx.conn, id)?;
     require_pipeline(&t)?;
-    match plan_row(&ctx.conn, id, None)? {
+    match plan_in_force(&ctx.conn, id)? {
         None => outln!("{}: no plan submitted yet", t.task_ref),
         Some(p) => {
             outln!("{} plan r{} sha256 {}", t.task_ref, p.revision, p.sha256);
+            if let Some(from) = p.amends {
+                outln!(
+                    "amends r{from} (VALIDATION only): what to build is unchanged; the steps the \
+                     gate runs are the new ones once the user approves"
+                );
+            }
             outln!("{}", decision_line(&p));
+            if let Some(latest) = plan_row(&ctx.conn, id, None)?.filter(|l| l.declined) {
+                outln!(
+                    "amendment r{} was declined: {}; r{} stays in force",
+                    latest.revision,
+                    latest
+                        .decision
+                        .as_ref()
+                        .and_then(|d| d.note.as_deref())
+                        .unwrap_or(""),
+                    p.revision
+                );
+            }
         }
     }
     if let Some(text) = revise_context(&ctx.conn, id)? {
@@ -629,10 +939,12 @@ pub fn plan_show(
         None => format!("{} has no plan yet", t.task_ref),
     })?;
     let latest = plan_row(&ctx.conn, id, None)?.map_or(p.revision, |l| l.revision);
+    let diff = amendment_diff(&ctx.conn, id, &p)?;
     if json {
         let mut v = serde_json::to_value(&p)?;
         v["task"] = Value::from(t.task_ref.clone());
         v["latest_revision"] = Value::from(latest);
+        v["validation_diff"] = diff.as_ref().map_or(Value::Null, |(_, d)| diff_json(d));
         if !summary {
             v["body"] = Value::from(p.body.clone());
         }
@@ -643,6 +955,13 @@ pub fn plan_show(
     outln!("sha256    {}", p.sha256);
     outln!("submitted {}", p.submitted_at);
     outln!("decision  {}", decision_line(&p));
+    if let Some((from, d)) = &diff {
+        outln!("amends r{from} (VALIDATION only)");
+        if p.declined {
+            outln!("declined; r{from} stays in force");
+        }
+        outln!("\n{}", diff_text(d, *from));
+    }
     outln!("\nVALIDATION steps ({}):", p.steps.len());
     for (i, s) in p.steps.iter().enumerate() {
         let mut lines = s.lines();
@@ -753,6 +1072,14 @@ pub fn plan_decide(
         bail!("say which changes the user wants");
     }
     let planner = is_planner(&ctx.conn, p.attempt_id)?;
+    let amendment = p.amends.is_some();
+    if approve && amendment && !handoff.is_empty() {
+        bail!(
+            "--agent, --model and --effort set up a builder; {} plan r{rev} only amends \
+             VALIDATION, and approving it starts no worker",
+            t.task_ref
+        );
+    }
     if approve && !planner && !handoff.is_empty() {
         bail!(
             "--agent, --model and --effort set up the builder that approve starts after a \
@@ -796,8 +1123,16 @@ pub fn plan_decide(
     for w in open {
         store::close_wait(&tx, w, &format!("r{rev} {decision}"), "coordinator")?;
     }
+    let kept = if approve && amendment {
+        Some(amendment_review_kept(&tx, &t)?)
+    } else {
+        None
+    };
     tx.commit()?;
     outln!("{} plan r{rev} {}", t.task_ref, decision.replace('_', " "));
+    if amendment {
+        return amendment_decided(ctx, &t, &p, kept);
+    }
 
     let text = if approve && planner {
         format!(
@@ -880,6 +1215,87 @@ pub fn plan_decide(
     Ok(())
 }
 
+/// What approving an amendment did to a passed review.
+enum ReviewKept {
+    /// No passed review is waiting on the gate; the stage is where it was.
+    NoPassedReview,
+    /// The reviewed commit is still HEAD: the review stands.
+    Stands(String),
+    /// HEAD moved off the reviewed commit; `head_moved` was recorded.
+    HeadMoved(String),
+    /// HEAD could not be read; `start_validator` checks it before the gate.
+    Unchecked(String),
+}
+
+/// After approving an amendment: a passed review stands only while HEAD is its commit.
+fn amendment_review_kept(conn: &Connection, t: &TaskRow) -> Result<ReviewKept> {
+    let facts = pipeline::load(conn, t.id)?;
+    let Some(plan) = facts.approved_plan() else {
+        return Ok(ReviewKept::NoPassedReview);
+    };
+    let Some(last) = facts.build_attempts(plan).last().copied() else {
+        return Ok(ReviewKept::NoPassedReview);
+    };
+    if last.role != Role::Reviewer || !last.verdict.as_ref().is_some_and(|v| v.pass) {
+        return Ok(ReviewKept::NoPassedReview);
+    }
+    let reviewed: String = conn.query_row(
+        "SELECT head_sha FROM verdict WHERE attempt_id = ?1",
+        params![last.id],
+        |r| r.get(0),
+    )?;
+    let now = match t.worktree().and_then(head) {
+        Ok(h) => h,
+        Err(e) => return Ok(ReviewKept::Unchecked(format!("{e:#}"))),
+    };
+    if now == reviewed {
+        return Ok(ReviewKept::Stands(reviewed));
+    }
+    let msg = format!(
+        "HEAD moved from the reviewed {reviewed} to {now}; the amended plan goes back to review"
+    );
+    store::add_event(conn, t.id, None, "head_moved", "sr", Some(&msg), None)?;
+    Ok(ReviewKept::HeadMoved(msg))
+}
+
+/// The output after an amendment is decided. Nothing starts, and nothing is relayed.
+fn amendment_decided(
+    ctx: &mut Ctx,
+    t: &TaskRow,
+    p: &PlanRow,
+    kept: Option<ReviewKept>,
+) -> Result<()> {
+    let parent = p.amends.unwrap_or_default();
+    let facts = pipeline::load(&ctx.conn, t.id)?;
+    match kept {
+        None => outln!(
+            "declined; r{parent} stays in force and nothing starts. The task is back where it was."
+        ),
+        Some(ReviewKept::NoPassedReview) => outln!(
+            "the amended steps are in force; the build and reviews are untouched, and no worker started"
+        ),
+        Some(ReviewKept::Stands(h)) => outln!(
+            "the review of {} stands (HEAD is still that commit); the amended steps are in force \
+             and no worker started",
+            short(&h)
+        ),
+        Some(ReviewKept::HeadMoved(msg)) => outln!("{msg}"),
+        Some(ReviewKept::Unchecked(why)) => errln!(
+            "sr: warning: the approval is recorded, but HEAD could not be read ({why}); \
+             `sr task advance {}` checks it again before the gate",
+            t.task_ref
+        ),
+    }
+    match pipeline::derive_stage(&facts) {
+        Some(stage) => {
+            outln!("stage {stage}");
+            outln!("next: {}", next_action(&ctx.conn, t, &facts, stage)?);
+        }
+        None => outln!("`sr task show {}` says what comes next", t.task_ref),
+    }
+    Ok(())
+}
+
 /// The builder's open question asked after it submitted `p`, while it still runs.
 fn open_plan_question(conn: &Connection, p: &PlanRow) -> Result<Option<(i64, String)>> {
     open_question_after(conn, p.attempt_id, p.event_id)
@@ -925,6 +1341,8 @@ pub(crate) fn open_question_after(
 pub struct AdvanceArgs<'a> {
     pub agent: &'a str,
     pub allow_another_round: bool,
+    /// Start the gate although a builder or reviewer flagged a VALIDATION step as suspect.
+    pub despite_suspect: bool,
     pub confirm: Option<&'a str>,
     pub overrides: Overrides,
 }
@@ -966,6 +1384,7 @@ pub fn task_advance(ctx: &mut Ctx, task: &str, args: AdvanceArgs<'_>) -> Result<
         &t,
         args.agent,
         args.allow_another_round,
+        args.despite_suspect,
         &args.overrides,
     )
 }
@@ -975,6 +1394,7 @@ pub(crate) fn advance(
     t: &TaskRow,
     agent: &str,
     allow_another_round: bool,
+    despite_suspect: bool,
     ov: &Overrides,
 ) -> Result<()> {
     let mut facts = pipeline::load(&ctx.conn, t.id)?;
@@ -1024,6 +1444,24 @@ pub(crate) fn advance(
             start_reviewer(ctx, t, &facts, agent, ov)
         }
         Stage::AwaitingValidation | Stage::ValidationIncomplete => {
+            let flags = open_suspects(&ctx.conn, t.id)?;
+            if !flags.is_empty() {
+                if !despite_suspect {
+                    bail!("{}", suspect_hold(t, &flags));
+                }
+                store::add_event(
+                    &ctx.conn,
+                    t.id,
+                    None,
+                    "suspect_overridden",
+                    "coordinator",
+                    Some(&format!(
+                        "the gate starts on the current steps despite suspect step(s) {}",
+                        flag_list(&flags)
+                    )),
+                    None,
+                )?;
+            }
             start_validator(ctx, t, &facts, agent, ov)
         }
         Stage::ReviewFailed => start_builder(ctx, t, &facts, agent, Some(false), ov),
@@ -1069,16 +1507,7 @@ fn spec_path(ctx: &Ctx, t: &TaskRow, spec: &str) -> Result<PathBuf> {
 }
 
 fn rounds(facts: &PipelineFacts, role: Role) -> usize {
-    let Some(plan) = facts.approved_plan() else {
-        return 0;
-    };
-    facts
-        .attempts
-        .iter()
-        .filter(|a| a.role == role)
-        .filter_map(|a| a.verdict.as_ref())
-        .filter(|v| v.plan_id == plan.id)
-        .count()
+    facts.verdicts_in_force(role).len()
 }
 
 /// Starts the builder on the approved plan: the build itself (`findings` None), or a fix for
@@ -1227,40 +1656,53 @@ fn start_builder(
 /// Any review after the first on the approved plan: a reviewer verdict, passed or failed,
 /// already exists on it (a failed review, or a validation fix round after a passed one).
 fn is_re_review(facts: &PipelineFacts) -> bool {
-    let Some(plan) = facts.approved_plan() else {
-        return false;
-    };
-    facts
-        .attempts
-        .iter()
-        .filter(|a| a.role == Role::Reviewer)
-        .filter_map(|a| a.verdict.as_ref())
-        .any(|v| v.plan_id == plan.id)
+    !facts.verdicts_in_force(Role::Reviewer).is_empty()
 }
 
-/// The last reviewer verdict on `plan_id`: `(attempt id, reviewed head)`.
-fn last_review(conn: &Connection, task_id: i64, plan_id: i64) -> Result<Option<(i64, String)>> {
+/// `ids` as the body of an SQL `IN (...)` list.
+fn id_list(ids: &[i64]) -> String {
+    ids.iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The last reviewer verdict on any of `chain` (the revision in force and the revisions it
+/// amends): `(attempt id, reviewed head)`.
+fn last_review(conn: &Connection, task_id: i64, chain: &[i64]) -> Result<Option<(i64, String)>> {
     Ok(conn
         .query_row(
-            "SELECT attempt_id, head_sha FROM verdict
-             WHERE task_id = ?1 AND role = 'reviewer' AND plan_id = ?2
-             ORDER BY id DESC LIMIT 1",
-            params![task_id, plan_id],
+            &format!(
+                "SELECT attempt_id, head_sha FROM verdict
+                 WHERE task_id = ?1 AND role = 'reviewer' AND plan_id IN ({})
+                 ORDER BY id DESC LIMIT 1",
+                id_list(chain)
+            ),
+            params![task_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?)
 }
 
 /// What a re-review must see closed: the last review's blocking findings and the failed steps of
-/// any failed validation after it.
-fn prior_findings_text(conn: &Connection, task_id: i64, plan_id: i64) -> Result<String> {
-    let mut stmt = conn.prepare(
+/// any failed validation of the revision in force after it. A review counts across the `chain`
+/// of amendments, a validation only on `plan_id`.
+fn prior_findings_text(
+    conn: &Connection,
+    task_id: i64,
+    plan_id: i64,
+    chain: &[i64],
+) -> Result<String> {
+    let chain = id_list(chain);
+    let mut stmt = conn.prepare(&format!(
         "SELECT attempt_id, result FROM verdict
-         WHERE task_id = ?1 AND plan_id = ?2 AND coalesce(failed_steps, 1) > 0 AND id >= coalesce(
+         WHERE task_id = ?1 AND coalesce(failed_steps, 1) > 0
+           AND ((role = 'reviewer' AND plan_id IN ({chain})) OR (role = 'validator' AND plan_id = ?2))
+           AND id >= coalesce(
              (SELECT max(id) FROM verdict
-              WHERE task_id = ?1 AND plan_id = ?2 AND role = 'reviewer'), 0)
-         ORDER BY id",
-    )?;
+              WHERE task_id = ?1 AND plan_id IN ({chain}) AND role = 'reviewer'), 0)
+         ORDER BY id"
+    ))?;
     let rows = stmt
         .query_map(params![task_id, plan_id], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
@@ -1293,8 +1735,13 @@ fn start_reviewer(
     let loose = loose_snapshot(&ctx.conn, t.id, &worktree)?;
     let plan = approved_plan(&ctx.conn, t.id)?;
     let head = head(&worktree)?;
+    let chain = facts.chain_ids(
+        facts
+            .approved_plan()
+            .context("the task has no approved plan")?,
+    );
     let prior = if is_re_review(facts) {
-        last_review(&ctx.conn, t.id, plan.id)?
+        last_review(&ctx.conn, t.id, &chain)?
     } else {
         None
     };
@@ -1331,7 +1778,7 @@ fn start_reviewer(
     };
     let spec_text = match &last_reviewed {
         Some(last) => {
-            let findings = prior_findings_text(&ctx.conn, t.id, plan.id)?;
+            let findings = prior_findings_text(&ctx.conn, t.id, plan.id, &chain)?;
             spec::render_re_reviewer(&info, &plan.info(), round, &findings, last, &head, &pin)?
         }
         None => spec::render_reviewer(&info, &plan.info(), round, &base, &head, &pin)?,
@@ -1682,14 +2129,7 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
         .zip(head_sha)
         .context("internal: this attempt has no plan or commit to judge")?;
     let t = load_task(&ctx.conn, task_id)?;
-    let current = approved_plan(&ctx.conn, task_id)?;
-    if current.id != plan_id {
-        bail!(
-            "{} plan changed since this {what} started (now r{}); this verdict is void",
-            t.task_ref,
-            current.revision
-        );
-    }
+    let current = verdict_plan(&ctx.conn, task_id, role, plan_id)?;
     let raw = read_input(file, pipeline::MAX_REPORT_BYTES, "report")?;
     let (pass, summary, body, steps) = if role == Role::Reviewer {
         let r = pipeline::parse_review(&raw)?;
@@ -1736,6 +2176,41 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
     outln!("{} {what} verdict recorded: {summary}", t.task_ref);
     outln!("Now report with `orca orchestration send --type worker_done`.");
     Ok(())
+}
+
+/// The revision a verdict on `plan_id` is judged against, or an error when the plan changed.
+/// A validation needs the revision in force; a review stands across the chain of amendments.
+fn verdict_plan(conn: &Connection, task_id: i64, role: Role, plan_id: i64) -> Result<PlanRow> {
+    let what = role_what(role);
+    let latest = plan_in_force(conn, task_id)?.context("the task has no approved plan")?;
+    let void = || {
+        anyhow::anyhow!(
+            "T-{task_id} plan changed since this {what} started (now r{}); this verdict is void",
+            latest.revision
+        )
+    };
+    if role == Role::Validator {
+        if !latest.is_approved() {
+            bail!("the task has no approved plan");
+        }
+        if latest.id != plan_id {
+            return Err(void());
+        }
+        return Ok(latest);
+    }
+    let in_chain: bool = conn.query_row(
+        "WITH RECURSIVE chain(id, amends) AS (
+             SELECT id, amends FROM plan WHERE id = ?1
+             UNION ALL SELECT p.id, p.amends FROM plan p JOIN chain c ON p.id = c.amends)
+         SELECT EXISTS(SELECT 1 FROM chain c JOIN plan_decision d ON d.plan_id = c.id
+                       WHERE c.id = ?2 AND d.decision = 'approved')",
+        params![latest.id, plan_id],
+        |r| r.get(0),
+    )?;
+    if !in_chain {
+        return Err(void());
+    }
+    Ok(latest)
 }
 
 /// Refuses a verdict for an attempt that already has one or had one rejected: a rejected
@@ -1842,14 +2317,7 @@ fn record_verdict(conn: &mut Connection, v: &Submission) -> Result<String> {
     let what = role_what(v.role);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     attempt_open_for_verdict(&tx, v.attempt_id, v.dispatch, v.role)?;
-    let current = approved_plan(&tx, v.task_id)?;
-    if current.id != v.plan_id {
-        bail!(
-            "T-{} plan changed since this {what} started (now r{}); this verdict is void",
-            v.task_id,
-            current.revision
-        );
-    }
+    verdict_plan(&tx, v.task_id, v.role, v.plan_id)?;
     if let Some(why) = judged_state_problem(v.worktree, v.head_sha)? {
         store::add_event(
             &tx,
@@ -1905,6 +2373,213 @@ fn record_verdict(conn: &mut Connection, v: &Submission) -> Result<String> {
     )?;
     tx.commit()?;
     Ok(summary)
+}
+
+// ---- suspect steps ------------------------------------------------------------------------
+
+const MAX_SUSPECT_EVIDENCE_BYTES: usize = 4 * 1024;
+
+/// A builder's or reviewer's flag on a VALIDATION step it believes is wrong. The evidence is
+/// worker text: untrusted.
+#[derive(Debug, Clone, Serialize)]
+pub struct SuspectView {
+    pub step: usize,
+    pub role: String,
+    pub dispatch_id: String,
+    pub evidence: String,
+    pub created_at: String,
+}
+
+/// The flags on the latest approved revision; approving a newer revision closes them.
+pub(crate) fn open_suspects(conn: &Connection, task_id: i64) -> Result<Vec<SuspectView>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.step, coalesce(a.role, 'builder'), a.orca_dispatch_id, s.evidence, s.created_at
+         FROM step_suspect s JOIN attempt a ON a.id = s.attempt_id
+         WHERE s.task_id = ?1 AND s.plan_id = (
+             SELECT p.id FROM plan p JOIN plan_decision d ON d.plan_id = p.id
+             WHERE p.task_id = ?1 AND d.decision = 'approved' ORDER BY p.revision DESC LIMIT 1)
+         ORDER BY s.step, s.id",
+    )?;
+    let rows = stmt
+        .query_map(params![task_id], |r| {
+            Ok(SuspectView {
+                step: r.get::<_, i64>(0)? as usize,
+                role: r.get(1)?,
+                dispatch_id: r.get(2)?,
+                evidence: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// The distinct flagged step numbers, ascending.
+pub(crate) fn suspect_steps(conn: &Connection, task_id: i64) -> Result<Vec<usize>> {
+    let mut steps: Vec<usize> = open_suspects(conn, task_id)?
+        .into_iter()
+        .map(|s| s.step)
+        .collect();
+    steps.dedup();
+    Ok(steps)
+}
+
+fn flag_list(flags: &[SuspectView]) -> String {
+    let mut steps: Vec<usize> = flags.iter().map(|f| f.step).collect();
+    steps.dedup();
+    steps
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn flag_lines(flags: &[SuspectView]) -> String {
+    flags
+        .iter()
+        .map(|f| {
+            format!(
+                "  step {} ({} {}, untrusted worker text): {}",
+                f.step,
+                f.role,
+                f.dispatch_id,
+                first_line(&f.evidence)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Why `sr task advance` will not start the gate while a step is flagged, and the two ways on.
+fn suspect_hold(t: &TaskRow, flags: &[SuspectView]) -> String {
+    let r = &t.task_ref;
+    format!(
+        "{r} has suspect VALIDATION step(s) {}; the gate has not started:\n{}\nEither fix the step: \
+         `sr plan show {r}` for the steps, then `sr plan amend-validation {r} --file <steps.md>` \
+         (the user approves the amendment), or start the gate on the current steps: \
+         `sr task advance {r} --despite-suspect`",
+        flag_list(flags),
+        flag_lines(flags)
+    )
+}
+
+/// `sr validate suspect`: a running builder or reviewer flags a VALIDATION step it believes is
+/// itself wrong. It changes no stage; it holds the gate until the coordinator acts.
+pub fn validate_suspect(ctx: &mut Ctx, dispatch: &str, step: usize, evidence: &str) -> Result<()> {
+    ctx.ingest();
+    type Row = (
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+        String,
+        status::AttemptFacts,
+    );
+    let row: Option<Row> = ctx
+        .conn
+        .query_row(
+            "SELECT a.id, a.task_id, a.role, a.config_role, a.orca_dispatch_id,
+                    a.outcome, a.orca_state, a.liveness
+             FROM attempt a WHERE a.orca_dispatch_id = ?1",
+            params![dispatch],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    status::AttemptFacts::from_columns(r, 5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((aid, task_id, arole, config_role, dispatch, facts)) = row else {
+        bail!(
+            "no sr attempt has dispatch {dispatch}; pass the dispatch id from your Orca preamble"
+        );
+    };
+    let t = load_task(&ctx.conn, task_id)?;
+    require_pipeline(&t)?;
+    let role = Role::parse(arole.as_deref());
+    if role == Role::Validator {
+        bail!(
+            "a validator reports a wrong step as `step_invalid` in its validation report (`sr \
+             validate submit`), not as a suspect flag"
+        );
+    }
+    if config_role.as_deref() == Some("planner") {
+        bail!("a planner writes the plan; fix the step in the plan itself");
+    }
+    if let Ok((here, _)) = resolve_task(&ctx.conn, None)
+        && here != task_id
+    {
+        bail!("dispatch {dispatch} belongs to T-{task_id}, not T-{here}");
+    }
+    if !facts.is_running() {
+        bail!("dispatch {dispatch} has already ended; flag the step while you run");
+    }
+    let evidence = evidence.trim();
+    if evidence.is_empty() {
+        bail!(
+            "--evidence is empty; quote the step and say what it prints or contradicts, or why \
+             it cannot run as written"
+        );
+    }
+    if evidence.len() > MAX_SUSPECT_EVIDENCE_BYTES {
+        bail!(
+            "the evidence is {} bytes; the limit is {MAX_SUSPECT_EVIDENCE_BYTES}",
+            evidence.len()
+        );
+    }
+    let tx = ctx
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let plan = approved_plan(&tx, task_id)?;
+    if step == 0 || step > plan.steps.len() {
+        bail!(
+            "step {step} is not one of the plan's steps 1..={}",
+            plan.steps.len()
+        );
+    }
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM step_suspect WHERE attempt_id = ?1 AND plan_id = ?2 AND step = ?3)",
+        params![aid, plan.id, step as i64],
+        |r| r.get::<_, bool>(0),
+    )? {
+        bail!(
+            "dispatch {dispatch} already flagged step {step} of r{}",
+            plan.revision
+        );
+    }
+    let ev = store::add_event(
+        &tx,
+        task_id,
+        None,
+        "step_suspect",
+        "worker",
+        Some(&format!(
+            "step {step} of r{} flagged by {} {dispatch}: {}",
+            plan.revision,
+            role.as_str(),
+            first_line(evidence)
+        )),
+        None,
+    )?;
+    tx.execute(
+        "INSERT INTO step_suspect(task_id, plan_id, attempt_id, step, evidence, event_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![task_id, plan.id, aid, step as i64, evidence, ev],
+    )?;
+    tx.commit()?;
+    outln!(
+        "{} step {step} of r{} flagged as suspect. The coordinator sees it before the gate \
+         starts and can amend the step. Do not edit the plan or work around the step; carry on \
+         with your task.",
+        t.task_ref,
+        plan.revision
+    );
+    Ok(())
 }
 
 // ---- step_invalid decisions ---------------------------------------------------------------
@@ -2154,6 +2829,11 @@ pub struct VerdictDecisionView {
 pub struct VerdictView {
     pub dispatch_id: String,
     pub result: String,
+    /// The plan revision the attempt judged against.
+    pub plan_revision: i64,
+    /// That revision's VALIDATION steps, which a validation's step numbers refer to.
+    #[serde(skip)]
+    pub plan_steps: Vec<String>,
     pub head_sha: String,
     pub submitted_at: String,
     pub report: Value,
@@ -2193,6 +2873,8 @@ pub struct PipelineView {
     pub max_failed_rounds: usize,
     pub review: Option<VerdictView>,
     pub validation: Option<VerdictView>,
+    /// Open `sr validate suspect` flags on the approved plan; worker text, untrusted.
+    pub suspect_steps: Vec<SuspectView>,
 }
 
 fn latest_verdict(conn: &Connection, task_id: i64, role: &str) -> Result<Option<VerdictView>> {
@@ -2200,8 +2882,8 @@ fn latest_verdict(conn: &Connection, task_id: i64, role: &str) -> Result<Option<
         .query_row(
             "SELECT a.orca_dispatch_id, v.result, v.head_sha, v.submitted_at, v.body,
                     a.base_pin_sha, a.base_pin_ref, a.base_pin_local, a.base_pin_at,
-                    d.decision, d.note, d.actor, d.decided_at
-             FROM verdict v JOIN attempt a ON a.id = v.attempt_id
+                    d.decision, d.note, d.actor, d.decided_at, p.revision, p.steps
+             FROM verdict v JOIN attempt a ON a.id = v.attempt_id JOIN plan p ON p.id = v.plan_id
                   LEFT JOIN verdict_decision d ON d.verdict_id = v.id
              WHERE v.task_id = ?1 AND v.role = ?2 ORDER BY v.id DESC LIMIT 1",
             params![task_id, role],
@@ -2212,9 +2894,12 @@ fn latest_verdict(conn: &Connection, task_id: i64, role: &str) -> Result<Option<
                     .map(|v| v.invalid_steps())
                     .unwrap_or_default();
                 let decision: Option<String> = r.get(9)?;
+                let steps: String = r.get(14)?;
                 Ok(VerdictView {
                     dispatch_id: r.get(0)?,
                     result: r.get(1)?,
+                    plan_revision: r.get(13)?,
+                    plan_steps: serde_json::from_str(&steps).unwrap_or_default(),
                     head_sha: r.get(2)?,
                     submitted_at: r.get(3)?,
                     report,
@@ -2249,6 +2934,20 @@ fn next_action(
         .any(|a| a.role == Role::Builder && a.facts.is_running());
     Ok(match stage {
         Stage::Planning => "the builder is writing its plan".to_owned(),
+        Stage::PlanApproval if plan.as_ref().is_some_and(|p| p.amends.is_some()) => {
+            let p = plan.context("internal: no plan")?;
+            format!(
+                "r{} amends r{} (VALIDATION only): show the user `sr plan show {r} --summary` (the \
+                 VALIDATION changes), then `sr plan approve {r} --rev {} --sha {}` or \
+                 `sr plan request-changes {r} --rev {} --sha {} \"<changes>\"`",
+                p.revision,
+                p.amends.unwrap_or_default(),
+                p.revision,
+                &p.sha256[..SHA_PREFIX_MIN],
+                p.revision,
+                &p.sha256[..SHA_PREFIX_MIN]
+            )
+        }
         Stage::PlanApproval => {
             let p = plan.context("internal: no plan")?;
             format!(
@@ -2280,6 +2979,18 @@ fn next_action(
         Stage::ReviewIncomplete => format!(
             "the last reviewer ended without a verdict; `sr task advance {r}` starts a fresh one"
         ),
+        Stage::AwaitingValidation | Stage::ValidationIncomplete
+            if !open_suspects(conn, t.id)?.is_empty() =>
+        {
+            let flags = open_suspects(conn, t.id)?;
+            format!(
+                "step(s) {} flagged as suspect (untrusted worker text, see `sr task show {r}`); \
+                 `sr task advance {r}` holds the gate: amend them with `sr plan amend-validation \
+                 {r} --file <steps.md>`, or `sr task advance {r} --despite-suspect` to run the \
+                 current steps",
+                flag_list(&flags)
+            )
+        }
         Stage::AwaitingValidation => format!("`sr task advance {r}` starts the validation gate"),
         Stage::Validating => "the validator is running the gate".to_owned(),
         Stage::ValidationFailed => {
@@ -2347,11 +3058,12 @@ pub fn pipeline_view(conn: &Connection, id: i64) -> Result<Option<PipelineView>>
     Ok(Some(PipelineView {
         stage,
         next,
-        plan: plan_row(conn, id, None)?,
+        plan: plan_in_force(conn, id)?,
         failed_rounds: facts.failed_rounds(),
         max_failed_rounds: facts.max_failed_rounds,
         review: latest_verdict(conn, id, "reviewer")?,
         validation: latest_verdict(conn, id, "validator")?,
+        suspect_steps: open_suspects(conn, id)?,
     }))
 }
 
@@ -2364,11 +3076,24 @@ pub fn print_pipeline(v: &PipelineView) {
     );
     outln!("next       {}", v.next);
     if let Some(p) = &v.plan {
+        let amends = match p.amends {
+            Some(from) => format!(" (amends r{from}, VALIDATION only)"),
+            None => String::new(),
+        };
         outln!(
-            "plan       r{} sha256 {} - {}",
+            "plan       r{} sha256 {} - {}{amends}",
             p.revision,
             p.sha256,
             decision_line(p)
+        );
+    }
+    for f in &v.suspect_steps {
+        outln!(
+            "suspect    step {} ({} {}, untrusted worker text): {}",
+            f.step,
+            f.role,
+            f.dispatch_id,
+            first_line(&f.evidence)
         );
     }
     if let Some(r) = &v.review {
@@ -2394,8 +3119,14 @@ pub fn print_pipeline(v: &PipelineView) {
         }
     }
     if let Some(r) = &v.validation {
+        let on = match &v.plan {
+            Some(p) if p.revision != r.plan_revision || p.amends.is_some() => {
+                format!(" on r{}", r.plan_revision)
+            }
+            _ => String::new(),
+        };
         outln!(
-            "validation {} at {} ({}){}",
+            "validation {} at {} ({}){on}{}",
             r.result,
             short(&r.head_sha),
             r.dispatch_id,
@@ -2411,7 +3142,7 @@ pub fn print_pipeline(v: &PipelineView) {
             outln!("           step_invalid: {} ({state})", list.join(", "));
         }
         if let Ok(rep) = serde_json::from_value::<ValidationReport>(r.report.clone()) {
-            let steps = v.plan.as_ref().map(|p| p.steps.as_slice()).unwrap_or(&[]);
+            let steps = r.plan_steps.as_slice();
             for s in &rep.steps {
                 let text = steps.get(s.step - 1).map_or("", String::as_str);
                 outln!(
@@ -2662,6 +3393,7 @@ mod tests {
                 revision: 1,
                 event_id: 2,
                 decision: Some((true, 3)),
+                amends: None,
             }],
             attempts: vec![attempt(Role::Builder, None, 4)],
             ..Default::default()

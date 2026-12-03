@@ -19,6 +19,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0008_doc.sql"),
     include_str!("migrations/0009_pinned_base_step_invalid.sql"),
     include_str!("migrations/0010_local_bind.sql"),
+    include_str!("migrations/0011_validation_amendment.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -521,6 +522,62 @@ mod tests {
             "UPDATE attempt SET untracked_at_start = '[\"x\"]'",
         ] {
             assert!(conn.execute(sql, []).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn amendments_and_suspect_flags_are_append_only() {
+        let conn = open_memory().unwrap();
+        let ev = seed(&conn);
+        conn.execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id) VALUES (1, 'ctx_b')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO plan(task_id, revision, body, sha256, steps, event_id)
+             VALUES (1, 1, 'p', 'abc', '[]', ?1)",
+            [ev],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO plan(task_id, revision, body, sha256, steps, event_id, amends)
+             VALUES (1, 2, 'p2', 'def', '[]', ?1, 1)",
+            [ev],
+        )
+        .unwrap();
+        let amends: Option<i64> = conn
+            .query_row("SELECT amends FROM plan WHERE revision = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(amends, None, "planner revisions amend nothing");
+        assert!(
+            conn.execute("UPDATE plan SET amends = NULL WHERE revision = 2", [])
+                .is_err(),
+            "the amended revision is fixed"
+        );
+        conn.execute(
+            "INSERT INTO step_suspect(task_id, plan_id, attempt_id, step, evidence, event_id)
+             VALUES (1, 1, 1, 2, 'why', ?1)",
+            [ev],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO step_suspect(task_id, plan_id, attempt_id, step, evidence, event_id)
+                 VALUES (1, 1, 1, 2, 'again', ?1)",
+                [ev],
+            )
+            .is_err(),
+            "one flag per attempt, revision and step"
+        );
+        for sql in [
+            "UPDATE step_suspect SET evidence = 'x'",
+            "DELETE FROM step_suspect",
+        ] {
+            let err = conn.execute(sql, []).unwrap_err().to_string();
+            assert!(err.contains("append-only"), "{sql}: {err}");
         }
     }
 

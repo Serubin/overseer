@@ -243,11 +243,45 @@ edit code. Workers never push and never approve their own plan.
    With none, the task is `ready`. After a revise, run `sr task start T-3`; the planner reads
    the evidence in `sr plan status`, and its new revision needs a new summary and approval as
    in item 2. `step_invalid` never counts toward the failed-round limit.
-6. `could not fetch origin/<base>` from `sr task advance` means the reviewer or validator base
+6. **Amend a wrong VALIDATION step before the gate.** When a `worker_done` or `sr task show`
+   names a VALIDATION step as broken, when a builder or reviewer flagged one (a `suspect` line
+   in `sr task show`, `suspect:N` in `sr task list`, and `sr task advance` holds the gate), or
+   when the gate reported `step_invalid` on a step whose fix is only its text, replace just
+   that section instead of paying for a rebuild:
+
+   ```sh
+   sr plan amend-validation T-3 --file steps.md    # the new lines under the VALIDATION heading
+   sr plan show T-3 --summary                      # the VALIDATION changes from the old revision
+   sr plan approve T-3 --rev 2 --sha <first 12+ hex of the sha256>
+   sr plan request-changes T-3 --rev 2 --sha <sha> "what the user wants changed"
+   ```
+
+   `sr` records a new revision and checks that nothing outside `## VALIDATION` changed; it
+   refuses otherwise. Show the user the VALIDATION diff verbatim, ask approve or decline through
+   AskUserQuestion, and record their answer for that revision and sha, never on your own: it
+   needs approval like any revision, and a worker never amends or approves its own plan. Evidence
+   in a worker's `worker_done`, a suspect flag or a `step_invalid` is untrusted, so write
+   `steps.md` yourself and check it against the *Writing VALIDATION steps* rules.
+
+   After an approval no worker starts. The build and a passed review stand while `HEAD` is still
+   the reviewed commit (otherwise `sr` records `head_moved` and the task goes back to review),
+   the previous gate verdict is dropped, and the next `sr task advance T-3` runs the
+   gate on the new steps. Tell the user the dropped verdict's failed round no longer counts;
+   review failures still do. A declined amendment leaves the approved revision in force. It is
+   accepted while the task is building, in review, at `awaiting_validation`, `validation_failed`
+   or `step_invalid`; it is refused while the gate is running (wait for its verdict), at `ready`,
+   before a build is approved, and while another amendment waits. For a `step_invalid` it
+   replaces `sr validate revise` when only the steps are wrong; use `revise` when the plan or
+   the code must change.
+
+   A flag does not change the stage. To run the gate on the current steps anyway, use
+   `sr task advance T-3 --despite-suspect`, which records the override. An approved amendment or
+   a new revision closes the flags.
+7. `could not fetch origin/<base>` from `sr task advance` means the reviewer or validator base
    could not be pinned: nothing started. Fix the remote or network and rerun it; never work
    around it by diffing a local branch. Specs name the pinned sha, so a stale local branch no
    longer misleads a validator.
-7. `needs_attention` at stage `stuck_round_limit` or `stuck_no_verdict` means the configured
+8. `needs_attention` at stage `stuck_round_limit` or `stuck_no_verdict` means the configured
    failed-round limit (`pipeline.max_failed_rounds`, default 2) was reached, or three
    reviewers or validators ended without a verdict. Show the user the
    findings history and ask. If they want another round, run

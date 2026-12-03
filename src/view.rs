@@ -28,6 +28,8 @@ pub struct TaskRow {
     /// Build and debug pipeline stage (D-14).
     pub stage: Option<Stage>,
     pub stage_label: Option<String>,
+    /// Steps a builder or reviewer flagged with `sr validate suspect` on the approved plan.
+    pub suspect_steps: Vec<usize>,
     /// Open user_input waits, unanswered escalations, a plan awaiting approval that no
     /// question already counts, and a ready task's push decision.
     pub needs_you: usize,
@@ -103,6 +105,7 @@ pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow
                         + usize::from(status == Status::Ready),
                     stage: facts.stage,
                     stage_label: facts.stage.map(|s| s.label().to_owned()),
+                    suspect_steps: crate::flow::suspect_steps(conn, id)?,
                     waits: facts.open_wait_kinds,
                     running_workers,
                     last_worker: last_worker(conn, id)?,

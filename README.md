@@ -353,6 +353,40 @@ worker context, for a verdict other than the pending one, and a second time. `st
 never counts toward `pipeline.max_failed_rounds`; a real failure in the same verdict counts
 once accepted.
 
+**Amending VALIDATION.** When a step is already known to be wrong, the coordinator fixes it
+before the gate, without a rebuild, a re-review or a planner run:
+
+```sh
+sr plan amend-validation T-1 --file steps.md   # the new lines under the VALIDATION heading
+sr plan show T-1 --summary                     # the VALIDATION changes from the old revision
+sr plan approve T-1 --rev 2 --sha 3f2a9c0b71d4
+```
+
+It records a revision that `amends` the approved one. `sr` splits the plan around the
+`## VALIDATION` section and refuses unless the text before the heading, the heading itself and
+the text after the section are byte-identical, so a heading at or above its level or an unclosed
+code fence in the input is refused. The user approves it like any revision (`--rev`, `--sha`,
+refused from a worker, `--confirm-workspace` across workspaces), and a decline leaves the
+approved revision in force. Approving starts no worker: the build and a passed review stand
+while `HEAD` is still the reviewed commit (otherwise `head_moved` is recorded and the task goes
+back to review), the previous gate verdict is dropped so the next `sr task advance`
+runs the gate on the new steps, and the round it used no longer counts. Review verdicts
+count across the whole amendment chain, so an amendment never resets the review round limit. It
+is accepted at `building`, `reviewing`, `awaiting_review`, `review_failed`,
+`review_incomplete`, `awaiting_validation`, `validation_incomplete`, `validation_failed` and
+`step_invalid`, and refused while the gate runs, at `ready`, before a build is approved, at a
+limit, and while another amendment waits. `sr plan show` marks an amendment `amends rN
+(VALIDATION only)` and lists removed (`-`), added or changed (`+`) and renumbered steps; `--json`
+adds `amends`, `declined` and `validation_diff`.
+
+A builder or reviewer that believes a step is itself wrong flags it with
+`sr validate suspect --dispatch <id> --step 2 --evidence "..."` (validators use `step_invalid`;
+a step is flagged once per dispatch and revision, evidence at most 4 KiB). `sr task show`
+prints a `suspect` line per flag (worker text, untrusted), `sr task list` adds `suspect:2`, and
+`--json` carries `pipeline.suspect_steps` and `suspect_steps`. A flag changes no stage, but
+`sr task advance` refuses to start the gate until the coordinator amends the step (which closes
+the flags) or runs `sr task advance T-1 --despite-suspect`, which records `suspect_overridden`.
+
 `sr task advance T-1` always does the one next step, or says what the task waits for;
 `sr task show T-1` prints the stage, the next action, the plan, the failed-round count, the
 pinned base and the latest findings and step results. `sr` never starts a worker on its own.
