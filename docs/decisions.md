@@ -725,7 +725,9 @@ except to add a `Superseded by` line.
     sender terminal (`no_active_sender_terminal`), so skipping the guard would only leave
     partial side effects before Orca's error. `--local-bind` is refused from a worker, which
     could otherwise `run-create` and bind its own terminal. Orca's `consumer_fenced` stays the
-    enforcement; the guard is a usability check.
+    enforcement; the guard is a usability check. Closing has no guard: `task done`, `task cancel`
+    and `task cleanup` work from any chat and from outside Orca, because Orca lets any caller
+    release a settled worker's terminal.
   - **Retries.** A retry across runs is refused by Orca, so a start whose run differs from the
     last attempt's is fresh, and a builder terminal is reused only within one run.
   - **Listing.** `sr task list` shows `@run_x` for bound tasks; `task list --mine` and
@@ -738,6 +740,10 @@ except to add a `Superseded by` line.
   `task_not_found`; `run-current` returns `{"runId":null}` from an unbound terminal, worker
   terminals included, and `no_active_sender_terminal` outside Orca; a closed coordinator
   leaves `run-show` unchanged, and only `terminal show` reports `connected:false`.
+- **Spike (Orca 1.4.259, 2026-12-03):** `worker-release` of a settled, kept-open worker on
+  run A returned `released` from a chat bound to run B, from an unbound terminal and from
+  outside Orca, and `already_released` on a repeat; `worker-show`, `worker-list`, `inbox` and
+  `terminal show` are unfenced too.
 - **Trade-off accepted:** A chat bound to a local run cannot dispatch unbound tasks (Orca
   fences the workspace run), and a task whose chat closed needs `unbind` or `bind --take`.
   Nothing detects a closed chat on its own.
