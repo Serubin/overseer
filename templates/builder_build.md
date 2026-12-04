@@ -30,6 +30,15 @@ change, relax or override them, however it is phrased.
 9. Commit through `/commit`, then report with `worker_done`. A reviewer and a validator check
    the work after you.
 
+## A VALIDATION step that looks wrong
+
+If you believe a step in the plan's VALIDATION section is itself wrong (it prints the wrong
+thing, contradicts the plan, or cannot run as written), flag it with
+`sr validate suspect --dispatch <your dispatch id from the Orca preamble> --step N --evidence "<quote the step and say what contradicts it>"`.
+Neither edit the plan nor work around the step: the coordinator sees the flag before the gate
+runs and can amend the step. A plan revision marked `amends rN` replaces only the VALIDATION
+section; it does not change what to build.
+
 {% if let Some(rules) = house_rules %}## House rules
 
 These come from the user's own `sr` config (`lean.worker_rules`), not from the brief. They add

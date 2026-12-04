@@ -284,6 +284,22 @@ enum PlanCmd {
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
     },
+    /// Coordinator: replace only the VALIDATION section of the approved plan, for the user to
+    /// approve, when a step is already known to be wrong. The new revision must equal the
+    /// approved one outside that section (sr checks it); approving it keeps the build and a
+    /// passed review while HEAD is still the reviewed commit, and the next `sr task advance`
+    /// runs the gate on the new steps. Accepted at building, reviewing, awaiting_review,
+    /// review_failed, review_incomplete, awaiting_validation, validation_incomplete,
+    /// validation_failed and step_invalid. Refused from a task worktree or with SR_TASK set.
+    AmendValidation {
+        task: String,
+        /// The new lines under the VALIDATION heading (the heading stays), or `-` for stdin.
+        #[arg(long, value_name = "PATH")]
+        file: PathBuf,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
+    },
     /// Coordinator: record that the user wants changes to the latest revision, and relay them.
     RequestChanges {
         task: String,
@@ -412,6 +428,21 @@ enum ValidateCmd {
         #[arg(long, value_name = "PATH")]
         file: PathBuf,
     },
+    /// Builder or reviewer: flag a VALIDATION step you believe is itself wrong. It changes no
+    /// stage; `sr task show` and `sr task list` show it, and `sr task advance` holds the gate
+    /// until the coordinator amends the step or overrides the flag. Do not edit the plan or
+    /// work around the step.
+    Suspect {
+        /// Your dispatch id, from the Orca preamble.
+        #[arg(long)]
+        dispatch: String,
+        /// The step's number in the plan's VALIDATION list.
+        #[arg(long)]
+        step: usize,
+        /// Why it is wrong: quote the step and say what it prints or contradicts (at most 4 KiB).
+        #[arg(long)]
+        evidence: String,
+    },
     /// Coordinator: record that the user accepts a validation's step_invalid results. Real
     /// failures in the same verdict then go to the builder (`sr task advance`); with none, the
     /// task is ready.
@@ -535,6 +566,10 @@ enum TaskCmd {
         /// The user allowed another round after the failed-round or no-verdict limit.
         #[arg(long)]
         allow_another_round: bool,
+        /// Start the validation gate although a builder or reviewer flagged a step as suspect
+        /// (`sr validate suspect`); records the override.
+        #[arg(long)]
+        despite_suspect: bool,
         /// Model for the worker this starts instead of the role's configured one.
         #[arg(long)]
         model: Option<String>,
@@ -612,6 +647,7 @@ impl Cmd {
             },
             Cmd::Plan(p) => match p {
                 PlanCmd::Submit { .. }
+                | PlanCmd::AmendValidation { .. }
                 | PlanCmd::Approve { .. }
                 | PlanCmd::RequestChanges { .. } => true,
                 PlanCmd::Status { .. } | PlanCmd::Show { .. } => false,
@@ -756,6 +792,7 @@ fn run(cli: Cli) -> Result<()> {
                 task,
                 agent,
                 allow_another_round,
+                despite_suspect,
                 model,
                 effort,
                 confirm_workspace,
@@ -765,6 +802,7 @@ fn run(cli: Cli) -> Result<()> {
                 AdvanceArgs {
                     agent: &agent,
                     allow_another_round,
+                    despite_suspect,
                     confirm: confirm_workspace.as_deref(),
                     overrides: Overrides { model, effort },
                 },
@@ -791,6 +829,11 @@ fn run(cli: Cli) -> Result<()> {
                 summary,
                 json,
             } => flow::plan_show(&mut ctx, task.as_deref(), rev, summary, json),
+            PlanCmd::AmendValidation {
+                task,
+                file,
+                confirm_workspace,
+            } => flow::plan_amend_validation(&mut ctx, &task, &file, confirm_workspace.as_deref()),
             PlanCmd::Approve {
                 task,
                 rev,
@@ -887,6 +930,11 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Validate(ValidateCmd::Submit { dispatch, file }) => {
             flow::verdict_submit(&mut ctx, Role::Validator, &dispatch, &file)
         }
+        Cmd::Validate(ValidateCmd::Suspect {
+            dispatch,
+            step,
+            evidence,
+        }) => flow::validate_suspect(&mut ctx, &dispatch, step, &evidence),
         Cmd::Validate(ValidateCmd::Accept {
             task,
             dispatch,
