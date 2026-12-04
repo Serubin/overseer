@@ -7934,6 +7934,142 @@ fn unbound_tasks_never_call_run_current() {
     assert!(log.contains("orchestration reply --id msg_x --body left --json --run run_fake"));
 }
 
+// ---- closing a bound task from another chat (D-20) ------------------------------------------
+
+/// How T-1's worker looks to Orca once it has settled.
+#[derive(Clone, Copy, Debug)]
+enum Settled {
+    /// Exited: cleanup releases it with the plain `worker-release` loop.
+    Exited,
+    /// Reported `succeeded` but still live (D-13): cleanup goes through `release_reported`.
+    ReportedLive,
+}
+
+const SETTLED: [Settled; 2] = [Settled::Exited, Settled::ReportedLive];
+
+/// What `run-current` answers for a chat bound to another run, an unbound chat and a caller
+/// outside Orca.
+const OTHER_CALLERS: [&str; 3] = ["run_other", "null", "outside"];
+
+/// T-1 started with `--local-bind` from `run_chat`, with the fake fencing `worker-start` to that
+/// run's own chat as Orca does. Its one commit is on main and its worker is still running.
+fn bound_running_task(env: &Env) -> PathBuf {
+    env.init();
+    add_misc(env, "Chat task");
+    fs::write(env.root.join("fence"), "").unwrap();
+    caller(env, "run_chat");
+    env.sr(&["task", "start", "T-1", "--local-bind"]);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "ready", "liveness": "live"}]));
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    fs::write(wt.join("feature.txt"), "one\n").unwrap();
+    git(&wt, &["add", "feature.txt"]);
+    git(&wt, &["commit", "-q", "-m", "feature"]);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    wt
+}
+
+fn settle_bound_worker(env: &Env, how: Settled) {
+    let liveness = match how {
+        Settled::Exited => "exited",
+        Settled::ReportedLive => "live",
+    };
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "succeeded", "liveness": liveness}]));
+    if matches!(how, Settled::ReportedLive) {
+        env.set_inbox(
+            json!([{"id": "msg_d", "run_id": "run_chat", "type": "worker_done",
+            "from_handle": "term_x", "to_handle": "run:run_chat", "subject": "ok", "body": "done",
+            "created_at": "2026-11-20T11:00:00Z",
+            "payload": json!({"taskId": "task_fake1", "dispatchId": "ctx_fake1",
+                              "outcome": "succeeded"}).to_string()}]),
+        );
+    }
+}
+
+/// Checks the one `sr` command run after the log was `from` bytes long: no guard, one release.
+fn assert_closed_without_a_guard(env: &Env, wt: &Path, from: usize, how: Settled, who: &str) {
+    let who = &format!("{how:?} {who}");
+    let log = env.log();
+    let since = &log[from..];
+    assert!(!since.contains("run-current"), "{who}: guarded\n{since}");
+    assert_eq!(
+        since
+            .matches("orchestration worker-release --dispatch ctx_fake1 --json")
+            .count(),
+        1,
+        "{who}\n{since}"
+    );
+    let t = steps(env, "terminals").pop().unwrap();
+    assert!(t.starts_with("taken: released ctx_fake1"), "{who}: {t}");
+    let released = events_of(env, "T-1", "worker_released").pop().unwrap();
+    assert_eq!(
+        released.contains("after it reported succeeded"),
+        matches!(how, Settled::ReportedLive),
+        "{who}: {released}"
+    );
+    assert!(!wt.exists(), "{who}: {}", steps(env, "worktree").join("; "));
+    assert!(!branch_exists(env, "sr/t-1"), "{who}");
+}
+
+#[test]
+fn closing_a_bound_task_from_another_chat_done() {
+    for how in SETTLED {
+        for who in OTHER_CALLERS {
+            let env = setup(false);
+            let wt = bound_running_task(&env);
+            settle_bound_worker(&env, how);
+            caller(&env, who);
+            let from = env.log().len();
+            let out = env.sr(&["task", "done", "T-1"]);
+            assert!(out.contains("T-1 done"), "{how:?} {who}: {out}");
+            assert_closed_without_a_guard(&env, &wt, from, how, who);
+            assert_eq!(env.task("T-1")["task"]["status"], "done");
+        }
+    }
+}
+
+#[test]
+fn closing_a_bound_task_from_another_chat_cancel() {
+    for how in SETTLED {
+        for who in OTHER_CALLERS {
+            let env = setup(false);
+            let wt = bound_running_task(&env);
+            settle_bound_worker(&env, how);
+            caller(&env, who);
+            let from = env.log().len();
+            let out = env.sr(&["task", "cancel", "T-1", "--reason", "nope"]);
+            assert!(out.contains("T-1 canceled"), "{how:?} {who}: {out}");
+            assert_closed_without_a_guard(&env, &wt, from, how, who);
+            assert_eq!(env.task("T-1")["task"]["status"], "canceled");
+        }
+    }
+}
+
+#[test]
+fn closing_a_bound_task_from_another_chat_cleanup() {
+    for how in SETTLED {
+        for who in OTHER_CALLERS {
+            let env = setup(false);
+            let wt = bound_running_task(&env);
+            // Done while the worker runs: the bound chat keeps the worktree for a later cleanup.
+            env.sr(&["task", "done", "T-1"]);
+            assert!(
+                step(&env, "terminals").starts_with("skipped"),
+                "{how:?} {who}"
+            );
+            assert!(wt.is_dir());
+            assert!(!env.log().contains("worker-release"));
+
+            settle_bound_worker(&env, how);
+            caller(&env, who);
+            let from = env.log().len();
+            env.sr(&["task", "cleanup", "T-1"]);
+            assert_closed_without_a_guard(&env, &wt, from, how, who);
+        }
+    }
+}
+
 // ---- build output of kept and open worktrees (D-21) --------------------------------------
 
 /// Commits an ignore rule for `rules` in `wt`.
