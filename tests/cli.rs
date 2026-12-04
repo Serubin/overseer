@@ -4246,10 +4246,15 @@ fn pipeline_commands_have_help() {
         assert!(plan.contains(c), "{plan}");
     }
     assert!(env.sr(&["plan", "approve", "--help"]).contains("--sha"));
+    assert!(plan.contains("amend-validation"), "{plan}");
+    let amend = env.sr(&["plan", "amend-validation", "--help"]);
     assert!(
-        env.sr(&["task", "advance", "--help"])
-            .contains("--allow-another-round")
+        amend.contains("--file") && amend.contains("VALIDATION") && amend.contains("worktree"),
+        "{amend}"
     );
+    let advance = env.sr(&["task", "advance", "--help"]);
+    assert!(advance.contains("--allow-another-round"), "{advance}");
+    assert!(advance.contains("--despite-suspect"), "{advance}");
     let help = env.sr(&["review", "submit", "--help"]);
     assert!(
         help.contains("blocker|should_fix|minor|follow_up"),
@@ -4261,8 +4266,12 @@ fn pipeline_commands_have_help() {
             .contains("VALIDATION step")
     );
     let validate = env.sr(&["validate", "--help"]);
-    for c in ["submit", "accept", "revise"] {
+    for c in ["submit", "accept", "revise", "suspect"] {
         assert!(validate.contains(c), "{validate}");
+    }
+    let suspect = env.sr(&["validate", "suspect", "--help"]);
+    for c in ["--dispatch", "--step", "--evidence"] {
+        assert!(suspect.contains(c), "{suspect}");
     }
     assert!(
         env.sr(&["validate", "submit", "--help"])
@@ -8219,4 +8228,715 @@ fn gc_status_filter_limits_the_tasks() {
     assert!(!second.join("target").exists(), "{out}");
     assert!(first.join("target").exists(), "{out}");
     assert!(!out.contains("T-1"), "{out}");
+}
+
+// ---- VALIDATION-only amendments and suspect steps (D-22) ----------------------------------
+
+const AMENDED_SECTION: &str = "\n1. `cargo test --all` passes.\n2. The CLI prints help.\n";
+const GATE_PASS: &str = r#"{"steps":[{"step":1,"result":"pass","evidence":"ok"},{"step":2,"result":"pass","evidence":"ok"}]}"#;
+const GATE_FAIL: &str = r#"{"steps":[{"step":1,"result":"pass","evidence":"ok"},{"step":2,"result":"fail","evidence":"STEP2-BOOM"}]}"#;
+
+/// Starts T-1 and submits PLAN_MD as r1 without approving it.
+fn planned_pending(env: &Env, p: &mut Pipe) {
+    env.init_as("merged");
+    env.sr(&[
+        "task",
+        "add",
+        "Build it",
+        "--kind",
+        "build",
+        "--brief",
+        "Build the thing.",
+    ]);
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_b");
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, PLAN_MD).unwrap();
+    ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+}
+
+/// Brings a fresh T-1 to `stage`.
+fn reach(env: &Env, p: &mut Pipe, stage: &str) {
+    match stage {
+        "building" => {
+            planned_and_approved(env, p);
+        }
+        "awaiting_review" | "reviewing" | "review_failed" => {
+            planned_and_approved(env, p);
+            p.commit("one.rs");
+            p.done("ctx_fake1", "succeeded", true);
+            if stage != "awaiting_review" {
+                env.sr(&["task", "advance", "T-1"]);
+                p.live("ctx_fake2", "term_r1");
+            }
+            if stage == "review_failed" {
+                ok(&p.submit("review", "ctx_fake2", BLOCKING));
+                p.done("ctx_fake2", "succeeded", false);
+            }
+        }
+        "awaiting_validation" => {
+            at_awaiting_validation(env, p);
+        }
+        "validating" | "validation_failed" | "step_invalid" | "ready" => {
+            at_validator(env, p);
+            match stage {
+                "validation_failed" => validated_with(env, p, GATE_FAIL),
+                "step_invalid" => validated_with(env, p, INVALID_ONLY),
+                "ready" => validated_with(env, p, GATE_PASS),
+                _ => {}
+            }
+        }
+        other => panic!("no setup for {other}"),
+    }
+    assert_eq!(p.stage(), stage);
+}
+
+fn amend(env: &Env, section: &str) -> Output {
+    let f = env.root.join("section.md");
+    fs::write(&f, section).unwrap();
+    env.sr_in(
+        &env.repo,
+        &[
+            "plan",
+            "amend-validation",
+            "T-1",
+            "--file",
+            f.to_str().unwrap(),
+        ],
+        &[],
+    )
+}
+
+/// Amends T-1 and returns the new revision's full sha256.
+fn amend_ok(env: &Env, section: &str) -> String {
+    let out = ok(&amend(env, section));
+    out.split("sha256 ").nth(1).unwrap()[..64].to_owned()
+}
+
+fn approve_rev(env: &Env, rev: i64, sha: &str) -> String {
+    env.sr(&[
+        "plan",
+        "approve",
+        "T-1",
+        "--rev",
+        &rev.to_string(),
+        "--sha",
+        &sha[..12],
+    ])
+}
+
+/// `(revision, revision it amends)` for every plan row.
+fn plan_rows(env: &Env) -> Vec<(i64, Option<i64>)> {
+    let conn = db(env);
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.revision, (SELECT a.revision FROM plan a WHERE a.id = p.amends)
+             FROM plan p ORDER BY p.revision",
+        )
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn last_attempt_role(env: &Env) -> String {
+    db(env)
+        .query_row(
+            "SELECT coalesce(role, 'builder') FROM attempt ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn amend_validation_is_accepted_at_each_allowed_stage() {
+    for (stage, after) in [
+        ("building", "building"),
+        ("reviewing", "reviewing"),
+        ("awaiting_review", "awaiting_review"),
+        ("review_failed", "review_failed"),
+        ("awaiting_validation", "awaiting_validation"),
+        ("validation_failed", "awaiting_validation"),
+        ("step_invalid", "awaiting_validation"),
+    ] {
+        let env = setup(true);
+        let mut p = Pipe::new(&env, "T-1");
+        reach(&env, &mut p, stage);
+        let started = starts(&env).len();
+        let replies = env.log().matches("orchestration reply").count();
+        let rounds_before = env.task("T-1")["pipeline"]["failed_rounds"].clone();
+
+        let sha = amend_ok(&env, AMENDED_SECTION);
+        assert_eq!(plan_rows(&env), [(1, None), (2, Some(1))], "{stage}");
+        assert_eq!(p.stage(), "plan_approval", "{stage}");
+        let t = env.task("T-1");
+        assert_eq!(t["pipeline"]["plan"]["amends"], 1, "{stage}");
+        assert_eq!(
+            t["task"]["needs_you"], 1,
+            "{stage}: the amendment needs the user"
+        );
+        let next = t["pipeline"]["next"].as_str().unwrap();
+        assert!(
+            next.contains("sr plan show T-1 --summary") && next.contains("VALIDATION"),
+            "{next}"
+        );
+        let err = env.sr_err(&["task", "advance", "T-1"]);
+        assert!(err.contains("plan_approval"), "{stage}: {err}");
+        assert!(
+            env.sr(&["task", "show", "T-1"])
+                .contains("(amends r1, VALIDATION only)")
+        );
+        assert!(db_events(&env, "plan_amended")[0].starts_with("r2 amends r1"));
+        assert_eq!(
+            starts(&env).len(),
+            started,
+            "{stage}: the amendment starts nothing"
+        );
+
+        approve_rev(&env, 2, &sha);
+        assert_eq!(p.stage(), after, "{stage}");
+        assert_eq!(
+            starts(&env).len(),
+            started,
+            "{stage}: approving starts nothing"
+        );
+        assert_eq!(
+            env.log().matches("orchestration reply").count(),
+            replies,
+            "{stage}: nothing is relayed to a worker"
+        );
+        let t = env.task("T-1");
+        assert_eq!(t["pipeline"]["plan"]["revision"], 2);
+        if stage == "validation_failed" {
+            assert_eq!(rounds_before, 1);
+            assert_eq!(
+                t["pipeline"]["failed_rounds"], 0,
+                "a round on replaced steps is free"
+            );
+        } else {
+            assert_eq!(t["pipeline"]["failed_rounds"], rounds_before, "{stage}");
+        }
+    }
+}
+
+#[test]
+fn amend_validation_is_refused_outside_the_allowed_stages() {
+    let cases: [(&str, &str); 4] = [
+        ("plan_approval", "waiting for the user"),
+        ("validating", "gate is running"),
+        ("ready", "not reopened"),
+        ("pending", "amendment r2 is waiting"),
+    ];
+    for (stage, why) in cases {
+        let env = setup(true);
+        let mut p = Pipe::new(&env, "T-1");
+        match stage {
+            "plan_approval" => planned_pending(&env, &mut p),
+            "pending" => {
+                reach(&env, &mut p, "building");
+                amend_ok(&env, AMENDED_SECTION);
+            }
+            other => reach(&env, &mut p, other),
+        }
+        let rows = plan_rows(&env).len();
+        let err = refused(&amend(&env, "\n1. `cargo test --all` passes.\n2. Other.\n"));
+        let named = if stage == "pending" {
+            "plan_approval"
+        } else {
+            stage
+        };
+        assert!(
+            err.contains(&format!("at stage {named}")) && err.contains(why),
+            "{stage}: {err}"
+        );
+        assert_eq!(plan_rows(&env).len(), rows, "{stage}: nothing is recorded");
+    }
+}
+
+#[test]
+fn amend_validation_refuses_a_change_outside_the_validation_section() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reach(&env, &mut p, "building");
+    let many: String = (1..=51).map(|i| format!("{i}. step\n")).collect();
+    let section = &PLAN_MD[PLAN_MD.find("## VALIDATION\n").unwrap() + "## VALIDATION\n".len()..];
+    for (input, why) in [
+        ("\n1. a\n\n## Design\n\nsneaky\n", "outside its section"),
+        ("\n1. a\n# Top\n2. b\n", "outside its section"),
+        ("\n1. a\n```sh\ncargo test\n", "never closed"),
+        ("", "is empty"),
+        ("  \n\n", "is empty"),
+        (section, "nothing to amend"),
+        (many.as_str(), "the limit is 50"),
+        ("\nno list here\n", "lists no steps"),
+    ] {
+        let err = refused(&amend(&env, input));
+        assert!(err.contains(why), "{input:?}: {err}");
+        assert_eq!(
+            plan_rows(&env).len(),
+            1,
+            "{input:?}: no revision is recorded"
+        );
+    }
+    assert_eq!(p.stage(), "building");
+
+    // A deeper heading, and a fenced heading, stay inside the section.
+    let input = "\n1. a\n2. b\n\n### Notes\n\ntext\n\n```\n## Design\n```\n";
+    let sha = amend_ok(&env, input);
+    assert_eq!(plan_rows(&env).len(), 2);
+    let shown: Value =
+        serde_json::from_str(&env.sr(&["plan", "show", "T-1", "--rev", "2", "--json"])).unwrap();
+    let body = shown["body"].as_str().unwrap();
+    assert!(body.starts_with(&PLAN_MD[..PLAN_MD.find("## VALIDATION").unwrap()]));
+    assert!(body.contains("### Notes") && body.ends_with("```\n"));
+    assert_eq!(shown["sha256"], sha);
+}
+
+#[test]
+fn amend_validation_is_refused_from_a_worker() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reach(&env, &mut p, "building");
+    let f = env.root.join("section.md");
+    fs::write(&f, AMENDED_SECTION).unwrap();
+    let args = [
+        "plan",
+        "amend-validation",
+        "T-1",
+        "--file",
+        f.to_str().unwrap(),
+    ];
+    let e = refused(&p.in_wt(&args));
+    assert!(
+        e.contains("refusing `plan amend-validation`") && e.contains("never amends its own plan"),
+        "{e}"
+    );
+    let e = refused(&env.sr_in(&env.repo, &args, &[("SR_TASK", "T-1")]));
+    assert!(e.contains("refusing `plan amend-validation`"), "{e}");
+    assert_eq!(plan_rows(&env).len(), 1);
+
+    let sha = amend_ok(&env, AMENDED_SECTION);
+    let approve = ["plan", "approve", "T-1", "--rev", "2", "--sha", &sha[..12]];
+    let e = refused(&p.in_wt(&approve));
+    assert!(e.contains("refusing `plan approve`"), "{e}");
+    let e = refused(&env.sr_in(&env.repo, &approve, &[("SR_TASK", "T-1")]));
+    assert!(e.contains("refusing `plan approve`"), "{e}");
+    assert_eq!(
+        p.stage(),
+        "plan_approval",
+        "a worker cannot approve its own amendment"
+    );
+    let e = env.sr_err(&[
+        "plan",
+        "approve",
+        "T-1",
+        "--rev",
+        "2",
+        "--sha",
+        "000000000000",
+    ]);
+    assert!(e.contains("does not match"), "{e}");
+    let e = env.sr_err(&[
+        "plan",
+        "approve",
+        "T-1",
+        "--rev",
+        "2",
+        "--sha",
+        &sha[..12],
+        "--agent",
+        "codex",
+    ]);
+    assert!(e.contains("starts no worker"), "{e}");
+}
+
+#[test]
+fn an_amendment_keeps_the_review_only_at_the_reviewed_head() {
+    // The reviewed commit is still HEAD: the review stands and the next step is the gate.
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reach(&env, &mut p, "awaiting_validation");
+    let sha = amend_ok(&env, AMENDED_SECTION);
+    let out = approve_rev(&env, 2, &sha);
+    assert!(
+        out.contains("stands") && out.contains("no worker started"),
+        "{out}"
+    );
+    assert_eq!(p.stage(), "awaiting_validation");
+    assert!(db_events(&env, "head_moved").is_empty());
+    env.sr(&["task", "advance", "T-1"]);
+    assert_eq!(last_attempt_role(&env), "validator");
+
+    // HEAD moved after the review: the amended plan goes back to review.
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reach(&env, &mut p, "awaiting_validation");
+    p.commit("two.rs");
+    let sha = amend_ok(&env, AMENDED_SECTION);
+    assert_eq!(p.stage(), "plan_approval");
+    let out = approve_rev(&env, 2, &sha);
+    assert!(out.contains("HEAD moved from the reviewed"), "{out}");
+    assert!(db_events(&env, "head_moved")[0].contains("the amended plan goes back to review"));
+    assert_eq!(p.stage(), "awaiting_review");
+    env.sr(&["task", "advance", "T-1"]);
+    assert_eq!(last_attempt_role(&env), "reviewer");
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(
+        spec.contains("re-review"),
+        "the review stays incremental: {spec}"
+    );
+}
+
+#[test]
+fn approving_an_amendment_without_a_worktree_records_it_and_warns() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reach(&env, &mut p, "awaiting_validation");
+    let sha = amend_ok(&env, AMENDED_SECTION);
+    let gone = env.root.join("wt-moved");
+    fs::rename(&p.wt, &gone).unwrap();
+    let out = env.sr_in(
+        &env.repo,
+        &["plan", "approve", "T-1", "--rev", "2", "--sha", &sha[..12]],
+        &[],
+    );
+    let stdout = ok(&out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("plan r2 approved"), "{stdout}");
+    assert!(stderr.contains("HEAD could not be read"), "{stderr}");
+    assert_eq!(plan_rows(&env).len(), 2);
+    fs::rename(&gone, &p.wt).unwrap();
+    assert_eq!(p.stage(), "awaiting_validation");
+}
+
+#[test]
+fn the_gate_runs_the_amended_steps() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reach(&env, &mut p, "validation_failed");
+    let sha = amend_ok(
+        &env,
+        "\n1. `cargo test --all` passes.\n2. The CLI prints help.\n3. NEW-STEP-THREE holds.\n",
+    );
+    approve_rev(&env, 2, &sha);
+    assert_eq!(p.stage(), "awaiting_validation");
+    env.sr(&["task", "advance", "T-1"]);
+    assert_eq!(last_attempt_role(&env), "validator");
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(
+        spec.contains("NEW-STEP-THREE") && spec.contains("exactly the 3 numbered steps"),
+        "{spec}"
+    );
+    assert!(spec.contains("`cargo test --all` passes."), "{spec}");
+    assert!(
+        !spec.contains("1. `cargo test` passes."),
+        "the replaced step is not in the spec: {spec}"
+    );
+    p.live("ctx_fake4", "term_v2");
+    assert_eq!(p.stage(), "validating");
+    let two = r#"{"steps":[{"step":1,"result":"pass","evidence":"ok"},{"step":2,"result":"pass","evidence":"ok"}]}"#;
+    assert!(refused(&p.submit("validate", "ctx_fake4", two)).contains("no result for step(s) 3"));
+    let three = r#"{"steps":[{"step":1,"result":"pass","evidence":"ok"},{"step":2,"result":"pass","evidence":"ok"},{"step":3,"result":"pass","evidence":"ok"}]}"#;
+    ok(&p.submit("validate", "ctx_fake4", three));
+    p.done("ctx_fake4", "succeeded", false);
+    let rev: i64 = db(&env)
+        .query_row(
+            "SELECT p.revision FROM verdict v JOIN plan p ON p.id = v.plan_id
+             WHERE v.attempt_id = (SELECT id FROM attempt WHERE orca_dispatch_id = 'ctx_fake4')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rev, 2, "the verdict is stored on the amended revision");
+    assert_eq!(p.stage(), "ready");
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(shown.contains("on r2"), "{shown}");
+    assert!(shown.contains("3 pass NEW-STEP-THREE holds."), "{shown}");
+}
+
+#[test]
+fn a_review_running_across_an_amendment_still_counts() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reach(&env, &mut p, "reviewing");
+    let sha = amend_ok(&env, AMENDED_SECTION);
+    // The review started on r1 and the amendment is still waiting for the user.
+    let out = ok(&p.submit("review", "ctx_fake2", CLEAN));
+    assert!(out.contains("review verdict recorded"), "{out}");
+    p.done("ctx_fake2", "succeeded", false);
+    assert_eq!(p.stage(), "plan_approval");
+    approve_rev(&env, 2, &sha);
+    assert_eq!(p.stage(), "awaiting_validation");
+    env.sr(&["task", "advance", "T-1"]);
+    assert_eq!(last_attempt_role(&env), "validator");
+
+    // A planner's own new revision still voids a running review.
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reach(&env, &mut p, "reviewing");
+    let plan = env.root.join("plan2.md");
+    fs::write(&plan, PLAN_MD.replace("Do the thing.", "Do another thing.")).unwrap();
+    ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    let e = refused(&p.submit("review", "ctx_fake2", CLEAN));
+    assert!(e.contains("plan changed since this review started"), "{e}");
+}
+
+#[test]
+fn a_declined_amendment_leaves_the_approved_plan_in_force() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reach(&env, &mut p, "awaiting_validation");
+    let sha = amend_ok(&env, AMENDED_SECTION);
+    assert_eq!(p.stage(), "plan_approval");
+    let out = env.sr(&[
+        "plan",
+        "request-changes",
+        "T-1",
+        "--rev",
+        "2",
+        "--sha",
+        &sha[..12],
+        "step 1 is fine as it was",
+    ]);
+    assert!(out.contains("r1 stays in force"), "{out}");
+    assert!(!out.contains("sr task start"), "{out}");
+    assert_eq!(p.stage(), "awaiting_validation");
+    assert_eq!(env.task("T-1")["pipeline"]["plan"]["revision"], 1);
+    let shown = env.sr(&["plan", "show", "T-1", "--rev", "2", "--summary"]);
+    assert!(shown.contains("declined; r1 stays in force"), "{shown}");
+    let json: Value =
+        serde_json::from_str(&env.sr(&["plan", "show", "T-1", "--rev", "2", "--json"])).unwrap();
+    assert_eq!(json["declined"], true);
+    assert_eq!(json["amends"], 1);
+    let status = env.sr(&["plan", "status", "T-1"]);
+    assert!(
+        status.contains("r1 sha256") && status.contains("r1 stays in force"),
+        "{status}"
+    );
+    assert!(
+        env.sr_err(&["plan", "approve", "T-1", "--rev", "2", "--sha", &sha[..12]])
+            .contains("already decided")
+    );
+    env.sr(&["task", "advance", "T-1"]);
+    assert_eq!(last_attempt_role(&env), "validator");
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(
+        spec.contains("1. `cargo test` passes.") && !spec.contains("--all"),
+        "{spec}"
+    );
+
+    // The declined amendment is not in the way of a later one.
+    p.live("ctx_fake3", "term_v1");
+    ok(&p.submit("validate", "ctx_fake3", GATE_FAIL));
+    p.done("ctx_fake3", "succeeded", false);
+    assert_eq!(p.stage(), "validation_failed");
+    let sha3 = amend_ok(
+        &env,
+        "\n1. `cargo test -q` passes.\n2. The CLI prints help.\n",
+    );
+    assert_eq!(plan_rows(&env), [(1, None), (2, Some(1)), (3, Some(1))]);
+    approve_rev(&env, 3, &sha3);
+    assert_eq!(p.stage(), "awaiting_validation");
+}
+
+#[test]
+fn plan_show_summary_diffs_the_amended_validation_section() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reach(&env, &mut p, "building");
+    // r2 and r3 are a chain: an amendment of an amendment.
+    let sha2 = amend_ok(&env, "\nRun from the root.\n\n1. A\n2. B\n3. C\n");
+    approve_rev(&env, 2, &sha2);
+    let sha3 = amend_ok(&env, "\nRun from /srv.\n\n1. NEW\n2. A\n3. C2\n");
+    assert_eq!(plan_rows(&env), [(1, None), (2, Some(1)), (3, Some(2))]);
+    let out = env.sr(&["plan", "show", "T-1", "--summary"]);
+    assert!(out.contains("amends r2 (VALIDATION only)"), "{out}");
+    assert!(out.contains("VALIDATION changes from r2:"), "{out}");
+    for want in [
+        "-   2. B",
+        "-   3. C",
+        "+   1. NEW",
+        "+   3. C2",
+        "r2 step 1 → this step 2",
+        "the text before the first step changed:",
+        "- Run from the root.",
+        "+ Run from /srv.",
+    ] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+    assert!(
+        !out.contains("Do the thing."),
+        "the summary leaves out the full text"
+    );
+    let json: Value =
+        serde_json::from_str(&env.sr(&["plan", "show", "T-1", "--json", "--summary"])).unwrap();
+    assert_eq!(json["amends"], 2);
+    assert_eq!(json["declined"], false);
+    assert_eq!(
+        json["validation_diff"],
+        json!({
+            "removed": [{"step": 2, "text": "B"}, {"step": 3, "text": "C"}],
+            "added": [{"step": 1, "text": "NEW"}, {"step": 3, "text": "C2"}],
+            "renumbered": [[1, 2]],
+            "intro_changed": true
+        })
+    );
+    let r1: Value =
+        serde_json::from_str(&env.sr(&["plan", "show", "T-1", "--rev", "1", "--json"])).unwrap();
+    assert!(r1["amends"].is_null() && r1["validation_diff"].is_null());
+    let status = env.sr(&["plan", "status", "T-1"]);
+    assert!(status.contains("amends r2 (VALIDATION only)"), "{status}");
+    let next = env.task("T-1")["pipeline"]["next"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        next.contains("--sha") && next.contains(&sha3[..12]),
+        "{next}"
+    );
+}
+
+#[test]
+fn suspect_steps_surface_before_the_gate_and_clear_on_amendment() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reach(&env, &mut p, "building");
+    let suspect = |p: &Pipe, dispatch: &str, step: &str, evidence: &str| {
+        p.in_wt(&[
+            "validate",
+            "suspect",
+            "--dispatch",
+            dispatch,
+            "--step",
+            step,
+            "--evidence",
+            evidence,
+        ])
+    };
+    // A builder flags step 2.
+    let out = ok(&suspect(
+        &p,
+        "ctx_fake1",
+        "2",
+        "STEP2-WRONG prints null\nsecond line",
+    ));
+    assert!(out.contains("step 2 of r1 flagged"), "{out}");
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(
+        shown.contains(
+            "suspect    step 2 (builder ctx_fake1, untrusted worker text): STEP2-WRONG prints null"
+        ),
+        "{shown}"
+    );
+    assert!(!shown.contains("second line"), "only the first line shows");
+    let t = env.task("T-1");
+    assert_eq!(t["pipeline"]["suspect_steps"][0]["step"], 2);
+    assert_eq!(
+        t["pipeline"]["stage"], "building",
+        "a flag changes no stage"
+    );
+    assert_eq!(t["task"]["suspect_steps"], json!([2]));
+    let list = env.sr(&["task", "list"]);
+    assert!(list.contains("suspect:2"), "{list}");
+    let rows: Value = serde_json::from_str(&env.sr(&["task", "list", "--json"])).unwrap();
+    assert_eq!(rows[0]["suspect_steps"], json!([2]));
+
+    // Refusals.
+    for (args, why) in [
+        (("ctx_fake1", "9", "x"), "not one of the plan's steps 1..=2"),
+        (("ctx_fake1", "0", "x"), "not one of the plan's steps"),
+        (("ctx_fake1", "1", "  "), "--evidence is empty"),
+        (("ctx_fake1", "2", "again"), "already flagged step 2 of r1"),
+        (
+            ("ctx_nope", "1", "x"),
+            "no sr attempt has dispatch ctx_nope",
+        ),
+    ] {
+        let e = refused(&suspect(&p, args.0, args.1, args.2));
+        assert!(e.contains(why), "{args:?}: {e}");
+    }
+    let big = "x".repeat(4 * 1024 + 1);
+    assert!(refused(&suspect(&p, "ctx_fake1", "1", &big)).contains("limit"));
+    let out = p.in_wt(&["validate", "suspect", "--step", "1", "--evidence", "x"]);
+    assert!(
+        refused(&out).contains("--dispatch"),
+        "a call without a dispatch is refused"
+    );
+
+    // A reviewer flags too; the build and the review go on.
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    assert!(refused(&suspect(&p, "ctx_fake1", "1", "x")).contains("already ended"));
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_r1");
+    ok(&suspect(&p, "ctx_fake2", "1", "STEP1-DOUBT"));
+    ok(&p.submit("review", "ctx_fake2", CLEAN));
+    p.done("ctx_fake2", "succeeded", false);
+    assert_eq!(p.stage(), "awaiting_validation");
+    let list = env.sr(&["task", "list"]);
+    assert!(list.contains("suspect:1,2"), "{list}");
+    let next = env.task("T-1")["pipeline"]["next"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        next.contains("amend-validation") && next.contains("--despite-suspect"),
+        "{next}"
+    );
+
+    // The gate is held, and the refusal names the flags and both ways on.
+    let started = starts(&env).len();
+    let e = env.sr_err(&["task", "advance", "T-1"]);
+    for want in [
+        "step(s) 1, 2",
+        "STEP2-WRONG",
+        "STEP1-DOUBT",
+        "sr plan amend-validation T-1",
+        "--despite-suspect",
+    ] {
+        assert!(e.contains(want), "{want}: {e}");
+    }
+    assert_eq!(starts(&env).len(), started);
+
+    // An approved amendment closes the flags; the gate then starts.
+    let sha = amend_ok(&env, AMENDED_SECTION);
+    approve_rev(&env, 2, &sha);
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(!shown.contains("suspect    step"), "{shown}");
+    assert!(!env.sr(&["task", "list"]).contains("suspect:"));
+    assert_eq!(env.task("T-1")["pipeline"]["suspect_steps"], json!([]));
+    env.sr(&["task", "advance", "T-1"]);
+    assert_eq!(last_attempt_role(&env), "validator");
+    assert!(db_events(&env, "suspect_overridden").is_empty());
+
+    // The override starts the gate on the current steps and records it.
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reach(&env, &mut p, "building");
+    ok(&suspect(&p, "ctx_fake1", "2", "STEP2-WRONG"));
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_r1");
+    ok(&p.submit("review", "ctx_fake2", CLEAN));
+    p.done("ctx_fake2", "succeeded", false);
+    assert!(
+        env.sr_err(&["task", "advance", "T-1"])
+            .contains("--despite-suspect")
+    );
+    env.sr(&["task", "advance", "T-1", "--despite-suspect"]);
+    assert_eq!(last_attempt_role(&env), "validator");
+    assert!(db_events(&env, "suspect_overridden")[0].contains("step(s) 2"));
+    p.live("ctx_fake3", "term_v1");
+    let e = refused(&suspect(&p, "ctx_fake3", "1", "x"));
+    assert!(
+        e.contains("step_invalid"),
+        "a validator is pointed to step_invalid: {e}"
+    );
+    assert!(
+        env.sr(&["task", "show", "T-1"])
+            .contains("suspect    step 2")
+    );
 }

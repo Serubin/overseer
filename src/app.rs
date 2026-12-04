@@ -682,6 +682,12 @@ pub fn task_list(
         } else {
             "-".into()
         };
+        let waits = if r.suspect_steps.is_empty() {
+            waits
+        } else {
+            let steps: Vec<String> = r.suspect_steps.iter().map(usize::to_string).collect();
+            format!("{waits}  suspect:{}", steps.join(","))
+        };
         let waits = match &r.run {
             Some(run) => format!("{waits}  @{run}"),
             None => waits,
@@ -1049,7 +1055,7 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
                 bind_and_guard(ctx, id, &args)?;
                 record_cross(&ctx.conn, id, "coordinator", cross)?;
                 let t = flow::load_task(&ctx.conn, id)?;
-                return flow::advance(ctx, &t, &args.agent, false, &args.overrides);
+                return flow::advance(ctx, &t, &args.agent, false, false, &args.overrides);
             }
             Stage::PlanChanges | Stage::StuckNoPlan | Stage::DocChanges | Stage::StuckNoDoc
                 if !status::load_facts(&ctx.conn, id)?
