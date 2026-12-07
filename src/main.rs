@@ -85,6 +85,10 @@ enum Cmd {
         /// failed, done and canceled. in_progress is always refused.
         #[arg(long = "status", value_name = "STATUS")]
         statuses: Vec<String>,
+        /// Only parked tasks: ready, needs_attention, failed, done and canceled, the states
+        /// automatic reclaim acts on. Conflicts with --status.
+        #[arg(long, conflicts_with = "statuses")]
+        parked: bool,
     },
     /// Answer a worker's question (or escalation) and reply through Orca.
     Answer {
@@ -1013,6 +1017,7 @@ fn run(cli: Cli) -> Result<()> {
             all,
             workspace,
             statuses,
+            parked,
         } => sr::gc::run(
             &mut ctx,
             sr::gc::Args {
@@ -1020,6 +1025,7 @@ fn run(cli: Cli) -> Result<()> {
                 all,
                 workspace: workspace.as_deref(),
                 statuses: &statuses,
+                parked,
             },
         ),
         Cmd::Config(_) => unreachable!("handled before the database opens"),

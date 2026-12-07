@@ -322,6 +322,15 @@ impl Claim {
     }
 }
 
+/// What the build environment (`CARGO_TARGET_DIR`, the sccache variables) did for one dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvOutcome {
+    /// There was nothing to deliver.
+    Nothing,
+    Written,
+    Skipped(String),
+}
+
 /// Writes the lean settings into `worktree`, or says why it did not. It never fails a start:
 /// a file that is not sr's, or one git tracks, is left exactly as it is.
 pub fn prepare(
@@ -331,24 +340,65 @@ pub fn prepare(
     conn: &Connection,
     task_id: i64,
 ) -> Outcome {
-    if !cfg.enabled {
-        return Outcome::Off;
-    }
-    match write(worktree, cfg, accounts, conn, task_id) {
-        Ok(Some(why)) => Outcome::Skipped(why),
-        Ok(None) => Outcome::Written,
-        Err(e) => Outcome::Skipped(format!("{e:#}")),
-    }
+    prepare_with_env(worktree, cfg, accounts, conn, task_id, &[]).0
 }
 
-/// `Ok(Some(why))` for a deliberate skip.
-fn write(
-    wt: &Path,
+/// [`prepare`], also delivering `env` through the settings file's `env` object. With lean off
+/// and `env` given, the file holds only `env`; the lean outcome stays `Off`.
+pub fn prepare_with_env(
+    worktree: &Path,
     cfg: &Lean,
     accounts: &[PathBuf],
     conn: &Connection,
     task_id: i64,
-) -> Result<Option<String>> {
+    env: &[(String, String)],
+) -> (Outcome, EnvOutcome) {
+    if !cfg.enabled && env.is_empty() {
+        return (Outcome::Off, EnvOutcome::Nothing);
+    }
+    let mut value = if cfg.enabled {
+        settings(cfg, accounts)
+    } else {
+        json!({})
+    };
+    if !env.is_empty() {
+        let vars: serde_json::Map<String, Value> =
+            env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        value["env"] = Value::Object(vars);
+    }
+    let skipped = |why: String| {
+        let lean = if cfg.enabled {
+            Outcome::Skipped(why.clone())
+        } else {
+            Outcome::Off
+        };
+        let env = if env.is_empty() {
+            EnvOutcome::Nothing
+        } else {
+            EnvOutcome::Skipped(why)
+        };
+        (lean, env)
+    };
+    match write(worktree, &value, conn, task_id) {
+        Ok(Some(why)) => skipped(why),
+        Ok(None) => (
+            if cfg.enabled {
+                Outcome::Written
+            } else {
+                Outcome::Off
+            },
+            if env.is_empty() {
+                EnvOutcome::Nothing
+            } else {
+                EnvOutcome::Written
+            },
+        ),
+        Err(e) => skipped(format!("{e:#}")),
+    }
+}
+
+/// Writes `value` as the settings file. `Ok(Some(why))` for a deliberate skip.
+fn write(wt: &Path, value: &Value, conn: &Connection, task_id: i64) -> Result<Option<String>> {
     let key = wt.to_string_lossy().into_owned();
     if !git::run(wt, &["ls-files", "--", SETTINGS_FILE])?.is_empty() {
         return Ok(Some(format!("{SETTINGS_FILE} is tracked in the repo")));
@@ -381,7 +431,7 @@ fn write(
 
     ensure_ignored(wt)?;
 
-    let mut text = serde_json::to_string_pretty(&settings(cfg, accounts))?;
+    let mut text = serde_json::to_string_pretty(value)?;
     text.push('\n');
     let created_dir = if had_dir {
         recorded.as_ref().is_some_and(|c| c.created_dir)

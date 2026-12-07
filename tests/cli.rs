@@ -141,11 +141,24 @@ verb=${cmd%% *}
 exec git "${verb#git-}" "$origin"
 "#;
 
-const COMBINED_CONFIG: &str = "[planner]\nmodel = \"claude-sonnet-5-5\"\neffort = \"high\"\n";
+/// A machine with sccache installed must not change unrelated tests.
+const BUILD_OFF: &str = "[build]\nsccache = false\n";
+
+const COMBINED_CONFIG: &str =
+    "[planner]\nmodel = \"claude-sonnet-5-5\"\neffort = \"high\"\n[build]\nsccache = false\n";
 
 const GH_ORIGIN: &str = "https://github.example/acme/widgets.git";
 /// Where git fetches [`GH_ORIGIN`] from: an `insteadOf` rewrite to ssh, served by `git-ssh`.
 const GH_FETCH: &str = "git@github.example:acme/widgets.git";
+
+/// `PATH` less any directory holding an `sccache`, so a real install never reaches a test.
+fn path_without_sccache() -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let kept: Vec<PathBuf> = std::env::split_paths(&path)
+        .filter(|d| !d.join("sccache").exists())
+        .collect();
+    std::env::join_paths(kept).unwrap_or(path)
+}
 
 struct Env {
     _tmp: tempfile::TempDir,
@@ -163,6 +176,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        // The repo's own core.sshCommand serves the fake origin; an ambient one would win.
+        .env_remove("GIT_SSH_COMMAND")
         .env("GIT_AUTHOR_NAME", "t")
         .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
         .env("GIT_COMMITTER_NAME", "t")
@@ -284,13 +299,15 @@ impl Env {
             .env("GIT_SSH_COMMAND", git_ssh_command(&self.root))
             .env("SR_DETECT_MAX", "0")
             .env("SR_CONFIG", self.root.join("config.toml"))
+            .env("PATH", path_without_sccache())
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("SR_USAGE_GRACE_MS")
             .env_remove("SR_TASK")
             .env_remove("SR_WORKSPACE")
             .env_remove("ORCA_WORKTREE_ID")
-            .env_remove("ORCA_TERMINAL_HANDLE");
+            .env_remove("ORCA_TERMINAL_HANDLE")
+            .env_remove("ORCA_CLI_COMMAND");
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -2031,7 +2048,7 @@ fn retain(env: &Env, reason: &str) {
 }
 
 #[test]
-fn retained_worker_with_closed_terminal_needs_worker_ended() {
+fn retained_worker_with_closed_terminal_keeps_all_but_build_output_until_worker_ended() {
     for reason in RETAINED_REASONS {
         let env = setup(false);
         let wt = reported_task(&env, Some("term_w1"));
@@ -2043,22 +2060,29 @@ fn retained_worker_with_closed_terminal_needs_worker_ended() {
         assert!(branch_exists(&env, "sr/t-1"), "{reason}");
         let t = step(&env, "terminals");
         assert!(
-            t.starts_with("skipped: worker ctx_fake1 reported succeeded"),
+            t.starts_with(&format!(
+                "skipped: Orca keeps terminal term_w1 of worker ctx_fake1 (retained: {reason})"
+            )),
             "{t}"
         );
-        assert!(t.contains(&format!("(retained: {reason})")), "{t}");
-        assert!(t.contains("orca terminal close --terminal term_w1"), "{t}");
-        assert!(t.contains("sr task cleanup T-1 --worker-ended"), "{t}");
+        assert!(
+            t.contains("reported succeeded and has ended (operator_close)"),
+            "{t}"
+        );
         assert!(!t.contains("auto-release"), "{t}");
         for s in ["worktree", "branch", "trust"] {
-            assert!(step(&env, s).starts_with("skipped"), "{s}");
+            let d = step(&env, s);
+            assert!(d.starts_with("skipped: "), "{s}: {d}");
+            assert!(d.contains("Orca keeps terminal term_w1"), "{s}: {d}");
+            assert!(d.ends_with("only build output is reclaimed"), "{s}: {d}");
         }
         assert!(
-            !env.log().contains("terminal show"),
-            "no probe without the flag: {}",
-            env.log()
+            step(&env, "build").starts_with("skipped"),
+            "no build output yet: {}",
+            step(&env, "build")
         );
         assert!(confirmations(&env).is_empty());
+        assert!(events_of(&env, "T-1", "worker_released").is_empty());
 
         env.sr(&["task", "cleanup", "T-1", "--worker-ended"]);
         assert!(!wt.exists(), "{reason}: {:?}", steps(&env, "worktree"));
@@ -4992,7 +5016,7 @@ fn cleanup_killed_midway_records_its_steps_and_a_rerun_finishes() {
 
 /// Removes the harness config so the defaults apply: planner and builder differ.
 fn defaults(env: &Env) {
-    fs::remove_file(env.root.join("config.toml")).unwrap();
+    fs::write(env.root.join("config.toml"), BUILD_OFF).unwrap();
 }
 
 fn attempt_roles(env: &Env) -> Vec<(String, String, String)> {
@@ -5013,7 +5037,7 @@ fn attempt_roles(env: &Env) -> Vec<(String, String, String)> {
 #[test]
 fn config_show_and_set() {
     let env = setup(false);
-    defaults(&env);
+    fs::remove_file(env.root.join("config.toml")).unwrap();
     let cfg = env.root.join("config.toml");
     let out = env.sr(&["config", "show"]);
     assert!(out.contains("(not found; defaults apply)"), "{out}");
@@ -8364,6 +8388,968 @@ fn gc_status_filter_limits_the_tasks() {
     assert!(!second.join("target").exists(), "{out}");
     assert!(first.join("target").exists(), "{out}");
     assert!(!out.contains("T-1"), "{out}");
+}
+
+// ---- automatic reclaim and cache-disk target dirs (D-23) -----------------------------------
+
+/// Makes git ignore `target/` in every worktree of the repo, without a commit.
+fn exclude_target(env: &Env) {
+    let exclude = env.repo.join(".git/info/exclude");
+    let old = fs::read_to_string(&exclude).unwrap_or_default();
+    fs::write(&exclude, format!("{old}target/\n")).unwrap();
+}
+
+/// The `auto_build` events of `task`, read from the database: a `sr task show` would ingest,
+/// and reclaim, first.
+fn auto_events(env: &Env, task: &str) -> Vec<String> {
+    let n: i64 = task.trim_start_matches("T-").parse().unwrap();
+    let conn = rusqlite::Connection::open(&env.db).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT coalesce(body, '') FROM task_event
+             WHERE task_id = ?1 AND kind = 'auto_build' ORDER BY id",
+        )
+        .unwrap();
+    stmt.query_map([n], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Writes the harness config with `lines` under `[build]`; sccache stays off unless given.
+fn build_config(env: &Env, lines: &[String]) {
+    let mut text =
+        String::from("[planner]\nmodel = \"claude-sonnet-5-5\"\neffort = \"high\"\n[build]\n");
+    if !lines.iter().any(|l| l.starts_with("sccache ")) {
+        text.push_str("sccache = false\n");
+    }
+    for l in lines {
+        text.push_str(l);
+        text.push('\n');
+    }
+    fs::write(env.root.join("config.toml"), text).unwrap();
+}
+
+/// A target root that passes sr's checks.
+fn target_root(env: &Env) -> PathBuf {
+    let root = env.root.join("sr-target");
+    fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    root
+}
+
+fn root_line(root: &Path) -> String {
+    format!("target_root = \"{}\"", root.display())
+}
+
+fn recorded_target(env: &Env, n: i64) -> Option<PathBuf> {
+    let conn = rusqlite::Connection::open(&env.db).unwrap();
+    let dir: Option<String> = conn
+        .query_row("SELECT target_dir FROM task WHERE id = ?1", [n], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    dir.map(PathBuf::from)
+}
+
+/// Records a target directory for T-`n` under the harness root, as a worker start would have.
+fn plant_target(env: &Env, n: i64) -> PathBuf {
+    use std::os::unix::fs::MetadataExt as _;
+    let root = target_root(env);
+    let parent = root.join("repo");
+    fs::create_dir_all(&parent).unwrap();
+    let dir = parent.join(format!("t-{n}-deadbeef"));
+    fs::create_dir(&dir).unwrap();
+    output_at(&dir, "debug/x", 64 * 1024);
+    let m = fs::symlink_metadata(&dir).unwrap();
+    let conn = rusqlite::Connection::open(&env.db).unwrap();
+    conn.execute(
+        "UPDATE task SET target_dir = ?1, target_root = ?2, target_dev = ?3, target_ino = ?4
+         WHERE id = ?5",
+        rusqlite::params![
+            dir.to_str().unwrap(),
+            root.to_str().unwrap(),
+            m.dev() as i64,
+            m.ino() as i64,
+            n
+        ],
+    )
+    .unwrap();
+    dir
+}
+
+fn stderr_of(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// T-1 (plain), started, with `target/` output and its worker still unreported.
+fn started_task_with_output(env: &Env) -> PathBuf {
+    env.init();
+    env.sr(&["task", "add", "Parked"]);
+    env.sr(&["task", "start", "T-1"]);
+    exclude_target(env);
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    output_at(&wt, "target/debug/x", 64 * 1024);
+    wt
+}
+
+/// `started_task_with_output` with its worker failed and exited: parked at `failed`. No command
+/// that ingests may run before the caller's own, or it would reclaim first.
+fn failed_task_with_output(env: &Env) -> PathBuf {
+    let wt = started_task_with_output(env);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "failed", "liveness": "exited"}]));
+    wt
+}
+
+/// Runs sr as a timer would: nothing from an Orca terminal, no Orca on `PATH`.
+fn plain_shell(env: &Env, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_sr"))
+        .current_dir(&env.root)
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", env.root.join("home"))
+        .env("SR_DB", &env.db)
+        .env("SR_CONFIG", env.root.join("config.toml"))
+        .env("FAKE_DIR", &env.root)
+        .env("FAKE_WS", &env.repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn auto_reclaim_deletes_build_output_when_a_task_reaches_ready() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    exclude_target(&env);
+    at_validator(&env, &mut p);
+    output_at(&p.wt, "target/debug/x", 64 * 1024);
+    validated_with(&env, &mut p, GATE_PASS);
+    assert!(
+        p.wt.join("target/debug/x").exists(),
+        "a worker's own commands never reclaim"
+    );
+
+    let out = env.sr_in(&env.repo, &["task", "show", "T-1"], &[]);
+    let err = stderr_of(&out);
+    assert!(
+        err.contains("sr: reclaimed") && err.contains("of build output from T-1 (ready)"),
+        "{err}"
+    );
+    assert_eq!(p.stage(), "ready");
+    assert!(!p.wt.join("target").exists());
+    assert!(p.wt.join("one.rs").exists());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let ev = auto_events(&env, "T-1");
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert!(ev[0].starts_with("taken: deleted target/"), "{ev:?}");
+}
+
+#[test]
+fn auto_reclaim_deletes_build_output_at_needs_attention() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    exclude_target(&env);
+    at_validator(&env, &mut p);
+    output_at(&p.wt, "target/debug/x", 64 * 1024);
+    validated_with(&env, &mut p, INVALID_ONLY);
+
+    let out = env.sr_in(&env.repo, &["task", "show", "T-1"], &[]);
+    assert!(
+        stderr_of(&out).contains("of build output from T-1 (needs_attention)"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert_eq!(env.task("T-1")["task"]["status"], "needs_attention");
+    assert!(!p.wt.join("target").exists());
+    assert_eq!(auto_events(&env, "T-1").len(), 1);
+}
+
+#[test]
+fn auto_reclaim_deletes_build_output_of_a_failed_task() {
+    let env = setup(true);
+    let root = target_root(&env);
+    build_config(&env, &[root_line(&root)]);
+    let mut p = Pipe::new(&env, "T-1");
+    exclude_target(&env);
+    planned_and_approved(&env, &mut p);
+    let dir = recorded_target(&env, 1).expect("a build task gets a target dir");
+    assert!(dir.starts_with(root.join("repo")), "{dir:?}");
+    output_at(&p.wt, "target/debug/x", 64 * 1024);
+    output_at(&dir, "debug/y", 64 * 1024);
+    p.done("ctx_fake1", "failed", false);
+    let releases = env.log().matches("worker-release").count();
+
+    let out = env.sr_in(&env.repo, &["task", "show", "T-1"], &[]);
+    assert!(
+        stderr_of(&out).contains("of build output from T-1 (failed)"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert_eq!(env.task("T-1")["task"]["status"], "failed");
+    assert!(!p.wt.join("target").exists());
+    assert!(!dir.exists());
+    assert!(p.wt.is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let cfg: Value = serde_json::from_slice(&fs::read(&env.cfg_trusted).unwrap()).unwrap();
+    assert_eq!(
+        cfg["projects"][p.wt.to_str().unwrap()]["hasTrustDialogAccepted"],
+        true
+    );
+    assert_eq!(env.log().matches("worker-release").count(), releases);
+    assert_eq!(recorded_target(&env, 1), Some(dir), "the record stays");
+    let ev = auto_events(&env, "T-1");
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert!(ev[0].contains("target dir"), "{ev:?}");
+}
+
+#[test]
+fn auto_reclaim_deletes_build_output_of_a_done_task_once_its_worker_exits() {
+    let env = setup(false);
+    let wt = task_with_output(&env);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "ready", "liveness": "live"}]));
+    env.sr(&["task", "done", "T-1"]);
+    assert!(wt.join("target/debug/x").exists());
+    assert_eq!(step(&env, "build"), "skipped: a worker is still running");
+
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "succeeded", "liveness": "exited"}]));
+    let out = env.sr_in(&env.repo, &["task", "show", "T-1"], &[]);
+    assert!(
+        stderr_of(&out).contains("of build output from T-1 (done)"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(!wt.join("target").exists());
+    assert!(wt.is_dir(), "only build output goes");
+    assert_eq!(auto_events(&env, "T-1").len(), 1);
+}
+
+#[test]
+fn auto_reclaim_keeps_build_output_at_review_and_between_rounds() {
+    for stage in [
+        "awaiting_review",
+        "review_failed",
+        "awaiting_validation",
+        "validation_failed",
+    ] {
+        let env = setup(true);
+        let mut p = Pipe::new(&env, "T-1");
+        exclude_target(&env);
+        reach(&env, &mut p, stage);
+        output_at(&p.wt, "target/debug/x", 64 * 1024);
+        // Forget what earlier commands examined, so only the status decides.
+        let conn = rusqlite::Connection::open(&env.db).unwrap();
+        conn.execute("DELETE FROM reclaim_mark", []).unwrap();
+        assert_eq!(env.task("T-1")["task"]["status"], "review", "{stage}");
+        env.sr(&["task", "list"]);
+        assert!(p.wt.join("target/debug/x").exists(), "{stage}");
+        assert!(auto_events(&env, "T-1").is_empty(), "{stage}");
+    }
+}
+
+#[test]
+fn auto_reclaim_never_deletes_under_a_live_worker() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "Busy"]);
+    env.sr(&["task", "start", "T-1"]);
+    exclude_target(&env);
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    output_at(&wt, "target/debug/x", 64 * 1024);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "ready", "liveness": "live", "attention": ["failure"]}]));
+
+    assert_eq!(env.task("T-1")["task"]["status"], "needs_attention");
+    assert!(wt.join("target/debug/x").exists());
+    assert!(auto_events(&env, "T-1").is_empty());
+
+    // A skipped task is retried by the next command once its worker has ended.
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "failed", "liveness": "exited"}]));
+    env.sr(&["task", "show", "T-1"]);
+    assert!(!wt.join("target").exists());
+    assert_eq!(auto_events(&env, "T-1").len(), 1);
+}
+
+#[test]
+fn auto_reclaim_runs_once_per_parked_state() {
+    let env = setup(false);
+    let wt = failed_task_with_output(&env);
+    env.sr(&["task", "show", "T-1"]);
+    assert!(!wt.join("target").exists());
+    assert_eq!(auto_events(&env, "T-1").len(), 1);
+
+    output_at(&wt, "target/debug/y", 4096);
+    env.sr(&["task", "show", "T-1"]);
+    env.sr(&["task", "list"]);
+    assert!(wt.join("target/debug/y").exists(), "the state is unchanged");
+    assert_eq!(auto_events(&env, "T-1").len(), 1);
+}
+
+#[test]
+fn auto_reclaim_does_not_run_from_a_worker_or_without_orca() {
+    let env = setup(false);
+    let wt = failed_task_with_output(&env);
+    let kept = |why: &str| assert!(wt.join("target/debug/x").exists(), "{why}");
+
+    env.sr_in(&wt, &["task", "show", "T-1"], &[]);
+    kept("a command in the task worktree");
+    env.sr_in(&env.root, &["task", "show", "T-1"], &[("SR_TASK", "T-1")]);
+    kept("SR_TASK is set");
+    let out = env.sr_in(
+        &env.repo,
+        &["task", "show", "T-1"],
+        &[("SR_ORCA", "/nonexistent/orca")],
+    );
+    assert!(
+        stderr_of(&out).contains("Orca ingest failed"),
+        "{}",
+        stderr_of(&out)
+    );
+    kept("Orca cannot be read");
+    fs::write(env.root.join("fail_workers"), "").unwrap();
+    env.sr(&["task", "show", "T-1"]);
+    fs::remove_file(env.root.join("fail_workers")).unwrap();
+    kept("Orca answers with an error");
+    assert!(auto_events(&env, "T-1").is_empty());
+
+    build_config(&env, &["auto_reclaim = false".to_owned()]);
+    env.sr(&["task", "show", "T-1"]);
+    kept("build.auto_reclaim is false");
+
+    build_config(&env, &[]);
+    env.sr(&["task", "show", "T-1"]);
+    assert!(!wt.join("target").exists());
+    assert_eq!(auto_events(&env, "T-1").len(), 1);
+}
+
+#[test]
+fn cleanup_reclaims_build_output_under_a_retained_ended_terminal() {
+    let env = setup(false);
+    let wt = reported_task(&env, Some("term_w1"));
+    exclude_target(&env);
+    output_at(&wt, "target/debug/x", 64 * 1024);
+    let dir = plant_target(&env, 1);
+    retain(&env, "ownership_transferred");
+    fs::write(env.root.join("terminal_closed"), "").unwrap();
+
+    env.sr(&["task", "done", "T-1"]);
+    assert!(!wt.join("target").exists());
+    assert!(!dir.exists());
+    assert!(wt.is_dir() && wt.join("feature.txt").exists());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let b = step(&env, "build");
+    assert!(b.starts_with("taken: deleted target/"), "{b}");
+    assert!(b.contains(&format!("target dir {}", dir.display())), "{b}");
+    let t = step(&env, "terminals");
+    assert!(t.starts_with("skipped: Orca keeps terminal term_w1"), "{t}");
+    for s in ["worktree", "branch", "trust"] {
+        let d = step(&env, s);
+        assert!(d.starts_with("skipped"), "{s}: {d}");
+        assert!(d.ends_with("only build output is reclaimed"), "{s}: {d}");
+    }
+    assert!(!env.log().contains("--worker-ended"));
+    assert!(events_of(&env, "T-1", "worker_released").is_empty());
+}
+
+#[test]
+fn cleanup_keeps_build_output_under_a_retained_live_terminal() {
+    for detached in [false, true] {
+        let env = setup(false);
+        let wt = reported_task(&env, Some("term_w1"));
+        exclude_target(&env);
+        output_at(&wt, "target/debug/x", 64 * 1024);
+        let dir = plant_target(&env, 1);
+        retain(&env, "ownership_transferred");
+        if detached {
+            fs::write(env.root.join("terminal_detached"), "").unwrap();
+        }
+
+        env.sr(&["task", "done", "T-1"]);
+        assert!(wt.join("target/debug/x").exists(), "detached={detached}");
+        assert!(dir.exists(), "detached={detached}");
+        let t = step(&env, "terminals");
+        assert!(
+            t.starts_with("skipped: worker ctx_fake1 reported succeeded"),
+            "{t}"
+        );
+        assert_eq!(step(&env, "build"), "skipped: a worker is still running");
+    }
+}
+
+#[test]
+fn gc_reclaims_a_task_whose_reported_worker_orca_retains() {
+    let env = setup(false);
+    let wt = reported_task(&env, Some("term_w1"));
+    exclude_target(&env);
+    output_at(&wt, "target/debug/x", 64 * 1024);
+    retain(&env, "ownership_transferred");
+
+    let out = env.sr(&["gc"]);
+    assert!(!wt.join("target").exists(), "{out}");
+    assert!(wt.is_dir());
+    assert_eq!(gc_event(&env, "T-1").len(), 1);
+    assert!(!env.log().contains("worker-release"), "{}", env.log());
+}
+
+#[test]
+fn gc_without_orca_on_path_refuses_to_delete() {
+    let env = setup(false);
+    let wt = failed_task_with_output(&env);
+    let dir = plant_target(&env, 1);
+
+    let out = plain_shell(&env, &["gc", "--all", "--parked"]);
+    assert!(!out.status.success());
+    let err = stderr_of(&out);
+    assert!(
+        err.contains("orca not found") && err.contains("orca.bin"),
+        "{err}"
+    );
+    assert!(err.contains("SR_ORCA"), "{err}");
+    assert!(wt.join("target/debug/x").exists());
+    assert!(dir.join("debug/x").exists());
+    assert!(auto_events(&env, "T-1").is_empty() && db_events(&env, "gc_build").is_empty());
+}
+
+#[test]
+fn gc_finds_orca_through_config_from_a_plain_shell() {
+    let env = setup(false);
+    let wt = failed_task_with_output(&env);
+    let dir = plant_target(&env, 1);
+    let bin = env.root.join("orca");
+    env.sr(&["config", "set", "orca.bin", bin.to_str().unwrap()]);
+
+    let out = plain_shell(&env, &["gc", "--all", "--parked"]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(!wt.join("target").exists(), "{text}");
+    assert!(!dir.exists(), "{text}");
+    assert!(
+        text.contains("target dir") && text.contains("freed"),
+        "{text}"
+    );
+    assert_eq!(gc_event(&env, "T-1").len(), 1);
+    assert!(wt.is_dir());
+}
+
+#[test]
+fn gc_parked_selects_only_parked_tasks() {
+    let env = setup(false);
+    let first = started_task_with_output(&env);
+    env.sr(&["task", "add", "In review"]);
+    env.sr(&["task", "start", "T-2"]);
+    let second = env.repo.join(".claude/worktrees/t-2");
+    output_at(&second, "target/debug/x", 64 * 1024);
+    env.set_workers(json!([
+        {"dispatchId": "ctx_fake1", "taskId": "task_fake1", "state": "failed", "liveness": "exited"},
+        {"dispatchId": "ctx_fake2", "taskId": "task_fake2", "state": "succeeded", "liveness": "exited"}
+    ]));
+
+    let err = env.sr_err(&["gc", "--parked", "--status", "review"]);
+    assert!(
+        err.contains("--parked") || err.contains("cannot be used"),
+        "{err}"
+    );
+    assert!(first.join("target").exists());
+
+    let out = env.sr(&["gc", "--parked", "--dry-run"]);
+    assert!(out.contains("T-1") && !out.contains("T-2"), "{out}");
+    assert!(first.join("target").exists(), "a dry run deletes nothing");
+
+    let out = env.sr(&["gc", "--parked"]);
+    assert!(!first.join("target").exists(), "{out}");
+    assert!(second.join("target/debug/x").exists(), "{out}");
+    assert!(!out.contains("T-2"), "{out}");
+}
+
+/// The settings file's `env` object of the nth worker start, or null.
+fn started_env(env: &Env, n: usize) -> Value {
+    let text = fs::read_to_string(env.root.join(format!("lean{n}.json"))).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    v.get("env").cloned().unwrap_or(Value::Null)
+}
+
+fn fake_sccache(env: &Env) -> PathBuf {
+    let bin = env.root.join("sccache");
+    fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+fn start_plain(env: &Env, extra_env: &[(&str, &str)]) -> String {
+    env.init();
+    env.sr(&["task", "add", "Plain"]);
+    ok(&env.sr_in(&env.repo, &["task", "start", "T-1"], extra_env))
+}
+
+#[test]
+fn start_sets_sccache_only_when_enabled_and_found() {
+    // Enabled and found through build.sccache_bin.
+    let env = setup(false);
+    let bin = fake_sccache(&env);
+    let dir = env.root.join("sccache-dir");
+    build_config(
+        &env,
+        &[
+            "sccache = true".to_owned(),
+            format!("sccache_bin = \"{}\"", bin.display()),
+            format!("sccache_dir = \"{}\"", dir.display()),
+            "sccache_cache_size = \"5G\"".to_owned(),
+        ],
+    );
+    let out = start_plain(&env, &[]);
+    assert!(
+        out.contains(&format!("sccache on ({}, 5G)", bin.display())),
+        "{out}"
+    );
+    let vars = started_env(&env, 1);
+    assert_eq!(vars["RUSTC_WRAPPER"], bin.to_str().unwrap());
+    assert_eq!(vars["SCCACHE_CACHE_SIZE"], "5G");
+    assert_eq!(vars["SCCACHE_DIR"], dir.to_str().unwrap());
+    assert!(vars.get("CARGO_INCREMENTAL").is_none());
+    assert!(
+        vars.get("CARGO_TARGET_DIR").is_none(),
+        "a plain task keeps ./target"
+    );
+    assert!(!dir.exists(), "sr never creates or touches the sccache dir");
+    let shown = env.sr(&["config", "show"]);
+    assert!(
+        shown.contains(&format!(
+            "build sccache: on ({}, {}, 5G)",
+            bin.display(),
+            dir.display()
+        )),
+        "{shown}"
+    );
+
+    // Found on PATH, with the default size.
+    let env = setup(false);
+    let bin = fake_sccache(&env);
+    build_config(&env, &["sccache = true".to_owned()]);
+    let path = format!("{}:{}", env.root.display(), std::env::var("PATH").unwrap());
+    let out = start_plain(&env, &[("PATH", &path)]);
+    assert!(
+        out.contains(&format!("sccache on ({}, 20G)", bin.display())),
+        "{out}"
+    );
+    let vars = started_env(&env, 1);
+    assert_eq!(vars["RUSTC_WRAPPER"], bin.to_str().unwrap());
+    assert_eq!(vars["SCCACHE_CACHE_SIZE"], "20G");
+    assert!(vars.get("SCCACHE_DIR").is_none());
+
+    // Switched off.
+    let env = setup(false);
+    let bin = fake_sccache(&env);
+    build_config(
+        &env,
+        &[
+            "sccache = false".to_owned(),
+            format!("sccache_bin = \"{}\"", bin.display()),
+        ],
+    );
+    let out = start_plain(&env, &[]);
+    assert!(
+        out.contains("sccache off (build.sccache is false)"),
+        "{out}"
+    );
+    assert_eq!(started_env(&env, 1), Value::Null);
+
+    // Enabled but missing: no wrapper, and the start says so.
+    let env = setup(false);
+    build_config(
+        &env,
+        &[
+            "sccache = true".to_owned(),
+            format!("sccache_bin = \"{}\"", env.root.join("nope").display()),
+        ],
+    );
+    let out = start_plain(&env, &[]);
+    assert!(out.contains("sccache off ("), "{out}");
+    assert_eq!(started_env(&env, 1), Value::Null);
+    let shown = env.sr(&["config", "show"]);
+    assert!(shown.contains("build sccache: off ("), "{shown}");
+
+    // Not on PATH and no sccache_bin.
+    let env = setup(false);
+    build_config(&env, &["sccache = true".to_owned()]);
+    let out = start_plain(&env, &[]);
+    assert!(
+        out.contains("sccache off (sccache not found on PATH)"),
+        "{out}"
+    );
+    assert_eq!(started_env(&env, 1), Value::Null);
+}
+
+#[test]
+fn start_delivers_the_build_env_even_with_lean_off() {
+    let env = setup(false);
+    let bin = fake_sccache(&env);
+    build_config(
+        &env,
+        &[
+            "sccache = true".to_owned(),
+            format!("sccache_bin = \"{}\"", bin.display()),
+        ],
+    );
+    let cfg = fs::read_to_string(env.root.join("config.toml")).unwrap();
+    fs::write(
+        env.root.join("config.toml"),
+        format!("{cfg}[lean]\nenabled = false\n"),
+    )
+    .unwrap();
+    start_plain(&env, &[]);
+    let text = fs::read_to_string(env.root.join("lean1.json")).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v.as_object().unwrap().len(), 1, "{text}");
+    assert_eq!(v["env"]["RUSTC_WRAPPER"], bin.to_str().unwrap());
+    let conn = rusqlite::Connection::open(&env.db).unwrap();
+    let lean: String = conn
+        .query_row("SELECT lean FROM attempt WHERE task_id = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(lean, "off");
+}
+
+#[test]
+fn start_records_a_per_task_target_dir_and_reuses_it() {
+    let env = setup(true);
+    let root = target_root(&env);
+    build_config(&env, &[root_line(&root)]);
+    env.init_as("merged");
+    env.sr(&[
+        "task",
+        "add",
+        "Build it",
+        "--kind",
+        "build",
+        "--brief",
+        "Build the thing.",
+    ]);
+    let out = env.sr(&["task", "start", "T-1"]);
+    let dir = recorded_target(&env, 1).expect("recorded at the first start");
+    let leaf = dir.file_name().unwrap().to_str().unwrap();
+    assert_eq!(dir.parent().unwrap(), root.join("repo"));
+    assert!(
+        leaf.starts_with("t-1-") && leaf.len() == "t-1-".len() + 8,
+        "{leaf}"
+    );
+    assert!(dir.is_dir());
+    assert!(
+        out.contains(&format!(
+            "build     sccache off (build.sccache is false); target dir {}",
+            dir.display()
+        )),
+        "{out}"
+    );
+    assert_eq!(
+        started_env(&env, 1)["CARGO_TARGET_DIR"],
+        dir.to_str().unwrap()
+    );
+    let spec = fs::read_to_string(env.root.join("spec1.md")).unwrap();
+    assert!(
+        spec.contains(&format!("`{}` (`$CARGO_TARGET_DIR`)", dir.display())),
+        "{spec}"
+    );
+
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_b");
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, PLAN_MD).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    let sha = out.split("sha256 ").nth(1).unwrap()[..64].to_owned();
+    p.ask("ctx_fake1", "Plan r1 ready");
+    env.sr(&["plan", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]]);
+
+    // The worker fails; the parked task loses its output, and the restart re-creates the same path.
+    output_at(&dir, "debug/x", 64 * 1024);
+    p.done("ctx_fake1", "failed", false);
+    env.sr(&["task", "show", "T-1"]);
+    assert!(!dir.exists(), "reclaimed when the task parked");
+    let out = env.sr(&["task", "start", "T-1"]);
+    assert!(
+        out.contains(&format!("target dir {}", dir.display())),
+        "{out}"
+    );
+    assert!(dir.is_dir(), "re-created at exactly the recorded path");
+    assert_eq!(recorded_target(&env, 1), Some(dir.clone()));
+    assert_eq!(
+        started_env(&env, 2)["CARGO_TARGET_DIR"],
+        dir.to_str().unwrap()
+    );
+
+    // The new directory is recorded by identity, so a second reclaim still works.
+    output_at(&dir, "debug/y", 4096);
+    p.live("ctx_fake2", "term_b2");
+    p.done("ctx_fake2", "failed", false);
+    env.sr(&["task", "show", "T-1"]);
+    assert!(!dir.exists());
+    assert_eq!(auto_events(&env, "T-1").len(), 2);
+}
+
+#[test]
+fn target_root_missing_or_not_writable_is_off() {
+    let env = setup(true);
+    let missing = env.root.join("not-there");
+    build_config(&env, &[root_line(&missing)]);
+    let shown = env.sr(&["config", "show"]);
+    let line = shown
+        .lines()
+        .find(|l| l.starts_with("build target dir:"))
+        .unwrap();
+    assert!(
+        line.starts_with("build target dir: off (") && line.contains("does not exist"),
+        "{line}"
+    );
+    env.init_as("merged");
+    env.sr(&["task", "add", "Build it", "--kind", "build", "--brief", "x"]);
+    let out = env.sr(&["task", "start", "T-1"]);
+    assert!(out.contains("target dir off ("), "{out}");
+    assert!(!missing.exists(), "sr never creates the root");
+    assert_eq!(recorded_target(&env, 1), None);
+    assert_eq!(started_env(&env, 1), Value::Null);
+
+    let off = |env: &Env, root: &Path, want: &str| {
+        build_config(env, &[root_line(root)]);
+        let shown = env.sr(&["config", "show"]);
+        let line = shown
+            .lines()
+            .find(|l| l.starts_with("build target dir:"))
+            .unwrap();
+        assert!(
+            line.starts_with("build target dir: off (") && line.contains(want),
+            "{line}"
+        );
+    };
+    let open = env.root.join("open");
+    fs::create_dir(&open).unwrap();
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
+    off(&env, &open, "world-writable");
+    let file = env.root.join("a-file");
+    fs::write(&file, "x").unwrap();
+    off(&env, &file, "not a directory");
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        let ro = env.root.join("readonly");
+        fs::create_dir(&ro).unwrap();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+        off(&env, &ro, "not writable");
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    for bad in ["/", "relative/dir"] {
+        let err = env.sr_err(&["config", "set", "build.target_root", bad]);
+        assert!(err.contains("build.target_root"), "{bad}: {err}");
+    }
+}
+
+#[test]
+fn target_dir_deletion_refuses_a_symlink_or_a_swapped_directory() {
+    for swap in ["symlink", "directory"] {
+        let env = setup(false);
+        let wt = failed_task_with_output(&env);
+        let dir = plant_target(&env, 1);
+        let sibling = dir.parent().unwrap().join("t-9-cafebabe");
+        output_at(&sibling, "precious.txt", 4096);
+        // Move the original aside rather than delete it, so the replacement cannot reuse its inode.
+        fs::rename(&dir, env.root.join("moved-aside")).unwrap();
+        match swap {
+            "symlink" => std::os::unix::fs::symlink(&sibling, &dir).unwrap(),
+            _ => output_at(&dir, "other/data", 4096),
+        }
+
+        let out = env.sr(&["gc"]);
+        assert!(out.contains("kept target dir"), "{swap}: {out}");
+        env.sr(&["task", "show", "T-1"]);
+        assert!(sibling.join("precious.txt").exists(), "{swap}");
+        assert!(
+            fs::symlink_metadata(&dir).is_ok(),
+            "{swap}: the replacement stays"
+        );
+        if swap == "directory" {
+            assert!(dir.join("other/data").exists());
+        }
+        assert!(!wt.join("target").exists(), "in-worktree output still goes");
+        assert!(
+            auto_events(&env, "T-1")
+                .iter()
+                .all(|e| !e.contains("target dir")),
+            "{swap}"
+        );
+    }
+}
+
+#[test]
+fn closing_a_task_removes_its_target_dir() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    let dir = plant_target(&env, 1);
+    let sibling = dir.parent().unwrap().join("t-9-cafebabe");
+    output_at(&sibling, "precious.txt", 4096);
+
+    env.sr(&["task", "done", "T-1"]);
+    assert!(!wt.exists(), "the worktree went");
+    assert!(!dir.exists());
+    assert!(
+        sibling.join("precious.txt").exists(),
+        "nothing else under the root"
+    );
+    assert!(
+        dir.parent().unwrap().is_dir(),
+        "the repo-level directory stays"
+    );
+    let b = step(&env, "build");
+    assert!(b.contains(&format!("target dir {}", dir.display())), "{b}");
+    assert!(b.starts_with("taken: deleted target dir"), "{b}");
+}
+
+#[test]
+fn task_started_before_target_dirs_keeps_its_worktree_target() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    exclude_target(&env);
+    planned_and_approved(&env, &mut p);
+    assert_eq!(recorded_target(&env, 1), None);
+    output_at(&p.wt, "target/debug/x", 64 * 1024);
+    p.done("ctx_fake1", "failed", false);
+
+    let root = target_root(&env);
+    build_config(&env, &[root_line(&root)]);
+    let out = env.sr(&["task", "start", "T-1"]);
+    assert!(
+        out.contains("target dir off (the task started before it had a target dir"),
+        "{out}"
+    );
+    assert_eq!(recorded_target(&env, 1), None);
+    assert_eq!(started_env(&env, 2), Value::Null);
+    assert_eq!(
+        fs::read_dir(&root).unwrap().count(),
+        0,
+        "nothing was created"
+    );
+    assert!(
+        !p.wt.join("target").exists(),
+        "the existing rules reclaimed it"
+    );
+    assert_eq!(auto_events(&env, "T-1").len(), 1);
+}
+
+#[test]
+fn config_show_lists_build_and_orca_keys() {
+    let env = setup(false);
+    fs::remove_file(env.root.join("config.toml")).unwrap();
+    let out = env.sr(&["config", "show"]);
+    for (key, value) in [
+        ("build.auto_reclaim", "true"),
+        ("build.target_root", "(none)"),
+        ("build.sccache", "true"),
+        ("build.sccache_bin", "(none)"),
+        ("build.sccache_dir", "(none)"),
+        ("build.sccache_cache_size", "20G"),
+        ("orca.bin", "(none)"),
+    ] {
+        let line = out
+            .lines()
+            .find(|l| l.starts_with(&format!("{key} ")))
+            .unwrap_or_else(|| panic!("{key}: {out}"));
+        assert!(line.contains(value) && line.ends_with("default"), "{line}");
+    }
+    assert!(
+        out.contains("build target dir: off (build.target_root is not set)"),
+        "{out}"
+    );
+    assert!(!out.contains("hint:"), "{out}");
+
+    let root = target_root(&env);
+    build_config(
+        &env,
+        &[root_line(&root), "sccache_cache_size = \"8G\"".to_owned()],
+    );
+    let out = env.sr(&["config", "show"]);
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("build.target_root "))
+        .unwrap();
+    assert!(line.ends_with("file"), "{line}");
+    assert!(
+        out.contains(&format!("build target dir: on ({})", root.display())),
+        "{out}"
+    );
+    assert!(
+        out.contains("build sccache: off (build.sccache is false)"),
+        "{out}"
+    );
+
+    let v: Value = serde_json::from_str(&env.sr(&["config", "show", "--json"])).unwrap();
+    assert_eq!(v["build_target_dir"]["state"], "on");
+    assert_eq!(v["build_sccache"]["state"], "off");
+    let size = v["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["key"] == "build.sccache_cache_size")
+        .unwrap();
+    assert_eq!(size["value"], "8G");
+
+    env.sr(&["config", "set", "build.auto_reclaim", "false"]);
+    env.sr(&["config", "set", "orca.bin", "/opt/orca/bin/orca"]);
+    let out = env.sr(&["config", "show"]);
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("build.auto_reclaim ") && l.ends_with("file")),
+        "{out}"
+    );
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("orca.bin ") && l.contains("/opt/orca/bin/orca")),
+        "{out}"
+    );
+    for (key, bad) in [
+        ("orca.bin", "orca"),
+        ("build.sccache_cache_size", "twenty"),
+        ("build.sccache_cache_size", "0G"),
+        ("build.sccache", "yes"),
+        ("build.sccache_dir", "cache"),
+        ("build.nope", "x"),
+    ] {
+        let err = env.sr_err(&["config", "set", key, bad]);
+        assert!(
+            err.contains(key.split('.').next_back().unwrap()),
+            "{key}={bad}: {err}"
+        );
+    }
+
+    fs::write(
+        env.root.join("config.toml"),
+        "[orca]\nbin = \"/opt/x\"\nother = 1\n",
+    )
+    .unwrap();
+    assert!(env.sr_err(&["config", "show"]).contains("orca.other"));
+
+    let out = env.sr_in(
+        &env.repo,
+        &["config", "show"],
+        &[("ORCA_CLI_COMMAND", "/home/u/.orca-abc/cli/bin/orca")],
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("hint:") || out.status.success());
+    fs::remove_file(env.root.join("config.toml")).unwrap();
+    let out = env.sr_in(
+        &env.repo,
+        &["config", "show"],
+        &[("ORCA_CLI_COMMAND", "/home/u/.orca-abc/cli/bin/orca")],
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("hint:")
+            && text.contains("sr config set orca.bin /home/u/.orca-abc/cli/bin/orca"),
+        "{text}"
+    );
 }
 
 // ---- VALIDATION-only amendments and suspect steps (D-22) ----------------------------------

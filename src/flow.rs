@@ -43,13 +43,16 @@ pub(crate) struct TaskRow {
     pub remote: Option<String>,
     /// The task's own base, else the repo's default.
     pub base: String,
+    /// The Rust target directory sr recorded for the task, if any.
+    pub target_dir: Option<String>,
 }
 
 pub(crate) fn load_task(conn: &Connection, id: i64) -> Result<TaskRow> {
     Ok(conn.query_row(
         "SELECT t.title, t.kind, t.brief, t.worktree, t.branch,
                 coalesce(t.orca_run_id, w.orca_run_id), r.remote,
-                t.legacy, t.review, coalesce(t.base, r.default_base), w.orca_run_id
+                t.legacy, t.review, coalesce(t.base, r.default_base), w.orca_run_id,
+                t.target_dir
          FROM task t JOIN workspace w ON w.id = t.workspace_id JOIN repo r ON r.id = w.repo_id
          WHERE t.id = ?1",
         params![id],
@@ -68,6 +71,7 @@ pub(crate) fn load_task(conn: &Connection, id: i64) -> Result<TaskRow> {
                 review: r.get(8)?,
                 base: r.get(9)?,
                 ws_run: r.get(10)?,
+                target_dir: r.get(11)?,
             })
         },
     )?)
@@ -106,6 +110,7 @@ impl TaskRow {
     ) -> spec::TaskInfo<'a> {
         spec::TaskInfo {
             house_rules,
+            target_dir: self.target_dir.as_deref(),
             task_ref: &self.task_ref,
             title: &self.title,
             kind: &self.kind,
@@ -1650,6 +1655,7 @@ fn start_builder(
         started.dispatch_id
     );
     outln!("lean      {}", started.lean);
+    outln!("build     {}", started.build);
     Ok(())
 }
 
@@ -1817,6 +1823,7 @@ fn start_reviewer(
         started.dispatch_id
     );
     outln!("lean      {}", started.lean);
+    outln!("build     {}", started.build);
     Ok(())
 }
 
@@ -1907,6 +1914,7 @@ fn start_validator(
         started.dispatch_id
     );
     outln!("lean      {}", started.lean);
+    outln!("build     {}", started.build);
     Ok(())
 }
 

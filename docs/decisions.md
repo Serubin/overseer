@@ -809,6 +809,10 @@ except to add a `Superseded by` line.
     per-worker `sccache` is the better follow-up if rebuild time bites.
   - *A `--keep-build-output` flag* for `--keep-worktree`.
   - Locking against a worker starting during gc, scheduling gc, and `--json` output.
+- **Superseded by:** D-23 in part: deleting output when a task reaches `ready` and the per-repo
+  `CARGO_TARGET_DIR` bullets under "Out of scope" no longer stand (a task's output is deleted at
+  `ready` and the other parked states, and each task gets its own target directory); the
+  deleter, gc and cleanup's `build` step stay as written.
 
 ## D-22: VALIDATION-only plan amendments and suspect steps
 
@@ -881,3 +885,90 @@ except to add a `Superseded by` line.
   D-14 and D-19), so refusing amendments and approvals from a worker context stops role
   confusion, not a forged call. Flag evidence is worker text; it is size-capped, shown as
   untrusted and only ever holds the gate until the coordinator acts.
+
+## D-23: Reclaiming build output automatically, and Rust caches on the cache disk
+
+- **Date:** 2026-12-07
+- **Decision:** Extends D-21; it supersedes in part two bullets of D-21's "Out of scope"
+  (deleting output when a task reaches `ready`, and a shared per-repo `CARGO_TARGET_DIR`: this
+  does the per-task variant). Nothing in D-12, D-13 or D-21 is otherwise superseded.
+  - **Parked set.** Derived status `ready`, `needs_attention`, `failed`, `done` or `canceled`.
+    A worker exiting is covered by the same rule: its exit leaves the pipeline at `ready`, a
+    `stuck_*` stage or `step_invalid`, or leaves the last builder attempt failed. `review`,
+    `todo`, `waiting` and `in_progress` are never reclaimed, so reviewers and validators keep
+    the builder's build between rounds. Only build output goes at every parked state; the
+    worktree, branch, trust and terminals stay.
+  - **Automatic reclaim.** `reclaim::auto` runs at the end of `Ctx::try_ingest` when ingest
+    succeeded, `build.auto_reclaim` is true (default), the command is not in worker context
+    (the test done detection uses) and the caller has not turned it off: `sr ui` and `sr gc`
+    do. Migration 0012 adds `reclaim_mark(task_id, key, at)`; the key is `<status>:<last
+    attempt id>:<close event id or ->`, so a task is walked once per parked state and a
+    command that finds nothing changed costs a query. A task with a worker that may be live
+    (gc's rule, moved into `reclaim::live_worker` for gc, cleanup and auto) is skipped without a
+    mark and retried; otherwise the mark is written whatever the outcome, and gc is the
+    retry. Cleanup's `build` step writes the mark too. A deletion or failure records
+    `auto_build` and prints one stderr line; nothing is printed when there was nothing to
+    delete. It runs inline and adds no lock or background process.
+  - **Scheduled fallback.** `sr gc --parked` selects the parked set (conflicts with
+    `--status`); the README gives a user systemd timer and a cron line for `sr gc --all
+    --parked`. Orca is found through `$SR_ORCA`, then `orca.bin` (absolute, `~/` expanded),
+    then `PATH`. sr does not record or guess the binary: the path carries Orca's install hash.
+    gc fails before deleting when Orca cannot be run, and the error names `orca.bin` and
+    `SR_ORCA`; auto reclaim never runs on stale state. `sr config show` prints a hint when
+    `orca.bin` is unset and `ORCA_CLI_COMMAND` is set.
+  - **Retained terminals.** A reported attempt whose outcome is `succeeded` and whose
+    terminal Orca answers `retained` no longer blocks cleanup when `terminal show` on the
+    recorded terminal (or the one `worker-show` names) is disconnected with an exit cause. The
+    `terminals` step is `skipped` with the reason, `worktree`, `branch` and `trust` are
+    `skipped`, and `build` runs; `--worker-ended` still gives the full cleanup. A `failed`
+    outcome, a stale handle, a live or detached terminal and an Orca error keep the old hold.
+  - **Per-task target directory.** `[build] target_root` (default unset: off) is used only
+    when it is a real directory owned by the effective uid, not world-writable and writable;
+    sr never creates it. A task's first worker start, for a build or debug task, creates
+    `<root>/<repo>/t-<n>-<8 hex>` with `mkdir` and records the path, root, device and inode
+    (migration 0012); every later start uses the recorded path and, if it was reclaimed,
+    re-creates exactly it. A path that exists but fails the identity check is not used and the
+    start says so. Tasks started earlier keep `./target`. Workers get `CARGO_TARGET_DIR`
+    through the `env` object of `.claude/settings.local.json`, written through the lean file's
+    record and never-overwrite rules (alone, with `attempt.lean` `off`, when lean is off); a
+    skipped file skips the env and the start says so. Worker specs name the path.
+  - **Deleting it.** Cleanup's `build` step, gc and auto reclaim delete only the recorded
+    path of that task, and only when it has the shape `<root>/<repo>/t-<id>-<hex>` under the
+    recorded root, `canonicalize(path) == path`, it is a real directory of the euid with the
+    recorded device and inode, and it is not, does not contain and is not inside a repo,
+    workspace or task worktree. A mount point under it skips the deletion. It is
+    `remove_dir_all` of the leaf, the record stays, and nothing else under the root is
+    touched. Cleanup runs it whenever the `terminals` step let cleanup continue, so closing a
+    task removes it with its worktree.
+  - **sccache.** `[build] sccache` (default true), `sccache_bin`, `sccache_dir` and
+    `sccache_cache_size` (default `20G`). When enabled and an executable is found, workers get
+    `RUSTC_WRAPPER`, `SCCACHE_CACHE_SIZE` and `SCCACHE_DIR` when set, through the same `env`
+    object; otherwise none, and the start prints `sccache off (<why>)`. sr never sets
+    `CARGO_INCREMENTAL` or profile options and never deletes in `sccache_dir`.
+- **Why:** On 2026-12-04 `/home` (295 GB) hit 0 bytes free a second time: 188 GB was `target/`
+  in 16 task worktrees (sanic-review t-46 to t-51 at 13-18 GB each, athena/vuln-eval t-40 at
+  65 GB over nine attempts, three overseer worktrees at about 0.8 GB). The full disk also broke
+  orcad (ENOSPC, SQLITE_FULL, a stale install lock). `sr gc` and cleanup's `build` step
+  existed but ran only when asked; parked tasks kept their output; cargo never removes old
+  files; and sanic-review T-49, done, kept 16 GB because cleanup's `terminals` step blocked
+  every later step while Orca retained the terminal of a worker that had reported and exited.
+- **Trade-offs accepted:** A builder retry after `failed` and a validator rerun after
+  `needs_attention` rebuild from scratch, with sccache shortening it. The first command after a
+  task parks can take seconds to delete a large directory. `review` and the states between
+  rounds keep their output, so those tasks still hold space until they park. The env reaches
+  Claude Code workers only. sccache does not cache incrementally compiled workspace crates,
+  and a server already running with another `SCCACHE_DIR` is used as is.
+- **Threat model:** Workers and the user run as the same uid and can already delete each
+  other's files, so the target-dir checks guard against sr's own mistakes and confused
+  records (a path swapped for a symlink or another directory, a reused or colliding path, a
+  root pointed at a shared cache), not a hostile same-uid process. A world-writable root is
+  refused so another uid cannot plant a path sr later deletes.
+- **Race accepted:** A worker started between the liveness check and the deletion can lose
+  output mid-build, as in D-21; the same holds for someone who took over a reported worker's
+  terminal and builds in it. A race between the identity check and `remove_dir_all` can only
+  be won by a same-uid process.
+- **Out of scope, deliberately:** A shared per-repo target dir (parallel workers would block
+  on cargo's lock); `CARGO_INCREMENTAL` or profile changes; reclaiming at `review` or between
+  rounds; deleting in `sccache_dir`, `/mnt/cache/bazel` or under the root other than a task's
+  recorded leaf; creating the root; installing sccache or the timer; background deletion, a
+  lock against concurrent starts and `--json` for gc; recording or discovering the Orca path.

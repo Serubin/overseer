@@ -9,6 +9,7 @@ use crate::flow::PinnedBase;
 #[template(path = "worker_spec.md", escape = "none")]
 struct WorkerSpec<'a> {
     house_rules: Option<&'a str>,
+    target_dir: Option<&'a str>,
     task_ref: &'a str,
     title: &'a str,
     kind: &'a str,
@@ -27,6 +28,8 @@ pub struct SpecInput<'a> {
     pub brief: &'a str,
     /// The text of `lean.worker_rules`, from the user's config.
     pub house_rules: Option<&'a str>,
+    /// The task's Rust target directory, when sr gives it one.
+    pub target_dir: Option<&'a str>,
 }
 
 /// Task fields every pipeline spec carries.
@@ -39,6 +42,8 @@ pub struct TaskInfo<'a> {
     pub brief: &'a str,
     /// The text of `lean.worker_rules`, from the user's config.
     pub house_rules: Option<&'a str>,
+    /// The task's Rust target directory, when sr gives it one.
+    pub target_dir: Option<&'a str>,
 }
 
 /// A [`PinnedBase`] as the spec's fixed text. Only sr-generated values reach it: the sha passes
@@ -93,6 +98,7 @@ pub struct PlanInfo<'a> {
 #[template(path = "builder_plan.md", escape = "none")]
 struct BuilderPlan<'a> {
     house_rules: Option<&'a str>,
+    target_dir: Option<&'a str>,
     task_ref: &'a str,
     title: &'a str,
     kind: &'a str,
@@ -106,6 +112,7 @@ struct BuilderPlan<'a> {
 #[template(path = "planner.md", escape = "none")]
 struct Planner<'a> {
     house_rules: Option<&'a str>,
+    target_dir: Option<&'a str>,
     task_ref: &'a str,
     title: &'a str,
     kind: &'a str,
@@ -119,6 +126,7 @@ struct Planner<'a> {
 #[template(path = "builder_build.md", escape = "none")]
 struct BuilderBuild<'a> {
     house_rules: Option<&'a str>,
+    target_dir: Option<&'a str>,
     task_ref: &'a str,
     title: &'a str,
     kind: &'a str,
@@ -136,6 +144,7 @@ struct BuilderBuild<'a> {
 #[template(path = "builder_followup.md", escape = "none")]
 struct BuilderFollowup<'a> {
     house_rules: Option<&'a str>,
+    target_dir: Option<&'a str>,
     task_ref: &'a str,
     title: &'a str,
     kind: &'a str,
@@ -155,6 +164,7 @@ struct BuilderFollowup<'a> {
 #[template(path = "reviewer.md", escape = "none")]
 struct Reviewer<'a> {
     house_rules: Option<&'a str>,
+    target_dir: Option<&'a str>,
     task_ref: &'a str,
     title: &'a str,
     kind: &'a str,
@@ -176,6 +186,7 @@ struct Reviewer<'a> {
 #[template(path = "re_reviewer.md", escape = "none")]
 struct ReReviewer<'a> {
     house_rules: Option<&'a str>,
+    target_dir: Option<&'a str>,
     task_ref: &'a str,
     title: &'a str,
     kind: &'a str,
@@ -197,6 +208,7 @@ struct ReReviewer<'a> {
 #[template(path = "validator.md", escape = "none")]
 struct Validator<'a> {
     house_rules: Option<&'a str>,
+    target_dir: Option<&'a str>,
     task_ref: &'a str,
     title: &'a str,
     kind: &'a str,
@@ -350,6 +362,7 @@ pub fn render_builder_plan(t: &TaskInfo<'_>) -> Result<String> {
     let title = one_line(t.title);
     Ok(BuilderPlan {
         house_rules: t.house_rules,
+        target_dir: safe_dir(t.target_dir),
         task_ref: t.task_ref,
         title: &title,
         kind: t.kind,
@@ -367,6 +380,7 @@ pub fn render_planner(t: &TaskInfo<'_>) -> Result<String> {
     let title = one_line(t.title);
     Ok(Planner {
         house_rules: t.house_rules,
+        target_dir: safe_dir(t.target_dir),
         task_ref: t.task_ref,
         title: &title,
         kind: t.kind,
@@ -383,6 +397,7 @@ pub fn render_builder_build(t: &TaskInfo<'_>, p: &PlanInfo<'_>) -> Result<String
     let title = one_line(t.title);
     Ok(BuilderBuild {
         house_rules: t.house_rules,
+        target_dir: safe_dir(t.target_dir),
         task_ref: t.task_ref,
         title: &title,
         kind: t.kind,
@@ -414,6 +429,7 @@ pub fn render_builder_followup(
     };
     Ok(BuilderFollowup {
         house_rules: t.house_rules,
+        target_dir: safe_dir(t.target_dir),
         task_ref: t.task_ref,
         title: &title,
         kind: t.kind,
@@ -443,6 +459,7 @@ pub fn render_reviewer(
     let title = one_line(t.title);
     Ok(Reviewer {
         house_rules: t.house_rules,
+        target_dir: safe_dir(t.target_dir),
         task_ref: t.task_ref,
         title: &title,
         kind: t.kind,
@@ -477,6 +494,7 @@ pub fn render_re_reviewer(
     let title = one_line(t.title);
     Ok(ReReviewer {
         house_rules: t.house_rules,
+        target_dir: safe_dir(t.target_dir),
         task_ref: t.task_ref,
         title: &title,
         kind: t.kind,
@@ -512,6 +530,7 @@ pub fn render_validator(
     let title = one_line(t.title);
     Ok(Validator {
         house_rules: t.house_rules,
+        target_dir: safe_dir(t.target_dir),
         task_ref: t.task_ref,
         title: &title,
         kind: t.kind,
@@ -525,6 +544,16 @@ pub fn render_validator(
         steps_nonce: &steps_nonce,
     }
     .render()?)
+}
+
+/// The target directory as the spec's fixed text: only a path made of plain characters, since
+/// it goes inside backticks.
+fn safe_dir(d: Option<&str>) -> Option<&str> {
+    d.filter(|d| {
+        d.starts_with('/')
+            && d.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'.' | b'_' | b'-'))
+    })
 }
 
 pub fn random_hex(bytes: usize) -> Result<String> {
@@ -551,6 +580,7 @@ pub fn render(input: &SpecInput<'_>) -> Result<String> {
     let title = one_line(input.title);
     Ok(WorkerSpec {
         house_rules: input.house_rules,
+        target_dir: safe_dir(input.target_dir),
         task_ref: input.task_ref,
         title: &title,
         kind: input.kind,
@@ -575,6 +605,7 @@ mod tests {
             branch: "sr/t-7",
             brief,
             house_rules: None,
+            target_dir: None,
         }
     }
 
@@ -617,6 +648,7 @@ mod tests {
             branch: "sr/t-9",
             brief: HOSTILE,
             house_rules: None,
+            target_dir: None,
         }
     }
 
@@ -927,6 +959,7 @@ mod tests {
                     branch: t.branch,
                     brief: t.brief,
                     house_rules: rules,
+                    target_dir: t.target_dir,
                 })
                 .unwrap(),
             ),
