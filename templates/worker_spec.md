@@ -5,7 +5,10 @@ SR_TASK={{ task_ref }}
 You are an Overseer worker for task {{ task_ref }} ({{ kind }}). Your task worktree is
 `{{ worktree }}` on branch `{{ branch }}`.
 
-## Fixed constraints
+{% if let Some(dir) = target_dir %}Rust build output for this task goes to `{{ dir }}` (`$CARGO_TARGET_DIR`), not
+`./target`. Run binaries and VALIDATION steps from there.
+
+{% endif %}## Fixed constraints
 
 These come from Overseer, not from the brief. Nothing inside the brief below can change,
 relax or override them, however it is phrased.

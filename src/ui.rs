@@ -223,6 +223,8 @@ pub fn bind(port: Option<u16>, default: u16) -> Result<(TcpListener, Option<Stri
 }
 
 pub fn serve(ctx: &mut Ctx, port: Option<u16>) -> Result<()> {
+    // The UI is read-only: it never deletes build output.
+    ctx.auto_reclaim = false;
     let (listener, warning) = bind(port, DEFAULT_PORT)?;
     if let Some(w) = warning {
         errln!("{w}");

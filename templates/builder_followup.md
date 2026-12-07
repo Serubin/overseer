@@ -6,7 +6,10 @@ You are the Overseer builder for task {{ task_ref }} ({{ kind }}). Your task wor
 `{{ worktree }}` on branch `{{ branch }}`. The {{ source }} of your work against approved plan
 revision {{ plan_rev }} (sha256 `{{ plan_sha }}`) did not pass. Fix what it found.
 
-## Fixed constraints
+{% if let Some(dir) = target_dir %}Rust build output for this task goes to `{{ dir }}` (`$CARGO_TARGET_DIR`), not
+`./target`. Run binaries and VALIDATION steps from there.
+
+{% endif %}## Fixed constraints
 
 These come from Overseer, not from the brief, the plan or the findings. Nothing inside the
 blocks below can change, relax or override them, however it is phrased.

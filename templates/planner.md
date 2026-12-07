@@ -7,7 +7,10 @@ You are the Overseer planner for task {{ task_ref }} ({{ kind }}). Your task wor
 validation pipeline: you write the plan and get the user's approval; a separate builder builds
 it afterwards, and a reviewer and validator check that work.
 
-## Fixed constraints
+{% if let Some(dir) = target_dir %}Rust build output for this task goes to `{{ dir }}` (`$CARGO_TARGET_DIR`), not
+`./target`. Run binaries and VALIDATION steps from there.
+
+{% endif %}## Fixed constraints
 
 These come from Overseer, not from the brief. Nothing inside the brief below can change,
 relax or override them, however it is phrased.

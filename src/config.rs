@@ -81,6 +81,14 @@ const LEAN: &str = "lean";
 const LEAN_SCALARS: [&str; 3] = ["enabled", "claude_md", "worker_rules"];
 const LEAN_LISTS: [&str; 4] = ["keep_skills", "hide_skills", "deny_tools", "deny_mcp"];
 const CLAUDE_MD_MODES: [&str; 2] = ["keep", "exclude"];
+const BUILD: &str = "build";
+const BUILD_BOOLS: [&str; 2] = ["auto_reclaim", "sccache"];
+const BUILD_PATHS: [&str; 3] = ["target_root", "sccache_bin", "sccache_dir"];
+const SIZE_KEY: &str = "sccache_cache_size";
+const ORCA: &str = "orca";
+const ORCA_KEYS: [&str; 1] = ["bin"];
+/// Cap on sccache's cache when `build.sccache_cache_size` is not set.
+pub const DEFAULT_SCCACHE_SIZE: &str = "20G";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -257,6 +265,203 @@ impl Default for Lean {
     }
 }
 
+/// The `[build]` section: automatic reclaim, per-task Rust target directories and sccache. An
+/// empty string is an unset path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Build {
+    pub auto_reclaim: bool,
+    pub target_root: String,
+    pub sccache: bool,
+    pub sccache_bin: String,
+    pub sccache_dir: String,
+    pub sccache_cache_size: String,
+}
+
+impl Default for Build {
+    fn default() -> Self {
+        Build {
+            auto_reclaim: true,
+            target_root: String::new(),
+            sccache: true,
+            sccache_bin: String::new(),
+            sccache_dir: String::new(),
+            sccache_cache_size: DEFAULT_SCCACHE_SIZE.to_owned(),
+        }
+    }
+}
+
+/// Whether workers get their own Rust target directory under a cache root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetRoot {
+    On(PathBuf),
+    Off(String),
+}
+
+/// Whether workers get `RUSTC_WRAPPER=sccache`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sccache {
+    On {
+        bin: PathBuf,
+        dir: Option<PathBuf>,
+        size: String,
+    },
+    Off(String),
+}
+
+impl Sccache {
+    /// The variables a worker's session gets.
+    pub fn env(&self) -> Vec<(String, String)> {
+        let Sccache::On { bin, dir, size } = self else {
+            return Vec::new();
+        };
+        let mut env = vec![
+            (
+                "RUSTC_WRAPPER".to_owned(),
+                bin.to_string_lossy().into_owned(),
+            ),
+            ("SCCACHE_CACHE_SIZE".to_owned(), size.clone()),
+        ];
+        if let Some(d) = dir {
+            env.push(("SCCACHE_DIR".to_owned(), d.to_string_lossy().into_owned()));
+        }
+        env
+    }
+
+    /// The `build sccache:` line of `sr config show`.
+    pub fn describe(&self) -> String {
+        match self {
+            Sccache::On { bin, dir, size } => format!(
+                "on ({}, {}, {size})",
+                bin.display(),
+                dir.as_ref()
+                    .map_or_else(|| "default dir".to_owned(), |d| d.display().to_string())
+            ),
+            Sccache::Off(why) => format!("off ({why})"),
+        }
+    }
+
+    /// What `sr task start` prints.
+    pub fn start_line(&self) -> String {
+        match self {
+            Sccache::On { bin, size, .. } => format!("sccache on ({}, {size})", bin.display()),
+            Sccache::Off(why) => format!("sccache off ({why})"),
+        }
+    }
+}
+
+impl Build {
+    /// Where per-task target directories go, once the root passes every check.
+    pub fn target_root_state(&self) -> TargetRoot {
+        if self.target_root.is_empty() {
+            return TargetRoot::Off("build.target_root is not set".to_owned());
+        }
+        match expand_home(&self.target_root).map_err(|e| format!("{e:#}")) {
+            Ok(p) => match check_root_path(&p) {
+                Ok(root) => TargetRoot::On(root),
+                Err(why) => TargetRoot::Off(why),
+            },
+            Err(why) => TargetRoot::Off(why),
+        }
+    }
+
+    /// sccache as a worker would get it, looking `sccache` up on `$PATH`.
+    pub fn sccache_state(&self) -> Sccache {
+        self.sccache_state_in(std::env::var_os("PATH").as_deref())
+    }
+
+    pub fn sccache_state_in(&self, path: Option<&std::ffi::OsStr>) -> Sccache {
+        if !self.sccache {
+            return Sccache::Off("build.sccache is false".to_owned());
+        }
+        let bin = if self.sccache_bin.is_empty() {
+            match find_on_path("sccache", path) {
+                Some(b) => b,
+                None => return Sccache::Off("sccache not found on PATH".to_owned()),
+            }
+        } else {
+            match expand_home(&self.sccache_bin) {
+                Ok(b) if is_executable(&b) => b,
+                Ok(b) => {
+                    return Sccache::Off(format!(
+                        "build.sccache_bin {} is not an executable file",
+                        b.display()
+                    ));
+                }
+                Err(e) => return Sccache::Off(format!("{e:#}")),
+            }
+        };
+        let dir = if self.sccache_dir.is_empty() {
+            None
+        } else {
+            match expand_home(&self.sccache_dir) {
+                Ok(d) => Some(d),
+                Err(e) => return Sccache::Off(format!("{e:#}")),
+            }
+        };
+        Sccache::On {
+            bin,
+            dir,
+            size: self.sccache_cache_size.clone(),
+        }
+    }
+}
+
+fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    p.is_absolute()
+        && std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+fn find_on_path(name: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    std::env::split_paths(path?)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(name))
+        .find(|c| is_executable(c))
+}
+
+/// The canonical form of a configured target root, or why it cannot be used: it must be a
+/// real directory this user owns, that nobody else can write, and that this user can write.
+pub fn check_root_path(p: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    if !p.is_absolute() {
+        return Err(format!("{} is not an absolute path", p.display()));
+    }
+    let root = std::fs::canonicalize(p).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("{} does not exist; sr never creates it", p.display())
+        } else {
+            format!("{}: {e}", p.display())
+        }
+    })?;
+    if root == Path::new("/") {
+        return Err("/ is not a usable target root".to_owned());
+    }
+    let meta = std::fs::metadata(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("{} is not a directory", root.display()));
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Err(format!("{} is not owned by this user", root.display()));
+    }
+    if meta.mode() & 0o002 != 0 {
+        return Err(format!("{} is world-writable", root.display()));
+    }
+    if !writable(&root) {
+        return Err(format!("{} is not writable", root.display()));
+    }
+    Ok(root)
+}
+
+fn writable(p: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c` is a valid NUL-terminated path for the duration of the call.
+    unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub path: PathBuf,
@@ -266,6 +471,10 @@ pub struct Config {
     max_failed_rounds: (usize, Source),
     pub lean: Lean,
     lean_entries: Vec<Entry>,
+    pub build: Build,
+    /// `orca.bin`; empty when unset.
+    pub orca_bin: String,
+    build_entries: Vec<Entry>,
 }
 
 impl Config {
@@ -303,6 +512,7 @@ impl Config {
             self.max_failed_rounds.1,
         ));
         out.extend(self.lean_entries.iter().cloned());
+        out.extend(self.build_entries.iter().cloned());
         out
     }
 }
@@ -378,6 +588,7 @@ pub fn load_from(path: &Path) -> Result<Config> {
         None => (DEFAULT_FAILED_ROUND_CAP, Source::Default),
     };
     let (lean, lean_entries) = load_lean(&doc);
+    let (build, orca_bin, build_entries) = load_build(&doc);
     Ok(Config {
         path: path.to_owned(),
         exists: text.is_some(),
@@ -386,6 +597,9 @@ pub fn load_from(path: &Path) -> Result<Config> {
         max_failed_rounds,
         lean,
         lean_entries,
+        build,
+        orca_bin,
+        build_entries,
     })
 }
 
@@ -471,6 +685,78 @@ fn load_lean(doc: &DocumentMut) -> (Lean, Vec<Entry>) {
     (lean, entries)
 }
 
+/// The `[build]` and `[orca]` settings and one entry per key; `parse` has already checked them.
+fn load_build(doc: &DocumentMut) -> (Build, String, Vec<Entry>) {
+    let get = |section: &str, key: &str| {
+        doc.get(section)
+            .and_then(|i| i.as_table_like())
+            .and_then(|t| t.get(key))
+    };
+    let src = |section: &str, key: &str| {
+        if get(section, key).is_some() {
+            Source::File
+        } else {
+            Source::Default
+        }
+    };
+    let text = |key: &str| get(BUILD, key).and_then(Item::as_str).map(str::to_owned);
+    let mut b = Build::default();
+    if let Some(v) = get(BUILD, "auto_reclaim").and_then(Item::as_bool) {
+        b.auto_reclaim = v;
+    }
+    if let Some(v) = get(BUILD, "sccache").and_then(Item::as_bool) {
+        b.sccache = v;
+    }
+    b.target_root = text("target_root").unwrap_or_default();
+    b.sccache_bin = text("sccache_bin").unwrap_or_default();
+    b.sccache_dir = text("sccache_dir").unwrap_or_default();
+    if let Some(v) = text(SIZE_KEY) {
+        b.sccache_cache_size = v;
+    }
+    let orca_bin = get(ORCA, "bin")
+        .and_then(Item::as_str)
+        .map(str::to_owned)
+        .unwrap_or_default();
+    let shown = |v: &str| {
+        if v.is_empty() {
+            "(none)".to_owned()
+        } else {
+            v.to_owned()
+        }
+    };
+    let key = |k: &str| format!("{BUILD}.{k}");
+    let entries = vec![
+        Entry::scalar(
+            key("auto_reclaim"),
+            b.auto_reclaim.to_string(),
+            src(BUILD, "auto_reclaim"),
+        ),
+        Entry::scalar(
+            key("target_root"),
+            shown(&b.target_root),
+            src(BUILD, "target_root"),
+        ),
+        Entry::scalar(key("sccache"), b.sccache.to_string(), src(BUILD, "sccache")),
+        Entry::scalar(
+            key("sccache_bin"),
+            shown(&b.sccache_bin),
+            src(BUILD, "sccache_bin"),
+        ),
+        Entry::scalar(
+            key("sccache_dir"),
+            shown(&b.sccache_dir),
+            src(BUILD, "sccache_dir"),
+        ),
+        Entry::scalar(
+            key(SIZE_KEY),
+            b.sccache_cache_size.clone(),
+            src(BUILD, SIZE_KEY),
+        ),
+        Entry::scalar(format!("{ORCA}.bin"), shown(&orca_bin), src(ORCA, "bin")),
+    ];
+    (b, orca_bin, entries)
+}
+
 /// `~/…` expanded against `$HOME`; any other path as given.
 pub fn expand_home(path: &str) -> Result<PathBuf> {
     match path.strip_prefix("~/") {
@@ -503,13 +789,21 @@ fn parse(path: &Path, text: &str) -> Result<DocumentMut> {
             check_lean(&file.to_string(), item)?;
             continue;
         }
+        if section == BUILD {
+            check_build(&file.to_string(), item)?;
+            continue;
+        }
+        if section == ORCA {
+            check_orca(&file.to_string(), item)?;
+            continue;
+        }
         let keys: &[&str] = if section == COORDINATOR {
             &["subagent_model", "code_review_model"]
         } else if ConfigRole::parse(section).is_some() {
             &ROLE_KEYS
         } else {
             bail!(
-                "{file}: unknown section `{section}`; known: {}, {COORDINATOR}, {PIPELINE}, {LEAN}",
+                "{file}: unknown section `{section}`; known: {}, {COORDINATOR}, {PIPELINE}, {LEAN}, {BUILD}, {ORCA}",
                 ConfigRole::ALL.map(ConfigRole::as_str).join(", ")
             );
         };
@@ -599,6 +893,88 @@ fn check_lean(file: &str, item: &Item) -> Result<()> {
     Ok(())
 }
 
+fn check_build(file: &str, item: &Item) -> Result<()> {
+    let table = item
+        .as_table_like()
+        .with_context(|| format!("{file}: `{BUILD}` must be a table"))?;
+    for (key, value) in table.iter() {
+        let at = || format!("{file}: `{BUILD}.{key}`");
+        if BUILD_BOOLS.contains(&key) {
+            value
+                .as_bool()
+                .with_context(|| format!("{} must be true or false", at()))?;
+        } else if BUILD_PATHS.contains(&key) || key == SIZE_KEY {
+            let v = value
+                .as_str()
+                .with_context(|| format!("{} must be a string", at()))?;
+            check_build_value(key, v).with_context(at)?;
+        } else {
+            let known: Vec<&str> = BUILD_BOOLS
+                .iter()
+                .chain(&BUILD_PATHS)
+                .copied()
+                .chain([SIZE_KEY])
+                .collect();
+            bail!(
+                "{file}: unknown key `{BUILD}.{key}`; known in [{BUILD}]: {}",
+                known.join(", ")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check_orca(file: &str, item: &Item) -> Result<()> {
+    let table = item
+        .as_table_like()
+        .with_context(|| format!("{file}: `{ORCA}` must be a table"))?;
+    for (key, value) in table.iter() {
+        if !ORCA_KEYS.contains(&key) {
+            bail!(
+                "{file}: unknown key `{ORCA}.{key}`; known in [{ORCA}]: {}",
+                ORCA_KEYS.join(", ")
+            );
+        }
+        let v = value
+            .as_str()
+            .with_context(|| format!("{file}: `{ORCA}.{key}` must be a string"))?;
+        check_abs_path(v).with_context(|| format!("{file}: `{ORCA}.{key}`"))?;
+    }
+    Ok(())
+}
+
+fn check_build_value(key: &str, v: &str) -> Result<()> {
+    if key == SIZE_KEY {
+        return check_size(v);
+    }
+    check_abs_path(v)?;
+    if key == "target_root" && !v.is_empty() && v.trim_end_matches('/').is_empty() {
+        bail!("/ is not a usable target root");
+    }
+    Ok(())
+}
+
+/// A path setting is empty (unset), absolute, or `~/`-relative, with no control characters.
+fn check_abs_path(v: &str) -> Result<()> {
+    check_rules_path(v)?;
+    if v.chars().any(char::is_control) {
+        bail!("{v:?} holds a control character");
+    }
+    Ok(())
+}
+
+/// An sccache size: whole digits and an optional `K`, `M`, `G` or `T`, above zero.
+fn check_size(v: &str) -> Result<()> {
+    let digits = v.strip_suffix(['K', 'M', 'G', 'T']).unwrap_or(v);
+    let valid = !digits.is_empty()
+        && digits.bytes().all(|c| c.is_ascii_digit())
+        && digits.bytes().any(|c| c != b'0');
+    if !valid {
+        bail!("{v:?} is not a size: digits and an optional K, M, G or T, such as 20G");
+    }
+    Ok(())
+}
+
 fn check_claude_md(v: &str) -> Result<()> {
     if !CLAUDE_MD_MODES.contains(&v) {
         bail!(
@@ -671,6 +1047,14 @@ pub fn known_keys() -> Vec<String> {
     keys.extend(COORDINATOR_KEYS.map(|(k, _)| format!("{COORDINATOR}.{k}")));
     keys.push(format!("{PIPELINE}.{MAX_ROUNDS_KEY}"));
     keys.extend(LEAN_SCALARS.map(|k| format!("{LEAN}.{k}")));
+    keys.extend(
+        BUILD_BOOLS
+            .iter()
+            .chain(&BUILD_PATHS)
+            .chain(&[SIZE_KEY])
+            .map(|k| format!("{BUILD}.{k}")),
+    );
+    keys.extend(ORCA_KEYS.map(|k| format!("{ORCA}.{k}")));
     keys
 }
 
@@ -695,6 +1079,20 @@ pub fn set(path: &Path, key: &str, value: &str) -> Result<()> {
             .with_context(|| format!("`{key}`: {value:?} is not a whole number"))?;
         check_rounds(n).with_context(|| format!("`{key}`"))?;
         toml_edit::value(n)
+    } else if section == BUILD {
+        if BUILD_BOOLS.contains(&field) {
+            toml_edit::value(match value {
+                "true" => true,
+                "false" => false,
+                _ => bail!("`{key}`: must be true or false (got {value:?})"),
+            })
+        } else {
+            check_build_value(field, value).with_context(|| format!("`{key}`"))?;
+            toml_edit::value(value)
+        }
+    } else if section == ORCA {
+        check_abs_path(value).with_context(|| format!("`{key}`"))?;
+        toml_edit::value(value)
     } else if section == LEAN {
         match field {
             "enabled" => toml_edit::value(match value {
@@ -789,7 +1187,7 @@ mod tests {
             assert_eq!(s.source_label(), "default");
         }
         let e = c.entries();
-        assert_eq!(e.len(), 20);
+        assert_eq!(e.len(), 27);
         assert!(e.iter().all(|e| e.source == Source::Default));
         assert_eq!(e[10].key, "coordinator.subagent_model");
         assert_eq!(e[10].value, "claude-sonnet-5-5");
@@ -1162,5 +1560,141 @@ mod tests {
         );
         let e = err("[lean]\nclaude_md = \"exclude\"\nworker_rules = 3\n");
         assert!(e.contains("`lean.worker_rules` must be a string"), "{e}");
+    }
+
+    #[test]
+    fn build_defaults_and_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = load_from(&dir.path().join("none.toml")).unwrap();
+        assert_eq!(c.build, Build::default());
+        assert!(c.build.auto_reclaim && c.build.sccache);
+        assert_eq!(c.build.sccache_cache_size, "20G");
+        assert!(c.orca_bin.is_empty());
+        for ok in ["20G", "512M", "1T", "100", "7K"] {
+            assert!(check_size(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "G", "0", "0G", "1.5G", "-1G", "20g", "20GB", "1 G"] {
+            assert!(check_size(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn build_and_orca_keys_are_validated_with_the_key_named() {
+        for (text, key) in [
+            ("[build]\nauto_reclaim = \"yes\"\n", "build.auto_reclaim"),
+            ("[build]\nsccache_bin = \"sccache\"\n", "build.sccache_bin"),
+            ("[build]\ntarget_root = \"/\"\n", "build.target_root"),
+            (
+                "[build]\nsccache_cache_size = \"lots\"\n",
+                "build.sccache_cache_size",
+            ),
+            ("[build]\nbogus = 1\n", "build.bogus"),
+            ("[orca]\nbin = \"orca\"\n", "orca.bin"),
+            ("[orca]\nother = \"x\"\n", "orca.other"),
+        ] {
+            let e = err(text);
+            assert!(e.contains(key), "{text}: {e}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(
+            &dir,
+            "[build]\ntarget_root = \"~/c\"\n[orca]\nbin = \"/o/orca\"\n",
+        );
+        let c = load_from(&p).unwrap();
+        assert_eq!(c.build.target_root, "~/c");
+        assert_eq!(c.orca_bin, "/o/orca");
+    }
+
+    #[test]
+    fn a_target_root_must_be_a_private_writable_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let mut b = Build {
+            target_root: root.to_string_lossy().into_owned(),
+            ..Build::default()
+        };
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(b.target_root_state(), TargetRoot::On(root.clone()));
+
+        // A symlinked root resolves to its target.
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        b.target_root = link.to_string_lossy().into_owned();
+        assert_eq!(b.target_root_state(), TargetRoot::On(root.clone()));
+
+        let off = |b: &Build| match b.target_root_state() {
+            TargetRoot::Off(why) => why,
+            TargetRoot::On(r) => panic!("on at {r:?}"),
+        };
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(off(&b).contains("world-writable"));
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        b.target_root = root.join("missing").to_string_lossy().into_owned();
+        assert!(off(&b).contains("does not exist"));
+        b.target_root = "/".to_owned();
+        assert!(off(&b).contains("not a usable"));
+        b.target_root = String::new();
+        assert!(off(&b).contains("not set"));
+    }
+
+    #[test]
+    fn sccache_is_on_only_when_enabled_and_an_executable_is_found() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("sccache");
+        let path = std::env::join_paths([dir.path()]).unwrap();
+        let b = Build::default();
+        assert_eq!(
+            b.sccache_state_in(Some(&path)),
+            Sccache::Off("sccache not found on PATH".to_owned())
+        );
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            matches!(b.sccache_state_in(Some(&path)), Sccache::Off(_)),
+            "not executable"
+        );
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let on = b.sccache_state_in(Some(&path));
+        assert_eq!(
+            on,
+            Sccache::On {
+                bin: bin.clone(),
+                dir: None,
+                size: "20G".to_owned()
+            }
+        );
+        let env = on.env();
+        let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["RUSTC_WRAPPER", "SCCACHE_CACHE_SIZE"]);
+
+        let set = Build {
+            sccache_dir: "/mnt/cache/sccache".to_owned(),
+            sccache_cache_size: "5G".to_owned(),
+            ..Build::default()
+        };
+        let keys: Vec<String> = set
+            .sccache_state_in(Some(&path))
+            .env()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(keys, ["RUSTC_WRAPPER", "SCCACHE_CACHE_SIZE", "SCCACHE_DIR"]);
+
+        let off = Build {
+            sccache: false,
+            ..Build::default()
+        };
+        assert!(off.sccache_state_in(Some(&path)).env().is_empty());
+        let relative = Build {
+            sccache_bin: "sccache".to_owned(),
+            ..Build::default()
+        };
+        assert!(matches!(
+            relative.sccache_state_in(Some(&path)),
+            Sccache::Off(_)
+        ));
+        assert!(matches!(b.sccache_state_in(None), Sccache::Off(_)));
     }
 }
