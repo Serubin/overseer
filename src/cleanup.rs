@@ -290,6 +290,7 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
         skip_rest("Orca state unknown");
         return;
     }
+    let mut build_only: Option<String> = None;
     match release_terminals(conn, orca, id, opts) {
         Ok(Released::Running { why, error }) => {
             let outcome = if error {
@@ -301,19 +302,23 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
             skip_rest("a worker is still running");
             return;
         }
-        Ok(Released::Done { released, failed }) => {
-            let detail = match (released.is_empty(), failed.is_empty()) {
-                (true, true) => "no unreleased worker terminals".to_owned(),
-                _ => {
-                    let mut parts = Vec::new();
-                    if !released.is_empty() {
-                        parts.push(format!("released {}", released.join(", ")));
-                    }
-                    if !failed.is_empty() {
-                        parts.push(format!("could not release {}", failed.join("; ")));
-                    }
-                    parts.join("; ")
-                }
+        Ok(Released::Done {
+            released,
+            failed,
+            build_only: kept,
+        }) => {
+            let mut parts = Vec::new();
+            if !released.is_empty() {
+                parts.push(format!("released {}", released.join(", ")));
+            }
+            if !failed.is_empty() {
+                parts.push(format!("could not release {}", failed.join("; ")));
+            }
+            parts.extend(kept.iter().cloned());
+            let detail = if parts.is_empty() {
+                "no unreleased worker terminals".to_owned()
+            } else {
+                parts.join("; ")
             };
             let outcome = match (released.is_empty(), failed.is_empty()) {
                 (_, false) => Outcome::Failed,
@@ -321,6 +326,12 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
                 (true, true) => Outcome::Skipped,
             };
             step.record("terminals", outcome, &detail);
+            if !kept.is_empty() {
+                build_only = Some(format!(
+                    "{}; only build output is reclaimed",
+                    kept.join("; ")
+                ));
+            }
         }
         Err(e) => {
             step.record("terminals", Outcome::Failed, &format!("{e:#}"));
@@ -336,6 +347,7 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
     let repo = Path::new(&t.repo_path);
     let gate = match gate {
         _ if opts.keep_worktree => Err(Hold::Keep("--keep-worktree".to_owned())),
+        _ if build_only.is_some() => Err(Hold::Keep(build_only.clone().unwrap_or_default())),
         Some(g) => Ok(g),
         None => gate_for(repo, &t, opts.deadline),
     };
@@ -351,6 +363,8 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
     let mut gate_failed_worktree = false;
     let (outcome, detail) = if opts.keep_worktree {
         (Outcome::Skipped, "--keep-worktree".to_owned())
+    } else if let Some(why) = &build_only {
+        (Outcome::Skipped, why.clone())
     } else if let Err(e) = Path::new(&worktree).try_exists() {
         (Outcome::Failed, unknown(&e))
     } else if !Path::new(&worktree).exists() {
@@ -393,7 +407,7 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
         Err(e) => (false, Some(unknown(&e))),
     };
 
-    let (outcome, detail) = if let Some(why) = &gone_err {
+    let tree = if let Some(why) = &gone_err {
         (Outcome::Skipped, why.clone())
     } else if worktree_removed {
         (Outcome::Skipped, "the worktree was removed".to_owned())
@@ -408,7 +422,9 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
             ),
         }
     };
+    let (outcome, detail) = with_target_dir(conn, id, tree);
     step.record("build", outcome, &detail);
+    reclaim::mark_handled(conn, id);
 
     let (outcome, detail) = match (&t.branch, &gate, worktree_gone) {
         (None, _, _) => (Outcome::Skipped, "the task has no branch".to_owned()),
@@ -455,6 +471,8 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
         )
     } else if let Some(why) = &gone_err {
         (Outcome::Skipped, why.clone())
+    } else if let Some(why) = &build_only {
+        (Outcome::Skipped, why.clone())
     } else if !worktree_gone {
         (Outcome::Skipped, "the worktree remains".to_owned())
     } else {
@@ -468,6 +486,40 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
 fn managed_by_sr(conn: &Connection, repo: &str, worktree: &str) -> Result<(), String> {
     let off_limits = reclaim::off_limits(conn).map_err(|e| format!("{e:#}"))?;
     reclaim::managed(worktree, &reclaim::worktrees_of(repo), &off_limits)
+}
+
+/// Adds the task's recorded target directory to the build step: it goes whether or not the
+/// worktree does, under the same live-worker rules the terminals step already applied.
+fn with_target_dir(conn: &Connection, id: i64, tree: (Outcome, String)) -> (Outcome, String) {
+    let found = reclaim::Ground::new(conn)
+        .and_then(|g| reclaim::target_output(conn, id, false, &mut Inodes::new(), &g));
+    let t = match found {
+        Ok(Some(t)) => t,
+        Ok(None) => return tree,
+        Err(e) => return (Outcome::Failed, format!("{}; target dir: {e:#}", tree.1)),
+    };
+    let (tree_outcome, tree_detail) = tree;
+    let trivial = tree_detail == "no build output"
+        || tree_detail == "the worktree was removed"
+        || tree_detail.ends_with(" is already gone");
+    let mut parts = Vec::new();
+    if !trivial {
+        parts.push(tree_detail);
+    }
+    let lead = if t.deleted && tree_outcome != Outcome::Taken {
+        "deleted "
+    } else {
+        ""
+    };
+    parts.push(format!("{lead}{}", t.describe(false)));
+    let outcome = if tree_outcome == Outcome::Failed || t.error.is_some() {
+        Outcome::Failed
+    } else if tree_outcome == Outcome::Taken || t.deleted {
+        Outcome::Taken
+    } else {
+        Outcome::Skipped
+    };
+    (outcome, parts.join("; "))
 }
 
 /// Deletes the build output of a worktree cleanup kept, whatever the reason.
@@ -518,6 +570,9 @@ enum Released {
     Done {
         released: Vec<String>,
         failed: Vec<String>,
+        /// Reported workers whose terminal Orca keeps although it has ended; only build output
+        /// may go while it stays.
+        build_only: Vec<String>,
     },
 }
 
@@ -579,6 +634,7 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
     let (mut held, mut held_error) = (Vec::new(), false);
     let mut confirmed_reported = Vec::new();
     let mut confirmed_ids = Vec::new();
+    let mut build_only = Vec::new();
     for (aid, dispatch, outcome, terminal) in &reported {
         match release_reported(orca, id, dispatch, outcome, terminal.as_deref(), opts) {
             Ok(Release::Released(note)) => {
@@ -594,6 +650,7 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
                 released.push(dispatch.clone());
             }
             Ok(Release::Confirmed(note)) => confirmed_reported.push((*aid, note)),
+            Ok(Release::BuildOnly(note)) => build_only.push(note),
             Err(h) => {
                 held_error |= matches!(h, Hold::Error(_));
                 held.push(h.why().to_owned());
@@ -660,7 +717,11 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
             )?;
         }
     }
-    Ok(Released::Done { released, failed })
+    Ok(Released::Done {
+        released,
+        failed,
+        build_only,
+    })
 }
 
 /// How a reported worker's terminal was dealt with.
@@ -669,6 +730,9 @@ enum Release {
     Released(String),
     /// Orca keeps it (`retained`), and `--worker-ended` was given for a terminal it shows ended.
     Confirmed(String),
+    /// Orca keeps it (`retained`) although it shows it ended, for a worker that reported
+    /// `succeeded`: its build output may go, nothing else.
+    BuildOnly(String),
 }
 
 /// What Orca says about a terminal handle.
@@ -758,6 +822,18 @@ fn release_reported(
             "released the terminal of {dispatch} ({s}) after it reported {outcome}"
         ))),
         Some("retained") => {
+            if outcome == "succeeded"
+                && !opts.worker_ended
+                && let Some(ended) = shown_ended(orca, dispatch, terminal, opts)
+            {
+                let why =
+                    reason.map_or_else(|| "retained".to_owned(), |r| format!("retained: {r}"));
+                return Ok(Release::BuildOnly(format!(
+                    "Orca keeps terminal {} of worker {dispatch} ({why}), which reported \
+                     succeeded and has ended ({})",
+                    ended.0, ended.1
+                )));
+            }
             let kept = Kept {
                 dispatch,
                 outcome,
@@ -773,6 +849,39 @@ fn release_reported(
                 other.unwrap_or("no release state")
             ))))
         }
+    }
+}
+
+/// The terminal of `dispatch` (recorded, else the one `worker-show` names) and its exit cause,
+/// when Orca shows it disconnected with one. A stale handle, a live or detached terminal and any
+/// Orca error give `None`, which keeps the blocking hold.
+fn shown_ended(
+    orca: &Orca,
+    dispatch: &str,
+    terminal: Option<&str>,
+    opts: &Options,
+) -> Option<(String, String)> {
+    let handle = match terminal {
+        Some(t) => t.to_owned(),
+        None => orca
+            .json_by(
+                [
+                    "orchestration",
+                    "worker-show",
+                    "--dispatch",
+                    dispatch,
+                    "--json",
+                ],
+                opts.deadline,
+            )
+            .ok()?
+            .get("terminal")
+            .and_then(serde_json::Value::as_str)?
+            .to_owned(),
+    };
+    match terminal_state(orca, &handle, opts.deadline) {
+        Ok(TerminalState::Ended(kind)) if kind != STALE => Some((handle, kind)),
+        _ => None,
     }
 }
 

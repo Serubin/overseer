@@ -137,7 +137,10 @@ released even if its terminal is still live, and stops blocking once Orca confir
 release. `release_pending` clears by itself; a `retained` terminal never does, so close it
 (`orca terminal close --terminal <handle>`, as the event says), then rerun with
 `sr task cleanup T-3 --worker-ended`: sr clears it only once Orca shows the terminal ended
-or stale, and a live or detached one keeps blocking. Any
+or stale, and a live or detached one keeps blocking. One exception needs no flag for the build
+output: a worker that reported `succeeded` whose `retained` terminal Orca already shows ended
+is recorded as `terminals: skipped`, `worktree`, `branch` and `trust` are skipped ("only build
+output is reclaimed"), and the `build` step runs. Any
 other worker whose terminal is still live, or whose liveness Orca has not reported, stops all
 cleanup; so does an Orca worker list sr could not read, which fails the terminals step. A
 worker Orca no longer reports at all also stops cleanup, because Orca forgetting a dispatch, or
@@ -167,13 +170,39 @@ closed the task, and its message names the failed step: fix the cause, then run
 
 ### Reclaiming disk space
 
-`sr gc --dry-run` lists the build output in task worktrees with no live worker and the space
-it would free; `sr gc` deletes it without closing any task. Run the dry run first and report
-its total to the user before the real run. It covers this workspace's `todo`, `review`,
-`ready`, `failed`, `done` and `canceled` tasks; the next worker on a reclaimed task rebuilds
-from scratch. `sr gc --status done --status canceled` limits it to closed tasks. Use `--all`
-(every workspace) only when the user asks. A task whose worker may still be running is
-skipped, and a non-zero exit means a worktree failed: read its line.
+**Automatic.** Every `sr` command you run here, after it reads Orca's state, deletes the build
+output of each task that is parked or closed with no live worker: derived status `ready`,
+`needs_attention`, `failed`, `done` or `canceled` (D-23). It prints `sr: reclaimed 14.2 GiB of
+build output from T-49 (ready)` to stderr and records an `auto_build` event. It never runs at
+`review` or between pipeline rounds, so reviewers and validators keep the builder's build, nor
+at `todo`, `waiting` or `in_progress`, nor from a worker's own `sr` command, `sr ui`, `sr gc`
+or a command that could not read Orca. Only build output goes; the worktree, branch, trust and
+terminals stay. A builder retry after `failed`, or a validator rerun after `needs_attention`,
+rebuilds from scratch. `sr config set build.auto_reclaim false` turns it off.
+
+**By hand.** `sr gc --dry-run` lists the build output in task worktrees with no live worker
+and the space it would free; `sr gc` deletes it without closing any task. Run the dry run
+first and report its total to the user before the real run. It covers this workspace's `todo`,
+`review`, `ready`, `failed`, `done` and `canceled` tasks; the next worker on a reclaimed task
+rebuilds from scratch. `sr gc --status done --status canceled` limits it to closed tasks, and
+`sr gc --parked` to the automatic set. Use `--all` (every workspace) only when the user asks. A
+task whose worker may still be running is skipped, and a non-zero exit means a worktree
+failed: read its line.
+
+**On a schedule.** Tasks that park while nobody runs `sr` are caught by `sr gc --all --parked`
+on a user systemd timer (hourly, `Persistent=true`) or a cron line; the README has both. A
+plain shell has no `orca` on `PATH`, and gc refuses to delete without a worker list, so run
+`sr config set orca.bin "$ORCA_CLI_COMMAND"` once from an Orca terminal (`sr config show`
+prints the hint). sr finds Orca through `SR_ORCA`, then `orca.bin`, then `PATH`. Tell the user
+to install the timer; do not install it yourself.
+
+**Cache disk.** With `build.target_root` set, a build or debug task's first worker start
+creates its own `<root>/<repo>/t-<n>-<hex>` and workers get `CARGO_TARGET_DIR` for it through
+the worktree's `.claude/settings.local.json`; reclaim, gc and cleanup delete only that recorded
+directory, and closing the task removes it. With sccache enabled and found, workers also get
+`RUSTC_WRAPPER`, `SCCACHE_CACHE_SIZE` and `SCCACHE_DIR`. `sr config show` says whether each is
+on, and every `sr task start` prints a `build` line. Tell reviewers' and validators' tasks
+nothing special: their specs already name the target directory.
 
 ### Tasks that close themselves
 
@@ -454,7 +483,7 @@ it for them or share it elsewhere.
 ## Environment
 
 - `SR_DB` overrides the database path (default `~/.local/share/overseer/sr.db`).
-- `SR_ORCA` overrides the `orca` binary.
+- `SR_ORCA` overrides the `orca` binary (else `orca.bin` from the config, else `PATH`).
 - `SR_CONFIG` overrides the config file with the model per role.
 - `SR_WORKSPACE` picks a workspace by path or Orca id when the current directory is not one.
   It is also the current workspace for the cross-workspace check; an unknown value is an

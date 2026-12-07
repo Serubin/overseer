@@ -1,4 +1,5 @@
-//! Thin wrapper over the `orca` CLI. The binary comes from `$SR_ORCA` so tests can fake it.
+//! Thin wrapper over the `orca` CLI. The binary is `$SR_ORCA`, else `orca.bin` from the config,
+//! else `orca` on `PATH`.
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -41,7 +42,16 @@ pub struct Orca {
 
 impl Orca {
     pub fn from_env() -> Self {
-        let bin = std::env::var_os("SR_ORCA").map_or_else(|| PathBuf::from("orca"), PathBuf::from);
+        let from_config = || {
+            let cfg = crate::config::load().ok()?;
+            let bin = crate::config::expand_home(&cfg.orca_bin).ok()?;
+            (!cfg.orca_bin.is_empty()).then_some(bin)
+        };
+        let bin = std::env::var_os("SR_ORCA")
+            .filter(|b| !b.is_empty())
+            .map(PathBuf::from)
+            .or_else(from_config)
+            .unwrap_or_else(|| PathBuf::from("orca"));
         Orca { bin }
     }
 
@@ -73,13 +83,29 @@ impl Orca {
             None => cmd.output().map_err(anyhow::Error::from),
             Some(_) => crate::git::output_by(&mut cmd, deadline),
         }
-        .with_context(|| format!("running {} {label}", self.bin.display()))?;
+        .map_err(|e| self.run_error(e, &label))?;
         Ok(RawOutput {
             label,
             status: out.status,
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
+    }
+
+    /// The error for a run that could not start; a missing binary says how to point sr at it.
+    fn run_error(&self, e: anyhow::Error, label: &str) -> anyhow::Error {
+        let missing = e
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound);
+        let ctx = format!("running {} {label}", self.bin.display());
+        if missing {
+            e.context(format!(
+                "{ctx}: orca not found; put it on PATH, set SR_ORCA, or run \
+                 `sr config set orca.bin <absolute path>`"
+            ))
+        } else {
+            e.context(ctx)
+        }
     }
 
     /// Runs `orca <args>` and returns stdout; a non-zero exit is an error carrying stderr.

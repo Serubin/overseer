@@ -19,6 +19,9 @@ pub struct Ctx {
     pub conn: Connection,
     pub orca: Orca,
     pub db_path: PathBuf,
+    /// Whether a successful ingest reclaims the build output of parked tasks. `sr ui` and
+    /// `sr gc` turn it off.
+    pub auto_reclaim: bool,
 }
 
 impl Ctx {
@@ -28,6 +31,7 @@ impl Ctx {
             conn,
             orca: Orca::from_env(),
             db_path,
+            auto_reclaim: true,
         })
     }
 
@@ -44,12 +48,27 @@ impl Ctx {
                 if let Err(e) = usage::record_settled(&self.conn) {
                     errln!("sr: warning: recording token usage failed: {e:#}");
                 }
+                self.reclaim_parked();
                 true
             }
             Err(e) => {
                 errln!("sr: warning: Orca ingest failed, state may be stale: {e:#}");
                 false
             }
+        }
+    }
+
+    /// Deletes the build output of parked and closed tasks (D-23), on fresh Orca state and only
+    /// for the coordinator: a worker's command never reclaims.
+    fn reclaim_parked(&self) {
+        if !self.auto_reclaim || !config::load().is_ok_and(|c| c.build.auto_reclaim) {
+            return;
+        }
+        let coordinator = cwd_top()
+            .and_then(|top| crate::worker::context_at(&self.conn, &top))
+            .is_ok_and(|w| w.is_none());
+        if coordinator {
+            crate::reclaim::auto(&self.conn);
         }
     }
 
@@ -972,9 +991,22 @@ pub fn task_cleanup(
 pub fn config_show(json: bool) -> Result<()> {
     let c = config::load()?;
     let entries = c.entries();
+    let target = c.build.target_root_state();
+    let sccache = c.build.sccache_state();
     if json {
+        let target_json = match &target {
+            config::TargetRoot::On(r) => serde_json::json!({"state": "on", "root": r}),
+            config::TargetRoot::Off(why) => serde_json::json!({"state": "off", "reason": why}),
+        };
+        let sccache_json = match &sccache {
+            config::Sccache::On { bin, dir, size } => {
+                serde_json::json!({"state": "on", "bin": bin, "dir": dir, "size": size})
+            }
+            config::Sccache::Off(why) => serde_json::json!({"state": "off", "reason": why}),
+        };
         let v = serde_json::json!({
             "path": c.path, "exists": c.exists, "settings": entries,
+            "build_target_dir": target_json, "build_sccache": sccache_json,
         });
         outln!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
@@ -988,6 +1020,20 @@ pub fn config_show(json: bool) -> Result<()> {
     outln!("{:<30} {:<24} SOURCE", "KEY", "VALUE");
     for e in entries {
         outln!("{:<30} {:<24} {}", e.key, e.value, e.source.as_str());
+    }
+    match &target {
+        config::TargetRoot::On(r) => outln!("build target dir: on ({})", r.display()),
+        config::TargetRoot::Off(why) => outln!("build target dir: off ({why})"),
+    }
+    outln!("build sccache: {}", sccache.describe());
+    if c.orca_bin.is_empty()
+        && let Some(cli) = std::env::var_os("ORCA_CLI_COMMAND").filter(|v| !v.is_empty())
+    {
+        outln!(
+            "hint: orca.bin is unset; a shell outside Orca (cron, a timer) needs `sr config set \
+             orca.bin {}`",
+            cli.to_string_lossy()
+        );
     }
     Ok(())
 }
@@ -1274,6 +1320,13 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
         Some(_) => None,
         None => {
             *stage = "write_spec";
+            let target =
+                crate::reclaim::target_for_start(&ctx.conn, &cfg.build, id, &t.kind, &t.repo_path);
+            let target_dir = match &target {
+                crate::reclaim::TargetUse::Dir(p) => Some(p.to_string_lossy().into_owned()),
+                crate::reclaim::TargetUse::Off(_) => None,
+            };
+            let target_dir = target_dir.as_deref();
             let spec = if doc {
                 spec::render_doc_writer(
                     &spec::TaskInfo {
@@ -1284,6 +1337,7 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
                         worktree: &worktree,
                         branch: &branch,
                         brief: &t.brief,
+                        target_dir: None,
                     },
                     "",
                 )?
@@ -1296,6 +1350,7 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
                     worktree: &worktree,
                     branch: &branch,
                     brief: &t.brief,
+                    target_dir,
                 })?
             } else if pipeline {
                 spec::render_builder_plan(&spec::TaskInfo {
@@ -1306,6 +1361,7 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
                     worktree: &worktree,
                     branch: &branch,
                     brief: &t.brief,
+                    target_dir,
                 })?
             } else {
                 spec::render(&spec::SpecInput {
@@ -1316,6 +1372,7 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
                     worktree: &worktree,
                     branch: &branch,
                     brief: &t.brief,
+                    target_dir,
                 })?
             };
             Some(write_spec(&ctx.data_dir(), &task_ref, &spec)?)
@@ -1360,6 +1417,7 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
         setting.source_label()
     );
     outln!("lean      {}", started.lean);
+    outln!("build     {}", started.build);
     outln!("worktree  {worktree} ({branch})");
     outln!("dispatch  {}", started.dispatch_id);
     Ok(())
@@ -1458,6 +1516,8 @@ pub(crate) struct Started {
     pub what: &'static str,
     /// What the lean step did, as `sr task start` prints it.
     pub lean: String,
+    /// sccache and the target directory, as `sr task start` prints them.
+    pub build: String,
 }
 
 /// Runs `worker-start` and records the attempt. A start Orca reports failed is recorded,
@@ -1466,15 +1526,48 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
     let task_ref = format!("T-{}", d.task_id);
     let cfg = config::load()?;
     lean::rules(&cfg.lean)?;
-    let lean = lean::prepare(
+    let (kind, repo_path): (String, String) = ctx.conn.query_row(
+        "SELECT t.kind, r.path FROM task t JOIN workspace w ON w.id = t.workspace_id
+         JOIN repo r ON r.id = w.repo_id WHERE t.id = ?1",
+        params![d.task_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let target =
+        crate::reclaim::target_for_start(&ctx.conn, &cfg.build, d.task_id, &kind, &repo_path);
+    let sccache = cfg.build.sccache_state();
+    let mut build_env: Vec<(String, String)> = Vec::new();
+    if let crate::reclaim::TargetUse::Dir(p) = &target {
+        build_env.push((
+            "CARGO_TARGET_DIR".to_owned(),
+            p.to_string_lossy().into_owned(),
+        ));
+    }
+    build_env.extend(sccache.env());
+    let (lean, env_out) = lean::prepare_with_env(
         Path::new(d.worktree),
         &cfg.lean,
         &lean::accounts_from_env(),
         &ctx.conn,
         d.task_id,
+        &build_env,
     );
     if let lean::Outcome::Skipped(why) = &lean {
         errln!("sr: lean settings skipped for {task_ref}: {why}");
+    }
+    let mut build = format!("{}; {}", sccache.start_line(), target.line());
+    match (&env_out, &d.placement) {
+        (lean::EnvOutcome::Skipped(why), _) => {
+            build.push_str(&format!("; not applied: {why}"));
+        }
+        (lean::EnvOutcome::Written, Placement::Agent { agent, .. }) if *agent != "claude" => {
+            build.push_str(&format!(
+                "; {agent} does not read .claude/settings.local.json, so it keeps ./target"
+            ));
+        }
+        (lean::EnvOutcome::Written, Placement::Terminal(_)) => {
+            build.push_str("; applies if the reused terminal runs Claude Code");
+        }
+        _ => {}
     }
     let mut cmd: Vec<String> = vec!["orchestration".into(), "worker-start".into()];
     match (d.retry, d.spec_path) {
@@ -1647,6 +1740,7 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
         dispatch_id: ws.dispatch_id,
         what,
         lean: lean.line(),
+        build,
     })
 }
 
