@@ -9017,6 +9017,37 @@ fn start_delivers_the_build_env_even_with_lean_off() {
 }
 
 #[test]
+fn a_later_lean_off_start_without_build_env_empties_the_env_only_file() {
+    let env = setup(false);
+    let bin = fake_sccache(&env);
+    let on = format!("sccache_bin = \"{}\"", bin.display());
+    let write_cfg = |sccache: &str| {
+        build_config(&env, &[format!("sccache = {sccache}"), on.clone()]);
+        let cfg = fs::read_to_string(env.root.join("config.toml")).unwrap();
+        fs::write(
+            env.root.join("config.toml"),
+            format!("{cfg}[lean]\nenabled = false\n"),
+        )
+        .unwrap();
+    };
+    write_cfg("true");
+    start_plain(&env, &[]);
+    assert_eq!(started_env(&env, 1)["RUSTC_WRAPPER"], bin.to_str().unwrap());
+
+    // The worker ends; the next start has sccache switched off.
+    write_cfg("false");
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "failed", "liveness": "exited"}]));
+    env.sr(&["task", "start", "T-1"]);
+    assert_eq!(started_env(&env, 2), Value::Null);
+    let wt = env
+        .repo
+        .join(".claude/worktrees/t-1/.claude/settings.local.json");
+    let text = fs::read_to_string(wt).unwrap();
+    assert!(!text.contains("RUSTC_WRAPPER"), "{text}");
+}
+
+#[test]
 fn start_records_a_per_task_target_dir_and_reuses_it() {
     let env = setup(true);
     let root = target_root(&env);

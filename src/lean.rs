@@ -344,7 +344,8 @@ pub fn prepare(
 }
 
 /// [`prepare`], also delivering `env` through the settings file's `env` object. With lean off
-/// and `env` given, the file holds only `env`; the lean outcome stays `Off`.
+/// and `env` given, the file holds only `env`; the lean outcome stays `Off`. With lean off and no
+/// `env`, a file sr wrote earlier is emptied so it cannot keep stale variables.
 pub fn prepare_with_env(
     worktree: &Path,
     cfg: &Lean,
@@ -353,7 +354,13 @@ pub fn prepare_with_env(
     task_id: i64,
     env: &[(String, String)],
 ) -> (Outcome, EnvOutcome) {
-    if !cfg.enabled && env.is_empty() {
+    if !cfg.enabled
+        && env.is_empty()
+        && !matches!(
+            claim(conn, task_id, &worktree.to_string_lossy()),
+            Ok(Some(_))
+        )
+    {
         return (Outcome::Off, EnvOutcome::Nothing);
     }
     let mut value = if cfg.enabled {
