@@ -17,6 +17,8 @@ Install with Homebrew (prebuilt for Apple silicon and Intel):
 brew install serubin/tap/overseer
 ```
 
+Every merge to `main` ships a release, versioned `YYYY.M.RUN` (see [Releases](#releases)).
+
 Or build the current `main` from source (needs Rust, which Homebrew installs):
 
 ```sh
@@ -42,6 +44,27 @@ ln -s "$PWD/skills/overseer-coordinator" ~/.claude/skills/overseer-coordinator
 
 `sr` also needs `orca` and `git` on `PATH`, and `gh` (signed in) for a repo whose done-when
 rule is `pr`.
+
+## Releases
+
+Merging to `main` ships; there is no manual step. [The release
+workflow](.github/workflows/release.yml) checks the commit (fmt, clippy, tests), builds both
+architectures, publishes a GitHub release and bumps `Formula/overseer.rb` in
+[Serubin/homebrew-tap](https://github.com/Serubin/homebrew-tap). It can also be run by hand on
+`main` (`gh workflow run release.yml --ref main`), which cuts a new release of the current
+commit.
+
+- **Version:** `YYYY.M.RUN`, for example `2026.12.57`: the UTC year and month the run was
+  created and the workflow's run number. The release is named `v<version>`. A build outside the
+  workflow, including `cargo install --path .` and `--HEAD`, reports `sr 0.0.0-dev`.
+- **Order:** one release runs at a time. GitHub keeps only one run waiting, so when several
+  merges land during a release, an intermediate run is cancelled before it starts. Its commit
+  ships with the next release and its number is skipped.
+- **Recovery:** use **Re-run failed jobs** on the failed run. It keeps the version and commit,
+  resumes a leftover draft, leaves a published release as it is, and never moves the tap to an
+  older version. GitHub allows re-runs for 30 days; after that, ship the next release instead.
+- **Tap token:** `TAP_GITHUB_TOKEN`, a fine-grained PAT with contents:write on the tap, is a
+  secret of the `tap` environment, which is restricted to `main`.
 
 ## Orca setup
 

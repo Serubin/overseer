@@ -13,10 +13,16 @@ use sr::done::DoneWhen;
 use sr::flow::{self, AdvanceArgs};
 use sr::{db, errln, pipeline::Role};
 
+/// Release builds set `SR_VERSION`; any other build reports the placeholder.
+const VERSION: &str = match option_env!("SR_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => "0.0.0-dev",
+};
+
 #[derive(Parser)]
 #[command(
     name = "sr",
-    version,
+    version = VERSION,
     about = "Overseer: coordinate Claude workers on top of Orca"
 )]
 struct Cli {
