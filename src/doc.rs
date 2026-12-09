@@ -1268,6 +1268,7 @@ fn start_reviewer(
             base_pin: None,
             head_sha: Some(&head),
             untracked_at_start: Some(&loose),
+            decision_snapshot_id: None,
         },
     )?;
     outln!(
@@ -1394,6 +1395,7 @@ fn start_writer(
             base_pin: None,
             head_sha: None,
             untracked_at_start: None,
+            decision_snapshot_id: None,
         },
     )
 }
@@ -1475,6 +1477,7 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
     }
     let raw = read_input(file, pipeline::MAX_REPORT_BYTES, "report")?;
     let report = pipeline::parse_review(&raw)?;
+    pipeline::check_decision_rows(&report, None)?;
     let pass = report.pass();
     let mut summary = format!(
         "{}: {}",

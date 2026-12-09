@@ -676,6 +676,7 @@ pub fn plan_amend_validation(
     );
     let sha = sha256::hex(body.as_bytes());
     record_cross(&tx, id, "coordinator", cross)?;
+    crate::decisions::record_chat(&tx, id, "plan amend-validation");
     let rev: i64 = tx.query_row(
         "SELECT coalesce(max(revision), 0) + 1 FROM plan WHERE task_id = ?1",
         params![id],
@@ -950,6 +951,7 @@ pub fn plan_show(
         v["task"] = Value::from(t.task_ref.clone());
         v["latest_revision"] = Value::from(latest);
         v["validation_diff"] = diff.as_ref().map_or(Value::Null, |(_, d)| diff_json(d));
+        v["decisions"] = serde_json::to_value(crate::decisions::view(&ctx.conn, id)?)?;
         if !summary {
             v["body"] = Value::from(p.body.clone());
         }
@@ -974,6 +976,9 @@ pub fn plan_show(
         for l in lines {
             outln!("     {l}");
         }
+    }
+    if let Some(d) = crate::decisions::view(&ctx.conn, id)? {
+        crate::decisions::print_view(&d);
     }
     if !summary {
         outln!("\n----- plan r{} -----\n{}", p.revision, p.body.trim_end());
@@ -1109,6 +1114,15 @@ pub fn plan_decide(
     };
     let tx = ctx.conn.transaction()?;
     record_cross(&tx, id, "coordinator", cross)?;
+    crate::decisions::record_chat(
+        &tx,
+        id,
+        if approve {
+            "plan approve"
+        } else {
+            "plan request-changes"
+        },
+    );
     let body = match note {
         Some(n) => format!("r{rev} sha256 {short}: {n}"),
         None => format!("r{rev} sha256 {short}"),
@@ -1375,6 +1389,7 @@ pub fn task_advance(ctx: &mut Ctx, task: &str, args: AdvanceArgs<'_>) -> Result<
     if t.kind == "doc" {
         crate::doc::check_can_advance(&t)?;
         record_cross(&ctx.conn, id, "coordinator", cross)?;
+        crate::decisions::record_chat(&ctx.conn, id, "task advance");
         return crate::doc::advance(
             ctx,
             &t,
@@ -1384,6 +1399,7 @@ pub fn task_advance(ctx: &mut Ctx, task: &str, args: AdvanceArgs<'_>) -> Result<
         );
     }
     record_cross(&ctx.conn, id, "coordinator", cross)?;
+    crate::decisions::record_chat(&ctx.conn, id, "task advance");
     advance(
         ctx,
         &t,
@@ -1591,6 +1607,7 @@ fn start_builder(
         base_pin: None,
         head_sha: None,
         untracked_at_start: None,
+        decision_snapshot_id: None,
     };
     let mut how = format!(
         "a fresh builder on {} effort {}",
@@ -1751,6 +1768,7 @@ fn start_reviewer(
     } else {
         None
     };
+    let prior_attempt = prior.as_ref().map(|(attempt, _)| *attempt);
     let last_reviewed = match prior {
         Some((_, last)) => {
             let (ancestor, _) = git::run_status(
@@ -1777,17 +1795,30 @@ fn start_reviewer(
     let rules = lean::rules(&cfg.lean)?;
     let info = t.info(&worktree, rules.as_deref());
     let round = rounds(facts, Role::Reviewer) + 1;
+    let full_base = git::run(Path::new(&worktree), &["merge-base", "HEAD", &pin.sha])
+        .with_context(|| format!("finding where {} left {}", t.task_ref, pin.refname))?;
     let base = match &last_reviewed {
         Some(last) => last.clone(),
-        None => git::run(Path::new(&worktree), &["merge-base", "HEAD", &pin.sha])
-            .with_context(|| format!("finding where {} left {}", t.task_ref, pin.refname))?,
+        None => full_base.clone(),
     };
+    let previous_review = last_reviewed.as_ref().and(prior_attempt);
+    let log = crate::decisions::prepare_review_log(ctx, t, previous_review)?;
     let spec_text = match &last_reviewed {
         Some(last) => {
             let findings = prior_findings_text(&ctx.conn, t.id, plan.id, &chain)?;
-            spec::render_re_reviewer(&info, &plan.info(), round, &findings, last, &head, &pin)?
+            spec::render_re_reviewer(
+                &info,
+                &plan.info(),
+                round,
+                &findings,
+                last,
+                &full_base,
+                &head,
+                &pin,
+                &log,
+            )?
         }
-        None => spec::render_reviewer(&info, &plan.info(), round, &base, &head, &pin)?,
+        None => spec::render_reviewer(&info, &plan.info(), round, &base, &head, &pin, &log)?,
     };
     let path = spec_path(ctx, t, &spec_text)?;
     let started = app::dispatch_worker(
@@ -1811,6 +1842,7 @@ fn start_reviewer(
             base_pin: Some(&pin),
             head_sha: Some(&head),
             untracked_at_start: Some(&loose),
+            decision_snapshot_id: Some(log.snapshot_id),
         },
     )?;
     outln!(
@@ -1904,6 +1936,7 @@ fn start_validator(
             base_pin: Some(&pin),
             head_sha: Some(&head),
             untracked_at_start: Some(&loose),
+            decision_snapshot_id: None,
         },
     )?;
     outln!(
@@ -2141,8 +2174,21 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
     let raw = read_input(file, pipeline::MAX_REPORT_BYTES, "report")?;
     let (pass, summary, body, steps) = if role == Role::Reviewer {
         let r = pipeline::parse_review(&raw)?;
+        let log = crate::decisions::snapshot_for_attempt(&ctx.conn, aid)?;
+        let keys: Option<Vec<String>> = log
+            .as_ref()
+            .map(|l| l.entries.iter().map(|e| e.key.clone()).collect());
+        pipeline::check_decision_rows(&r, keys.as_deref())?;
+        let decisions = match &log {
+            Some(l) if !l.entries.is_empty() => r.decisions_line(),
+            Some(l) => format!(
+                "none ({})",
+                l.no_log_reason.as_deref().unwrap_or("no decision log")
+            ),
+            None => "none (this review was started without a decision log)".to_owned(),
+        };
         let s = format!(
-            "{}: {}",
+            "{}: {}; decisions: {decisions}",
             if r.pass() { "pass" } else { "fail" },
             r.counts_line()
         );
@@ -2724,6 +2770,15 @@ pub fn validate_decide(ctx: &mut Ctx, d: ValidateDecide<'_>) -> Result<()> {
         );
     }
     record_cross(&tx, id, "coordinator", cross)?;
+    crate::decisions::record_chat(
+        &tx,
+        id,
+        if d.accept {
+            "validate accept"
+        } else {
+            "validate revise"
+        },
+    );
     let ev = store::add_event(&tx, id, None, kind, "coordinator", Some(&body), None)?;
     tx.execute(
         "INSERT INTO verdict_decision(verdict_id, decision, note, actor, event_id)
@@ -3122,6 +3177,15 @@ pub fn print_pipeline(v: &PipelineView) {
                     ser(&f.area),
                     f.location,
                     f.summary
+                );
+            }
+            for d in &rep.decisions {
+                outln!(
+                    "  decision {} {} at {} - {}",
+                    d.id,
+                    ser(&d.status),
+                    d.location,
+                    first_line(&d.evidence)
                 );
             }
         }

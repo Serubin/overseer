@@ -302,6 +302,8 @@ impl Env {
             .env("PATH", path_without_sccache())
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("SR_CLAUDE")
             .env_remove("SR_USAGE_GRACE_MS")
             .env_remove("SR_TASK")
             .env_remove("SR_WORKSPACE")
@@ -10091,5 +10093,622 @@ fn suspect_steps_surface_before_the_gate_and_clear_on_amendment() {
     assert!(
         env.sr(&["task", "show", "T-1"])
             .contains("suspect    step 2")
+    );
+}
+
+// ---- the user's decisions, mined from the coordinator chat (D-24) -------------------------
+
+const CHAT_SESSION: &str = "11111111-2222-4333-8444-555555555555";
+const CHAT_FIXTURE: &str = include_str!("fixtures/coordinator-chat.jsonl");
+
+/// Stands in for `claude -p`: counts calls, keeps its argv and stdin, then prints
+/// `claude_out.json` or fails when `claude_fail` exists.
+const FAKE_CLAUDE: &str = r#"#!/bin/sh
+n=$(($(cat "$FAKE_DIR/claude_calls" 2>/dev/null || echo 0) + 1)); echo $n > "$FAKE_DIR/claude_calls"
+printf '%s\n' "$@" > "$FAKE_DIR/claude_argv"
+cat > "$FAKE_DIR/claude_stdin"
+if [ -f "$FAKE_DIR/claude_fail" ]; then echo "claude: boom SECRET-STDERR" >&2; exit 1; fi
+cat "$FAKE_DIR/claude_out.json"
+"#;
+
+/// The miner's canned answer: entry 1 of the fixture and its AskUserQuestion answer (entry 6).
+const MINER_OUT: &str = r#"[{"type":"system","subtype":"init"},{"type":"result","is_error":false,"structured_output":{"decisions":[{"entry":1,"quote":"no polling"},{"entry":6,"quote":"Load at startup (no polling)"}]},"usage":{"input_tokens":10,"output_tokens":5}}]"#;
+
+impl Env {
+    /// Installs the fixture chat under the test HOME and the fake `claude`.
+    fn chat(&self) -> PathBuf {
+        let dir = self.root.join("home/.claude/projects/-proj");
+        fs::create_dir_all(&dir).unwrap();
+        let transcript = dir.join(format!("{CHAT_SESSION}.jsonl"));
+        fs::write(&transcript, CHAT_FIXTURE).unwrap();
+        let bin = self.root.join("claude");
+        fs::write(&bin, FAKE_CLAUDE).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(self.root.join("claude_out.json"), MINER_OUT).unwrap();
+        transcript
+    }
+
+    fn in_chat(&self, args: &[&str]) -> Output {
+        let claude = self.root.join("claude");
+        self.sr_in(
+            &self.repo,
+            args,
+            &[
+                ("CLAUDE_CODE_SESSION_ID", CHAT_SESSION),
+                ("SR_CLAUDE", claude.to_str().unwrap()),
+            ],
+        )
+    }
+
+    fn chat_sr(&self, args: &[&str]) -> String {
+        ok(&self.in_chat(args))
+    }
+
+    fn claude_calls(&self) -> u32 {
+        fs::read_to_string(self.root.join("claude_calls"))
+            .map(|s| s.trim().parse().unwrap())
+            .unwrap_or(0)
+    }
+
+    fn decision_keys(&self) -> Vec<String> {
+        let v: Value =
+            serde_json::from_str(&self.sr(&["decisions", "show", "T-1", "--json"])).unwrap();
+        v["in_force"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["key"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+/// T-1 (build) with its plan approved from the chat (when `chat`) and the build committed and
+/// reported, so `sr task advance T-1` starts review round 1.
+fn built_for_review(env: &Env, p: &mut Pipe, chat: bool) {
+    env.init();
+    let add = [
+        "task",
+        "add",
+        "Load advisories",
+        "--kind",
+        "build",
+        "--brief",
+        "Load the advisories.",
+    ];
+    if chat {
+        env.chat_sr(&add);
+    } else {
+        env.sr(&add);
+    }
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_b");
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, PLAN_MD).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    let sha = out.split("sha256 ").nth(1).unwrap()[..64].to_owned();
+    p.ask("ctx_fake1", "Plan r1 ready");
+    let approve = ["plan", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]];
+    if chat {
+        env.chat_sr(&approve);
+    } else {
+        env.sr(&approve);
+    }
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+}
+
+fn db_text(env: &Env, sql: &str) -> String {
+    db(env).query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+fn db_count(env: &Env, sql: &str) -> i64 {
+    db(env).query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+fn row_json(key: &str, status: &str) -> String {
+    format!(
+        r#"{{"id":"{key}","status":"{status}","evidence":"the plan says X","location":"plan"}}"#
+    )
+}
+
+#[test]
+fn user_decisions_review_round_trip() {
+    let env = setup(true);
+    env.chat();
+    let mut p = Pipe::new(&env, "T-1");
+    built_for_review(&env, &mut p, true);
+    let chats = db_count(&env, "SELECT count(*) FROM task_chat WHERE task_id = 1");
+    assert_eq!(
+        chats, 1,
+        "task add, plan approve and the rest record one chat"
+    );
+    assert_eq!(
+        db_text(&env, "SELECT session_id FROM task_chat"),
+        CHAT_SESSION
+    );
+
+    let out = env.chat_sr(&["task", "advance", "T-1"]);
+    assert!(out.contains("decisions 2 in force (mining ok"), "{out}");
+    assert_eq!(env.claude_calls(), 1);
+    let spec = fs::read_to_string(env.root.join("spec2.md")).unwrap();
+    let open = spec.find("<<<SR-DECISIONS-").expect(&spec);
+    let block = &spec[open..spec.find(">>>\n\nJudge").unwrap_or(spec.len())];
+    assert!(block.contains("\"no polling\""), "{block}");
+    assert!(block.contains("asked: \"Which loader design?\""), "{block}");
+    assert!(block.contains("2026-12-01T10:00:00.000Z"));
+    assert!(!block.contains("ASSISTANT-TEXT") && !block.contains("PASTED-SECRET"));
+    let keys = env.decision_keys();
+    assert_eq!(keys.len(), 2);
+
+    p.live("ctx_fake2", "term_r1");
+    let rows = |a: &str, b: &str| format!("[{},{}]", row_json(&keys[0], a), row_json(&keys[1], b));
+    let report = |result: &str, findings: &str, decisions: &str| {
+        format!(r#"{{"result":"{result}","findings":[{findings}],"decisions":{decisions}}}"#)
+    };
+    let blocker = format!(
+        r#"{{"severity":"blocker","area":"plan","location":"plan","summary":"the plan polls","decision":"{}"}}"#,
+        keys[0]
+    );
+    let e = refused(&p.submit("review", "ctx_fake2", CLEAN));
+    assert!(
+        e.contains("missing:"),
+        "a report without rows is rejected: {e}"
+    );
+    let e = refused(&p.submit(
+        "review",
+        "ctx_fake2",
+        &report(
+            "pass",
+            "",
+            &rows("kept", "kept").replace(&keys[1], "u-nope"),
+        ),
+    ));
+    assert!(e.contains("not a key"), "{e}");
+    let e = refused(&p.submit(
+        "review",
+        "ctx_fake2",
+        &report("pass", "", &rows("contradicted", "kept")),
+    ));
+    assert!(e.contains("`blocker` finding"), "{e}");
+    let out = ok(&p.submit(
+        "review",
+        "ctx_fake2",
+        &report("fail", &blocker, &rows("contradicted", "kept")),
+    ));
+    assert!(
+        out.contains("decisions: 1 kept, 1 contradicted, 0 not_addressed"),
+        "{out}"
+    );
+    p.done("ctx_fake2", "succeeded", false);
+    let t = env.task("T-1");
+    assert_eq!(t["pipeline"]["stage"], "review_failed");
+    assert_eq!(
+        t["pipeline"]["review"]["report"]["decisions"][0]["status"],
+        "contradicted"
+    );
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(
+        shown.contains(&format!("decision {} contradicted at plan", keys[0])),
+        "{shown}"
+    );
+    assert!(shown.contains("decisions  2 in force"), "{shown}");
+    assert!(shown.contains("\"no polling\""));
+    assert_eq!(
+        db_count(
+            &env,
+            "SELECT count(*) FROM attempt WHERE decision_snapshot_id IS NOT NULL"
+        ),
+        1
+    );
+}
+
+#[test]
+fn user_decisions_no_chat_reviews_normally() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    built_for_review(&env, &mut p, false);
+    let out = env.sr(&["task", "advance", "T-1"]);
+    assert!(
+        out.contains("decisions none (no coordinator chat is recorded"),
+        "{out}"
+    );
+    assert_eq!(env.claude_calls(), 0);
+    let spec = fs::read_to_string(env.root.join("spec2.md")).unwrap();
+    assert!(!spec.contains("<<<SR-DECISIONS-"));
+    assert!(
+        spec.contains(
+            "No decision log is available for this review (no coordinator chat is recorded"
+        )
+    );
+    p.live("ctx_fake2", "term_r1");
+    let rows = r#"{"result":"pass","findings":[],"decisions":[{"id":"u-1","status":"kept","evidence":"e","location":"plan"}]}"#;
+    assert!(refused(&p.submit("review", "ctx_fake2", rows)).contains("no decision log"));
+    let out = ok(&p.submit("review", "ctx_fake2", CLEAN));
+    assert!(
+        out.contains("decisions: none (no coordinator chat is recorded"),
+        "{out}"
+    );
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(
+        shown.contains("decisions  none (no coordinator chat is recorded for this task)"),
+        "{shown}"
+    );
+
+    // A chat whose transcript has since been deleted reviews normally too.
+    let env = setup(true);
+    let transcript = env.chat();
+    let mut p = Pipe::new(&env, "T-1");
+    built_for_review(&env, &mut p, true);
+    fs::remove_file(&transcript).unwrap();
+    let out = env.chat_sr(&["task", "advance", "T-1"]);
+    assert!(
+        out.contains("decisions none (the recorded chat transcript(s) could not be found"),
+        "{out}"
+    );
+    assert_eq!(env.claude_calls(), 0, "nothing to mine");
+    let spec = fs::read_to_string(env.root.join("spec2.md")).unwrap();
+    assert!(spec.contains("No decision log is available for this review (the recorded chat transcript(s) could not be found)"));
+    p.live("ctx_fake2", "term_r1");
+    let out = ok(&p.submit("review", "ctx_fake2", CLEAN));
+    assert!(
+        out.contains("decisions: none (the recorded chat transcript"),
+        "{out}"
+    );
+    let shown = env.sr(&["decisions", "show", "T-1", "--all"]);
+    assert!(shown.contains("no_transcript"), "{shown}");
+}
+
+#[test]
+fn user_decisions_worker_cannot_edit_or_register() {
+    let env = setup(true);
+    env.chat();
+    env.init();
+    env.sr(&["task", "add", "Load advisories", "--kind", "build"]);
+    env.in_chat(&["decisions", "mine", "T-1"]);
+    let mined_calls = env.claude_calls();
+    let claude = env.root.join("claude");
+    let worker_env = [
+        ("SR_TASK", "T-1"),
+        ("CLAUDE_CODE_SESSION_ID", CHAT_SESSION),
+        ("SR_CLAUDE", claude.to_str().unwrap()),
+    ];
+    let key = env.decision_keys().remove(0);
+    for args in [
+        vec!["decisions", "drop", "T-1", &key, "--reason", "x"],
+        vec![
+            "decisions",
+            "add",
+            "T-1",
+            "--quote",
+            "no polling",
+            "--reason",
+            "x",
+        ],
+        vec!["decisions", "restore", "T-1", &key],
+        vec!["decisions", "mine", "T-1"],
+    ] {
+        let e = refused(&env.sr_in(&env.repo, &args, &worker_env));
+        assert!(
+            e.contains("not a worker") && e.contains("SR_TASK=T-1"),
+            "{args:?}: {e}"
+        );
+    }
+    assert_eq!(env.decision_keys().len(), 2, "nothing changed");
+    assert_eq!(db_count(&env, "SELECT count(*) FROM decision_edit"), 0);
+    assert_eq!(
+        env.claude_calls(),
+        mined_calls,
+        "a refused mine never calls claude"
+    );
+
+    // Registration: a worker's session is not recorded; neither is a malformed id.
+    let before = db_count(&env, "SELECT count(*) FROM task_chat");
+    let other = "22222222-2222-4333-8444-555555555555";
+    ok(&env.sr_in(
+        &env.repo,
+        &["decisions", "show", "T-1"],
+        &[("SR_TASK", "T-1"), ("CLAUDE_CODE_SESSION_ID", other)],
+    ));
+    for bad in [
+        "../../x",
+        "*",
+        "11111111-2222-4333-8444-55555555555G",
+        "AAAAAAAA-2222-4333-8444-555555555555",
+    ] {
+        ok(&env.sr_in(
+            &env.repo,
+            &["decisions", "show", "T-1"],
+            &[("CLAUDE_CODE_SESSION_ID", bad)],
+        ));
+    }
+    assert_eq!(db_count(&env, "SELECT count(*) FROM task_chat"), before);
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    env.sr(&["task", "start", "T-1"]);
+    ok(&env.sr_in(
+        &wt,
+        &["decisions", "show", "T-1"],
+        &[("CLAUDE_CODE_SESSION_ID", other)],
+    ));
+    assert_eq!(db_count(&env, "SELECT count(*) FROM task_chat"), before);
+    let help = env.sr(&["decisions", "--help"]);
+    for sub in ["show", "mine", "drop", "add", "restore"] {
+        assert!(help.contains(sub), "{help}");
+    }
+}
+
+#[test]
+fn user_decisions_edits_record_actor() {
+    let env = setup(true);
+    env.chat();
+    env.init();
+    env.chat_sr(&["task", "add", "Load advisories", "--kind", "build"]);
+    let out = env.chat_sr(&["decisions", "mine", "T-1"]);
+    assert!(out.contains("T-1 mining ok"), "{out}");
+    let keys = env.decision_keys();
+    assert_eq!(keys.len(), 2);
+    let shown = env.sr(&["decisions", "show", "T-1"]);
+    assert!(
+        shown.contains("| We load at startup, no polling") || shown.contains("| no polling"),
+        "{shown}"
+    );
+    assert!(shown.contains("asked: Which loader design?"), "{shown}");
+
+    env.chat_sr(&[
+        "decisions",
+        "drop",
+        "T-1",
+        &keys[0],
+        "--reason",
+        "mis-mined",
+    ]);
+    assert_eq!(env.decision_keys(), [keys[1].clone()]);
+    assert!(
+        env.sr(&["task", "show", "T-1"])
+            .contains("decisions  1 in force")
+    );
+    let e = env.sr_err(&["decisions", "drop", "T-1", &keys[0], "--reason", "again"]);
+    assert!(e.contains("not in force"), "{e}");
+
+    env.chat_sr(&[
+        "decisions",
+        "add",
+        "T-1",
+        "--quote",
+        "never poll the feed",
+        "--at",
+        "2026-12-02T09:00:00Z",
+        "--reason",
+        "the miner missed it",
+    ]);
+    let added: Vec<String> = env.decision_keys();
+    assert_eq!(added.len(), 2);
+    let a_key = added.iter().find(|k| k.starts_with("a-")).unwrap().clone();
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(
+        shown.contains(&a_key)
+            && shown.contains("\"never poll the feed\"")
+            && shown.contains("2026-12-02T09:00:00Z"),
+        "{shown}"
+    );
+
+    env.chat_sr(&["decisions", "restore", "T-1", &keys[0]]);
+    assert_eq!(env.decision_keys().len(), 3);
+    let e = env.sr_err(&[
+        "decisions",
+        "add",
+        "T-1",
+        "--quote",
+        "x",
+        "--at",
+        "yesterday",
+        "--reason",
+        "r",
+    ]);
+    assert!(e.contains("UTC timestamp"), "{e}");
+    let e = env.sr_err(&["decisions", "add", "T-1", "--quote", "x", "--reason", " "]);
+    assert!(e.contains("--reason is empty"), "{e}");
+
+    // Edits from the CLI outside a chat are attributed to the CLI.
+    env.sr(&["decisions", "drop", "T-1", &a_key, "--reason", "by hand"]);
+    let conn = db(&env);
+    let actors: Vec<(String, String)> = conn
+        .prepare("SELECT action, actor FROM decision_edit ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let want = ["drop", "add", "restore", "drop"];
+    assert_eq!(
+        actors.iter().map(|a| a.0.as_str()).collect::<Vec<_>>(),
+        want
+    );
+    for (i, (_, actor)) in actors.iter().enumerate() {
+        let who = if i < 3 {
+            format!("chat {CHAT_SESSION}")
+        } else {
+            "cli".to_owned()
+        };
+        assert!(actor.starts_with(&who), "{actors:?}");
+    }
+    let all = env.sr(&["decisions", "show", "T-1", "--all"]);
+    assert!(
+        all.contains("edits:") && all.contains("mis-mined") && all.contains("dropped:"),
+        "{all}"
+    );
+    assert!(all.contains("minings:"), "{all}");
+}
+
+#[test]
+fn user_decisions_text_stays_out_of_events_and_ui() {
+    use std::io::{BufRead, Read, Write};
+    let env = setup(true);
+    env.chat();
+    let mut p = Pipe::new(&env, "T-1");
+    built_for_review(&env, &mut p, true);
+    let advance = env.chat_sr(&["task", "advance", "T-1"]);
+    let mined = env.chat_sr(&["decisions", "mine", "T-1"]);
+    let quote = "Load at startup (no polling)";
+    assert!(
+        !advance.contains(quote) && !advance.contains("no polling"),
+        "{advance}"
+    );
+    assert!(
+        mined.contains(quote),
+        "`decisions mine` prints the log, like show"
+    );
+
+    let events: String = {
+        let conn = db(&env);
+        conn.prepare("SELECT coalesce(body, '') || ' ' || actor FROM task_event")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n")
+    };
+    assert!(
+        !events.contains("no polling") && !events.contains("startup"),
+        "{events}"
+    );
+    assert!(
+        events.contains(CHAT_SESSION),
+        "chat_recorded names the session id"
+    );
+    assert!(
+        events.contains("2 decision(s)"),
+        "mining events carry counts"
+    );
+    let ev: Value = serde_json::from_str(&env.sr(&["task", "show", "T-1", "--json"])).unwrap();
+    let events_json = ev["events"].to_string();
+    assert!(!events_json.contains("no polling"));
+
+    let argv = fs::read_to_string(env.root.join("claude_argv")).unwrap();
+    for banned in [
+        "Nothing may poll",
+        "Load at startup",
+        "Load advisories",
+        CHAT_SESSION,
+    ] {
+        assert!(!argv.contains(banned), "argv leaked {banned}: {argv}");
+    }
+    for want in [
+        "-p",
+        "--safe-mode",
+        "--no-session-persistence",
+        "claude-haiku-5-5",
+        "--json-schema",
+    ] {
+        assert!(argv.contains(want), "{want}: {argv}");
+    }
+    let stdin = fs::read_to_string(env.root.join("claude_stdin")).unwrap();
+    assert!(stdin.contains("Nothing may poll") && stdin.contains("Load advisories"));
+    for banned in [
+        "ASSISTANT-TEXT",
+        "TOOL-RESULT-TEXT",
+        "PASTED-SECRET",
+        "UNCLOSED-PASTE",
+        "REMINDER-TEXT",
+        "COMPACT-SUMMARY-TEXT",
+        "SIDECHAIN-TEXT",
+        "META-TEXT",
+        "TEXTONLY-ANSWER",
+        "FAKE-ANSWER",
+        "PEER-TEXT",
+        "TASK-NOTIFICATION-TEXT",
+        "orchestration message",
+    ] {
+        assert!(!stdin.contains(banned), "stdin leaked {banned}");
+    }
+
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let mut cmd = env.cmd_in(&env.repo, &["ui", "--port", &port], &[]);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn().unwrap();
+    let mut first = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let path = first[first.find("/?t=").expect(&first)..].trim().to_owned();
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
+    write!(
+        s,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut page = String::new();
+    s.read_to_string(&mut page).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(
+        page.contains("Load advisories")
+            && !page.contains("no polling")
+            && !page.contains("startup")
+    );
+}
+
+#[test]
+fn user_decisions_cache_and_failure() {
+    let env = setup(true);
+    let transcript = env.chat();
+    let mut p = Pipe::new(&env, "T-1");
+    built_for_review(&env, &mut p, true);
+    env.chat_sr(&["decisions", "mine", "T-1"]);
+    assert_eq!(env.claude_calls(), 1);
+    let out = env.chat_sr(&["decisions", "mine", "T-1"]);
+    assert!(out.contains("mining cached"), "{out}");
+    assert_eq!(env.claude_calls(), 1, "an unchanged chat costs no call");
+    let keys = env.decision_keys();
+    assert_eq!(keys.len(), 2, "the cached result is the log");
+
+    // A new user message changes the input: one more call.
+    let mut chat = fs::read_to_string(&transcript).unwrap();
+    chat.push_str(r#"{"type":"user","uuid":"late-1","timestamp":"2026-12-02T08:00:00.000Z","origin":{"kind":"human"},"message":{"role":"user","content":"One more thing: keep it simple."}}"#);
+    chat.push('\n');
+    fs::write(&transcript, chat).unwrap();
+    env.chat_sr(&["decisions", "mine", "T-1"]);
+    assert_eq!(env.claude_calls(), 2);
+    assert_eq!(env.decision_keys(), keys, "stable keys across a re-mine");
+
+    // A failing claude falls back to the last good mining, and the review still starts.
+    let mut chat = fs::read_to_string(&transcript).unwrap();
+    chat.push_str(r#"{"type":"user","uuid":"late-2","timestamp":"2026-12-02T08:01:00.000Z","origin":{"kind":"human"},"message":{"role":"user","content":"And no new dependencies."}}"#);
+    chat.push('\n');
+    fs::write(&transcript, chat).unwrap();
+    fs::write(env.root.join("claude_fail"), "1").unwrap();
+    let out = env.chat_sr(&["task", "advance", "T-1"]);
+    assert!(
+        out.contains("2 in force") && out.contains("the latest attempt had no result"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("SECRET-STDERR"),
+        "claude's stderr is never kept"
+    );
+    assert_eq!(env.claude_calls(), 3);
+    let spec = fs::read_to_string(env.root.join("spec2.md")).unwrap();
+    assert!(spec.contains("<<<SR-DECISIONS-") && spec.contains("\"no polling\""));
+    assert!(
+        spec.contains("the latest mining attempt produced no result"),
+        "{spec}"
+    );
+    let all = env.sr(&["decisions", "show", "T-1", "--all"]);
+    assert!(
+        all.contains("failed") && all.contains("claude exited with"),
+        "{all}"
+    );
+    assert!(!all.contains("SECRET-STDERR"));
+    assert!(all.contains("stale"), "{all}");
+    assert_eq!(
+        starts(&env).len(),
+        2,
+        "the builder and the reviewer started"
     );
 }

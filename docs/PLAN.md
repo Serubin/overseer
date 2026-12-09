@@ -53,11 +53,12 @@ SQLite, WAL, `busy_timeout`, global at `~/.local/share/overseer/sr.db`.
 | `task_event` | append-only lifecycle log with actor |
 | `wait` | opened/closed by events; kind `dependency`, `user_input`, `external` |
 | `question` | structured: stake, options with consequences, recommendation, cost of waiting, technical |
-| `decision` | phase 3; tree per task, append-only, supersedes rather than edits |
+| `decision` | phase 3, not built; a per-task design-decision tree, append-only, supersedes rather than edits. Not the user-decision log of D-24 below |
 | `edge` | phase 2; task blocks task |
 | `plan` | build/debug plan revisions: text, sha256, VALIDATION steps (D-14) |
 | `plan_decision` | the user's approve / changes-requested per revision |
 | `verdict` | reviewer findings or validator step results, with the commit judged |
+| `task_chat`, `decision_mining`, `mined_decision`, `decision_edit`, `decision_snapshot` | the user's decisions mined from the coordinator chat for reviewers: chats seen per task, mining runs and their verified quotes, the user's drops and additions, and the log each review attempt was given (D-24) |
 
 Event tables are append-only, enforced by triggers. Status is derived: `done`/`canceled` from
 events; `needs_attention` on escalation or a tripped retry breaker; `failed` on a reported

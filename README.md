@@ -462,6 +462,43 @@ the writer, and later reviews are re-reviews of the delta between revisions (`sr
 up to `pipeline.max_failed_rounds`. Once a revision passes, no more reviews run. Approving a
 `--review` task whose review has not passed needs `--skip-review`, which the event records.
 
+### The user's decisions in review
+
+Reviewers also check the work against what you said in the coordinator chat. Every command a
+coordinator chat runs on a task (`task add|start|advance|bind`, `plan approve|request-changes`,
+`answer`, ...) records that chat's session id on the task. At the start of every review and
+re-review, `sr` reads your own messages from those chats' transcripts (never assistant text, tool
+results, pasted content or system reminders; the one exception is your answers to
+AskUserQuestion), has a tool-less `claude -p` call pick the decisions that bear on the task, and
+keeps only quotes that are verbatim spans of what you wrote. The reviewer gets them in a nonced
+block and reports each as `kept`, `contradicted` or `not_addressed` with the plan, code or commit
+line it relied on; a contradiction is a `blocker`. A task with no recorded chat, a deleted
+transcript or a failed mining still reviews and says no decision log was available.
+
+```sh
+sr decisions show T-1 [--all] [--json]          # the log in force; --all adds drops, edits, minings
+sr decisions mine T-1                            # mine now, to check the log before a review
+sr decisions drop T-1 u-3f2a9c0b71d4 --reason "that was about another task"
+sr decisions restore T-1 u-3f2a9c0b71d4
+sr decisions add T-1 --quote "no polling, load at startup" --at 2026-12-08T20:21:00Z --reason "missed"
+```
+
+The write commands are refused from a worker and record who made each change. `sr task show` and
+`sr plan show --summary` list the decisions in force and, for the latest review, one row per
+decision. Quotes are stored in `sr.db` and printed by those commands only; events and the status
+page carry counts and keys. `sr task advance` can wait on the model call. Settings:
+
+```toml
+[decisions]
+enabled = true                      # false: reviews run without a log
+model = "claude-haiku-5-5"          # the model that picks decisions; no tools
+effort = "low"
+timeout_secs = 180                  # 10 to 1800
+```
+
+The binary is `$SR_CLAUDE`, else `claude` on `PATH`. A plan that contradicts a decision is
+caught only at the first review, after the build. See D-24 in [docs/decisions.md](docs/decisions.md).
+
 ### Models per role
 
 Every worker start passes `--model` and `--effort` to Orca for its role, and records them on
@@ -990,6 +1027,8 @@ explicit `--port` fails if that port is taken.
 | `SR_ORCA` | the `orca` binary to run; else `orca.bin` from the config, else `orca` on `PATH` |
 | `SR_ORCA_WAIT_MS` | how long `sr init` and `sr task start` wait for Orca to see a worktree, in ms (default 15000) |
 | `SR_GH` | the `gh` binary to run |
+| `SR_CLAUDE` | the `claude` binary that mines the user's decisions (default `claude` on `PATH`) |
+| `CLAUDE_CODE_SESSION_ID` | set by Claude Code in a chat; coordinator commands record it on the task so reviews can read that chat's decisions |
 | `SR_CONFIG` | the config file with the model per role and the lean launch (default `$XDG_CONFIG_HOME/sr/config.toml`, else `~/.config/sr/config.toml`) |
 | `SR_USAGE_GRACE_MS` | how long after an attempt settles sr waits before reading its transcripts, in ms (default 60000) |
 | `SR_DETECT_MAX` | tasks automatic done detection checks per command (default 2; 0 turns it off) |

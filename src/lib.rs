@@ -8,6 +8,7 @@ pub mod bind;
 pub mod cleanup;
 pub mod config;
 pub mod db;
+pub mod decisions;
 pub mod detect;
 pub mod doc;
 pub mod done;
