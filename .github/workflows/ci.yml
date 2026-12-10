@@ -16,7 +16,7 @@ env:
 
 jobs:
   check:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
