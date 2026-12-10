@@ -207,12 +207,15 @@ impl Walk<'_> {
         proven: &mut Proven,
         refused: &mut Vec<String>,
     ) -> Result<(), String> {
-        let mut stack = vec![(self.entry_rel.to_owned(), dest.to_owned())];
-        while let Some((rel, dst)) = stack.pop() {
+        let mut stack = vec![(
+            self.entry_rel.to_owned(),
+            self.wt.join(self.entry_rel),
+            dest.to_owned(),
+        )];
+        while let Some((rel, src, dst)) = stack.pop() {
             if refused.len() >= MAX_REFUSALS {
                 break;
             }
-            let src = self.wt.join(&rel);
             let sm = std::fs::symlink_metadata(&src)
                 .map_err(|e| format!("could not read {}: {e}", src.display()))?;
             let dm = match std::fs::symlink_metadata(&dst) {
@@ -239,7 +242,7 @@ impl Walk<'_> {
                 names.sort();
                 for n in names.into_iter().rev() {
                     let n_s = n.to_string_lossy();
-                    stack.push((format!("{rel}/{n_s}"), dst.join(&n)));
+                    stack.push((format!("{rel}/{n_s}"), src.join(&n), dst.join(&n)));
                 }
             } else if ft.is_symlink() {
                 if !dm.file_type().is_symlink() {
@@ -359,4 +362,34 @@ fn fill(f: &mut std::fs::File, buf: &mut [u8], p: &Path) -> Result<usize, String
         }
     }
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn a_non_utf8_name_is_compared_as_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wt, root) = (dir.path().join("wt"), dir.path().join("root"));
+        let bad = OsStr::from_bytes(b"a\xff");
+        let sibling = "a\u{FFFD}";
+        std::fs::create_dir_all(&root).unwrap();
+        for name in [bad, OsStr::new(sibling)] {
+            std::fs::write(root.join(name), "sib").unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::create_dir_all(wt.join("x")).unwrap();
+        std::fs::write(wt.join("x").join(bad), "real").unwrap();
+        std::fs::write(wt.join("x").join(sibling), "sib").unwrap();
+        let d = Durable {
+            source: "x/".into(),
+            dest: Some(root.clone()),
+            shown: String::new(),
+        };
+        let got = verify(&wt, &[(&d, "x/")]);
+        assert!(matches!(got, Verdict::Refused(_)), "{got:?}");
+    }
 }
