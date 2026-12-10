@@ -585,6 +585,13 @@ fn checkout(
             root.display()
         );
     }
+    if std::fs::symlink_metadata(&dest).is_ok() && !plain_below(&root, &dest) {
+        bail!(
+            "refusing the scratch path {}: it is not a plain directory under {}",
+            dest.display(),
+            root.display()
+        );
+    }
     if dest.join(".git").is_dir() {
         let here = git::run(&dest, &["rev-parse", "HEAD"])?;
         if here != sha {

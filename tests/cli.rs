@@ -11348,6 +11348,24 @@ fn adjudication_rerun_never_touches_task_worktree() {
 }
 
 #[test]
+fn adjudication_rerun_refuses_a_symlinked_scratch_side() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    adjudicating(&env, &mut p, FAIL_SECOND);
+    // A step run at head replaces the base side with a link to the main checkout.
+    let link = format!("ln -s {} ../base", env.repo.display());
+    ok(&p.in_wt(&exec_args("ctx_fake4", "2", "head", &[&link])));
+    let base = env.root.join("data/scratch/adjudicate/T-1/a4/base");
+    assert!(base.symlink_metadata().unwrap().file_type().is_symlink());
+    let e = refused(&p.in_wt(&exec_args("ctx_fake4", "2", "base", &["touch planted"])));
+    assert!(e.contains("not a plain directory"), "{e}");
+    assert!(
+        !env.repo.join("planted").exists(),
+        "the step never ran in the main checkout"
+    );
+}
+
+#[test]
 fn adjudication_is_rejected_when_the_task_worktree_changed() {
     let env = setup(true);
     let mut p = Pipe::new(&env, "T-1");
