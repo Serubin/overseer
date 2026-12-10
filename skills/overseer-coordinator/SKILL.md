@@ -150,7 +150,8 @@ or stale counts as ended), then rerun with
 `sr task cleanup T-3 --worker-ended`; sr records that you confirmed it. Only pass
 `--worker-ended` once you know the worker is gone, never to get past a block. The
 worktree is also kept when it holds ignored files other than ignored build directories
-(an ignored `.env` or notes file, even inside a tracked `build/`), or a nested git repo under
+(an ignored `.env` or notes file, even inside a tracked `build/`; an ignored dir declared in
+`cleanup.durable` is the exception, see below), or a nested git repo under
 any ignored path (such as `build/_deps/foo`), and the worktree and branch
 are kept, with the step failed, when fetching what the rule needs fails or `gh` cannot be asked. The branch is kept while any worktree is rebasing it,
 including as an `--update-refs` target, or when that cannot be checked. `--keep-worktree` keeps the worktree, branch and trust but
@@ -160,6 +161,17 @@ and the like; never other ignored files) and reports the space freed; the next b
 starts from scratch. Each step appears in `sr task show` as a `cleanup_*` event with the
 reason anything was kept; once you have dealt with the reason, rerun it with
 `sr task cleanup T-3`.
+
+**Investigation dirs (D-25).** A worker's `investigations/<dir>` is ignored, so it would keep
+the worktree for good. `cleanup.durable` (default `["investigations/=~/investigations"]`, a
+list you edit by hand in `config.toml`; `[]` turns it off) lets cleanup remove the worktree
+once every file under that dir exists at the destination, byte-identical or edited there
+after the copy. For misc and investigation tasks, copy `investigations/<dir>` to the
+destination (`cp -r`, not `cp -p`, so the copy gets its own timestamps) **before**
+`sr task done`. If cleanup kept the worktree with `ignored files with no verified durable
+copy`, fix what it names (a missing file, a destination that is older or was created before
+the worker's last edit), then rerun `sr task cleanup T-3`. sr only reads the destination; it
+never copies for you.
 
 A step that kept something on purpose (`skipped`) leaves the exit status at 0. A step that
 errored (`failed`: Orca or `gh` unreachable, a fetch that failed or timed out, a malformed

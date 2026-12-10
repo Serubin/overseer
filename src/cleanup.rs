@@ -12,7 +12,7 @@ use crate::done::{self, DoneWhen, Gate, Uncheckable, Verdict};
 use crate::orca::Orca;
 use crate::reclaim::{self, Inodes, is_build_output, list_some, nested_repos};
 use crate::status::AttemptFacts;
-use crate::{git, lean, orca, store, trust};
+use crate::{durable, git, lean, orca, store, trust};
 
 /// The repo state files that mean a git operation is still in progress in a worktree.
 const IN_PROGRESS: [&str; 6] = [
@@ -381,6 +381,9 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
                 gate,
                 opts.expect_tip.as_deref(),
                 claim.as_ref(),
+                &crate::config::load()
+                    .map(|c| c.cleanup.durable)
+                    .map_err(|e| format!("{e:#}")),
             ) {
                 Ok(Ok(d)) => {
                     if let Err(e) = lean::forget(conn, id, &worktree) {
@@ -1308,6 +1311,7 @@ fn remove_worktree(
     gate: &Gate,
     expect: Option<&str>,
     lean: Option<&lean::Claim>,
+    durable: &Result<Vec<crate::config::Durable>, String>,
 ) -> Result<Result<String, Hold>> {
     let wt = Path::new(worktree);
     let dirty = git::run(wt, &["status", "--porcelain=v1", "--untracked-files=all"])?;
@@ -1366,11 +1370,41 @@ fn remove_worktree(
             kept.push(entry.to_owned());
         }
     }
+    let mut copies = Vec::new();
     if !kept.is_empty() {
-        return Ok(Err(Hold::Keep(format!(
-            "ignored files that are not build output: {}",
-            list_some(&kept)
-        ))));
+        let declared = match durable {
+            Ok(d) => d.as_slice(),
+            Err(e) => {
+                return Ok(Err(Hold::Error(format!(
+                    "could not load the config to find durable copies: {e}"
+                ))));
+            }
+        };
+        let (mut candidates, mut undeclared) = (Vec::new(), Vec::new());
+        for entry in &kept {
+            match durable::declaring(declared, entry) {
+                Some(d) if durable::source_is_eligible(wt, &d.source)? => {
+                    candidates.push((d, entry.as_str()));
+                }
+                _ => undeclared.push(entry.clone()),
+            }
+        }
+        if !undeclared.is_empty() {
+            return Ok(Err(Hold::Keep(format!(
+                "ignored files that are not build output: {}",
+                list_some(&undeclared)
+            ))));
+        }
+        match durable::verify(wt, &candidates) {
+            durable::Verdict::Copied(p) => copies = p,
+            durable::Verdict::Refused(why) => {
+                return Ok(Err(Hold::Keep(format!(
+                    "ignored files with no verified durable copy: {}",
+                    list_some(&why)
+                ))));
+            }
+            durable::Verdict::Failed(why) => return Ok(Err(Hold::Error(why))),
+        }
     }
     git::run(repo, &["worktree", "remove", worktree])
         .context("git worktree remove (without --force)")?;
@@ -1380,6 +1414,10 @@ fn remove_worktree(
     }
     if lean_deleted {
         detail.push_str("; sr lean settings deleted");
+    }
+    if !copies.is_empty() {
+        let parts: Vec<String> = copies.iter().map(durable::Proven::describe).collect();
+        detail.push_str(&format!("; durable copies verified: {}", parts.join("; ")));
     }
     Ok(Ok(detail))
 }
@@ -2097,6 +2135,7 @@ mod tests {
             &gate,
             None,
             claim.as_ref(),
+            &Ok(Vec::new()),
         )
     }
 

@@ -1062,3 +1062,54 @@ except to add a `Superseded by` line.
   before approval; the log for the planner, builder, validator or doc reviewers (D-18);
   sandboxing a reviewer from transcripts; chats `sr` never saw a command from; redacting
   secrets inside a decision.
+
+## D-25: Cleanup removes ignored directories that already have a durable copy
+
+- **Date:** 2026-12-10
+- **Decision:** `remove_worktree` no longer keeps a worktree for an ignored directory declared
+  in `cleanup.durable` when every file under it is proven present at the destination. The
+  setting is a list of `"<worktree-relative dir>=<absolute dir>"` in `config.toml`, edited by
+  hand; the default is `["investigations/=~/investigations"]`, and a file value replaces it
+  (`[]` turns the feature off). Config load rejects sources that are not normalised, contain
+  `.git` in any case, or overlap, and destinations that are not absolute or contain `..`; an
+  unusable `$HOME` makes a `~` entry declare nothing.
+  - **Eligible.** An ignored entry under a declared source that an ignore rule matches itself
+    and that holds no tracked file. Classified after lean-owned and build output; everything
+    before it (dirty tree, in-progress git operation, expected HEAD, gate, nested repos) runs
+    first and is unchanged, so a copy never stands in for committed or pushed work.
+  - **Proof, per path.** The destination root is canonicalised once; it must exist, be a
+    directory and lie outside the worktree. Trees are walked with `symlink_metadata`. A
+    directory needs a directory. A symlink needs a symlink with the same target. A regular
+    file needs a regular file with another `(st_dev, st_ino)` and either the same bytes, or
+    different bytes with destination mtime greater than the source's, destination birth time
+    greater than the source's mtime, and neither mtime more than 2 s in the future. Anything
+    else, including FIFOs, a missing destination path or a filesystem with no birth time,
+    keeps the worktree with `ignored files with no verified durable copy: <paths and why>`.
+    An unreadable path is a `failed` step.
+  - **Output.** The removal detail adds `durable copies verified: <dir> → <root> (N identical,
+    M newer at the destination: <paths>)`. The removal is still `git worktree remove` without
+    `--force`. Reclaim and `sr gc` never delete these entries; only a whole-worktree removal
+    does.
+  - **T-105.** Bulk cleanup and the sweep re-run `cleanup::run`, so they inherit the check.
+- **Why:** Investigation briefs make workers keep `investigations/<dir>` in the worktree (the
+  worker spec confines writes to it). It is ignored and not build output, so cleanup refused,
+  every time: 7 of 16 leaked dual-write worktrees were this, each already copied to
+  `~/investigations` by the coordinator.
+- **Why birth time as well as mtime:** Destination mtime alone would accept this sequence: the
+  coordinator copies, the worker edits the source, someone edits the destination; the
+  worker's last edit would be lost. A destination created after the source's last
+  modification was copied from its final state, so any difference is a later edit made only at
+  the destination.
+- **Rejected:** Workers writing straight to `~/investigations` needs the worker spec's
+  worktree-only rule relaxed, lets concurrent workers collide and leaves sr unable to tell
+  whether the work it deletes went anywhere. Having sr copy out then remove makes sr write
+  into `~` and needs a merge policy for a destination that exists and differs; it can be added
+  later as an explicit `--copy-out` into a non-existent destination, followed by the same proof.
+- **Risks:** An editor that saves by writing a new file and renaming it over the destination
+  resets its birth time, so the sequence above would pass; every file accepted as newer is
+  named in the event, so it can be audited. Whoever can write the destination can forge
+  "identical" by writing the same bytes, which equals having the copy. A file changed between
+  the check and `git worktree remove` is a window cleanup already has for build output.
+- **Out of scope:** Workers writing outside the worktree, sr copying content out, Bazel
+  symlinks, spr PR detection, the retry sweep and stale records of worktrees removed by hand
+  (T-105).

@@ -12,6 +12,7 @@ pub mod decisions;
 pub mod detect;
 pub mod doc;
 pub mod done;
+pub mod durable;
 pub mod flow;
 pub mod gc;
 pub mod git;
