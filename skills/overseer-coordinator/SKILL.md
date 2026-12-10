@@ -62,6 +62,12 @@ config (`sr config show`) controls it: `sr config set lean.enabled false` turns 
 `lean.claude_md exclude` needs a `lean.worker_rules` file. Do not edit the file; cleanup keeps a
 worktree whose lean file changed.
 
+**Stop gate.** The same file registers a Stop hook (`sr worker-hook stop`) that blocks a worker
+from ending its turn until it has sent `worker_done`, asked through Orca, or submitted its plan,
+doc, review or validation. The start prints `hooks     on|off|skipped: <why>` under the `lean`
+line; `sr config set hooks.enabled false` turns it off. A worker in a reused terminal is gated
+only if that session started with the file.
+
 `sr task show T-3` lists each attempt with its role, model, effort and token usage, and a task
 total. `sr stats` totals usage for this workspace by task, role, model and lean launch (`--all`,
 `--since YYYY-MM-DD`, `--json`); its weighted column is relative to the input price, not

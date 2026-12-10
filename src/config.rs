@@ -95,6 +95,8 @@ const BUILD: &str = "build";
 const BUILD_BOOLS: [&str; 2] = ["auto_reclaim", "sccache"];
 const BUILD_PATHS: [&str; 3] = ["target_root", "sccache_bin", "sccache_dir"];
 const SIZE_KEY: &str = "sccache_cache_size";
+const HOOKS: &str = "hooks";
+const HOOKS_KEYS: [&str; 1] = ["enabled"];
 const ORCA: &str = "orca";
 const ORCA_KEYS: [&str; 1] = ["bin"];
 const ADJUDICATE: &str = "adjudicate";
@@ -444,6 +446,18 @@ fn check_cleanup(file: &str, item: &Item) -> Result<()> {
     Ok(())
 }
 
+/// The `[hooks]` section: the Claude Code hooks sr registers for its workers. See `crate::hook`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hooks {
+    pub enabled: bool,
+}
+
+impl Default for Hooks {
+    fn default() -> Self {
+        Hooks { enabled: true }
+    }
+}
+
 /// The `[build]` section: automatic reclaim, per-task Rust target directories and sccache. An
 /// empty string is an unset path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -692,6 +706,8 @@ pub struct Config {
     lean_entries: Vec<Entry>,
     pub cleanup: Cleanup,
     cleanup_entries: Vec<Entry>,
+    pub hooks: Hooks,
+    hooks_entries: Vec<Entry>,
     pub build: Build,
     /// `orca.bin`; empty when unset.
     pub orca_bin: String,
@@ -738,6 +754,7 @@ impl Config {
         ));
         out.extend(self.lean_entries.iter().cloned());
         out.extend(self.cleanup_entries.iter().cloned());
+        out.extend(self.hooks_entries.iter().cloned());
         out.extend(self.build_entries.iter().cloned());
         out.extend(self.decisions_entries.iter().cloned());
         out.extend(self.adjudicate_entries.iter().cloned());
@@ -821,6 +838,7 @@ fn load_with_home(path: &Path, home: Option<std::ffi::OsString>) -> Result<Confi
     };
     let (lean, lean_entries) = load_lean(&doc);
     let (cleanup, cleanup_entries) = load_cleanup(&doc, usable_home(home).as_deref());
+    let (hooks, hooks_entries) = load_hooks(&doc);
     let (build, orca_bin, build_entries) = load_build(&doc);
     let (decisions, decisions_entries) = load_decisions(&doc);
     let (adjudicate, adjudicate_entries) = load_adjudicate(&doc);
@@ -834,6 +852,8 @@ fn load_with_home(path: &Path, home: Option<std::ffi::OsString>) -> Result<Confi
         lean_entries,
         cleanup,
         cleanup_entries,
+        hooks,
+        hooks_entries,
         build,
         orca_bin,
         build_entries,
@@ -941,6 +961,29 @@ fn load_lean(doc: &DocumentMut) -> (Lean, Vec<Entry>) {
         Entry::list(key("deny_mcp"), &lean.deny_mcp, src("deny_mcp")),
     ];
     (lean, entries)
+}
+
+/// The `[hooks]` settings and one entry per key; `parse` has already checked the types.
+fn load_hooks(doc: &DocumentMut) -> (Hooks, Vec<Entry>) {
+    let item = doc
+        .get(HOOKS)
+        .and_then(|i| i.as_table_like())
+        .and_then(|t| t.get("enabled"));
+    let mut hooks = Hooks::default();
+    if let Some(v) = item.and_then(Item::as_bool) {
+        hooks.enabled = v;
+    }
+    let source = if item.is_some() {
+        Source::File
+    } else {
+        Source::Default
+    };
+    let entries = vec![Entry::scalar(
+        format!("{HOOKS}.enabled"),
+        hooks.enabled.to_string(),
+        source,
+    )];
+    (hooks, entries)
 }
 
 /// The `[build]` and `[orca]` settings and one entry per key; `parse` has already checked them.
@@ -1133,6 +1176,10 @@ fn parse(path: &Path, text: &str) -> Result<DocumentMut> {
             check_cleanup(&file.to_string(), item)?;
             continue;
         }
+        if section == HOOKS {
+            check_hooks(&file.to_string(), item)?;
+            continue;
+        }
         if section == BUILD {
             check_build(&file.to_string(), item)?;
             continue;
@@ -1155,7 +1202,7 @@ fn parse(path: &Path, text: &str) -> Result<DocumentMut> {
             &ROLE_KEYS
         } else {
             bail!(
-                "{file}: unknown section `{section}`; known: {}, {COORDINATOR}, {PIPELINE}, {LEAN}, {CLEANUP}, {BUILD}, {ORCA}, {DECISIONS}, {ADJUDICATE}",
+                "{file}: unknown section `{section}`; known: {}, {COORDINATOR}, {PIPELINE}, {LEAN}, {CLEANUP}, {HOOKS}, {BUILD}, {ORCA}, {DECISIONS}, {ADJUDICATE}",
                 ConfigRole::ALL.map(ConfigRole::as_str).join(", ")
             );
         };
@@ -1241,6 +1288,24 @@ fn check_lean(file: &str, item: &Item) -> Result<()> {
                     .join(", ")
             ),
         }
+    }
+    Ok(())
+}
+
+fn check_hooks(file: &str, item: &Item) -> Result<()> {
+    let table = item
+        .as_table_like()
+        .with_context(|| format!("{file}: `{HOOKS}` must be a table"))?;
+    for (key, value) in table.iter() {
+        if !HOOKS_KEYS.contains(&key) {
+            bail!(
+                "{file}: unknown key `{HOOKS}.{key}`; known in [{HOOKS}]: {}",
+                HOOKS_KEYS.join(", ")
+            );
+        }
+        value
+            .as_bool()
+            .with_context(|| format!("{file}: `{HOOKS}.{key}` must be true or false"))?;
     }
     Ok(())
 }
@@ -1504,6 +1569,7 @@ pub fn known_keys() -> Vec<String> {
     keys.extend(COORDINATOR_KEYS.map(|(k, _)| format!("{COORDINATOR}.{k}")));
     keys.push(format!("{PIPELINE}.{MAX_ROUNDS_KEY}"));
     keys.extend(LEAN_SCALARS.map(|k| format!("{LEAN}.{k}")));
+    keys.extend(HOOKS_KEYS.map(|k| format!("{HOOKS}.{k}")));
     keys.extend(
         BUILD_BOOLS
             .iter()
@@ -1594,6 +1660,12 @@ pub fn set(path: &Path, key: &str, value: &str) -> Result<()> {
                 toml_edit::value(value)
             }
         }
+    } else if section == HOOKS {
+        toml_edit::value(match value {
+            "true" => true,
+            "false" => false,
+            _ => bail!("`{key}`: must be true or false (got {value:?})"),
+        })
     } else if section == LEAN {
         match field {
             "enabled" => toml_edit::value(match value {
@@ -1689,7 +1761,7 @@ mod tests {
             assert_eq!(s.source_label(), "default");
         }
         let e = c.entries();
-        assert_eq!(e.len(), 37);
+        assert_eq!(e.len(), 38);
         assert!(e.iter().all(|e| e.source == Source::Default));
         assert_eq!(e[12].key, "coordinator.subagent_model");
         assert_eq!(e[12].value, "claude-sonnet-5-5");
@@ -2120,6 +2192,63 @@ mod tests {
             );
         }
         assert_eq!(std::fs::read_to_string(&p).unwrap(), before);
+    }
+
+    #[test]
+    fn hooks_enabled_defaults_on_and_is_set_and_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        let c = load_from(&p).unwrap();
+        assert!(c.hooks.enabled);
+        let shown = c
+            .entries()
+            .into_iter()
+            .find(|e| e.key == "hooks.enabled")
+            .unwrap();
+        assert_eq!(
+            (shown.value.as_str(), shown.source),
+            ("true", Source::Default)
+        );
+        assert!(known_keys().contains(&"hooks.enabled".to_owned()));
+
+        set(&p, "hooks.enabled", "false").unwrap();
+        let c = load_from(&p).unwrap();
+        assert!(!c.hooks.enabled);
+        let shown = c
+            .entries()
+            .into_iter()
+            .find(|e| e.key == "hooks.enabled")
+            .unwrap();
+        assert_eq!(
+            (shown.value.as_str(), shown.source),
+            ("false", Source::File)
+        );
+        assert!(
+            std::fs::read_to_string(&p)
+                .unwrap()
+                .contains("enabled = false")
+        );
+    }
+
+    #[test]
+    fn a_bad_hooks_value_or_key_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        let e = format!("{:#}", set(&p, "hooks.enabled", "maybe").unwrap_err());
+        assert!(
+            e.contains("`hooks.enabled`") && e.contains("true or false"),
+            "{e}"
+        );
+        assert!(!p.exists());
+        let e = err("[hooks]\nenabled = \"yes\"\n");
+        assert!(e.contains("`hooks.enabled` must be true or false"), "{e}");
+        let e = err("[hooks]\nstop = true\n");
+        assert!(
+            e.contains("unknown key `hooks.stop`") && e.contains("enabled"),
+            "{e}"
+        );
+        let e = err("hooks = 1\n");
+        assert!(e.contains("`hooks` must be a table"), "{e}");
     }
 
     #[test]

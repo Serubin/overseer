@@ -21,6 +21,7 @@ pub mod gate;
 pub mod gc;
 pub mod git;
 pub mod hint;
+pub mod hook;
 pub mod ingest;
 pub mod lean;
 pub mod orca;

@@ -1991,6 +1991,7 @@ pub(crate) fn start_builder(
         started.dispatch_id
     );
     outln!("lean      {}", started.lean);
+    outln!("hooks     {}", started.hooks);
     outln!("build     {}", started.build);
     Ok(BuilderStart {
         attempt_id: started.attempt_id,
@@ -2203,6 +2204,7 @@ fn start_reviewer(
         started.dispatch_id
     );
     outln!("lean      {}", started.lean);
+    outln!("hooks     {}", started.hooks);
     outln!("build     {}", started.build);
     Ok(())
 }
@@ -2295,6 +2297,7 @@ fn start_validator(
         started.dispatch_id
     );
     outln!("lean      {}", started.lean);
+    outln!("hooks     {}", started.hooks);
     outln!("build     {}", started.build);
     Ok(())
 }
