@@ -436,6 +436,7 @@ mod tests {
             title: title.into(),
             kind: "build".into(),
             suspect_steps: Vec::new(),
+            waived_steps: Vec::new(),
             status,
             repo: "/r".into(),
             workspace: "/r".into(),

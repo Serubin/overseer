@@ -702,6 +702,10 @@ except to add a `Superseded by` line.
   passes the gate or skips the cap. `sr` cannot authenticate its caller, so the accept and
   revise checks stop role confusion, not a worker set on forging a decision (as in D-14).
 
+- **Superseded by:** D-25 in part: a validator's `step_invalid` no longer goes straight to the
+  user. It is adjudicated like any non-passing step, and only an `unsure` ruling or too
+  little real signal reaches the user.
+
 ## D-20: Tasks can bind to the calling chat's run
 
 - **Date:** 2026-12-01
@@ -888,6 +892,10 @@ except to add a `Superseded by` line.
   confusion, not a forged call. Flag evidence is worker text; it is size-capped, shown as
   untrusted and only ever holds the gate until the coordinator acts.
 
+- **Superseded by:** D-25 in part: a VALIDATION amendment an adjudicator writes under
+  fix-the-step does not wait for the user's approval, within the limits D-25 sets; an
+  adjudicated gate's real failed round counts on every revision of the chain.
+
 ## D-23: Reclaiming build output automatically, and Rust caches on the cache disk
 
 - **Date:** 2026-12-07
@@ -1062,3 +1070,119 @@ except to add a `Superseded by` line.
   before approval; the log for the planner, builder, validator or doc reviewers (D-18);
   sandboxing a reviewer from transcripts; chats `sr` never saw a command from; redacting
   secrets inside a decision.
+
+
+## D-25: Adjudicating failed validation steps
+
+- **Date:** 2026-12-10
+- **Decision:** Amends D-19 and D-22; neither is superseded as a whole. Before a failed
+  validation goes to the builder or the user, a fresh `adjudicator` worker rules on each
+  non-passing step. This records the user's two decisions of 2026-12-09: "I would like the
+  LLM to handle that and decide when a validation failure is real vs when its not real", and,
+  when a failure is not real, "LLM should decide whether to waive and continue or waive +
+  autofix step. Depending the context."
+  - **Flow.** A validator verdict with any step that is not `pass` (`fail`, `step_invalid` or
+    the new `refused`) stops at stage `awaiting_adjudication` (status `review`), ahead of the
+    round cap like `step_invalid`. `sr task advance` then either records waivers carried
+    forward, with no worker, or starts the adjudicator: stage `adjudicating`, and
+    `adjudication_incomplete` when it ends without a ruling. An adjudicator that ends without a
+    ruling counts toward the three no-verdict attempts like a reviewer or validator. Config:
+    `[adjudicate] enabled` (default true), `max_auto_amendments` (default 2, range 0 to 10) and
+    `rerun_timeout_secs` (default 1800, range 60 to 7200), and the role `adjudicator` (default
+    `claude-opus-5-5`, `high`). With `enabled = false` the flow is exactly D-19 and D-22, and
+    verdicts written before this change are never adjudicated (`verdict.refused_steps` is NULL).
+  - **Rulings.** Each step gets `real` (the change caused it; it goes to the builder as
+    before), `not_real` or `unsure`. A `not_real` ruling has a reason, `gate_cannot_run`,
+    `fails_at_base`, `step_wrong` or `external_change`, and an action, `waive` or `fix`.
+    The next stage is the first that applies: any `unsure`, or only waivers with too little
+    real signal, is `step_invalid` and goes to the user; any `real` is `validation_failed`
+    and the builder gets only the real steps; any `fix` is applied by an automatic
+    amendment, so `awaiting_validation` and the gate reruns on the new steps; only waivers,
+    with enough signal, is `ready`. A fix ruling is applied even when a real step sits beside
+    it, and the real failure is kept: the gate verdict stays in force on its older revision
+    until the builder has been sent it.
+  - **Evidence, not only judgement.** `sr adjudicate exec --dispatch --step N --at base|head --
+    <command>` reruns a step in a shared clone under `<sr data dir>/scratch/adjudicate/T-n/a<attempt>/`
+    at the validator's pinned base (D-19) or the judged HEAD. It never touches the task
+    worktree, creates no git worktree, takes no hooks or config from the repo, and refuses a
+    scratch path that is not a plain directory under its root. The row, `adjudication_rerun`, holds the command,
+    exit status, a first 2 KiB and last 6 KiB excerpt and a hash of the full output with the
+    checkout path masked; the worker sees it in a nonced `SR-RERUN` block as untrusted output.
+    Steps the validator refused, as a result or as a legacy `fail` whose evidence starts
+    `refused:`, are never rerun. A timeout kills the process group and is evidence for neither
+    side. `sr adjudicate submit` accepts a `not_real` ruling only with evidence sr checks:
+    a rerun pair (this attempt's, one per side, the same command, finished), a `refused` the
+    validator reported, or a `plan_fact` quote of at least 20 characters that is in the plan
+    text and not in the step's own text. `fails_at_base` and `external_change` need a pair
+    that fails with the same exit status at both sides; a pair that passes at the base and
+    fails at HEAD cannot waive a step alone. Anything else is rejected with "rule it
+    `unsure`", and the adjudicator may submit again.
+  - **Waive and fix.** A waiver stops the step blocking the gate. A fix names `new_step`, and
+    the exact `assertion_old` and `assertion_new`, and the HEAD rerun of the corrected step.
+    `pipeline::replace_steps` replaces each fixed step's lines in place and leaves every other
+    byte; sr re-checks the result with `splice_validation`, the step diff (exactly the fixed
+    numbers, none added, removed or renumbered), `scope_section` and the size limits. sr
+    cannot judge that the new assertion is as strong as the old one, so it shows both and the
+    amendment diff wherever the amendment appears; a replacement that drops the assertion is
+    submitted as a waiver with its `why`.
+  - **Change to D-22.** D-22 has every VALIDATION amendment wait for the user's approval. An
+    amendment an adjudicator writes under fix-the-step does not: sr records it as approved,
+    actor `adjudicator:<dispatch>`, in the same transaction as the rulings. It covers only
+    steps ruled `not_real` in that adjudication, never adds, removes or renumbers a step,
+    is never applied while a ruling is `unsure`, and there are at most `max_auto_amendments` per chain
+    root (0 turns it off). User amendments through `sr plan amend-validation` are unchanged,
+    but refused at `awaiting_adjudication` and `adjudicating`. An approved amendment still
+    closes open suspect flags.
+  - **Real signal.** A gate whose steps are all waived does not pass on its own: `ready`
+    needs at least one passed step and no more waived steps than passed ones. Otherwise the
+    outcome goes to the user at `step_invalid` with the reason `too little real signal`. The
+    user's accept is their call and is not subject to the rule. `sr validate accept` gets
+    `--real <steps>`: without it the user waives the unsure steps and any proposed fix is
+    applied as an amendment the user approves; with it those steps go to the builder.
+  - **Carried forward.** An earlier waiver on the same plan chain carries forward, with no
+    worker, when the step text is byte-identical and either the gate refused it again or the
+    HEAD and pinned base are the same as when it was ruled. A new HEAD adjudicates a
+    base-dependent waiver again, so a new failure cannot hide behind an old waiver.
+  - **Rounds.** `verdict.result` stays `pass|fail`. A gate with an adjudication counts as a
+    failed round if and only if a step was ruled `real`, or the user named one, on any
+    revision of the chain; a waived or fixed step never counts, and an amendment no longer
+    clears a real round. Verdicts without an adjudication keep D-19 and D-22.
+  - **Independence.** The adjudicator is a fresh worker, never the validator. Its spec has
+    the fixed constraints first, then the plan, the failed steps, the validator's evidence,
+    open suspect flags and carried waivers, each in its own nonced block (D-14), and says that
+    doubt means `unsure`, that a failure the change could have caused is never `not_real` on
+    judgement alone, and that step commands run only through `sr adjudicate exec`.
+  - **Visibility.** Migration 0014: append-only `adjudication`, `adjudication_ruling` and
+    `adjudication_rerun`, `verdict.refused_steps`, `verdict_decision.real_steps` and the
+    amendment it applied, and the `attempt` table rebuilt to admit the role. `sr task show` and its
+    JSON list the adjudication, each waiver with its reason, action, evidence, reruns and
+    amendment diff, and the adjudicator's `why` as untrusted text; `sr task list` shows
+    `waived:N`; `sr task advance` at `ready` prints `ready with N waived step(s)`; and `sr task
+    done` and automatic done (D-13) add `waived: steps ...` to the `done` event. A task with
+    waivers still closes automatically at `ready`, as the user decided.
+  - **T-67.** The suspect-flag change keys flags to the revision the worker read. Rulings are
+    keyed the same way, to the gate verdict's revision and the step's text hash, and an
+    automatic amendment changes text in place and never renumbers, so a flag on an untouched
+    step keeps its number. Either lands first; the second rebases over `open_suspects` and
+    `superseded_gate`, which this change extends to adjudicator attempts.
+- **Why:** Of 26 non-pass validator steps in `sr.db`, most were not code faults: the gate was
+  not allowed to run a network or cluster step (T-68, T-20, T-58, T-40), the failure was
+  already present at the base (T-47's Cargo.lock; sanic-review T-73 and T-82's new
+  advisories), or the step was wrong (T-37, T-41, T-43, T-58). Each cost a builder round it
+  could not act on, or a stop for the user.
+- **Trade-offs accepted:** An adjudication costs a worker and up to two cold builds, bounded by
+  the rerun timeout. A wrong `not_real` hides a real bug until the user reads the waivers,
+  which is why it needs checked evidence and is shown at `ready`, in the PR body the
+  coordinator drafts and in the `done` record. sr checks the form of the assertion fields, not
+  their meaning, so a fix can weaken a step; the diff and both assertions are shown.
+  Automatic done can close a task that has waivers. Rerun excerpts are stored like validator
+  evidence and secrets a step prints are not redacted.
+- **Risks:** A validator steered by the code under test can write misleading evidence or a
+  false `refused`. Its text is untrusted and in its own block, `not_real` needs evidence sr
+  checks, the base-passes-HEAD-fails rule holds, and the real-signal rule limits what waivers
+  can pass. `sr` cannot sandbox a rerun's network or secrets (as in D-14); the spec and sr's
+  refusal of refused steps are the limit. `sr` cannot authenticate its caller, so these checks stop role
+  confusion, not a worker set on forging a ruling.
+- **Out of scope, deliberately:** Sandboxing reruns; rerunning a refused step; adjudicating
+  review findings; doc tasks (D-18); rewriting verdicts written before this change; Bazel, LFS
+  and submodule warm-up for the clones; T-67's mapping; UI beyond the stage.

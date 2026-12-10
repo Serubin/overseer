@@ -337,9 +337,9 @@ state change goes through `sr`.
    amended or rebased), sr prints that and runs a full review on the `reviewer` setting.
 5. **Validation gate.** Once a review passes, `sr task advance` starts a fresh validator at the
    reviewed commit, with the base pinned (below). It runs every VALIDATION step and submits one
-   result per step with `sr validate submit`: `pass`, `fail` or `step_invalid`. All must pass.
-   A failure goes back to the builder, and review runs again before the gate. `step_invalid`
-   goes to the user instead (below).
+   result per step with `sr validate submit`: `pass`, `fail`, `step_invalid` or `refused`. All
+   must pass. A step that does not is adjudicated (below); a real failure goes back to the
+   builder, and review runs again before the gate.
 6. **Ready.** A passed gate makes the task `ready`. Ask the user about push and PR. A commit
    after the gate (seen by `sr task show` or `sr task advance`) sends the task back to review.
 
@@ -375,6 +375,29 @@ revision goes through approval, build, review and validation as usual. Both are 
 worker context, for a verdict other than the pending one, and a second time. `step_invalid`
 never counts toward `pipeline.max_failed_rounds`; a real failure in the same verdict counts
 once accepted.
+
+**Adjudicating failed steps.** A validator step may also be `refused`: its constraints forbid
+running it (network, cluster, a push). When a gate verdict has any step that is not `pass`
+(`fail`, `step_invalid` or `refused`), the task waits at `awaiting_adjudication` and
+`sr task advance` starts a fresh `adjudicator` worker (`[adjudicator]` model setting, default
+`claude-opus-5-5`). It reruns steps with `sr adjudicate exec --dispatch <id> --step N --at
+base|head -- <command>`, in a shared clone under the data dir at the validator's pinned base or the
+judged `HEAD`, never in the task worktree, and rules each step with `sr adjudicate submit`:
+
+- `real`: the change caused it; the builder gets only these (stage `validation_failed`).
+- `not_real` (`gate_cannot_run`, `fails_at_base`, `step_wrong` or `external_change`): waived, or
+  fixed. A fix replaces the step's text in an automatic VALIDATION amendment that needs no
+  approval from the user, and the gate reruns on it; at most `adjudicate.max_auto_amendments`
+  (default 2) per plan chain, and never while a step is `unsure`. A `not_real` ruling is accepted
+  only with evidence `sr` checks: a rerun pair, a refusal, or an exact plan quote.
+- `unsure`: stage `step_invalid`, to the user. `sr validate accept` waives the unsure steps and
+  applies proposed fixes; `--real 3,5` sends those steps to the builder instead.
+
+A gate that waives every step does not pass on its own: `ready` needs a passed step and no
+more waived steps than passed ones. Only `real` steps count toward `pipeline.max_failed_rounds`.
+Every waiver is listed by `sr task show` (and `waivers` in `--json`), `sr task list` shows
+`waived:2`, `sr task advance` at `ready` prints them, and `sr task done` records them in the
+`done` event. `[adjudicate] enabled = false` restores the flow above. See D-25.
 
 **Amending VALIDATION.** When a step is already known to be wrong, the coordinator fixes it
 before the gate, without a rebuild, a re-review or a planner run:

@@ -3,6 +3,7 @@
 #[macro_use]
 pub mod out;
 
+pub mod adjudicate;
 pub mod app;
 pub mod bind;
 pub mod cleanup;

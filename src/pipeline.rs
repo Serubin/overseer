@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +34,8 @@ pub enum Role {
     Builder,
     Reviewer,
     Validator,
+    /// Rules on the failed steps of a validation verdict (D-25).
+    Adjudicator,
 }
 
 impl Role {
@@ -42,6 +44,7 @@ impl Role {
             Role::Builder => "builder",
             Role::Reviewer => "reviewer",
             Role::Validator => "validator",
+            Role::Adjudicator => "adjudicator",
         }
     }
 
@@ -50,6 +53,7 @@ impl Role {
         match s {
             Some("reviewer") => Role::Reviewer,
             Some("validator") => Role::Validator,
+            Some("adjudicator") => Role::Adjudicator,
             _ => Role::Builder,
         }
     }
@@ -71,8 +75,13 @@ pub enum Stage {
     Validating,
     ValidationFailed,
     ValidationIncomplete,
-    /// A validator reported a wrong plan step; the user decides before anything else runs.
+    /// A validator reported a wrong plan step, or an adjudication left a step `unsure` or too
+    /// little real signal; the user decides before anything else runs.
     StepInvalid,
+    /// A failed gate verdict waits for its adjudication (D-25).
+    AwaitingAdjudication,
+    Adjudicating,
+    AdjudicationIncomplete,
     Ready,
     StuckNoPlan,
     StuckRoundLimit,
@@ -101,6 +110,9 @@ impl Stage {
             Stage::ValidationFailed => "validation_failed",
             Stage::ValidationIncomplete => "validation_incomplete",
             Stage::StepInvalid => "step_invalid",
+            Stage::AwaitingAdjudication => "awaiting_adjudication",
+            Stage::Adjudicating => "adjudicating",
+            Stage::AdjudicationIncomplete => "adjudication_incomplete",
             Stage::Ready => "ready",
             Stage::StuckNoPlan => "stuck_no_plan",
             Stage::StuckRoundLimit => "stuck_round_limit",
@@ -129,6 +141,9 @@ impl Stage {
             Stage::ValidationFailed => "validation failed",
             Stage::ValidationIncomplete => "validation incomplete",
             Stage::StepInvalid => "step invalid",
+            Stage::AwaitingAdjudication => "awaiting adjudication",
+            Stage::Adjudicating => "adjudicating",
+            Stage::AdjudicationIncomplete => "adjudication incomplete",
             Stage::Ready => "ready",
             Stage::StuckNoPlan => "no plan",
             Stage::StuckRoundLimit => "round limit",
@@ -158,6 +173,8 @@ impl Stage {
                 | Stage::AwaitingValidation
                 | Stage::ValidationFailed
                 | Stage::ValidationIncomplete
+                | Stage::AwaitingAdjudication
+                | Stage::AdjudicationIncomplete
         )
     }
 }
@@ -208,6 +225,34 @@ impl StepInvalidDecision {
     }
 }
 
+/// Whether a gate's waived steps leave enough real signal for `ready`: at least one step
+/// passed, and the waived steps do not outnumber the passed ones (D-25).
+pub fn real_signal(passed: usize, waived: usize) -> bool {
+    passed >= 1 && passed >= waived
+}
+
+/// What an adjudication ruled on one failed gate verdict, as stage derivation reads it (D-25).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdjudicationFacts {
+    pub id: i64,
+    pub real: usize,
+    pub unsure: usize,
+    /// `not_real` steps whose action is `waive`, carried ones included.
+    pub waived: usize,
+    /// `not_real` steps whose action is `fix`.
+    pub fixed: usize,
+    pub signal_ok: bool,
+    pub event_id: i64,
+}
+
+impl AdjudicationFacts {
+    /// Whether the outcome goes to the user: a step is `unsure`, or only waivers are left and
+    /// they leave too little real signal.
+    pub fn needs_user(&self) -> bool {
+        self.unsure > 0 || (self.real == 0 && self.fixed == 0 && !self.signal_ok)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct VerdictFacts {
     pub pass: bool,
@@ -217,21 +262,63 @@ pub struct VerdictFacts {
     pub failed_steps: Option<usize>,
     pub invalid_steps: usize,
     pub decision: Option<StepInvalidDecision>,
+    /// Validator verdicts written since adjudication (D-25) only: the refused steps. `None`
+    /// verdicts are never adjudicated.
+    pub refused_steps: Option<usize>,
+    pub adjudication: Option<AdjudicationFacts>,
+    /// Steps the user named real when accepting an adjudicated verdict.
+    pub user_real: usize,
+    /// Whether failed gates are adjudicated under the config this was loaded with.
+    pub adjudicate_on: bool,
 }
 
 impl VerdictFacts {
+    /// A failed gate verdict that is waiting for its adjudication.
+    pub fn awaiting_ruling(&self) -> bool {
+        !self.pass
+            && self.adjudicate_on
+            && self.refused_steps.is_some()
+            && self.adjudication.is_none()
+    }
+
     /// Whether it uses up a failed round. With `step_invalid` steps it counts only once the user
-    /// accepted them and a real failure remains.
+    /// accepted them and a real failure remains. An adjudicated verdict counts if and only if a
+    /// step was ruled `real`, or the user named one; a waived or fixed step never counts.
     pub fn counts_as_failed_round(&self) -> bool {
+        if let Some(a) = &self.adjudication {
+            return a.real > 0 || self.user_real > 0;
+        }
+        if self.awaiting_ruling() {
+            return false;
+        }
         !self.pass
             && (self.invalid_steps == 0
                 || (self.failed_steps.unwrap_or(0) > 0
                     && self.decision == Some(StepInvalidDecision::Accepted)))
     }
 
-    /// A validation the user accepted as passing: every non-passing step was `step_invalid`.
-    fn accepted_as_passing(&self) -> bool {
-        self.decision == Some(StepInvalidDecision::Accepted) && self.failed_steps == Some(0)
+    /// Whether the gate counts as passed: it passed, the user accepted it with nothing real
+    /// left, or its adjudication waived everything with enough real signal.
+    fn settles_ready(&self) -> bool {
+        if self.pass {
+            return true;
+        }
+        match &self.adjudication {
+            None => {
+                self.decision == Some(StepInvalidDecision::Accepted) && self.failed_steps == Some(0)
+            }
+            Some(a) => {
+                a.real == 0
+                    && self.user_real == 0
+                    && (self.decision == Some(StepInvalidDecision::Accepted)
+                        || (!a.needs_user() && a.fixed == 0))
+            }
+        }
+    }
+
+    /// An adjudicated verdict with a real failure the builder still owes a fix for.
+    fn keeps_real_failure(&self) -> bool {
+        self.adjudication.as_ref().is_some_and(|a| a.real > 0) || self.user_real > 0
     }
 }
 
@@ -245,6 +332,8 @@ pub struct RoleAttempt {
     pub end_event: Option<i64>,
     pub facts: AttemptFacts,
     pub verdict: Option<VerdictFacts>,
+    /// An adjudicator's ruling on a gate verdict.
+    pub adjudication: Option<AdjudicationFacts>,
     /// A planner: it writes the plan and never builds it.
     pub plan_only: bool,
     /// The approved revision the attempt started on; `None` for builders from before the pipeline.
@@ -271,6 +360,26 @@ impl Default for PipelineFacts {
             last_override: None,
             head_moved: Vec::new(),
             max_failed_rounds: crate::config::DEFAULT_FAILED_ROUND_CAP,
+        }
+    }
+}
+
+impl RoleAttempt {
+    /// Whether the attempt ended with what its role produces: a verdict, or a ruling.
+    fn concluded(&self) -> bool {
+        self.verdict.is_some() || self.adjudication.is_some()
+    }
+
+    /// A gate attempt whose adjudication found a real failure: it stays in force after an
+    /// amendment, so the builder is still sent the failure.
+    fn keeps_real_failure(&self) -> bool {
+        match self.role {
+            Role::Validator => self
+                .verdict
+                .as_ref()
+                .is_some_and(VerdictFacts::keeps_real_failure),
+            Role::Adjudicator => self.adjudication.as_ref().is_some_and(|a| a.real > 0),
+            _ => false,
         }
     }
 }
@@ -314,10 +423,11 @@ impl PipelineFacts {
     /// Whether `a` is a validator attempt that ended on a revision of `plan`'s chain other than
     /// `plan`: its verdict judged steps that are no longer in force.
     fn superseded_gate(&self, a: &RoleAttempt, plan: &PlanFacts) -> bool {
-        a.role == Role::Validator
+        matches!(a.role, Role::Validator | Role::Adjudicator)
             && !a.facts.is_running()
             && a.plan_id
                 .is_some_and(|id| id != plan.id && self.chain(plan).iter().any(|p| p.id == id))
+            && !a.keeps_real_failure()
     }
 
     /// The attempts that count toward the stage of the revision in force: no planner's, and no
@@ -350,11 +460,28 @@ impl PipelineFacts {
     /// Failed verdicts against the approved plan since the last round-limit override.
     pub fn failed_rounds(&self) -> usize {
         let since = self.last_override.unwrap_or(0);
-        [Role::Reviewer, Role::Validator]
+        let reviews = self
+            .verdicts_in_force(Role::Reviewer)
             .into_iter()
-            .flat_map(|r| self.verdicts_in_force(r))
             .filter(|v| v.counts_as_failed_round() && v.event_id > since)
-            .count()
+            .count();
+        let Some(plan) = self.approved_plan() else {
+            return reviews;
+        };
+        let chain = self.chain_ids(plan);
+        // An adjudicated gate counts on any revision of the chain: an amendment, automatic or
+        // the user's, never clears a real failure.
+        let gates = self
+            .attempts
+            .iter()
+            .filter(|a| a.role == Role::Validator)
+            .filter_map(|a| a.verdict.as_ref())
+            .filter(|v| {
+                v.plan_id == plan.id || (v.adjudication.is_some() && chain.contains(&v.plan_id))
+            })
+            .filter(|v| v.counts_as_failed_round() && v.event_id > since)
+            .count();
+        reviews + gates
     }
 
     /// Reviewer and validator attempts at the end of the timeline that ended without a verdict.
@@ -373,13 +500,34 @@ impl PipelineFacts {
                 a.role != Role::Builder
                     && a.start_event > since
                     && !a.facts.is_running()
-                    && a.verdict.is_none()
+                    && !a.concluded()
             })
             .count()
     }
 
     fn moved_after(&self, event: i64) -> bool {
         self.head_moved.iter().any(|m| *m > event)
+    }
+
+    /// The gate verdict at the end of `build`: its last validator attempt, when only
+    /// adjudicators follow it and it ended with a verdict.
+    fn trailing_gate<'a>(build: &[&'a RoleAttempt]) -> Option<(&'a RoleAttempt, &'a VerdictFacts)> {
+        let gate = build.iter().rev().find(|a| a.role != Role::Adjudicator)?;
+        if gate.role != Role::Validator || gate.facts.is_running() {
+            return None;
+        }
+        Some((*gate, gate.verdict.as_ref()?))
+    }
+
+    /// The stage a concluded gate verdict leads to.
+    fn gate_stage(&self, v: &VerdictFacts) -> Stage {
+        if !v.settles_ready() {
+            Stage::ValidationFailed
+        } else if self.moved_after(v.event_id) {
+            Stage::AwaitingReview
+        } else {
+            Stage::Ready
+        }
     }
 }
 
@@ -411,16 +559,24 @@ pub fn derive_stage(p: &PipelineFacts) -> Option<Stage> {
     {
         return Some(Stage::PlanChanges);
     }
-    // Ahead of the caps: the user answers a wrong step before anything else runs.
-    if let Some(last) = build.last()
-        && last.role == Role::Validator
-        && !last.facts.is_running()
-        && last
-            .verdict
-            .as_ref()
-            .is_some_and(|v| v.plan_id == plan.id && v.invalid_steps > 0 && v.decision.is_none())
-    {
-        return Some(Stage::StepInvalid);
+    // Ahead of the caps: a failed gate is ruled on, and the user answers a wrong step or an
+    // adjudication left to them, before anything else runs.
+    if let (Some((gate, v)), Some(last)) = (PipelineFacts::trailing_gate(&build), build.last()) {
+        let at_gate = last.id == gate.id;
+        if at_gate && v.awaiting_ruling() {
+            return Some(Stage::AwaitingAdjudication);
+        }
+        if at_gate
+            && v.adjudication.is_none()
+            && v.plan_id == plan.id
+            && v.invalid_steps > 0
+            && v.decision.is_none()
+        {
+            return Some(Stage::StepInvalid);
+        }
+        if v.decision.is_none() && v.adjudication.as_ref().is_some_and(|a| a.needs_user()) {
+            return Some(Stage::StepInvalid);
+        }
     }
     if p.failed_rounds() >= p.max_failed_rounds {
         return Some(Stage::StuckRoundLimit);
@@ -434,6 +590,7 @@ pub fn derive_stage(p: &PipelineFacts) -> Option<Stage> {
             Role::Builder => Stage::Building,
             Role::Reviewer => Stage::Reviewing,
             Role::Validator => Stage::Validating,
+            Role::Adjudicator => Stage::Adjudicating,
         });
     }
     let Some(last) = build.last() else {
@@ -460,13 +617,16 @@ pub fn derive_stage(p: &PipelineFacts) -> Option<Stage> {
             None => Stage::ReviewIncomplete,
         },
         Role::Validator => match &last.verdict {
-            Some(v) if (v.pass || v.accepted_as_passing()) && p.moved_after(v.event_id) => {
-                Stage::AwaitingReview
-            }
-            Some(v) if v.pass || v.accepted_as_passing() => Stage::Ready,
-            Some(_) => Stage::ValidationFailed,
+            Some(v) => p.gate_stage(v),
             None => Stage::ValidationIncomplete,
         },
+        Role::Adjudicator if last.adjudication.is_some() => {
+            match PipelineFacts::trailing_gate(&build) {
+                Some((_, v)) => p.gate_stage(v),
+                None => Stage::ValidationIncomplete,
+            }
+        }
+        Role::Adjudicator => Stage::AdjudicationIncomplete,
     })
 }
 
@@ -490,17 +650,39 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let settings = crate::config::pipeline_settings()?;
     let mut stmt = conn.prepare_cached(
         "SELECT a.id, a.role, a.outcome, a.orca_state, a.liveness, a.attention,
                 (SELECT min(e.id) FROM task_event e WHERE e.attempt_id = a.id),
                 (SELECT min(e.id) FROM task_event e WHERE e.attempt_id = a.id AND e.kind = 'worker_done'),
                 (SELECT max(e.id) FROM task_event e WHERE e.attempt_id = a.id),
                 v.result, v.plan_id, v.event_id, a.config_role, v.failed_steps, v.invalid_steps,
-                d.decision, a.plan_id
+                d.decision, a.plan_id, v.refused_steps, d.real_steps,
+                j.id, j.real_count, j.unsure_count, j.waived_count, j.fixed_count, j.signal_ok,
+                j.event_id,
+                k.id, k.real_count, k.unsure_count, k.waived_count, k.fixed_count, k.signal_ok,
+                k.event_id
          FROM attempt a LEFT JOIN verdict v ON v.attempt_id = a.id
               LEFT JOIN verdict_decision d ON d.verdict_id = v.id
+              LEFT JOIN adjudication j ON j.verdict_id = v.id
+              LEFT JOIN adjudication k ON k.attempt_id = a.id
          WHERE a.task_id = ?1",
     )?;
+    let adjudication_at =
+        |r: &rusqlite::Row<'_>, at: usize| -> rusqlite::Result<Option<AdjudicationFacts>> {
+            let Some(id) = r.get::<_, Option<i64>>(at)? else {
+                return Ok(None);
+            };
+            Ok(Some(AdjudicationFacts {
+                id,
+                real: r.get::<_, i64>(at + 1)? as usize,
+                unsure: r.get::<_, i64>(at + 2)? as usize,
+                waived: r.get::<_, i64>(at + 3)? as usize,
+                fixed: r.get::<_, i64>(at + 4)? as usize,
+                signal_ok: r.get::<_, i64>(at + 5)? != 0,
+                event_id: r.get(at + 6)?,
+            }))
+        };
     let mut attempts = stmt
         .query_map(params![task_id], |r| {
             let role = Role::parse(r.get::<_, Option<String>>(1)?.as_deref());
@@ -535,6 +717,13 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                         .get::<_, Option<String>>(15)?
                         .as_deref()
                         .and_then(StepInvalidDecision::parse),
+                    refused_steps: r.get::<_, Option<i64>>(17)?.map(|n| n as usize),
+                    adjudication: adjudication_at(r, 19)?,
+                    user_real: r
+                        .get::<_, Option<String>>(18)?
+                        .and_then(|j| serde_json::from_str::<Vec<usize>>(&j).ok())
+                        .map_or(0, |v| v.len()),
+                    adjudicate_on: settings.adjudicate,
                 }),
                 _ => None,
             };
@@ -546,6 +735,7 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 end_event,
                 facts,
                 verdict,
+                adjudication: adjudication_at(r, 26)?,
                 plan_only,
                 plan_id: r.get(16)?,
             })
@@ -568,7 +758,7 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
         attempts,
         last_override,
         head_moved,
-        max_failed_rounds: crate::config::max_failed_rounds()?,
+        max_failed_rounds: settings.max_failed_rounds,
     })
 }
 
@@ -1062,6 +1252,9 @@ pub enum StepOutcome {
     Fail,
     /// The step itself is wrong or cannot be run as written; it says nothing about the code.
     StepInvalid,
+    /// The validator's constraints forbid running the step (network, push, secrets); it says
+    /// nothing about the code.
+    Refused,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1081,13 +1274,39 @@ pub struct ValidationReport {
     pub steps: Vec<StepResult>,
 }
 
+impl StepResult {
+    /// Whether the validator did not run the step because its constraints forbid it: a
+    /// `refused` result, or a `fail` whose evidence starts `refused:` (the form validators used
+    /// before `refused` existed).
+    pub fn is_refused(&self) -> bool {
+        self.result == StepOutcome::Refused
+            || (self.result == StepOutcome::Fail
+                && self.evidence.trim_start().starts_with("refused:"))
+    }
+}
+
 impl ValidationReport {
     pub fn pass(&self) -> bool {
         self.steps.iter().all(|s| s.result == StepOutcome::Pass)
     }
 
+    /// Steps that did not pass and are not `step_invalid`: `fail` and `refused`, so every
+    /// reader of `failed_steps` keeps its meaning.
     pub fn failed(&self) -> usize {
-        self.count(StepOutcome::Fail)
+        self.count(StepOutcome::Fail) + self.count(StepOutcome::Refused)
+    }
+
+    pub fn refused(&self) -> usize {
+        self.count(StepOutcome::Refused)
+    }
+
+    /// The numbers of the steps that did not pass, in order.
+    pub fn non_pass_steps(&self) -> Vec<usize> {
+        self.steps
+            .iter()
+            .filter(|s| s.result != StepOutcome::Pass)
+            .map(|s| s.step)
+            .collect()
     }
 
     pub fn invalid(&self) -> usize {
@@ -1241,7 +1460,7 @@ pub fn parse_validation(raw: &str, step_count: usize) -> Result<ValidationReport
     check_size(raw)?;
     let r: ValidationReport = serde_json::from_str(raw).map_err(|e| {
         anyhow::anyhow!(
-            "not a validation report ({e}); want {{\"steps\":[{{\"step\":1,\"result\":\"pass|fail|step_invalid\",\"evidence\":\"...\",\"observed\":\"... (step_invalid only, optional)\"}}]}}"
+            "not a validation report ({e}); want {{\"steps\":[{{\"step\":1,\"result\":\"pass|fail|step_invalid|refused\",\"evidence\":\"...\",\"observed\":\"... (step_invalid only, optional)\"}}]}}"
         )
     })?;
     let mut seen = vec![false; step_count];
@@ -1258,6 +1477,12 @@ pub fn parse_validation(raw: &str, step_count: usize) -> Result<ValidationReport
         if s.evidence.len() > MAX_EVIDENCE_BYTES {
             bail!(
                 "step {} evidence is over {MAX_EVIDENCE_BYTES} bytes",
+                s.step
+            );
+        }
+        if s.result == StepOutcome::Refused && s.evidence.trim().is_empty() {
+            bail!(
+                "step {} is refused and needs evidence: name the constraint that forbids running it",
                 s.step
             );
         }
@@ -1297,6 +1522,565 @@ pub fn parse_validation(raw: &str, step_count: usize) -> Result<ValidationReport
     Ok(r)
 }
 
+// ---- adjudication (D-25) ------------------------------------------------------------------
+
+pub const MAX_WHY_BYTES: usize = 1024;
+pub const MAX_NEW_STEP_BYTES: usize = 4 * 1024;
+/// Shortest `plan_fact` quote, in characters after collapsing whitespace.
+pub const MIN_PLAN_FACT_CHARS: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RulingKind {
+    /// The change caused the failure; it goes to the builder.
+    Real,
+    /// The step failed for a reason other than the change.
+    NotReal,
+    /// The adjudicator cannot tell; it goes to the user.
+    Unsure,
+}
+
+impl RulingKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RulingKind::Real => "real",
+            RulingKind::NotReal => "not_real",
+            RulingKind::Unsure => "unsure",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    GateCannotRun,
+    FailsAtBase,
+    StepWrong,
+    ExternalChange,
+}
+
+impl Reason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Reason::GateCannotRun => "gate_cannot_run",
+            Reason::FailsAtBase => "fails_at_base",
+            Reason::StepWrong => "step_wrong",
+            Reason::ExternalChange => "external_change",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Reason> {
+        [
+            Reason::GateCannotRun,
+            Reason::FailsAtBase,
+            Reason::StepWrong,
+            Reason::ExternalChange,
+        ]
+        .into_iter()
+        .find(|r| r.as_str() == s)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    /// The step stops blocking the gate.
+    Waive,
+    /// The corrected step replaces it in an automatic VALIDATION amendment.
+    Fix,
+}
+
+impl Action {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Action::Waive => "waive",
+            Action::Fix => "fix",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Action> {
+        match s {
+            "waive" => Some(Action::Waive),
+            "fix" => Some(Action::Fix),
+            _ => None,
+        }
+    }
+}
+
+/// One thing a `not_real` ruling rests on; sr checks each against its own records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Evidence {
+    /// Two reruns of the step in this attempt: `base` at the pinned base, `head` at HEAD.
+    Rerun { base: i64, head: i64 },
+    /// The validator refused the step.
+    Refused,
+    /// A quote from the plan that the step contradicts.
+    PlanFact { quote: String },
+}
+
+impl Evidence {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Evidence::Rerun { .. } => "rerun",
+            Evidence::Refused => "refused",
+            Evidence::PlanFact { .. } => "plan_fact",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ruling {
+    pub step: usize,
+    pub ruling: RulingKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Reason>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<Evidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<Action>,
+    #[serde(default)]
+    pub why: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assertion_old: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assertion_new: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_check: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdjudicationReport {
+    pub rulings: Vec<Ruling>,
+}
+
+impl AdjudicationReport {
+    pub fn count(&self, kind: RulingKind) -> usize {
+        self.rulings.iter().filter(|r| r.ruling == kind).count()
+    }
+
+    pub fn with_action(&self, action: Action) -> usize {
+        self.rulings
+            .iter()
+            .filter(|r| r.ruling == RulingKind::NotReal && r.action == Some(action))
+            .count()
+    }
+
+    /// The rulings whose action is `fix`.
+    pub fn fixes(&self) -> Vec<&Ruling> {
+        self.rulings
+            .iter()
+            .filter(|r| r.ruling == RulingKind::NotReal && r.action == Some(Action::Fix))
+            .collect()
+    }
+}
+
+/// A rerun `sr adjudicate exec` recorded for the attempt being checked.
+#[derive(Debug, Clone)]
+pub struct RerunRef {
+    pub id: i64,
+    pub step: usize,
+    pub head: bool,
+    pub command: String,
+    pub exit_status: Option<i64>,
+    pub timed_out: bool,
+}
+
+/// What a submitted adjudication is checked against.
+pub struct AdjudicationInput<'a> {
+    /// The VALIDATION steps of the gate verdict's revision.
+    pub steps: &'a [String],
+    /// The non-pass steps that need a ruling: not passed, not carried forward.
+    pub open: &'a [usize],
+    /// The steps the validator reported `refused`.
+    pub refused: &'a [usize],
+    /// The reruns recorded for this attempt.
+    pub reruns: &'a [RerunRef],
+    /// The full plan text of the gate verdict's revision.
+    pub plan_body: &'a str,
+    /// Automatic amendments the chain may still take.
+    pub amendments_left: usize,
+}
+
+/// `s` with every run of whitespace collapsed to one space.
+pub fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn nonempty(s: &Option<String>) -> bool {
+    s.as_deref().is_some_and(|s| !s.trim().is_empty())
+}
+
+pub fn parse_adjudication(raw: &str, inp: &AdjudicationInput<'_>) -> Result<AdjudicationReport> {
+    check_size(raw)?;
+    let mut r: AdjudicationReport = serde_json::from_str(raw).map_err(|e| {
+        anyhow::anyhow!(
+            "not an adjudication ({e}); want {{\"rulings\":[{{\"step\":3,\"ruling\":\"real|not_real|unsure\",\
+             \"reason\":\"gate_cannot_run|fails_at_base|step_wrong|external_change\",\"action\":\"waive|fix\",\
+             \"evidence\":[{{\"kind\":\"rerun\",\"base\":12,\"head\":13}},{{\"kind\":\"refused\"}},\
+             {{\"kind\":\"plan_fact\",\"quote\":\"...\"}}],\"why\":\"...\",\"new_step\":\"...\",\
+             \"assertion_old\":\"...\",\"assertion_new\":\"...\",\"fix_check\":14}}]}}; reason, action and \
+             evidence are for not_real, and the last four fields for a fix"
+        )
+    })?;
+    let mut seen: Vec<usize> = Vec::new();
+    for ruling in &r.rulings {
+        let n = ruling.step;
+        if !inp.open.contains(&n) {
+            bail!(
+                "step {n} is not one of the steps to rule on ({}); each non-pass step that was not \
+                 carried forward gets exactly one ruling",
+                join_steps(inp.open)
+            );
+        }
+        if seen.contains(&n) {
+            bail!("step {n} has more than one ruling");
+        }
+        seen.push(n);
+        check_ruling(ruling, inp)?;
+    }
+    let missing: Vec<usize> = inp
+        .open
+        .iter()
+        .copied()
+        .filter(|n| !seen.contains(n))
+        .collect();
+    if !missing.is_empty() {
+        bail!("no ruling for step(s) {}", join_steps(&missing));
+    }
+    if !r.fixes().is_empty() && inp.amendments_left == 0 {
+        bail!(
+            "this plan chain has no automatic amendments left, so step(s) {} cannot be fixed: \
+             rule them `unsure` or waive them",
+            join_steps(&r.fixes().iter().map(|f| f.step).collect::<Vec<_>>())
+        );
+    }
+    r.rulings.sort_by_key(|x| x.step);
+    Ok(r)
+}
+
+fn join_steps(steps: &[usize]) -> String {
+    steps
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn check_ruling(r: &Ruling, inp: &AdjudicationInput<'_>) -> Result<()> {
+    let n = r.step;
+    if r.why.len() > MAX_WHY_BYTES {
+        bail!(
+            "step {n}: `why` is {} bytes; the limit is {MAX_WHY_BYTES}",
+            r.why.len()
+        );
+    }
+    if r.ruling != RulingKind::Real && r.why.trim().is_empty() {
+        bail!("step {n}: `why` is empty; say what the ruling rests on");
+    }
+    if r.ruling != RulingKind::NotReal {
+        if r.reason.is_some() || r.action.is_some() || !r.evidence.is_empty() {
+            bail!("step {n}: `reason`, `action` and `evidence` are only for a not_real ruling");
+        }
+        if r.new_step.is_some()
+            || r.assertion_old.is_some()
+            || r.assertion_new.is_some()
+            || r.fix_check.is_some()
+        {
+            bail!(
+                "step {n}: new_step, assertion_old, assertion_new and fix_check are only for a not_real fix"
+            );
+        }
+        return Ok(());
+    }
+    let (Some(reason), Some(action)) = (r.reason, r.action) else {
+        bail!("step {n}: a not_real ruling needs a `reason` and an `action`");
+    };
+    if r.evidence.is_empty() {
+        bail!(
+            "step {n}: not_real with no evidence; rule it `unsure` unless a rerun, a refusal or a \
+             plan fact backs it"
+        );
+    }
+    let text = inp.steps.get(n - 1).map_or("", String::as_str);
+    let mut kinds: Vec<&str> = Vec::new();
+    let mut differing_pair = false;
+    let mut equal_failing_pair = false;
+    for e in &r.evidence {
+        kinds.push(e.kind());
+        match e {
+            Evidence::Refused => {
+                if !inp.refused.contains(&n) {
+                    bail!(
+                        "step {n}: the validator did not refuse this step, so `refused` is not evidence; rule it `unsure`"
+                    );
+                }
+            }
+            Evidence::PlanFact { quote } => {
+                let q = collapse_ws(quote);
+                if q.chars().count() < MIN_PLAN_FACT_CHARS {
+                    bail!(
+                        "step {n}: a plan_fact quote is at least {MIN_PLAN_FACT_CHARS} characters; rule it `unsure` without one"
+                    );
+                }
+                if !collapse_ws(inp.plan_body).contains(&q) {
+                    bail!(
+                        "step {n}: the plan_fact quote is not in the plan text; quote it exactly, or rule it `unsure`"
+                    );
+                }
+                if collapse_ws(text).contains(&q) {
+                    bail!(
+                        "step {n}: the plan_fact quote comes from the step itself, which is not a plan fact; rule it `unsure`"
+                    );
+                }
+            }
+            Evidence::Rerun { base, head } => {
+                let find = |id: i64, want_head: bool| -> Result<&RerunRef> {
+                    inp.reruns
+                        .iter()
+                        .find(|x| x.id == id && x.step == n && x.head == want_head)
+                        .with_context(|| {
+                            format!(
+                                "step {n}: rerun {id} is not this attempt's rerun of step {n} at {}",
+                                if want_head { "head" } else { "base" }
+                            )
+                        })
+                };
+                let (b, h) = (find(*base, false)?, find(*head, true)?);
+                if b.command != h.command {
+                    bail!(
+                        "step {n}: reruns {base} and {head} ran different commands; a pair runs the same one"
+                    );
+                }
+                if b.timed_out || h.timed_out {
+                    bail!(
+                        "step {n}: a timed-out rerun is evidence for neither side; rerun it with a larger --timeout, or rule it `unsure`"
+                    );
+                }
+                if b.exit_status == h.exit_status {
+                    if b.exit_status.is_some_and(|c| c != 0) {
+                        equal_failing_pair = true;
+                    }
+                } else {
+                    differing_pair = true;
+                }
+            }
+        }
+    }
+    let has = |k: &str| kinds.contains(&k);
+    match reason {
+        Reason::GateCannotRun if !(has("refused") || has("plan_fact")) => bail!(
+            "step {n}: gate_cannot_run rests on a `refused` or a `plan_fact`; rule it `unsure`"
+        ),
+        Reason::FailsAtBase | Reason::ExternalChange if !equal_failing_pair || differing_pair => {
+            bail!(
+                "step {n}: {} needs a rerun pair that fails with the same exit status at the base and at HEAD; rule it `unsure`",
+                reason.as_str()
+            )
+        }
+        Reason::StepWrong if !(has("plan_fact") || has("rerun")) => {
+            bail!("step {n}: step_wrong rests on a `plan_fact` or a rerun; rule it `unsure`")
+        }
+        _ => {}
+    }
+    if differing_pair && !(has("refused") || has("plan_fact")) {
+        bail!(
+            "step {n}: the step passes at the base and fails at HEAD, so the change caused it; a \
+             rerun pair alone cannot waive it. Cite a `refused` or a `plan_fact`, or rule it `real`"
+        );
+    }
+    if reason == Reason::ExternalChange && action != Action::Waive {
+        bail!("step {n}: an external_change cannot be fixed in this repo; its action is `waive`");
+    }
+    if action == Action::Waive {
+        if r.new_step.is_some()
+            || r.assertion_old.is_some()
+            || r.assertion_new.is_some()
+            || r.fix_check.is_some()
+        {
+            bail!(
+                "step {n}: new_step, assertion_old, assertion_new and fix_check are only for a fix"
+            );
+        }
+        return Ok(());
+    }
+    check_fix(r, text, inp)
+}
+
+fn check_fix(r: &Ruling, text: &str, inp: &AdjudicationInput<'_>) -> Result<()> {
+    let n = r.step;
+    let (Some(new), true, true) = (
+        r.new_step.as_deref(),
+        nonempty(&r.assertion_old),
+        nonempty(&r.assertion_new),
+    ) else {
+        bail!(
+            "step {n}: a fix needs new_step, assertion_old and assertion_new; a replacement that drops the assertion is a `waive`, with `why` saying what is no longer checked"
+        );
+    };
+    if new.len() > MAX_NEW_STEP_BYTES {
+        bail!(
+            "step {n}: new_step is {} bytes; the limit is {MAX_NEW_STEP_BYTES}",
+            new.len()
+        );
+    }
+    if new.trim_end() == text.trim_end() {
+        bail!("step {n}: new_step is the old text; there is nothing to fix");
+    }
+    if !text.contains(r.assertion_old.as_deref().unwrap_or_default()) {
+        bail!("step {n}: assertion_old is not a substring of the old step");
+    }
+    if !new.contains(r.assertion_new.as_deref().unwrap_or_default()) {
+        bail!("step {n}: assertion_new is not a substring of new_step");
+    }
+    let id = r.fix_check.with_context(|| {
+        format!(
+            "step {n}: a fix needs `fix_check`: this attempt's rerun of the corrected step at head"
+        )
+    })?;
+    let check = inp
+        .reruns
+        .iter()
+        .find(|x| x.id == id && x.step == n && x.head)
+        .with_context(|| {
+            format!("step {n}: fix_check {id} is not this attempt's rerun of step {n} at head")
+        })?;
+    if check.timed_out || check.exit_status.is_none() {
+        bail!("step {n}: fix_check {id} did not finish; rerun the corrected step at head");
+    }
+    Ok(())
+}
+
+/// Where each step of a VALIDATION section sits: `[start, end)` covers its lines up to its last
+/// non-blank one, and `text_at` is where the first line's text begins after the list marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StepSpan {
+    start: usize,
+    text_at: usize,
+    end: usize,
+}
+
+/// The spans of the steps `validation_steps` lists, in order, by the same rules as
+/// `parse_section`.
+fn step_spans(section: &str) -> Vec<StepSpan> {
+    struct Cur {
+        start: usize,
+        text_at: usize,
+        last: usize,
+        lines: Vec<String>,
+    }
+    fn finish(cur: Option<Cur>, out: &mut Vec<StepSpan>) {
+        if let Some(c) = cur
+            && !c.lines.join("\n").trim_end().is_empty()
+        {
+            out.push(StepSpan {
+                start: c.start,
+                text_at: c.text_at,
+                end: c.last,
+            });
+        }
+    }
+    let mut out = Vec::new();
+    let mut cur: Option<Cur> = None;
+    let mut base_indent: Option<usize> = None;
+    let mut fenced = false;
+    let mut offset = 0;
+    for raw in section.split_inclusive('\n') {
+        let l = bare(raw);
+        let end = offset + raw.len();
+        let item = if is_fence(l) {
+            fenced = !fenced;
+            None
+        } else if !fenced
+            && let Some((indent, text)) = list_item(l)
+            && base_indent.is_none_or(|b| indent <= b)
+        {
+            base_indent.get_or_insert(indent);
+            Some(text)
+        } else {
+            None
+        };
+        match item {
+            Some(text) => {
+                finish(cur.take(), &mut out);
+                cur = Some(Cur {
+                    start: offset,
+                    text_at: offset + (l.len() - text.len()),
+                    last: end,
+                    lines: vec![text.to_owned()],
+                });
+            }
+            None => {
+                if let Some(c) = cur.as_mut() {
+                    c.lines.push(l.to_owned());
+                    if !l.trim().is_empty() {
+                        c.last = end;
+                    }
+                }
+            }
+        }
+        offset = end;
+    }
+    finish(cur, &mut out);
+    out
+}
+
+/// The plan with each `(step number, new text)` replacing that VALIDATION step's lines in place
+/// and every other byte as it was. The list marker and line endings of each step stay. It
+/// refuses unless the result lists the same steps with only those changed.
+pub fn replace_steps(parent: &str, replacements: &[(usize, String)]) -> Result<String> {
+    let span = validation_span(parent)?;
+    let section = span.section(parent);
+    let spans = step_spans(section);
+    let old_steps = validation_steps(parent)?;
+    if spans.len() != old_steps.len() {
+        bail!("internal: the VALIDATION steps could not be located");
+    }
+    let mut ordered: Vec<&(usize, String)> = replacements.iter().collect();
+    ordered.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+    ordered.dedup_by_key(|(n, _)| *n);
+    if ordered.len() != replacements.len() {
+        bail!("a step is replaced twice");
+    }
+    let mut new_section = section.to_owned();
+    for (n, text) in ordered {
+        let Some(sp) = n.checked_sub(1).and_then(|i| spans.get(i)) else {
+            bail!(
+                "step {n} is not one of the plan's steps 1..={}",
+                spans.len()
+            );
+        };
+        let old = &section[sp.start..sp.end];
+        let eol = if old.contains("\r\n") { "\r\n" } else { "\n" };
+        let tail = if old.ends_with("\r\n") {
+            "\r\n"
+        } else if old.ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+        let body = text.trim_end().lines().collect::<Vec<_>>().join(eol);
+        new_section.replace_range(sp.text_at..sp.end, &format!("{body}{tail}"));
+    }
+    let body = splice_validation(parent, &new_section)?;
+    let new_steps = validation_steps(&body)?;
+    let mut want = old_steps;
+    for (n, text) in replacements {
+        want[n - 1] = text.trim_end().to_owned();
+    }
+    if new_steps != want {
+        bail!(
+            "the corrected text does not parse back as the same steps with only the ruled ones \
+             changed (a line that starts a list item, or a code fence, splits or merges steps)"
+        );
+    }
+    Ok(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1315,6 +2099,7 @@ mod tests {
                 ..Default::default()
             },
             verdict: None,
+            adjudication: None,
             plan_only: false,
             plan_id: None,
         }
@@ -1333,6 +2118,7 @@ mod tests {
                 ..Default::default()
             },
             verdict: None,
+            adjudication: None,
             plan_only: false,
             plan_id: None,
         }
@@ -2353,6 +3139,518 @@ mod tests {
         assert_eq!(
             ReviewReport::from_stored(&stored).unwrap().decisions.len(),
             1
+        );
+    }
+
+    // ---- adjudication (D-25) ----
+
+    fn gate_with(adj: Option<AdjudicationFacts>, user_real: usize) -> PipelineFacts {
+        let mut p = approved();
+        p.attempts.push(with_verdict(
+            ended(Role::Reviewer, "succeeded", 11, 13),
+            true,
+            1,
+            12,
+        ));
+        let mut gate = ended(Role::Validator, "succeeded", 14, 16);
+        gate.plan_id = Some(1);
+        gate.verdict = Some(VerdictFacts {
+            pass: false,
+            plan_id: 1,
+            event_id: 15,
+            failed_steps: Some(2),
+            refused_steps: Some(1),
+            adjudicate_on: true,
+            adjudication: adj,
+            user_real,
+            ..Default::default()
+        });
+        p.attempts.push(gate);
+        p
+    }
+
+    fn adj(
+        real: usize,
+        unsure: usize,
+        waived: usize,
+        fixed: usize,
+        signal_ok: bool,
+    ) -> AdjudicationFacts {
+        AdjudicationFacts {
+            id: 1,
+            real,
+            unsure,
+            waived,
+            fixed,
+            signal_ok,
+            event_id: 17,
+        }
+    }
+
+    fn ruled(p: &mut PipelineFacts, a: AdjudicationFacts) {
+        let mut r = ended(Role::Adjudicator, "succeeded", 17, 19);
+        r.plan_id = Some(1);
+        r.adjudication = Some(a.clone());
+        if let Some(v) = p.attempts.iter_mut().find_map(|x| {
+            x.verdict
+                .as_mut()
+                .filter(|v| !v.pass && v.refused_steps.is_some())
+        }) {
+            v.adjudication = Some(a);
+        }
+        p.attempts.push(r);
+    }
+
+    #[test]
+    fn adjudication_stage_derivation() {
+        // A failed gate with a number of refused steps waits for its ruling, ahead of the caps.
+        let mut p = gate_with(None, 0);
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingAdjudication));
+        p.max_failed_rounds = 0;
+        assert_eq!(
+            derive_stage(&p),
+            Some(Stage::AwaitingAdjudication),
+            "ahead of the cap"
+        );
+        p.max_failed_rounds = 2;
+
+        // Running, then ended without a ruling, three times: stuck.
+        let mut running_adj = running(Role::Adjudicator, 17);
+        running_adj.plan_id = Some(1);
+        p.attempts.push(running_adj);
+        assert_eq!(derive_stage(&p), Some(Stage::Adjudicating));
+        p.attempts.pop();
+        for n in 0..3 {
+            let mut a = ended(Role::Adjudicator, "succeeded", 17 + 3 * n, 18 + 3 * n);
+            a.plan_id = Some(1);
+            p.attempts.push(a);
+            let want = if n < 2 {
+                Stage::AdjudicationIncomplete
+            } else {
+                Stage::StuckNoVerdict
+            };
+            assert_eq!(
+                derive_stage(&p),
+                Some(want),
+                "after {} empty adjudicators",
+                n + 1
+            );
+        }
+
+        // Only waivers with enough real signal: ready, and a moved HEAD goes back to review.
+        let mut p = gate_with(None, 0);
+        ruled(&mut p, adj(0, 0, 1, 0, true));
+        assert_eq!(derive_stage(&p), Some(Stage::Ready));
+        p.head_moved.push(30);
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingReview));
+
+        // A real step goes to the builder, and only a real one counts as a round.
+        let mut p = gate_with(None, 0);
+        ruled(&mut p, adj(1, 0, 1, 0, true));
+        assert_eq!(derive_stage(&p), Some(Stage::ValidationFailed));
+
+        // An unsure step goes to the user; accepting waives it, naming a real step sends it on.
+        let mut p = gate_with(None, 0);
+        ruled(&mut p, adj(0, 1, 1, 0, true));
+        assert_eq!(derive_stage(&p), Some(Stage::StepInvalid));
+        let mut p = gate_with(None, 0);
+        ruled(&mut p, adj(0, 1, 1, 0, true));
+        p.attempts[2].verdict.as_mut().unwrap().decision = Some(StepInvalidDecision::Accepted);
+        assert_eq!(derive_stage(&p), Some(Stage::Ready));
+        p.attempts[2].verdict.as_mut().unwrap().user_real = 1;
+        assert_eq!(derive_stage(&p), Some(Stage::ValidationFailed));
+        p.attempts[2].verdict.as_mut().unwrap().decision = Some(StepInvalidDecision::Revise);
+        assert_eq!(derive_stage(&p), Some(Stage::PlanChanges));
+
+        // A fix with no real step is applied by an amendment: the gate reruns on the new steps.
+        let amended = |mut p: PipelineFacts| {
+            p.plans.push(PlanFacts {
+                id: 2,
+                revision: 2,
+                event_id: 20,
+                decision: Some((true, 21)),
+                amends: Some(1),
+            });
+            p
+        };
+        let mut p = gate_with(None, 0);
+        ruled(&mut p, adj(0, 0, 0, 1, true));
+        assert_eq!(derive_stage(&amended(p)), Some(Stage::AwaitingValidation));
+        // With a real step beside it, the amendment does not lose the real failure.
+        let mut p = gate_with(None, 0);
+        ruled(&mut p, adj(1, 0, 0, 1, true));
+        assert_eq!(derive_stage(&amended(p)), Some(Stage::ValidationFailed));
+
+        // Off, or a verdict from before adjudication: the old flow.
+        let mut off = gate_with(None, 0);
+        off.attempts[2].verdict.as_mut().unwrap().adjudicate_on = false;
+        assert_eq!(derive_stage(&off), Some(Stage::ValidationFailed));
+        let mut old = gate_with(None, 0);
+        old.attempts[2].verdict.as_mut().unwrap().refused_steps = None;
+        assert_eq!(derive_stage(&old), Some(Stage::ValidationFailed));
+    }
+
+    #[test]
+    fn adjudicated_rounds_count_only_real() {
+        let rounds = |p: &PipelineFacts| p.failed_rounds();
+        assert_eq!(rounds(&gate_with(None, 0)), 0, "not yet ruled");
+        let mut p = gate_with(None, 0);
+        ruled(&mut p, adj(0, 0, 2, 1, true));
+        assert_eq!(rounds(&p), 0, "waived and fixed steps never count");
+        let mut p = gate_with(None, 0);
+        ruled(&mut p, adj(1, 0, 1, 0, true));
+        assert_eq!(rounds(&p), 1);
+        let mut p = gate_with(None, 0);
+        ruled(&mut p, adj(0, 1, 0, 0, true));
+        assert_eq!(rounds(&p), 0);
+        p.attempts[2].verdict.as_mut().unwrap().user_real = 2;
+        p.attempts[2].verdict.as_mut().unwrap().decision = Some(StepInvalidDecision::Accepted);
+        assert_eq!(rounds(&p), 1, "steps the user named real count");
+        // An amendment never clears a real round: the gate on revision 1 still counts on 2.
+        let mut p = gate_with(None, 0);
+        ruled(&mut p, adj(1, 0, 0, 1, true));
+        p.plans.push(PlanFacts {
+            id: 2,
+            revision: 2,
+            event_id: 20,
+            decision: Some((true, 21)),
+            amends: Some(1),
+        });
+        assert_eq!(rounds(&p), 1);
+        // Verdicts without an adjudication keep the D-19 counting.
+        let mut old = gate_with(None, 0);
+        old.attempts[2].verdict.as_mut().unwrap().adjudicate_on = false;
+        assert_eq!(rounds(&old), 1);
+    }
+
+    #[test]
+    fn waivers_need_real_signal_for_ready() {
+        assert!(!real_signal(0, 0), "nothing passed");
+        assert!(!real_signal(0, 3));
+        assert!(real_signal(1, 1));
+        assert!(real_signal(4, 2));
+        assert!(!real_signal(1, 2), "waivers outnumber the passes");
+        assert!(adj(0, 0, 2, 0, false).needs_user());
+        assert!(!adj(0, 0, 2, 0, true).needs_user());
+        assert!(adj(0, 1, 0, 0, true).needs_user());
+        assert!(
+            !adj(1, 0, 2, 0, false).needs_user(),
+            "a real step goes to the builder"
+        );
+        let mut p = gate_with(None, 0);
+        ruled(&mut p, adj(0, 0, 2, 0, false));
+        assert_eq!(
+            derive_stage(&p),
+            Some(Stage::StepInvalid),
+            "too little signal goes to the user"
+        );
+        p.attempts[2].verdict.as_mut().unwrap().decision = Some(StepInvalidDecision::Accepted);
+        assert_eq!(
+            derive_stage(&p),
+            Some(Stage::Ready),
+            "the user's accept is not subject to the rule"
+        );
+    }
+
+    fn steps5() -> Vec<String> {
+        [
+            "run `cargo build` and expect exit 0",
+            "run `git fetch origin` and expect exit 0",
+            "run `bazel test //BT/foo` and expect 3 targets",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+    }
+
+    fn rerun(id: i64, step: usize, head: bool, exit: Option<i64>) -> RerunRef {
+        RerunRef {
+            id,
+            step,
+            head,
+            command: "cargo build".into(),
+            exit_status: exit,
+            timed_out: false,
+        }
+    }
+
+    const PLAN_BODY: &str = "# Plan\n\nThe release is cut after merge, by the user, so nothing in this repo runs it.\n\n## VALIDATION\n\n1. a\n";
+
+    fn check(
+        raw: &str,
+        reruns: &[RerunRef],
+        refused: &[usize],
+        left: usize,
+    ) -> Result<AdjudicationReport> {
+        let steps = steps5();
+        parse_adjudication(
+            raw,
+            &AdjudicationInput {
+                steps: &steps,
+                open: &[2, 3],
+                refused,
+                reruns,
+                plan_body: PLAN_BODY,
+                amendments_left: left,
+            },
+        )
+    }
+
+    fn err(raw: &str, reruns: &[RerunRef], refused: &[usize], left: usize) -> String {
+        format!("{:#}", check(raw, reruns, refused, left).unwrap_err())
+    }
+
+    #[test]
+    fn parse_adjudication_rejects_unbacked_not_real() {
+        let unsure3 = r#"{"step":3,"ruling":"unsure","why":"cannot tell"}"#;
+        // Every open step needs exactly one ruling.
+        assert!(
+            err(&format!(r#"{{"rulings":[{unsure3}]}}"#), &[], &[], 2)
+                .contains("no ruling for step(s) 2")
+        );
+        assert!(
+            err(r#"{"rulings":[{"step":1,"ruling":"real"}]}"#, &[], &[], 2)
+                .contains("not one of the steps")
+        );
+        let twice = format!(r#"{{"rulings":[{unsure3},{unsure3}]}}"#);
+        assert!(err(&twice, &[], &[], 2).contains("more than one ruling"));
+
+        let not_real = |reason: &str, action: &str, evidence: &str| {
+            format!(
+                r#"{{"rulings":[{unsure3},{{"step":2,"ruling":"not_real","reason":"{reason}","action":"{action}","why":"w","evidence":{evidence}}}]}}"#
+            )
+        };
+        // No evidence at all: rule it unsure.
+        let e = err(&not_real("gate_cannot_run", "waive", "[]"), &[], &[2], 2);
+        assert!(e.contains("rule it `unsure`"), "{e}");
+        // `refused` only counts when the validator refused that step.
+        let refused = r#"[{"kind":"refused"}]"#;
+        assert!(
+            err(&not_real("gate_cannot_run", "waive", refused), &[], &[], 2)
+                .contains("did not refuse")
+        );
+        check(&not_real("gate_cannot_run", "waive", refused), &[], &[2], 2).unwrap();
+        // A plan fact must be in the plan, long enough, and not the step's own words.
+        let fact = |q: &str| format!(r#"[{{"kind":"plan_fact","quote":"{q}"}}]"#);
+        assert!(
+            err(
+                &not_real("step_wrong", "waive", &fact("by the user")),
+                &[],
+                &[],
+                2
+            )
+            .contains("at least 20")
+        );
+        assert!(
+            err(
+                &not_real(
+                    "step_wrong",
+                    "waive",
+                    &fact("this sentence is nowhere in the plan")
+                ),
+                &[],
+                &[],
+                2
+            )
+            .contains("not in the plan text")
+        );
+        assert!(
+            err(
+                &not_real(
+                    "step_wrong",
+                    "waive",
+                    &fact("run `git fetch origin` and expect exit 0")
+                ),
+                &[],
+                &[],
+                2
+            )
+            .contains("not in the plan text")
+        );
+        check(
+            &not_real(
+                "gate_cannot_run",
+                "waive",
+                &fact("cut after merge, by the user,   so nothing"),
+            ),
+            &[],
+            &[],
+            2,
+        )
+        .unwrap();
+        // Reruns must be this attempt's, one per side, the same command, and finish.
+        let pair = r#"[{"kind":"rerun","base":10,"head":11}]"#;
+        let both_fail = [rerun(10, 2, false, Some(1)), rerun(11, 2, true, Some(1))];
+        check(
+            &not_real("fails_at_base", "waive", pair),
+            &both_fail,
+            &[],
+            2,
+        )
+        .unwrap();
+        assert!(
+            err(&not_real("fails_at_base", "waive", pair), &[], &[], 2)
+                .contains("not this attempt's rerun")
+        );
+        let other_step = [rerun(10, 3, false, Some(1)), rerun(11, 2, true, Some(1))];
+        assert!(
+            err(
+                &not_real("fails_at_base", "waive", pair),
+                &other_step,
+                &[],
+                2
+            )
+            .contains("not this attempt's rerun")
+        );
+        let mut timed = both_fail.clone();
+        timed[0].timed_out = true;
+        assert!(
+            err(&not_real("fails_at_base", "waive", pair), &timed, &[], 2).contains("timed-out")
+        );
+        let mut other_cmd = both_fail.clone();
+        other_cmd[1].command = "cargo test".into();
+        assert!(
+            err(
+                &not_real("fails_at_base", "waive", pair),
+                &other_cmd,
+                &[],
+                2
+            )
+            .contains("different commands")
+        );
+        // Passes at the base, fails at HEAD: the change caused it, so a pair alone cannot waive.
+        let differ = [rerun(10, 2, false, Some(0)), rerun(11, 2, true, Some(1))];
+        let e = err(&not_real("step_wrong", "waive", pair), &differ, &[], 2);
+        assert!(e.contains("passes at the base and fails at HEAD"), "{e}");
+        assert!(
+            err(&not_real("fails_at_base", "waive", pair), &differ, &[], 2)
+                .contains("same exit status")
+        );
+        // The pair passing at both sides is no failure to excuse.
+        let both_pass = [rerun(10, 2, false, Some(0)), rerun(11, 2, true, Some(0))];
+        assert!(
+            err(
+                &not_real("fails_at_base", "waive", pair),
+                &both_pass,
+                &[],
+                2
+            )
+            .contains("same exit status")
+        );
+        // external_change can only be waived.
+        let fix = r#"{"rulings":[{"step":3,"ruling":"unsure","why":"x"},{"step":2,"ruling":"not_real","reason":"external_change","action":"fix","why":"w","evidence":[{"kind":"rerun","base":10,"head":11}],"new_step":"n","assertion_old":"exit 0","assertion_new":"n","fix_check":11}]}"#;
+        assert!(err(fix, &both_fail, &[], 2).contains("its action is `waive`"));
+        // Unknown fields and kinds are not silently dropped.
+        assert!(err(r#"{"rulings":[],"x":1}"#, &[], &[], 2).contains("not an adjudication"));
+        assert!(
+            err(
+                &not_real("gate_cannot_run", "waive", r#"[{"kind":"vibes"}]"#),
+                &[],
+                &[],
+                2
+            )
+            .contains("not an adjudication")
+        );
+        // A fix needs its pieces, and the cap.
+        let fix_ok = |extra: &str| {
+            format!(
+                r#"{{"rulings":[{unsure3},{{"step":2,"ruling":"not_real","reason":"step_wrong","action":"fix","why":"w","evidence":[{{"kind":"plan_fact","quote":"cut after merge, by the user, so nothing"}}],"new_step":"run `git ls-remote origin` and expect exit 0","assertion_old":"expect exit 0","assertion_new":"expect exit 0","fix_check":11{extra}}}]}}"#
+            )
+        };
+        let head_ok = [rerun(11, 2, true, Some(0))];
+        check(&fix_ok(""), &head_ok, &[], 1).unwrap();
+        assert!(err(&fix_ok(""), &head_ok, &[], 0).contains("no automatic amendments left"));
+        assert!(
+            err(&fix_ok(""), &[rerun(11, 2, false, Some(0))], &[], 1)
+                .contains("not this attempt's rerun")
+        );
+        assert!(err(&fix_ok(""), &[], &[], 1).contains("not this attempt's rerun"));
+        let dropped = fix_ok("").replace(
+            "\"assertion_new\":\"expect exit 0\"",
+            "\"assertion_new\":\"\"",
+        );
+        assert!(err(&dropped, &head_ok, &[], 1).contains("drops the assertion"));
+        let bad_old = fix_ok("").replace(
+            "\"assertion_old\":\"expect exit 0\"",
+            "\"assertion_old\":\"expect exit 7\"",
+        );
+        assert!(err(&bad_old, &head_ok, &[], 1).contains("not a substring of the old step"));
+    }
+
+    #[test]
+    fn fix_amendment_changes_only_ruled_steps() {
+        let plan = "# Plan\n\n## Design\n\ntext\n\n## VALIDATION\n\nRun from the worktree.\n\n1. `cargo fmt --check` exits 0.\n2. `bazel test //BT/foo`\n   prints 3 targets.\n   ```sh\n   - not a step\n   ```\n3. `git diff base..HEAD` is empty.\n\n## Scope\n\nin scope: x\n";
+        let steps = validation_steps(plan).unwrap();
+        assert_eq!(steps.len(), 3);
+        let fixes = vec![
+            (
+                2usize,
+                "`bazel test //lw/foo`\n   prints 4 targets.".to_owned(),
+            ),
+            (3, "`git diff 3bf2338..HEAD` is empty.".to_owned()),
+        ];
+        let new = replace_steps(plan, &fixes).unwrap();
+        let new_steps = validation_steps(&new).unwrap();
+        assert_eq!(new_steps[0], steps[0]);
+        assert_eq!(new_steps[1], "`bazel test //lw/foo`\n   prints 4 targets.");
+        assert_eq!(new_steps[2], "`git diff 3bf2338..HEAD` is empty.");
+        let span = validation_span(plan).unwrap();
+        let nspan = validation_span(&new).unwrap();
+        assert_eq!(
+            &plan[..span.section_start],
+            &new[..nspan.section_start],
+            "text before the section"
+        );
+        assert_eq!(
+            span.suffix(plan),
+            nspan.suffix(&new),
+            "text after the section"
+        );
+        assert!(
+            new.contains("1. `cargo fmt --check` exits 0.\n"),
+            "list markers and other steps stay"
+        );
+        assert!(new.contains("3. `git diff 3bf2338..HEAD` is empty.\n"));
+        // The diff names exactly the fixed steps: none added, removed or renumbered.
+        let d = validation_diff(
+            &steps,
+            &new_steps,
+            &validation_intro(plan).unwrap(),
+            &validation_intro(&new).unwrap(),
+        );
+        assert_eq!(
+            d.removed.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            [2, 3]
+        );
+        assert_eq!(d.added.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [2, 3]);
+        assert!(d.renumbered.is_empty() && d.intro.is_none());
+
+        // CRLF plans keep their line endings.
+        let crlf = plan.replace('\n', "\r\n");
+        let new = replace_steps(&crlf, &[(1, "`cargo fmt` exits 0.".to_owned())]).unwrap();
+        assert!(new.contains("1. `cargo fmt` exits 0.\r\n2. "), "{new:?}");
+        assert!(!new.replace("\r\n", "").contains('\n'));
+
+        // Text that adds a step, opens a heading or a fence, or names a missing step is refused.
+        assert!(
+            replace_steps(plan, &[(1, "x\n2. y".to_owned())]).is_err(),
+            "a new list item"
+        );
+        assert!(
+            replace_steps(plan, &[(1, "x\n## Scope".to_owned())]).is_err(),
+            "a heading"
+        );
+        assert!(
+            replace_steps(plan, &[(1, "x\n```".to_owned())]).is_err(),
+            "an unclosed fence"
+        );
+        assert!(
+            replace_steps(plan, &[(4, "x".to_owned())]).is_err(),
+            "no such step"
+        );
+        assert!(
+            replace_steps(plan, &[(1, "x".to_owned()), (1, "y".to_owned())]).is_err(),
+            "twice"
         );
     }
 }
