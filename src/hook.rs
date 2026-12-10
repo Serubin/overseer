@@ -290,6 +290,8 @@ struct Tied {
     title: String,
     worktree: Option<String>,
     branch: Option<String>,
+    /// Whether the task runs the plan, review and validation pipeline.
+    pipeline: bool,
 }
 
 /// The attempt whose row matches `clause` (a `WHERE` tail taking `?1`).
@@ -329,12 +331,18 @@ fn attempt_row(conn: &Connection, clause: &str, arg: &str) -> Result<Option<Row>
 
 /// Joins an attempt to its task and classifies its role.
 fn tie(conn: &Connection, a: Row) -> Result<Tied> {
-    let (task_kind, title, worktree, branch): (String, String, Option<String>, Option<String>) =
-        conn.query_row(
-            "SELECT kind, title, worktree, branch FROM task WHERE id = ?1",
-            params![a.task_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
+    let (task_kind, title, worktree, branch, legacy): (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        bool,
+    ) = conn.query_row(
+        "SELECT kind, title, worktree, branch, legacy FROM task WHERE id = ?1",
+        params![a.task_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    let pipeline = crate::pipeline::uses_pipeline(&task_kind, legacy);
     let kind = match (a.role.as_deref(), a.doc_id) {
         (Some("reviewer"), Some(_)) => Kind::DocReviewer,
         (Some("reviewer"), None) => Kind::Reviewer,
@@ -349,6 +357,7 @@ fn tie(conn: &Connection, a: Row) -> Result<Tied> {
         title,
         worktree,
         branch,
+        pipeline,
     })
 }
 
