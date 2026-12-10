@@ -32,8 +32,12 @@ class Overseer < Formula
   end
 
   test do
-    output = shell_output("#{bin}/sr --version")
-    assert_match(/^sr \d+\.\d+\.\d+$/, output.strip)
-    assert_equal "sr #{version}", output.strip unless head?
+    output = shell_output("#{bin}/sr --version").strip
+    if head?
+      assert_equal "sr 0.0.0-dev", output
+    else
+      assert_match(/^sr \d{4}\.(?:[1-9]|1[0-2])\.[1-9]\d*$/, output)
+      assert_equal "sr #{version}", output
+    end
   end
 end
