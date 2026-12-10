@@ -1171,13 +1171,16 @@ fn resolve_base(
     if st == Status::Canceled {
         bail!("T-{pred} is canceled");
     }
-    let branch: Option<String> = ctx.conn.query_row(
-        "SELECT branch FROM task WHERE id = ?1",
+    let (kind, branch): (String, Option<String>) = ctx.conn.query_row(
+        "SELECT kind, branch FROM task WHERE id = ?1",
         params![pred],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    if kind == "doc" {
+        bail!("T-{pred} is a doc task; its branch is not work to build on");
+    }
     let branch = branch.with_context(|| {
-        format!("T-{pred} has no branch (it has not started, or its kind has none), so nothing to start after")
+        format!("T-{pred} has no branch (it has not started), so nothing to start after")
     })?;
     if !git::ref_exists(repo, &format!("refs/heads/{branch}")) {
         bail!("T-{pred}'s branch {branch} no longer exists");

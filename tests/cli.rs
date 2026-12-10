@@ -10963,6 +10963,19 @@ fn after_a_predecessor_that_never_started_is_refused() {
 }
 
 #[test]
+fn after_a_doc_predecessor_is_refused() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "Spec", "--kind", "doc"]);
+    env.sr(&["task", "add", "Second"]);
+    env.sr(&["task", "start", "T-1"]);
+    assert!(branch_exists(&env, "sr/t-1"));
+    let err = env.sr_err(&["task", "start", "T-2", "--after", "T-1"]);
+    assert!(err.contains("T-1 is a doc task"), "{err}");
+    assert!(!wt_of(&env, 2).exists());
+}
+
+#[test]
 fn after_a_missing_predecessor_branch_is_refused() {
     let env = setup(false);
     predecessor_and_successor(&env);
