@@ -197,6 +197,7 @@ pub fn bind_local(ctx: &mut Ctx, id: i64, take: bool) -> Result<()> {
     let tx = ctx.conn.transaction()?;
     let bound = apply_bind(&tx, id, res, take)?;
     tx.commit()?;
+    crate::decisions::record_chat(&ctx.conn, id, "task bind");
     print_bound(&task_ref, &bound);
     if take
         && !matches!(bound, Bound::Same(_))

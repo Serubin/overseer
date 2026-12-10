@@ -21,6 +21,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0010_local_bind.sql"),
     include_str!("migrations/0011_validation_amendment.sql"),
     include_str!("migrations/0012_build_cache.sql"),
+    include_str!("migrations/0013_user_decisions.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.

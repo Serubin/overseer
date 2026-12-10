@@ -932,6 +932,30 @@ pub struct Finding {
     pub summary: String,
     #[serde(default)]
     pub detail: String,
+    /// The key of the user's decision this finding reports as contradicted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+}
+
+/// How the work stands against one of the user's decisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionStatus {
+    Kept,
+    Contradicted,
+    NotAddressed,
+}
+
+/// A reviewer's judgment of one decision in the log it was given.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionRow {
+    pub id: String,
+    pub status: DecisionStatus,
+    /// The plan, code or commit line the status rests on.
+    pub evidence: String,
+    /// `plan`, `path:line` or `commit <sha>`.
+    pub location: String,
 }
 
 /// A reviewer's overall result; it must agree with the findings.
@@ -947,6 +971,9 @@ pub enum Verdict {
 pub struct ReviewReport {
     pub result: Verdict,
     pub findings: Vec<Finding>,
+    /// One row per decision in the log the review was given; absent in older verdicts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<DecisionRow>,
 }
 
 impl ReviewReport {
@@ -967,6 +994,17 @@ impl ReviewReport {
 
     pub fn pass(&self) -> bool {
         self.result == Verdict::Pass
+    }
+
+    /// `3 kept, 1 contradicted, 0 not_addressed`.
+    pub fn decisions_line(&self) -> String {
+        let n = |s: DecisionStatus| self.decisions.iter().filter(|d| d.status == s).count();
+        format!(
+            "{} kept, {} contradicted, {} not_addressed",
+            n(DecisionStatus::Kept),
+            n(DecisionStatus::Contradicted),
+            n(DecisionStatus::NotAddressed)
+        )
     }
 
     /// `1 blocker, 2 should_fix, 0 minor, 1 follow_up`.
@@ -1114,6 +1152,89 @@ pub fn parse_review(raw: &str) -> Result<ReviewReport> {
         _ => {}
     }
     Ok(r)
+}
+
+/// Longest `evidence` a decision row may carry.
+pub const MAX_DECISION_EVIDENCE_CHARS: usize = 500;
+
+/// Checks a review's decision rows against the keys of its log: none without a log; with one,
+/// a row per key, a matching blocker per `contradicted` row, no finding naming another key.
+pub fn check_decision_rows(r: &ReviewReport, keys: Option<&[String]>) -> Result<()> {
+    let keys = keys.unwrap_or_default();
+    if keys.is_empty() {
+        if !r.decisions.is_empty() {
+            bail!(
+                "this review was given no decision log, so `decisions` must be empty ({} row(s) \
+                 sent)",
+                r.decisions.len()
+            );
+        }
+        if r.findings.iter().any(|f| f.decision.is_some()) {
+            bail!("this review was given no decision log, so no finding may name a decision");
+        }
+        return Ok(());
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for row in &r.decisions {
+        if !keys.contains(&row.id) {
+            bail!(
+                "decision row {:?} is not a key in the decision log; the keys are: {}",
+                row.id,
+                keys.join(", ")
+            );
+        }
+        if seen.contains(&row.id.as_str()) {
+            bail!("decision {} has more than one row", row.id);
+        }
+        seen.push(&row.id);
+        if row.evidence.trim().is_empty() || row.location.trim().is_empty() {
+            bail!(
+                "decision {} needs a non-empty evidence and location",
+                row.id
+            );
+        }
+        if row.evidence.chars().count() > MAX_DECISION_EVIDENCE_CHARS {
+            bail!(
+                "decision {} evidence is over {MAX_DECISION_EVIDENCE_CHARS} characters; quote the line, not the file",
+                row.id
+            );
+        }
+    }
+    let missing: Vec<&str> = keys
+        .iter()
+        .map(String::as_str)
+        .filter(|k| !seen.contains(k))
+        .collect();
+    if !missing.is_empty() {
+        bail!(
+            "`decisions` needs one row for every key in the decision log; missing: {}",
+            missing.join(", ")
+        );
+    }
+    for f in &r.findings {
+        if let Some(k) = &f.decision
+            && !keys.contains(k)
+        {
+            bail!("a finding names decision {k:?}, which is not a key in the decision log");
+        }
+    }
+    for row in r
+        .decisions
+        .iter()
+        .filter(|d| d.status == DecisionStatus::Contradicted)
+    {
+        let blocked = r.findings.iter().any(|f| {
+            f.severity == Severity::Blocker && f.decision.as_deref() == Some(row.id.as_str())
+        });
+        if !blocked {
+            bail!(
+                "decision {} is contradicted, so a `blocker` finding with \"decision\":\"{}\" is required",
+                row.id,
+                row.id
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn parse_validation(raw: &str, step_count: usize) -> Result<ValidationReport> {
@@ -2133,5 +2254,105 @@ mod tests {
         assert_eq!(d.removed.len() + d.added.len(), 2, "{d:?}");
         let intro = validation_intro(PLAN).unwrap();
         assert_eq!(intro, "Run from the root.");
+    }
+
+    fn rows_report(rows: &str, findings: &str, result: &str) -> ReviewReport {
+        parse_review(&format!(
+            r#"{{"result":"{result}","findings":[{findings}],"decisions":[{rows}]}}"#
+        ))
+        .unwrap()
+    }
+
+    fn row(id: &str, status: &str) -> String {
+        format!(r#"{{"id":"{id}","status":"{status}","evidence":"plan line","location":"plan"}}"#)
+    }
+
+    fn blocker_for(id: &str) -> String {
+        format!(
+            r#"{{"severity":"blocker","area":"plan","location":"plan","summary":"contradicts","decision":"{id}"}}"#
+        )
+    }
+
+    fn keys(k: &[&str]) -> Vec<String> {
+        k.iter().map(|k| (*k).to_owned()).collect()
+    }
+
+    #[test]
+    fn review_decision_rows_need_one_row_per_key() {
+        let k = keys(&["u-1", "u-2"]);
+        let both = [row("u-1", "kept"), row("u-2", "not_addressed")].join(",");
+        let r = rows_report(&both, "", "pass");
+        check_decision_rows(&r, Some(&k)).unwrap();
+        assert_eq!(
+            r.decisions_line(),
+            "1 kept, 0 contradicted, 1 not_addressed"
+        );
+        let e = |r: &ReviewReport| check_decision_rows(r, Some(&k)).unwrap_err().to_string();
+        assert!(e(&rows_report(&row("u-1", "kept"), "", "pass")).contains("missing: u-2"));
+        assert!(e(&rows_report("", "", "pass")).contains("missing: u-1, u-2"));
+        let dup = [both.clone(), row("u-1", "kept")].join(",");
+        assert!(e(&rows_report(&dup, "", "pass")).contains("more than one row"));
+        let unknown = [both.clone(), row("u-9", "kept")].join(",");
+        assert!(e(&rows_report(&unknown, "", "pass")).contains("not a key"));
+        let blank = format!(
+            r#"{{"id":"u-1","status":"kept","evidence":"  ","location":"plan"}},{}"#,
+            row("u-2", "kept")
+        );
+        assert!(e(&rows_report(&blank, "", "pass")).contains("non-empty evidence"));
+        let long = format!(
+            r#"{{"id":"u-1","status":"kept","evidence":"{}","location":"plan"}},{}"#,
+            "e".repeat(501),
+            row("u-2", "kept")
+        );
+        assert!(e(&rows_report(&long, "", "pass")).contains("over 500"));
+        assert!(parse_review(r#"{"result":"pass","findings":[],"decisions":[{"id":"u-1","status":"maybe","evidence":"e","location":"l"}]}"#).is_err());
+    }
+
+    #[test]
+    fn review_decision_rows_contradicted_needs_a_matching_blocker() {
+        let k = keys(&["u-1", "u-2"]);
+        let rows = [row("u-1", "contradicted"), row("u-2", "kept")].join(",");
+        let ok = rows_report(&rows, &blocker_for("u-1"), "fail");
+        check_decision_rows(&ok, Some(&k)).unwrap();
+        assert!(ok.decisions_line().contains("1 contradicted"));
+        let e = |r: &ReviewReport| check_decision_rows(r, Some(&k)).unwrap_err().to_string();
+        let none = rows_report(&rows, "", "pass");
+        assert!(e(&none).contains("`blocker` finding"));
+        let wrong = rows_report(&rows, &blocker_for("u-2"), "fail");
+        assert!(e(&wrong).contains("decision u-1 is contradicted"));
+        let soft = r#"{"severity":"should_fix","area":"plan","location":"plan","summary":"s","decision":"u-1"}"#;
+        assert!(e(&rows_report(&rows, soft, "fail")).contains("`blocker` finding"));
+        let stray = rows_report(
+            &[row("u-1", "kept"), row("u-2", "kept")].join(","),
+            &blocker_for("u-7"),
+            "fail",
+        );
+        assert!(e(&stray).contains("not a key"));
+    }
+
+    #[test]
+    fn review_decision_rows_legacy_bodies_parse_and_no_log_means_no_rows() {
+        let legacy = r#"{"result":"fail","findings":[{"severity":"blocking","area":"code","location":"a:1","summary":"s"}]}"#;
+        let r = ReviewReport::from_stored(legacy).unwrap();
+        assert!(r.decisions.is_empty() && r.findings[0].decision.is_none());
+        assert!(!serde_json::to_string(&r).unwrap().contains("decision"));
+        check_decision_rows(&r, None).unwrap();
+        check_decision_rows(&r, Some(&[])).unwrap();
+        let rows = rows_report(&row("u-1", "kept"), "", "pass");
+        for none in [None, Some(&[][..])] {
+            assert!(
+                check_decision_rows(&rows, none)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("no decision log")
+            );
+        }
+        let named = rows_report("", &blocker_for("u-1"), "fail");
+        assert!(check_decision_rows(&named, None).is_err());
+        let stored = serde_json::to_string(&rows).unwrap();
+        assert_eq!(
+            ReviewReport::from_stored(&stored).unwrap().decisions.len(),
+            1
+        );
     }
 }

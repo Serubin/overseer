@@ -13,7 +13,9 @@ use crate::lean;
 use crate::orca::{self, Orca};
 use crate::pipeline::{self, Role};
 use crate::status::{self, Status};
-use crate::{bind, cleanup, db, detect, doc, flow, git, ingest, spec, store, trust, usage, view};
+use crate::{
+    bind, cleanup, db, decisions, detect, doc, flow, git, ingest, spec, store, trust, usage, view,
+};
 
 pub struct Ctx {
     pub conn: Connection,
@@ -646,6 +648,7 @@ pub fn task_add(
         .map(|res| bind::apply_bind(&tx, id, res, false))
         .transpose()?;
     tx.commit()?;
+    decisions::record_chat(&ctx.conn, id, "task add");
     outln!("T-{id}");
     if let Some(b) = &bound {
         bind::print_bound(&format!("T-{id}"), b);
@@ -741,6 +744,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     let questions = view::questions(&ctx.conn, Some(id), None, false, None)?;
     let events = view::events(&ctx.conn, id, 30)?;
     let pipeline = flow::pipeline_view(&ctx.conn, id)?;
+    let decisions = decisions::view(&ctx.conn, id)?;
     let doc = doc::view(&ctx.conn, &ctx.data_dir(), id)?;
     let attempts = view::attempts(&ctx.conn, id)?;
     let usage_total = view::usage_total(&attempts);
@@ -755,6 +759,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
         let v = serde_json::json!({
             "task": row, "run_chat": run_chat, "brief": brief, "questions": questions, "events": events,
             "pipeline": pipeline,
+            "decisions": decisions,
             "doc": doc,
             "attempts": attempts, "usage_total": usage_total,
             "workspace": {"path": target.path, "orca_id": target.orca_id},
@@ -798,6 +803,9 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     }
     if let Some(p) = &pipeline {
         flow::print_pipeline(p);
+    }
+    if let Some(d) = &decisions {
+        decisions::print_view(d);
     }
     if let Some(d) = &doc {
         doc::print_view(d);
@@ -1100,6 +1108,7 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
             Stage::AwaitingBuild => {
                 bind_and_guard(ctx, id, &args)?;
                 record_cross(&ctx.conn, id, "coordinator", cross)?;
+                crate::decisions::record_chat(&ctx.conn, id, "task start");
                 let t = flow::load_task(&ctx.conn, id)?;
                 return flow::advance(ctx, &t, &args.agent, false, false, &args.overrides);
             }
@@ -1134,6 +1143,7 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
     }
     bind_and_guard(ctx, id, &args)?;
     record_cross(&ctx.conn, id, "coordinator", cross)?;
+    crate::decisions::record_chat(&ctx.conn, id, "task start");
     let mut stage = "load";
     let res = start_steps(ctx, id, &args, &mut stage);
     if let Err(e) = &res {
@@ -1406,6 +1416,7 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
             base_pin: None,
             head_sha: None,
             untracked_at_start: None,
+            decision_snapshot_id: None,
         },
     )?;
     outln!("{task_ref} {}", started.what);
@@ -1508,6 +1519,8 @@ pub(crate) struct Dispatch<'a> {
     pub head_sha: Option<&'a str>,
     /// JSON list of loose untracked files when a reviewer or validator starts.
     pub untracked_at_start: Option<&'a str>,
+    /// The decision log a reviewer was given (D-24).
+    pub decision_snapshot_id: Option<i64>,
 }
 
 pub(crate) struct Started {
@@ -1635,9 +1648,9 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
                              orca_state, outcome, failed_stage, last_error, role, plan_id,
                              base_sha, head_sha, untracked_at_start, config_role, model, effort,
                              terminal, lean, doc_id, base_pin_sha, base_pin_ref,
-                             base_pin_local, base_pin_at, orca_run_id)
+                             base_pin_local, base_pin_at, orca_run_id, decision_snapshot_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
         params![
             d.task_id,
             ws.dispatch_id,
@@ -1668,6 +1681,7 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
             d.base_pin.map(|b| b.local),
             d.base_pin.map(|b| &b.at),
             d.run_id,
+            d.decision_snapshot_id,
         ],
     )?;
     let aid = tx.last_insert_rowid();
@@ -1935,6 +1949,7 @@ pub fn answer(ctx: &mut Ctx, question: &str, text: &str, confirm: Option<&str>) 
         cmd.extend(["--run", r]);
     }
     record_cross(&ctx.conn, task_id, "coordinator", cross)?;
+    crate::decisions::record_chat(&ctx.conn, task_id, "answer");
     ctx.orca.run(&cmd)?;
     store::record_answer(&ctx.conn, qid, text, "coordinator")?;
     outln!("Q-{qid} answered");

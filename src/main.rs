@@ -65,6 +65,10 @@ enum Cmd {
     /// user's decision.
     #[command(subcommand)]
     Plan(PlanCmd),
+    /// The user's decisions mined from the coordinator chat, which reviewers check the work
+    /// against: see the log, mine it again, drop or add an entry.
+    #[command(subcommand)]
+    Decisions(DecisionsCmd),
     /// Doc tasks: specs, plans and designs kept as numbered revisions the user approves, never
     /// merged.
     #[command(subcommand)]
@@ -237,8 +241,9 @@ enum ConfigCmd {
     },
     /// Set one key in the config file, keeping its other content. Keys: <role>.model and
     /// <role>.effort for planner, builder, reviewer, re-review and validator;
-    /// coordinator.subagent_model and coordinator.code_review_model; and
-    /// pipeline.max_failed_rounds (1 to 20, default 2).
+    /// coordinator.subagent_model and coordinator.code_review_model;
+    /// pipeline.max_failed_rounds (1 to 20, default 2); and decisions.enabled, .model, .effort
+    /// and .timeout_secs (10 to 1800, default 180).
     Set { key: String, value: String },
 }
 
@@ -320,6 +325,70 @@ enum PlanCmd {
         sha: String,
         /// The changes the user asked for.
         changes: String,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DecisionsCmd {
+    /// Print the decisions in force for a task: the latest successful mining, minus drops, plus
+    /// the user's additions. Each has a key, the time the user wrote it and their words.
+    Show {
+        task: String,
+        /// Also the dropped entries, the edit history with who made each, and every mining.
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Coordinator: mine the task's chats now and show the result, so the log can be checked
+    /// before a review. Reviews mine on their own. Refused from a worker.
+    Mine {
+        task: String,
+        #[arg(long)]
+        json: bool,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
+    },
+    /// Coordinator: drop a mined entry that is wrong or does not bear on the task. A later
+    /// mining that quotes the same span stays dropped. Refused from a worker.
+    Drop {
+        task: String,
+        /// The entry's key, as `show` lists it.
+        key: String,
+        /// Why the entry goes.
+        #[arg(long)]
+        reason: String,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
+    },
+    /// Coordinator: bring back a dropped entry. Refused from a worker.
+    Restore {
+        task: String,
+        key: String,
+        #[arg(long)]
+        reason: Option<String>,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
+    },
+    /// Coordinator: add a decision the miner missed, in the user's own words. Refused from a
+    /// worker.
+    Add {
+        task: String,
+        /// The user's words, verbatim (at most 1000 characters).
+        #[arg(long)]
+        quote: String,
+        /// When the user said it, as a UTC timestamp such as 2026-12-08T20:21:00Z [default: now].
+        #[arg(long, value_name = "TIMESTAMP")]
+        at: Option<String>,
+        /// Why the entry is added.
+        #[arg(long)]
+        reason: String,
         /// Required to act on a task in another workspace: that workspace's path or Orca id.
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
@@ -662,6 +731,7 @@ impl Cmd {
                 | PlanCmd::RequestChanges { .. } => true,
                 PlanCmd::Status { .. } | PlanCmd::Show { .. } => false,
             },
+            Cmd::Decisions(d) => !matches!(d, DecisionsCmd::Show { .. }),
             Cmd::Doc(d) => match d {
                 DocCmd::Submit { .. } | DocCmd::Approve { .. } | DocCmd::RequestChanges { .. } => {
                     true
@@ -880,6 +950,54 @@ fn run(cli: Cli) -> Result<()> {
                 Some(&changes),
                 confirm_workspace.as_deref(),
                 flow::Handoff::default(),
+            ),
+        },
+        Cmd::Decisions(d) => match d {
+            DecisionsCmd::Show { task, all, json } => {
+                sr::decisions::show(&mut ctx, &task, all, json)
+            }
+            DecisionsCmd::Mine {
+                task,
+                json,
+                confirm_workspace,
+            } => sr::decisions::mine_now(&mut ctx, &task, confirm_workspace.as_deref(), json),
+            DecisionsCmd::Drop {
+                task,
+                key,
+                reason,
+                confirm_workspace,
+            } => sr::decisions::drop_entry(
+                &mut ctx,
+                &task,
+                &key,
+                &reason,
+                confirm_workspace.as_deref(),
+            ),
+            DecisionsCmd::Restore {
+                task,
+                key,
+                reason,
+                confirm_workspace,
+            } => sr::decisions::restore_entry(
+                &mut ctx,
+                &task,
+                &key,
+                reason.as_deref(),
+                confirm_workspace.as_deref(),
+            ),
+            DecisionsCmd::Add {
+                task,
+                quote,
+                at,
+                reason,
+                confirm_workspace,
+            } => sr::decisions::add_entry(
+                &mut ctx,
+                &task,
+                &quote,
+                at.as_deref(),
+                &reason,
+                confirm_workspace.as_deref(),
             ),
         },
         Cmd::Doc(d) => match d {

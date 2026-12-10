@@ -128,7 +128,7 @@ pub fn project_dir_name(path: &str) -> String {
 
 /// `~/.claude/projects`, `$CLAUDE_CONFIG_DIR/projects` and the `projects` dir beside every
 /// registered Claude config, deduplicated (per-account dirs usually symlink to one place).
-fn project_roots(conn: &Connection) -> Result<Vec<PathBuf>> {
+pub(crate) fn project_roots(conn: &Connection) -> Result<Vec<PathBuf>> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
         dirs.push(Path::new(&home).join(".claude/projects"));

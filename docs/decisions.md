@@ -428,6 +428,8 @@ except to add a `Superseded by` line.
   and a review after the first on one plan is a re-review of the fix only.
 - **Superseded by:** D-19 in part: a validator step may report `step_invalid`, which goes to
   the user, not the builder; reviewers and validators compare against a pinned base commit.
+- **Superseded by:** D-24 in part: a review's verdict carries one row per decision of the
+  user's mined log, and its spec has a decisions block beside the brief and the plan.
 
 ## D-15: A model per worker role, a separate planner, and token usage per attempt
 
@@ -972,3 +974,91 @@ except to add a `Superseded by` line.
   rounds; deleting in `sccache_dir`, `/mnt/cache/bazel` or under the root other than a task's
   recorded leaf; creating the root; installing sccache or the timer; background deletion, a
   lock against concurrent starts and `--json` for gc; recording or discovering the Orca path.
+
+## D-24: Reviewers check the work against the user's decisions, mined from the chat
+
+- **Date:** 2026-12-09
+- **Decision:** At the start of every review and re-review, `sr` mines the user's decisions
+  from the coordinator chat transcripts of the task and gives them to the reviewer, who reports
+  each as `kept`, `contradicted` or `not_addressed`. A contradiction is a `blocker`. Extends
+  D-14 (verdict field and spec block); the user decided on 2026-12-08 that verification
+  includes a fuzzy check that the right thing is being built, that decisions are mined from the
+  chat rather than logged by the coordinator, and that the check lives in the reviewer, not in
+  a separate gate stage.
+  - **Chats.** Coordinator commands that create or act on a task (`task add|start|advance|bind`,
+    `plan approve|request-changes|amend-validation`, `validate accept|revise`, `answer`, every
+    `sr decisions` subcommand) record `CLAUDE_CODE_SESSION_ID` in `task_chat`, only when it is
+    a lowercase UUID and the caller is not a worker (`worker::context_at`). A malformed id can
+    never become a path; a worker cannot register its transcript. Several chats per task are
+    normal (`--local-bind`, `/clear`). Transcripts are found at `<projects>/*/<id>.jsonl` under
+    `~/.claude`, `$CLAUDE_CONFIG_DIR`, every registered account and the chat's own config dir.
+    Compaction keeps the full jsonl (checked: all 48 user messages before an automatic
+    `compact_boundary` were still on disk), so mining reads past it. A task with no chat, a
+    deleted transcript or a failed mining still reviews, and its spec and verdict say no
+    decision log was available and why.
+  - **The user's words.** An allowlist, in `sr`, before any model sees text: a `user` line that
+    is not meta, a compact summary or a sidechain, whose `origin` is `human` or absent and whose
+    content is a string or text blocks. System reminders, pasted-content blocks (an unclosed
+    one runs to the end), command and bash tags, task notifications, `[Request interrupted…]`
+    and Orca's wake line (typed into the chat as if the user wrote it) are stripped.
+  - **Exception, accepted by the user:** the answers of an `AskUserQuestion` tool result,
+    read from the structured `toolUseResult.answers`, never the result's text. They are the
+    user's own choices, and this task's own decisions were made that way; the question
+    (300 characters) rides along as context. Every other tool result stays out.
+  - **Mining.** `sr` runs `claude -p --safe-mode --tools "" --no-session-persistence` itself,
+    with the entries on stdin, each in a nonced block, and a JSON schema for `{entry, quote}`.
+    A quote counts only when it is an exact substring of its entry (whitespace runs
+    collapsed); the span, timestamp, session and message id come from the entry, so every
+    decision a reviewer sees is text the user typed or chose. Omissions are not caught.
+    Caps: 20,000 characters per entry, 300,000 in total (newest kept, the cut reported), 50
+    decisions, 1,000 characters per quote. A mining with the same input (model, prompt, task
+    text, entries) as an earlier successful one reuses it. A timeout, non-zero exit or bad
+    output records a `failed` row with a short reason and the review falls back to the last
+    good mining, marked stale; mining never blocks a review. `[decisions]` in the config:
+    `enabled`, `model`, `effort`, `timeout_secs` (10 to 1800, default 180).
+  - **Model.** `claude-haiku-5-5`, effort `low`. The user's comparison (three runs per model on
+    T-40, T-99 and T-102) found both models quote verbatim and catch every T-99 and T-102
+    decision, but on T-40 Haiku caught "I don't like that we have to poll every 15min" in two
+    of three runs and Sonnet in none; Haiku is more inclusive (11 to 15 entries against 6 to
+    7), which suits "prefer including", and about 15 times cheaper per call.
+  - **Storage.** Migration 0013, append-only by trigger: `task_chat`, `decision_mining`,
+    `mined_decision`, `decision_edit` (drop, add, restore, with the actor) and
+    `decision_snapshot`. `attempt.decision_snapshot_id` ties a review attempt to the exact log
+    it was given, fixed in the insert that creates it. Keys are `u-` and 12 hex of
+    sha256(session, message, quote) for mined entries, so they hold across a re-mine that
+    quotes the same span; `a-` for added ones.
+  - **Corrections.** `sr decisions show|mine|drop|restore|add`; the write commands are refused
+    from a worker. `sr task show` and `sr plan show --summary` list the decisions in force;
+    `task show` also prints the latest review's rows.
+  - **Reviewer and re-reviewer.** The spec carries the decisions in `SR-DECISIONS-<nonce>`,
+    labelled untrusted, after the plan. The reviewer reads the plan's full text, the diff and
+    the commit messages against each; a re-reviewer judges decisions no earlier review of the
+    plan saw (`(new)`) against the whole change and the rest against its delta. The verdict
+    needs one row per key (`id`, `status`, `evidence` up to 500 characters, `location`) and a
+    `blocker` finding with `decision` set for each `contradicted` one; `sr review submit`
+    rejects anything else, and rows when there was no log. The summary ends `decisions: 3
+    kept, 1 contradicted, 0 not_addressed` or `decisions: none (<reason>)`.
+- **Why:** A worker built the wrong thing after the user had decided otherwise ("load at
+  startup, no polling" became a 10-minute poll in the brief, then in every pod, through nine
+  plan revisions and two reviews). Reviewers judged against the brief and the plan, which is
+  where the decision had already been lost.
+- **Privacy:** The reviewer gets only verified quotes, never a transcript. Events carry counts,
+  statuses, keys and session ids; the UI shows no decision text; quotes print from
+  `sr task show` and `sr decisions show` and are stored in `sr.db` like plans and verdicts. The
+  user's messages reach the model API a second time, with the same login, no tools and no
+  session persistence. Secrets typed inside a decision sentence are not redacted.
+- **Trade-offs accepted:** `sr task advance` can wait up to `timeout_secs` on a cache miss.
+  A drop follows the quote's span, so a re-mine that quotes a different one brings the entry
+  back under a new key. The reviewer is told not to open transcripts but sr cannot sandbox it
+  (as in D-14). The transcript format is Claude Code's, not a contract: a change gives fewer
+  entries, not tool or assistant text, because the filter is an allowlist.
+- **Risks:** Mining is a model judgment. It can miss a decision (no row, so no check) or pick
+  a non-decision (a spurious `not_addressed`); Haiku caught T-40's polling objection in two of
+  three runs, so one review can miss a decision. The user's corrections and the "prefer
+  including" instruction are the mitigations. A plan that contradicts a decision is caught
+  only at the first review, after the build, because the user chose the reviewer only: it costs
+  a build round and a plan revision, and the coordinator skill routes it to the user.
+- **Out of scope, deliberately:** A separate intent-check gate stage and checking the plan
+  before approval; the log for the planner, builder, validator or doc reviewers (D-18);
+  sandboxing a reviewer from transcripts; chats `sr` never saw a command from; redacting
+  secrets inside a decision.

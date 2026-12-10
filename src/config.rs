@@ -87,6 +87,13 @@ const BUILD_PATHS: [&str; 3] = ["target_root", "sccache_bin", "sccache_dir"];
 const SIZE_KEY: &str = "sccache_cache_size";
 const ORCA: &str = "orca";
 const ORCA_KEYS: [&str; 1] = ["bin"];
+const DECISIONS: &str = "decisions";
+const DECISIONS_KEYS: [&str; 4] = ["enabled", "model", "effort", "timeout_secs"];
+/// Bounds for `decisions.timeout_secs`.
+const TIMEOUT_RANGE: std::ops::RangeInclusive<i64> = 10..=1800;
+pub const DEFAULT_MINER_MODEL: &str = "claude-haiku-5-5";
+pub const DEFAULT_MINER_EFFORT: &str = "low";
+pub const DEFAULT_MINER_TIMEOUT_SECS: u64 = 180;
 /// Cap on sccache's cache when `build.sccache_cache_size` is not set.
 pub const DEFAULT_SCCACHE_SIZE: &str = "20G";
 
@@ -290,6 +297,26 @@ impl Default for Build {
     }
 }
 
+/// The `[decisions]` section: mining the user's decisions from the coordinator chat (D-24).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decisions {
+    pub enabled: bool,
+    pub model: String,
+    pub effort: String,
+    pub timeout_secs: u64,
+}
+
+impl Default for Decisions {
+    fn default() -> Self {
+        Decisions {
+            enabled: true,
+            model: DEFAULT_MINER_MODEL.to_owned(),
+            effort: DEFAULT_MINER_EFFORT.to_owned(),
+            timeout_secs: DEFAULT_MINER_TIMEOUT_SECS,
+        }
+    }
+}
+
 /// Whether workers get their own Rust target directory under a cache root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetRoot {
@@ -475,6 +502,8 @@ pub struct Config {
     /// `orca.bin`; empty when unset.
     pub orca_bin: String,
     build_entries: Vec<Entry>,
+    pub decisions: Decisions,
+    decisions_entries: Vec<Entry>,
 }
 
 impl Config {
@@ -513,6 +542,7 @@ impl Config {
         ));
         out.extend(self.lean_entries.iter().cloned());
         out.extend(self.build_entries.iter().cloned());
+        out.extend(self.decisions_entries.iter().cloned());
         out
     }
 }
@@ -589,6 +619,7 @@ pub fn load_from(path: &Path) -> Result<Config> {
     };
     let (lean, lean_entries) = load_lean(&doc);
     let (build, orca_bin, build_entries) = load_build(&doc);
+    let (decisions, decisions_entries) = load_decisions(&doc);
     Ok(Config {
         path: path.to_owned(),
         exists: text.is_some(),
@@ -600,6 +631,8 @@ pub fn load_from(path: &Path) -> Result<Config> {
         build,
         orca_bin,
         build_entries,
+        decisions,
+        decisions_entries,
     })
 }
 
@@ -757,6 +790,47 @@ fn load_build(doc: &DocumentMut) -> (Build, String, Vec<Entry>) {
     (b, orca_bin, entries)
 }
 
+/// The `[decisions]` settings and one entry per key; `parse` has already checked them.
+fn load_decisions(doc: &DocumentMut) -> (Decisions, Vec<Entry>) {
+    let get = |key: &str| {
+        doc.get(DECISIONS)
+            .and_then(|i| i.as_table_like())
+            .and_then(|t| t.get(key))
+    };
+    let src = |key: &str| {
+        if get(key).is_some() {
+            Source::File
+        } else {
+            Source::Default
+        }
+    };
+    let mut d = Decisions::default();
+    if let Some(v) = get("enabled").and_then(Item::as_bool) {
+        d.enabled = v;
+    }
+    if let Some(v) = get("model").and_then(Item::as_str) {
+        d.model = v.to_owned();
+    }
+    if let Some(v) = get("effort").and_then(Item::as_str) {
+        d.effort = v.to_owned();
+    }
+    if let Some(v) = get("timeout_secs").and_then(Item::as_integer) {
+        d.timeout_secs = v as u64;
+    }
+    let key = |k: &str| format!("{DECISIONS}.{k}");
+    let entries = vec![
+        Entry::scalar(key("enabled"), d.enabled.to_string(), src("enabled")),
+        Entry::scalar(key("model"), d.model.clone(), src("model")),
+        Entry::scalar(key("effort"), d.effort.clone(), src("effort")),
+        Entry::scalar(
+            key("timeout_secs"),
+            d.timeout_secs.to_string(),
+            src("timeout_secs"),
+        ),
+    ];
+    (d, entries)
+}
+
 /// `~/…` expanded against `$HOME`; any other path as given.
 pub fn expand_home(path: &str) -> Result<PathBuf> {
     match path.strip_prefix("~/") {
@@ -797,13 +871,17 @@ fn parse(path: &Path, text: &str) -> Result<DocumentMut> {
             check_orca(&file.to_string(), item)?;
             continue;
         }
+        if section == DECISIONS {
+            check_decisions(&file.to_string(), item)?;
+            continue;
+        }
         let keys: &[&str] = if section == COORDINATOR {
             &["subagent_model", "code_review_model"]
         } else if ConfigRole::parse(section).is_some() {
             &ROLE_KEYS
         } else {
             bail!(
-                "{file}: unknown section `{section}`; known: {}, {COORDINATOR}, {PIPELINE}, {LEAN}, {BUILD}, {ORCA}",
+                "{file}: unknown section `{section}`; known: {}, {COORDINATOR}, {PIPELINE}, {LEAN}, {BUILD}, {ORCA}, {DECISIONS}",
                 ConfigRole::ALL.map(ConfigRole::as_str).join(", ")
             );
         };
@@ -920,6 +998,56 @@ fn check_build(file: &str, item: &Item) -> Result<()> {
                 known.join(", ")
             );
         }
+    }
+    Ok(())
+}
+
+fn check_decisions(file: &str, item: &Item) -> Result<()> {
+    let table = item
+        .as_table_like()
+        .with_context(|| format!("{file}: `{DECISIONS}` must be a table"))?;
+    for (key, value) in table.iter() {
+        let at = || format!("{file}: `{DECISIONS}.{key}`");
+        match key {
+            "enabled" => {
+                value
+                    .as_bool()
+                    .with_context(|| format!("{} must be true or false", at()))?;
+            }
+            "model" => {
+                let v = value
+                    .as_str()
+                    .with_context(|| format!("{} must be a string", at()))?;
+                check_model(v).with_context(at)?;
+            }
+            "effort" => {
+                let v = value
+                    .as_str()
+                    .with_context(|| format!("{} must be a string", at()))?;
+                check_effort(v).with_context(at)?;
+            }
+            "timeout_secs" => {
+                let n = value
+                    .as_integer()
+                    .with_context(|| format!("{} must be an integer", at()))?;
+                check_timeout(n).with_context(at)?;
+            }
+            _ => bail!(
+                "{file}: unknown key `{DECISIONS}.{key}`; known in [{DECISIONS}]: {}",
+                DECISIONS_KEYS.join(", ")
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn check_timeout(n: i64) -> Result<()> {
+    if !TIMEOUT_RANGE.contains(&n) {
+        bail!(
+            "must be a whole number of seconds from {} to {} (got {n})",
+            TIMEOUT_RANGE.start(),
+            TIMEOUT_RANGE.end()
+        );
     }
     Ok(())
 }
@@ -1055,6 +1183,7 @@ pub fn known_keys() -> Vec<String> {
             .map(|k| format!("{BUILD}.{k}")),
     );
     keys.extend(ORCA_KEYS.map(|k| format!("{ORCA}.{k}")));
+    keys.extend(DECISIONS_KEYS.map(|k| format!("{DECISIONS}.{k}")));
     keys
 }
 
@@ -1093,6 +1222,25 @@ pub fn set(path: &Path, key: &str, value: &str) -> Result<()> {
     } else if section == ORCA {
         check_abs_path(value).with_context(|| format!("`{key}`"))?;
         toml_edit::value(value)
+    } else if section == DECISIONS {
+        match field {
+            "enabled" => toml_edit::value(match value {
+                "true" => true,
+                "false" => false,
+                _ => bail!("`{key}`: must be true or false (got {value:?})"),
+            }),
+            "timeout_secs" => {
+                let n: i64 = value
+                    .parse()
+                    .with_context(|| format!("`{key}`: {value:?} is not a whole number"))?;
+                check_timeout(n).with_context(|| format!("`{key}`"))?;
+                toml_edit::value(n)
+            }
+            _ => {
+                check_value(field, value).with_context(|| format!("`{key}`"))?;
+                toml_edit::value(value)
+            }
+        }
     } else if section == LEAN {
         match field {
             "enabled" => toml_edit::value(match value {
@@ -1187,7 +1335,7 @@ mod tests {
             assert_eq!(s.source_label(), "default");
         }
         let e = c.entries();
-        assert_eq!(e.len(), 27);
+        assert_eq!(e.len(), 31);
         assert!(e.iter().all(|e| e.source == Source::Default));
         assert_eq!(e[10].key, "coordinator.subagent_model");
         assert_eq!(e[10].value, "claude-sonnet-5-5");
@@ -1696,5 +1844,67 @@ mod tests {
             Sccache::Off(_)
         ));
         assert!(matches!(b.sccache_state_in(None), Sccache::Off(_)));
+    }
+
+    #[test]
+    fn decisions_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = load_from(&dir.path().join("none.toml")).unwrap();
+        assert_eq!(c.decisions, Decisions::default());
+        assert!(c.decisions.enabled);
+        assert_eq!(c.decisions.model, "claude-haiku-5-5");
+        assert_eq!(c.decisions.effort, "low");
+        assert_eq!(c.decisions.timeout_secs, 180);
+        let p = write(&dir, "[decisions]\nmodel = \"claude-sonnet-5-5\"\n");
+        let c = load_from(&p).unwrap();
+        assert_eq!(c.decisions.model, "claude-sonnet-5-5");
+        assert_eq!(c.decisions.effort, "low");
+        let shown = c
+            .entries()
+            .into_iter()
+            .find(|e| e.key == "decisions.model")
+            .unwrap();
+        assert_eq!(shown.source, Source::File);
+    }
+
+    #[test]
+    fn decisions_keys_are_validated_with_the_key_named() {
+        for (text, key) in [
+            ("[decisions]\nenabled = \"yes\"\n", "decisions.enabled"),
+            ("[decisions]\nmodel = \"--bad\"\n", "decisions.model"),
+            ("[decisions]\neffort = \"huge\"\n", "decisions.effort"),
+            ("[decisions]\ntimeout_secs = 5\n", "decisions.timeout_secs"),
+            (
+                "[decisions]\ntimeout_secs = 1801\n",
+                "decisions.timeout_secs",
+            ),
+            (
+                "[decisions]\ntimeout_secs = \"x\"\n",
+                "decisions.timeout_secs",
+            ),
+            ("[decisions]\nbogus = 1\n", "decisions.bogus"),
+        ] {
+            let e = err(text);
+            assert!(e.contains(key), "{text}: {e}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(&dir, "[decisions]\ntimeout_secs = 10\nenabled = false\n");
+        let c = load_from(&p).unwrap();
+        assert_eq!((c.decisions.timeout_secs, c.decisions.enabled), (10, false));
+    }
+
+    #[test]
+    fn set_writes_decisions_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.toml");
+        set(&p, "decisions.timeout_secs", "300").unwrap();
+        set(&p, "decisions.enabled", "false").unwrap();
+        set(&p, "decisions.model", "claude-sonnet-5-5").unwrap();
+        let c = load_from(&p).unwrap();
+        assert_eq!(c.decisions.timeout_secs, 300);
+        assert!(!c.decisions.enabled);
+        assert_eq!(c.decisions.model, "claude-sonnet-5-5");
+        assert!(set(&p, "decisions.timeout_secs", "5").is_err());
+        assert!(set(&p, "decisions.enabled", "maybe").is_err());
     }
 }
