@@ -2274,7 +2274,7 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
     }
     build_env.extend(sccache.env());
     let hook_cmd = if cfg.hooks.enabled {
-        Some(crate::hook::stop_command())
+        Some(crate::hook::sr_path())
     } else {
         None
     };

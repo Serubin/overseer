@@ -343,8 +343,8 @@ pub fn prepare(
     prepare_with_env(worktree, cfg, accounts, conn, task_id, &[], None).0
 }
 
-/// [`prepare`], also delivering `env` through the settings file's `env` object and the Stop
-/// hook `hooks` (the command line, see [`hook::stop_command`]) through its `hooks` object.
+/// [`prepare`], also delivering `env` through the settings file's `env` object and the worker
+/// hooks (`hooks` is the quoted sr path, see [`hook::sr_path`]) through its `hooks` object.
 /// With lean off, the file holds only `env` and `hooks`; the lean outcome stays `Off`. With
 /// lean off, no `env` and no hooks, a file sr wrote earlier is emptied so it cannot keep stale
 /// variables or a gate that is now off.
@@ -833,15 +833,15 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "{}\n");
     }
 
-    const HOOK_CMD: &str = "'/opt/sr' worker-hook stop";
+    const SR: &str = "'/opt/sr'";
 
     fn with_hooks(wt: &Path, cfg: &Lean, c: &Connection) -> (Outcome, hook::Outcome) {
-        let (lean, _, hooks) = prepare_with_env(wt, cfg, &[], c, 1, &[], Some(HOOK_CMD));
+        let (lean, _, hooks) = prepare_with_env(wt, cfg, &[], c, 1, &[], Some(SR));
         (lean, hooks)
     }
 
     #[test]
-    fn hooks_register_a_stop_command_that_cannot_block_by_exit_code() {
+    fn hooks_register_commands_that_cannot_block_by_exit_code() {
         let repo = repo();
         let c = conn();
         let (lean, hooks) = with_hooks(repo.path(), &Lean::default(), &c);
@@ -853,9 +853,34 @@ mod tests {
         assert_eq!(stop.as_array().unwrap().len(), 1);
         let h = &stop[0]["hooks"][0];
         assert_eq!(h["type"], "command");
-        assert_eq!(h["command"], format!("{HOOK_CMD} || true"));
+        assert_eq!(h["command"], format!("{SR} worker-hook stop || true"));
         assert_eq!(h["timeout"], 30);
+        let start = &v["hooks"]["SessionStart"][0];
+        assert_eq!(start["matcher"], "compact");
+        assert_eq!(
+            start["hooks"][0]["command"],
+            format!("{SR} worker-hook session-start || true")
+        );
         assert_eq!(v["enableWorkflows"], false, "lean content stays");
+    }
+
+    #[test]
+    fn an_old_stop_only_file_is_rewritten_with_both_hooks() {
+        let repo = repo();
+        let c = conn();
+        let old = json!({ "hooks": { "Stop": [{ "hooks": [{
+            "type": "command",
+            "command": format!("{SR} worker-hook stop || true"),
+            "timeout": 30,
+        }] }] } });
+        assert_eq!(write(repo.path(), &old, &c, 1).unwrap(), None);
+        let (_, hooks) = with_hooks(repo.path(), &Lean::default(), &c);
+        assert_eq!(hooks, hook::Outcome::Written);
+        let v: Value =
+            serde_json::from_slice(&std::fs::read(repo.path().join(SETTINGS_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(v["hooks"]["SessionStart"][0]["matcher"], "compact");
+        assert!(v["hooks"]["Stop"][0]["hooks"][0]["command"].is_string());
     }
 
     #[test]
