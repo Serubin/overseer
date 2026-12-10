@@ -264,7 +264,7 @@ fn build(conn: &Connection, t: &Tied, cap: Option<usize>) -> Result<Context> {
     let re_review = t.kind == Kind::Reviewer && a.config_role.as_deref() == Some("re-review");
     let own = match t.kind {
         Kind::Planner => Some(own_state(conn, a, false)?),
-        Kind::Builder if a.plan_id.is_none() => Some(own_state(conn, a, false)?),
+        Kind::Builder if t.pipeline && a.plan_id.is_none() => Some(own_state(conn, a, false)?),
         Kind::DocWriter => Some(own_state(conn, a, true)?),
         _ => None,
     };
@@ -300,6 +300,9 @@ fn build(conn: &Connection, t: &Tied, cap: Option<usize>) -> Result<Context> {
             None => None,
         }
         .unwrap_or_else(|| "Doc under review: not recorded.".to_owned()),
+        (None, Kind::Builder) if !t.pipeline => {
+            "Plan: none; this task does not use the plan pipeline.".to_owned()
+        }
         (None, _) => match a.plan_id {
             Some(id) => rev_sha("SELECT revision, sha256 FROM plan WHERE id = ?1", id)?
                 .map(|(rev, sha)| {
@@ -785,6 +788,23 @@ mod tests {
             "{t}"
         );
         assert!(t.contains("sr plan submit --file <path>"), "{t}");
+    }
+
+    #[test]
+    fn compact_builder_without_the_pipeline_is_told_worker_done() {
+        let (conn, dir) = seed("misc");
+        attempt(&conn, None, "builder", None);
+        let t = ctx_of(&conn, &dir);
+        assert!(
+            t.contains("Plan: none; this task does not use the plan pipeline."),
+            "{t}"
+        );
+        assert!(t.contains("--type worker_done"), "{t}");
+        assert!(
+            !t.contains("sr plan submit") && !t.contains("none submitted"),
+            "{t}"
+        );
+        assert!(!t.contains(OPEN), "{t}");
     }
 
     #[test]

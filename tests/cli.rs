@@ -5936,11 +5936,12 @@ fn worker_hook_session_start_injects_for_a_tied_session() {
     for want in [
         "Task: T-1 Hooks",
         "Dispatch: ctx_fake1",
-        "Plan: none submitted yet.",
-        "sr plan submit --file <path>",
+        "Plan: none; this task does not use the plan pipeline.",
+        "--type worker_done",
     ] {
         assert!(text.contains(want), "{want}\n{text}");
     }
+    assert!(!text.contains("sr plan submit"), "{text}");
     assert!(!db_events(&env, "context_reinjected").is_empty());
 
     for source in ["startup", "resume", "clear"] {
@@ -5962,6 +5963,34 @@ fn worker_hook_session_start_injects_for_a_tied_session() {
         &[("ORCA_TERMINAL_HANDLE", "term_other")],
     );
     assert!(out.stdout.is_empty(), "{out:?}");
+}
+
+#[test]
+fn worker_hook_session_start_names_the_plan_for_a_pipeline_task() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "Pipe", "--kind", "build"]);
+    env.sr(&["task", "start", "T-1"]);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "running", "liveness": "live", "terminal": "term_hook"}]));
+    db(&env)
+        .execute("UPDATE attempt SET terminal = 'term_hook'", [])
+        .unwrap();
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    let vars = [("ORCA_TERMINAL_HANDLE", "term_hook")];
+    let out = run_hook(
+        &env,
+        "session-start",
+        &wt,
+        &compact_input(&wt, "compact"),
+        &vars,
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let text = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("Plan: none submitted yet."), "{text}");
+    assert!(text.contains("sr plan submit --file <path>"), "{text}");
 }
 
 #[test]
