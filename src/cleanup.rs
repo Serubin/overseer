@@ -1,15 +1,17 @@
 //! Cleanup after `sr task done|cancel` (D-12, D-13, D-21): terminals, worktree, build output,
 //! branch, trust.
 
-use std::cell::RefCell;
-use std::path::Path;
+use std::cell::{OnceCell, RefCell};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::done::{self, DoneWhen, Gate, Uncheckable, Verdict};
 use crate::orca::Orca;
+use crate::procs::{self, Probe, Scan};
 use crate::reclaim::{self, Inodes, is_build_output, list_some, nested_repos};
 use crate::status::AttemptFacts;
 use crate::{durable, git, lean, orca, store, trust};
@@ -39,6 +41,27 @@ pub struct Options {
     pub to_stderr: bool,
     /// The only commit the worktree's HEAD and the branch tip may be at to be removed.
     pub expect_tip: Option<String>,
+    /// The `/proc` scan shared by every attempt, and by every task of one command (D-27).
+    pub scan: ScanCell,
+}
+
+/// One lazily-made `/proc` scan, shared by clones.
+#[derive(Clone, Default)]
+pub struct ScanCell(Rc<OnceCell<Scan>>);
+
+impl ScanCell {
+    fn get(&self) -> &Scan {
+        self.0.get_or_init(|| procs::scan(sccache_bin().as_deref()))
+    }
+}
+
+/// The sccache binary sr injects into Rust workers; its shared server inherits a worker's
+/// terminal handle and outlives it, so the probe ignores it.
+fn sccache_bin() -> Option<PathBuf> {
+    match crate::config::load().ok()?.build.sccache_state() {
+        crate::config::Sccache::On { bin, .. } => Some(bin),
+        crate::config::Sccache::Off(_) => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +111,16 @@ struct Step<'a> {
     to_stderr: bool,
     failed: RefCell<Vec<String>>,
     uncheckable: RefCell<Option<(Uncheckable, Vec<String>)>>,
+    results: RefCell<Vec<StepResult>>,
+    terminals_held: std::cell::Cell<bool>,
+}
+
+/// One step's outcome, as recorded.
+#[derive(Debug, Clone)]
+pub struct StepResult {
+    pub step: String,
+    pub outcome: &'static str,
+    pub detail: String,
 }
 
 /// What a cleanup run did. A step sr chose not to take (`skipped`: a rule kept the work, or
@@ -99,6 +132,10 @@ pub struct Report {
     /// Set when steps failed because the repo's done-when rule cannot be checked for it, with
     /// those steps.
     pub uncheckable: Option<(Uncheckable, Vec<String>)>,
+    /// Every step that ran, in order.
+    pub steps: Vec<StepResult>,
+    /// Set when the terminals step kept everything: a worker may still be running.
+    pub terminals_held: bool,
 }
 
 impl Report {
@@ -148,6 +185,11 @@ impl Step<'_> {
         ) {
             errln!("sr: warning: could not record {kind}: {e:#}");
         }
+        self.results.borrow_mut().push(StepResult {
+            step: step.to_owned(),
+            outcome: outcome.as_str(),
+            detail: detail.to_owned(),
+        });
         let line = format!("cleanup  {step:<9} {body}");
         if outcome == Outcome::Failed {
             self.failed.borrow_mut().push(step.to_owned());
@@ -259,11 +301,17 @@ pub fn run_with(
         to_stderr: opts.to_stderr,
         failed: RefCell::new(Vec::new()),
         uncheckable: RefCell::new(None),
+        results: RefCell::new(Vec::new()),
+        terminals_held: std::cell::Cell::new(false),
     };
     steps(conn, orca, id, opts, gate, &step);
+    // A finished cleanup makes the cached list hint stale.
+    let _ = conn.execute("DELETE FROM cleanup_hint WHERE task_id = ?1", params![id]);
     Report {
         failed: step.failed.into_inner(),
         uncheckable: step.uncheckable.into_inner(),
+        steps: step.results.into_inner(),
+        terminals_held: step.terminals_held.get(),
     }
 }
 
@@ -282,6 +330,7 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
     };
 
     if !opts.orca_state_fresh {
+        step.terminals_held.set(true);
         step.record(
             "terminals",
             Outcome::Failed,
@@ -298,6 +347,7 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
             } else {
                 Outcome::Skipped
             };
+            step.terminals_held.set(true);
             step.record("terminals", outcome, &why.join("; "));
             skip_rest("a worker is still running");
             return;
@@ -334,6 +384,7 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
             }
         }
         Err(e) => {
+            step.terminals_held.set(true);
             step.record("terminals", Outcome::Failed, &format!("{e:#}"));
             skip_rest("releasing terminals failed, so a running worker cannot be ruled out");
             return;
@@ -368,7 +419,7 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
     } else if let Err(e) = Path::new(&worktree).try_exists() {
         (Outcome::Failed, unknown(&e))
     } else if !Path::new(&worktree).exists() {
-        (Outcome::Skipped, format!("{worktree} is already gone"))
+        gone_worktree(repo, &worktree)
     } else {
         match &gate {
             Err(h) => {
@@ -484,6 +535,222 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
     step.record("trust", outcome, &detail);
 }
 
+/// What cleanup of a closed task would still have to deal with: `worktree` while its directory
+/// exists, `branch` while its ref does, `terminals` while an attempt's terminal is unreleased.
+pub fn leftovers(conn: &Connection, id: i64) -> Result<Vec<&'static str>> {
+    let (worktree, branch, repo): (Option<String>, Option<String>, String) = conn.query_row(
+        "SELECT t.worktree, t.branch, r.path
+         FROM task t JOIN workspace w ON w.id = t.workspace_id JOIN repo r ON r.id = w.repo_id
+         WHERE t.id = ?1",
+        params![id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let mut left = Vec::new();
+    if worktree.is_some_and(|w| std::fs::symlink_metadata(w).is_ok()) {
+        left.push("worktree");
+    }
+    if let Some(b) = branch {
+        let b = b.strip_prefix("refs/heads/").unwrap_or(&b);
+        if git::ref_exists(Path::new(&repo), &format!("refs/heads/{b}")) {
+            left.push("branch");
+        }
+    }
+    if !unreleased_attempts(conn, id)?.is_empty() {
+        left.push("terminals");
+    }
+    Ok(left)
+}
+
+/// Attempts that may still have a live terminal sr has not released, with their recorded
+/// terminal handle.
+fn unreleased_attempts(conn: &Connection, id: i64) -> Result<Vec<(String, Option<String>)>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.outcome, a.orca_state, a.liveness,
+                EXISTS(SELECT 1 FROM task_event e
+                       WHERE e.attempt_id = a.id AND e.kind = 'worker_released'),
+                EXISTS(SELECT 1 FROM task_event e
+                       WHERE e.attempt_id = a.id AND e.kind = 'attempt_failed'),
+                a.orca_dispatch_id, a.terminal
+         FROM attempt a WHERE a.task_id = ?1 ORDER BY a.id",
+    )?;
+    let rows = stmt.query_map(params![id], |r| {
+        Ok((
+            AttemptFacts::from_columns(r, 0)?,
+            r.get::<_, bool>(3)?,
+            r.get::<_, bool>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, Option<String>>(6)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (facts, released, start_failed, dispatch, terminal) = row?;
+        if !released && !start_failed && facts.may_be_live() {
+            out.push((dispatch, terminal));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether cleanup would now remove a closed task's worktree and branch, judged without
+/// network, Orca calls or writes to the worktree (D-27). Advisory: cleanup asks Orca again.
+pub fn offline_verdict(conn: &Connection, id: i64, scan: &ScanCell) -> Result<(bool, String)> {
+    let t = load(conn, id)?;
+    let no = |why: String| Ok((false, why));
+    let wt = t.worktree.as_deref().map(Path::new);
+    for (dispatch, handle) in unreleased_attempts(conn, id)? {
+        let Some(h) = handle else {
+            return no(format!(
+                "worker {dispatch} has no recorded terminal, so only Orca can say it ended"
+            ));
+        };
+        match scan
+            .get()
+            .probe(Some(&h), wt, procs::own_runtime().as_deref())
+        {
+            Probe::NoneFound { .. } => {}
+            Probe::Found(found) => {
+                let names: Vec<String> = found.iter().map(procs::Match::describe).collect();
+                return no(format!(
+                    "processes of worker {dispatch} are still running ({})",
+                    names.join("; ")
+                ));
+            }
+            Probe::Inconclusive(why) => {
+                return no(format!(
+                    "cannot tell without Orca whether worker {dispatch} ended: {why}"
+                ));
+            }
+        }
+    }
+    let repo = Path::new(&t.repo_path);
+    let pr_url: Option<String> =
+        conn.query_row("SELECT pr_url FROM task WHERE id = ?1", params![id], |r| {
+            r.get(0)
+        })?;
+    let gate = match gate_for(repo, &t, None) {
+        Ok(g) => g.offline(pr_url),
+        Err(h) => return no(h.why().to_owned()),
+    };
+    if let Some(w) = wt.filter(|w| w.exists()) {
+        let claim = lean::claim(conn, id, &w.to_string_lossy()).ok().flatten();
+        let durable = crate::config::load()
+            .map(|c| c.cleanup.durable)
+            .map_err(|e| format!("{e:#}"));
+        match preflight(w, &gate, None, claim.as_ref(), &durable) {
+            Ok(Ok(_)) => {}
+            Ok(Err(h)) => return no(h.why().to_owned()),
+            Err(e) => return no(format!("{e:#}")),
+        }
+    }
+    if let Some(b) = &t.branch
+        && let Ok(tip) = raw_commit(repo, &format!("refs/heads/{b}"))
+    {
+        match gate_says(&gate, &tip) {
+            Ok(Ok(_)) => {}
+            Ok(Err(h)) => return no(h.why().to_owned()),
+            Err(e) => return no(format!("{e:#}")),
+        }
+    }
+    Ok((true, "cleanup would remove it now".to_owned()))
+}
+
+/// Whether the task's latest worktree step was skipped because of `--keep-worktree`.
+pub fn kept_on_request(conn: &Connection, id: i64) -> Result<bool> {
+    let body: Option<Option<String>> = conn
+        .query_row(
+            "SELECT body FROM task_event WHERE task_id = ?1 AND kind = 'cleanup_worktree'
+             ORDER BY id DESC LIMIT 1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(body
+        .flatten()
+        .is_some_and(|b| b.starts_with("skipped: --keep-worktree")))
+}
+
+/// A worktree whose directory is gone: drops git's stale registration of it when it is the only
+/// one stale, so its branch no longer looks checked out there.
+fn gone_worktree(repo: &Path, worktree: &str) -> (Outcome, String) {
+    let gone = format!("{worktree} is already gone");
+    let Ok(list) = git::run(repo, &["worktree", "list", "--porcelain"]) else {
+        return (Outcome::Skipped, gone);
+    };
+    let (mut ours, mut locked, mut others) = (false, false, Vec::new());
+    for block in list.split("\n\n") {
+        let path = block.lines().find_map(|l| l.strip_prefix("worktree "));
+        let stale = block.lines().any(|l| l.starts_with("prunable"));
+        let lock = block.lines().any(|l| l.starts_with("locked"));
+        match path {
+            Some(p) if Path::new(p) == Path::new(worktree) => {
+                (ours, locked) = (stale, lock);
+            }
+            Some(p) if stale && !lock => others.push(p.to_owned()),
+            _ => {}
+        }
+    }
+    if locked {
+        return (
+            Outcome::Skipped,
+            format!(
+                "{gone}, but git has its registration locked; unlock it with `git worktree unlock {worktree}` to prune it"
+            ),
+        );
+    }
+    if !ours {
+        return (Outcome::Skipped, gone);
+    }
+    if !others.is_empty() {
+        return (
+            Outcome::Skipped,
+            format!(
+                "{gone}, but git still lists it as prunable; not pruned because `git worktree \
+                 prune` would also drop {}; run it yourself to clear them, then \
+                 `sr task cleanup`",
+                others.join(", ")
+            ),
+        );
+    }
+    let would = git::run_by(repo, &["worktree", "prune", "--dry-run", "--verbose"], None).and_then(
+        |(ok, out, err)| {
+            anyhow::ensure!(ok, "{err}");
+            Ok(format!("{out}\n{err}")
+                .lines()
+                .filter(|l| l.starts_with("Removing"))
+                .count())
+        },
+    );
+    match would {
+        Ok(1) => {}
+        Ok(n) => {
+            return (
+                Outcome::Skipped,
+                format!(
+                    "{gone}, but `git worktree prune` would drop {n} registrations, not just \
+                     this one; run it yourself, then `sr task cleanup`"
+                ),
+            );
+        }
+        Err(e) => {
+            return (
+                Outcome::Failed,
+                format!("{gone}; git worktree prune --dry-run: {e:#}"),
+            );
+        }
+    }
+    match git::run(repo, &["worktree", "prune"]) {
+        Ok(_) => (
+            Outcome::Taken,
+            format!("pruned the stale registration of {worktree}"),
+        ),
+        Err(e) => (
+            Outcome::Failed,
+            format!("{gone}; git worktree prune: {e:#}"),
+        ),
+    }
+}
+
 /// Whether `worktree` is registered with the task's repo, so a directory that merely sits at
 /// the recorded path is never emptied.
 fn managed_by_sr(conn: &Connection, repo: &str, worktree: &str) -> Result<(), String> {
@@ -579,9 +846,24 @@ enum Released {
     },
 }
 
+/// A worker that counts as ended without Orca releasing it.
+struct Cleared {
+    note: String,
+    /// True when the process probe proved it, false when the coordinator confirmed it.
+    proven: bool,
+}
+
 /// Releases every settled attempt's terminal that sr has not released yet.
 fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) -> Result<Released> {
     type Row = (i64, String, AttemptFacts, bool, bool, Option<String>);
+    let worktree: Option<PathBuf> = conn
+        .query_row(
+            "SELECT worktree FROM task WHERE id = ?1",
+            params![id],
+            |r| r.get::<_, Option<String>>(0),
+        )?
+        .map(PathBuf::from);
+    let wt = worktree.as_deref();
     let attempts: Vec<Row> = conn
         .prepare(
             "SELECT a.id, a.orca_dispatch_id, a.outcome, a.orca_state, a.liveness,
@@ -619,8 +901,8 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
             ));
             continue;
         }
-        match unreported(orca, id, dispatch, terminal.as_deref(), opts) {
-            Ok(note) => gone.push((*aid, note)),
+        match unreported(orca, id, dispatch, terminal.as_deref(), wt, opts) {
+            Ok(c) => gone.push((*aid, c)),
             Err(h) => {
                 error |= matches!(h, Hold::Error(_));
                 running.push(h.why().to_owned());
@@ -639,7 +921,7 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
     let mut confirmed_ids = Vec::new();
     let mut build_only = Vec::new();
     for (aid, dispatch, outcome, terminal) in &reported {
-        match release_reported(orca, id, dispatch, outcome, terminal.as_deref(), opts) {
+        match release_reported(orca, id, dispatch, outcome, terminal.as_deref(), wt, opts) {
             Ok(Release::Released(note)) => {
                 store::add_event(
                     conn,
@@ -652,7 +934,16 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
                 )?;
                 released.push(dispatch.clone());
             }
-            Ok(Release::Confirmed(note)) => confirmed_reported.push((*aid, note)),
+            Ok(Release::Confirmed(note)) => confirmed_reported.push((
+                *aid,
+                Cleared {
+                    note,
+                    proven: false,
+                },
+            )),
+            Ok(Release::Proven(note)) => {
+                confirmed_reported.push((*aid, Cleared { note, proven: true }));
+            }
             Ok(Release::BuildOnly(note)) => build_only.push(note),
             Err(h) => {
                 held_error |= matches!(h, Hold::Error(_));
@@ -669,20 +960,41 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
             error: held_error,
         });
     }
-    for (aid, note) in gone.into_iter().chain(confirmed_reported) {
-        let confirmed = format!("{note}; the coordinator confirmed it ended (--worker-ended)");
-        for (kind, actor, body) in [
-            ("worker_ended_confirmed", "coordinator", confirmed.clone()),
+    for (aid, c) in gone.into_iter().chain(confirmed_reported) {
+        let (events, text) = if c.proven {
             (
-                "worker_released",
-                "sr",
-                format!("{confirmed}; nothing to release"),
-            ),
-        ] {
+                [
+                    ("worker_ended_proven", "sr", c.note.clone()),
+                    (
+                        "worker_released",
+                        "sr",
+                        format!("{}; nothing to release", c.note),
+                    ),
+                ],
+                c.note.clone(),
+            )
+        } else {
+            let confirmed = format!(
+                "{}; the coordinator confirmed it ended (--worker-ended)",
+                c.note
+            );
+            (
+                [
+                    ("worker_ended_confirmed", "coordinator", confirmed.clone()),
+                    (
+                        "worker_released",
+                        "sr",
+                        format!("{confirmed}; nothing to release"),
+                    ),
+                ],
+                confirmed,
+            )
+        };
+        for (kind, actor, body) in events {
             store::add_event(conn, id, Some(aid), kind, actor, Some(&body), None)?;
         }
         confirmed_ids.push(aid);
-        released.push(confirmed);
+        released.push(text);
     }
     for (aid, dispatch, _, already, _, _) in attempts {
         if already || confirmed_ids.contains(&aid) || reported.iter().any(|r| r.0 == aid) {
@@ -731,8 +1043,11 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
 enum Release {
     /// Orca released it.
     Released(String),
-    /// Orca keeps it (`retained`), and `--worker-ended` was given for a terminal it shows ended.
+    /// Orca keeps it (`retained`) or cannot resolve it, and `--worker-ended` was given for a
+    /// terminal it shows ended.
     Confirmed(String),
+    /// The terminal shows ended or stale and the process probe found nothing of the worker.
+    Proven(String),
     /// Orca keeps it (`retained`) although it shows it ended, for a worker that reported
     /// `succeeded`: its build output may go, nothing else.
     BuildOnly(String),
@@ -770,13 +1085,32 @@ fn terminal_state_of(v: &serde_json::Value) -> TerminalState {
 
 /// Asks Orca about terminal `t`. `Err` is any Orca error other than `terminal_handle_stale`.
 fn terminal_state(orca: &Orca, t: &str, deadline: Option<Instant>) -> Result<TerminalState> {
-    match orca.json_by(["terminal", "show", "--terminal", t, "--json"], deadline) {
-        Ok(v) => Ok(terminal_state_of(&v)),
-        Err(e) if orca::failure_code(&e) == Some("terminal_handle_stale") => {
-            Ok(TerminalState::Ended(STALE.to_owned()))
-        }
+    Ok(terminal_show(orca, t, deadline)?.0)
+}
+
+/// `terminal_state`, with the Orca runtime id of the answer.
+fn terminal_show(
+    orca: &Orca,
+    t: &str,
+    deadline: Option<Instant>,
+) -> Result<(TerminalState, Option<String>)> {
+    match orca.json_with_runtime_by(["terminal", "show", "--terminal", t, "--json"], deadline) {
+        Ok((v, runtime)) => Ok((terminal_state_of(&v), runtime)),
+        Err(e) if orca::failure_code(&e) == Some("terminal_handle_stale") => Ok((
+            TerminalState::Ended(STALE.to_owned()),
+            orca::failure_runtime_id(&e).map(str::to_owned),
+        )),
         Err(e) => Err(e),
     }
+}
+
+/// `sr task cleanup T-<id>[ --confirm-workspace <w>]`, for a hint.
+fn rerun_plain(id: i64, opts: &Options) -> String {
+    let confirm = opts
+        .rerun_workspace
+        .as_deref()
+        .map_or_else(String::new, |w| format!(" --confirm-workspace {w}"));
+    format!("sr task cleanup T-{id}{confirm}")
 }
 
 /// `sr task cleanup T-<id> --worker-ended[ --confirm-workspace <w>]`, for a hint.
@@ -788,17 +1122,121 @@ fn rerun_worker_ended(id: i64, opts: &Options) -> String {
     format!("sr task cleanup T-{id} --worker-ended{confirm}")
 }
 
+/// What the terminal's state and the process probe say about whether a worker ended.
+enum Evidence {
+    /// Orca shows the terminal ended or stale, and no process of the worker is left.
+    Ended(String),
+    /// A process of the worker exists, so nothing clears it, `--worker-ended` included.
+    Block(String),
+    /// The evidence cannot decide; the caller applies its `--worker-ended` rules. Carries why
+    /// the probe could not, when it could not.
+    Undecided(Option<String>),
+}
+
+impl Evidence {
+    /// Adds the probe's reason to the hold the legacy rules produced.
+    fn explain<T>(self, r: Result<T, Hold>) -> Result<T, Hold> {
+        match (self, r) {
+            (Evidence::Undecided(Some(why)), Err(Hold::Keep(m))) => Err(Hold::Keep(format!(
+                "{m}; sr's process probe could not prove it ended: {why}"
+            ))),
+            (_, r) => r,
+        }
+    }
+}
+
+/// The terminal of `dispatch`: the recorded handle, else the one `worker-show` names.
+fn handle_of(
+    orca: &Orca,
+    dispatch: &str,
+    terminal: Option<&str>,
+    deadline: Option<Instant>,
+) -> Option<String> {
+    if let Some(t) = terminal {
+        return Some(t.to_owned());
+    }
+    orca.json_by(
+        [
+            "orchestration",
+            "worker-show",
+            "--dispatch",
+            dispatch,
+            "--json",
+        ],
+        deadline,
+    )
+    .ok()?
+    .get("terminal")
+    .and_then(serde_json::Value::as_str)
+    .map(str::to_owned)
+}
+
+/// Decides from Orca's answer about `handle` and a scan of `/proc` whether the worker's
+/// processes are gone (D-27). Any Orca error leaves the decision to the caller's rules.
+fn evidence(
+    orca: &Orca,
+    id: i64,
+    handle: Option<&str>,
+    worktree: Option<&Path>,
+    opts: &Options,
+) -> Evidence {
+    let Some(h) = handle else {
+        return Evidence::Undecided(None);
+    };
+    let Ok((state, runtime)) = terminal_show(orca, h, opts.deadline) else {
+        return Evidence::Undecided(None);
+    };
+    let probe = opts.scan.get().probe(Some(h), worktree, runtime.as_deref());
+    match (state, probe) {
+        (state, Probe::Found(found)) => {
+            let names: Vec<String> = found.iter().map(procs::Match::describe).collect();
+            let close = if state == TerminalState::Live {
+                format!(
+                    "; close its terminal with `orca terminal close --terminal {h}` if it is \
+                     still open"
+                )
+            } else {
+                String::new()
+            };
+            Evidence::Block(format!(
+                "processes of it are still running ({}){close}; stop them, then rerun `{}`; \
+                 --worker-ended does not cover a process sr can see",
+                names.join("; "),
+                rerun_plain(id, opts)
+            ))
+        }
+        (TerminalState::Ended(kind), Probe::NoneFound { scanned, runtime }) => {
+            let says = if kind == STALE {
+                format!("Orca answers its terminal {h} as stale")
+            } else {
+                format!("its terminal {h} has ended ({kind})")
+            };
+            let place =
+                worktree.map_or_else(|| "its worktree".to_owned(), |w| w.display().to_string());
+            Evidence::Ended(format!(
+                "{says}; no process of terminal {h} or in {place} among {scanned} scanned; Orca \
+                 runtime {runtime} visible"
+            ))
+        }
+        (TerminalState::Ended(_), Probe::Inconclusive(why)) => Evidence::Undecided(Some(why)),
+        (TerminalState::Live | TerminalState::Detached, _) => Evidence::Undecided(None),
+    }
+}
+
 /// Releases a worker that reported `outcome` but whose terminal may be live. Orca answering
-/// `released` or `already_released` ends it. A `retained` terminal never releases itself: it ends
-/// only with `--worker-ended`, once Orca shows `terminal` (or the handle `worker-show` names) as
-/// ended or stale. `release_pending` and anything else keep it blocking. `Err` says why and how
-/// to unblock: `Keep` for Orca's answer, `Error` when a call failed.
+/// `released` or `already_released` ends it. A `retained` terminal, or one Orca cannot resolve
+/// (`release_unknown`), ends when Orca shows it ended or stale and the process probe finds no
+/// process of the worker; when the probe cannot tell, only `--worker-ended` ends it, for a
+/// terminal Orca shows as ended or stale. `release_pending` and anything else keep it
+/// blocking. `Err` says why and how to unblock: `Keep` for Orca's answer, `Error` when a call
+/// failed.
 fn release_reported(
     orca: &Orca,
     id: i64,
     dispatch: &str,
     outcome: &str,
     terminal: Option<&str>,
+    worktree: Option<&Path>,
     opts: &Options,
 ) -> Result<Release, Hold> {
     let held = |what: String| {
@@ -817,20 +1255,57 @@ fn release_reported(
         ],
         opts.deadline,
     );
-    let v = res.map_err(|e| Hold::Error(held(format!("worker-release failed: {e:#}"))))?;
+    let (v, unresolved) = match res {
+        Ok(v) => (v, false),
+        Err(e) if orca::failure_code(&e) == Some("release_unknown") => {
+            (serde_json::Value::Null, true)
+        }
+        Err(e) => {
+            return Err(Hold::Error(held(format!("worker-release failed: {e:#}"))));
+        }
+    };
     let state = v.get("state").and_then(serde_json::Value::as_str);
     let reason = v.get("reason").and_then(serde_json::Value::as_str);
     match state {
         Some(s @ ("released" | "already_released")) => Ok(Release::Released(format!(
             "released the terminal of {dispatch} ({s}) after it reported {outcome}"
         ))),
-        Some("retained") => {
-            if outcome == "succeeded"
-                && !opts.worker_ended
-                && let Some(ended) = shown_ended(orca, dispatch, terminal, opts)
-            {
-                let why =
-                    reason.map_or_else(|| "retained".to_owned(), |r| format!("retained: {r}"));
+        Some("retained") | None if unresolved || state.is_some() => {
+            let why = if unresolved {
+                "release_unknown: its terminal no longer resolves".to_owned()
+            } else {
+                reason.map_or_else(|| "retained".to_owned(), |r| format!("retained: {r}"))
+            };
+            let handle = handle_of(orca, dispatch, terminal, opts.deadline);
+            let ev = evidence(orca, id, handle.as_deref(), worktree, opts);
+            match (&ev, &handle) {
+                (Evidence::Ended(note), Some(h)) => {
+                    let listed = if unresolved {
+                        String::new()
+                    } else {
+                        format!(
+                            "; Orca still lists terminal {h}; close it with `orca terminal \
+                             close --terminal {h}`"
+                        )
+                    };
+                    return Ok(Release::Proven(format!(
+                        "worker {dispatch} reported {outcome}; Orca cannot release its \
+                         terminal ({why}); {note}{listed}"
+                    )));
+                }
+                (Evidence::Block(text), _) => {
+                    return Err(Hold::Keep(format!(
+                        "worker {dispatch} reported {outcome} but {text}"
+                    )));
+                }
+                _ => {}
+            }
+            let legacy = if unresolved || opts.worker_ended || outcome != "succeeded" {
+                None
+            } else {
+                shown_ended(orca, dispatch, terminal, opts)
+            };
+            if let Some(ended) = legacy {
                 return Ok(Release::BuildOnly(format!(
                     "Orca keeps terminal {} of worker {dispatch} ({why}), which reported \
                      succeeded and has ended ({})",
@@ -840,10 +1315,11 @@ fn release_reported(
             let kept = Kept {
                 dispatch,
                 outcome,
-                why: reason.map_or_else(|| "retained".to_owned(), |r| format!("retained: {r}")),
+                why,
+                unresolved,
                 rerun: format!("rerun `{}`", rerun_worker_ended(id, opts)),
             };
-            kept.release(orca, terminal, opts)
+            ev.explain(kept.release(orca, terminal, opts))
         }
         other => {
             let reason = reason.map(|r| format!(": {r}")).unwrap_or_default();
@@ -888,21 +1364,37 @@ fn shown_ended(
     }
 }
 
-/// A reported worker whose terminal Orca keeps for the user, whatever the reason.
+/// A reported worker whose terminal Orca keeps for the user, or cannot resolve.
 struct Kept<'a> {
     dispatch: &'a str,
     outcome: &'a str,
     why: String,
+    /// Orca answered `release_unknown`: the terminal is not kept, it is unresolvable.
+    unresolved: bool,
     rerun: String,
 }
 
 impl Kept<'_> {
     fn head(&self, t: Option<&str>) -> String {
         let t = t.map_or_else(String::new, |t| format!(" {t}"));
+        let what = if self.unresolved {
+            "Orca cannot resolve"
+        } else {
+            "Orca keeps"
+        };
         format!(
-            "worker {} reported {} but Orca keeps its terminal{t} ({})",
+            "worker {} reported {} but {what} its terminal{t} ({})",
             self.dispatch, self.outcome, self.why
         )
+    }
+
+    /// What Orca will not do, for the hold.
+    fn wont(&self) -> &'static str {
+        if self.unresolved {
+            "and sr cannot prove its processes are gone"
+        } else {
+            "and will not release it"
+        }
     }
 
     fn release(
@@ -914,16 +1406,16 @@ impl Kept<'_> {
         let (dispatch, rerun) = (self.dispatch, &self.rerun);
         let close = |t: &str| format!("`orca terminal close --terminal {t}`");
         if !opts.worker_ended {
+            let wont = self.wont();
             return Err(Hold::Keep(match terminal {
                 Some(t) => format!(
-                    "{} and will not release it; close it with {} if it is still open, then \
-                     {rerun} to confirm it has ended",
+                    "{} {wont}; close it with {} if it is still open, then {rerun} to confirm it \
+                     has ended",
                     self.head(Some(t)),
                     close(t)
                 ),
                 None => format!(
-                    "{} and will not release it; close its terminal in Orca, then {rerun} to \
-                     confirm it has ended",
+                    "{} {wont}; close its terminal in Orca, then {rerun} to confirm it has ended",
                     self.head(None)
                 ),
             }));
@@ -963,9 +1455,15 @@ impl Kept<'_> {
         };
         match terminal_state(orca, t, opts.deadline) {
             Ok(TerminalState::Ended(kind)) => Ok(Release::Confirmed(format!(
-                "worker {dispatch} reported {}; Orca keeps its terminal {t} ({}), which has \
+                "worker {dispatch} reported {}; Orca {} its terminal {t} ({}), which has \
                  ended ({kind})",
-                self.outcome, self.why
+                self.outcome,
+                if self.unresolved {
+                    "cannot resolve"
+                } else {
+                    "keeps"
+                },
+                self.why
             ))),
             Ok(TerminalState::Live) => Err(Hold::Keep(format!(
                 "{} and it is still live; close it with {}, then {rerun}",
@@ -987,21 +1485,24 @@ impl Kept<'_> {
     }
 }
 
-/// Whether a worker Orca last saw live may be treated as ended. Orca forgetting its dispatch
-/// proves nothing, and `terminal_handle_stale` answers any handle this Orca server did not
-/// issue, so only `--worker-ended` releases it, and only for a terminal Orca shows as ended or
-/// stale, or an unknown handle. `Err` says why it blocks and how to unblock; `rerun_workspace`
-/// goes into that hint as `--confirm-workspace`.
+/// Whether a worker Orca last saw live may be treated as ended: Orca forgot its dispatch, or
+/// reports it `abandoned`. Orca's word proves nothing about the processes, and
+/// `terminal_handle_stale` answers any handle this Orca server did not issue, so it ends only
+/// when the terminal shows ended or stale and the process probe finds no process of the worker,
+/// or with `--worker-ended` for a terminal Orca shows as ended or stale, or an unknown handle.
+/// `Err` says why it blocks and how to unblock; `rerun_workspace` goes into that hint as
+/// `--confirm-workspace`.
 fn unreported(
     orca: &Orca,
     id: i64,
     dispatch: &str,
     terminal: Option<&str>,
+    worktree: Option<&Path>,
     opts: &Options,
-) -> Result<String, Hold> {
-    let worker_ended = opts.worker_ended;
+) -> Result<Cleared, Hold> {
     let still = format!("worker {dispatch} may still be running");
-    match orca.run_by(
+    let shown;
+    let (what, terminal) = match orca.json_by(
         [
             "orchestration",
             "worker-show",
@@ -1011,24 +1512,66 @@ fn unreported(
         ],
         opts.deadline,
     ) {
+        Ok(v) if v.get("state").and_then(serde_json::Value::as_str) == Some("abandoned") => {
+            shown = v
+                .get("terminal")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            (
+                format!("Orca reports {dispatch} abandoned"),
+                terminal.or(shown.as_deref()),
+            )
+        }
         Ok(_) => {
             return Err(Hold::Keep(format!(
                 "worker {dispatch} is still running; stop it first"
             )));
         }
-        Err(e) if orca::failure_code(&e) == Some("dispatch_not_found") => {}
+        Err(e) if orca::failure_code(&e) == Some("dispatch_not_found") => {
+            (format!("Orca no longer reports {dispatch}"), terminal)
+        }
         Err(e) => {
             return Err(Hold::Error(format!(
                 "{still}: could not ask Orca about it ({e:#}); retry once Orca answers"
             )));
         }
+    };
+    let ev = evidence(orca, id, terminal, worktree, opts);
+    match &ev {
+        Evidence::Ended(note) => {
+            return Ok(Cleared {
+                note: format!("{what}; {note}"),
+                proven: true,
+            });
+        }
+        Evidence::Block(text) => {
+            return Err(Hold::Keep(format!("{still}: {what} but {text}")));
+        }
+        Evidence::Undecided(_) => {}
     }
+    let r = unreported_unproven(orca, id, terminal, opts, &what, &still);
+    ev.explain(r)
+}
+
+/// `unreported`'s rules when the process probe cannot decide.
+fn unreported_unproven(
+    orca: &Orca,
+    id: i64,
+    terminal: Option<&str>,
+    opts: &Options,
+    what: &str,
+    still: &str,
+) -> Result<Cleared, Hold> {
+    let worker_ended = opts.worker_ended;
+    let cleared = |note: String| Cleared {
+        note,
+        proven: false,
+    };
     let rerun = format!("rerun `{}`", rerun_worker_ended(id, opts));
     let Some(t) = terminal else {
-        let note =
-            format!("Orca no longer reports {dispatch} and sr has no terminal handle for it");
+        let note = format!("{what} and sr has no terminal handle for it");
         return if worker_ended {
-            Ok(note)
+            Ok(cleared(note))
         } else {
             Err(Hold::Keep(format!(
                 "{still}: {note}, so its worktree, branch and trust are kept; close the worker's \
@@ -1039,41 +1582,40 @@ fn unreported(
     let close = format!("`orca terminal close --terminal {t}`");
     match terminal_state(orca, t, opts.deadline) {
         Ok(TerminalState::Live) => Err(Hold::Keep(format!(
-            "{still}: Orca no longer reports it but its terminal {t} is open; close it with \
-             {close}, then {rerun}"
+            "{still}: {what} but its terminal {t} is open; close it with {close}, then {rerun}"
         ))),
         Ok(TerminalState::Ended(kind)) if kind == STALE => {
             if worker_ended {
-                Ok(format!(
-                    "Orca no longer reports {dispatch}, and answers its terminal {t} as stale"
-                ))
+                Ok(cleared(format!(
+                    "{what}, and Orca answers its terminal {t} as stale"
+                )))
             } else {
                 Err(Hold::Keep(format!(
-                    "{still}: Orca no longer reports it, and Orca calling its terminal {t} stale \
-                     does not prove the terminal closed; if it is open, close it with {close}, \
-                     then {rerun} to confirm the worker has ended"
+                    "{still}: {what}, and Orca calling its terminal {t} stale does not prove the \
+                     terminal closed; if it is open, close it with {close}, then {rerun} to \
+                     confirm the worker has ended"
                 )))
             }
         }
         Ok(TerminalState::Ended(kind)) => {
             if worker_ended {
-                Ok(format!(
-                    "Orca no longer reports {dispatch}, and its terminal {t} has ended ({kind})"
-                ))
+                Ok(cleared(format!(
+                    "{what}, and its terminal {t} has ended ({kind})"
+                )))
             } else {
                 Err(Hold::Keep(format!(
-                    "{still}: Orca no longer reports it, and its terminal {t} has ended ({kind}); \
-                     {rerun} to confirm the worker has ended"
+                    "{still}: {what}, and its terminal {t} has ended ({kind}); {rerun} to \
+                     confirm the worker has ended"
                 )))
             }
         }
         Ok(TerminalState::Detached) => Err(Hold::Keep(format!(
-            "{still}: Orca no longer reports it, and does not show its terminal {t} as ended; if \
-             it is open, close it with {close}, then {rerun}"
+            "{still}: {what}, and Orca does not show its terminal {t} as ended; if it is open, \
+             close it with {close}, then {rerun}"
         ))),
         Err(e) => Err(Hold::Error(format!(
-            "{still}: Orca no longer reports it, and could not look up its terminal {t}: {e:#}; \
-             --worker-ended covers only an ended or stale terminal, so retry once Orca answers"
+            "{still}: {what}, and could not look up its terminal {t}: {e:#}; --worker-ended \
+             covers only an ended or stale terminal, so retry once Orca answers"
         ))),
     }
 }
@@ -1304,17 +1846,36 @@ fn gate_says(gate: &Gate, tip: &str) -> Result<Result<String, Hold>> {
     })
 }
 
-/// Removes a clean worktree whose work meets the gate. `Ok(Err)` says why it was kept.
-fn remove_worktree(
-    repo: &Path,
-    worktree: &str,
+/// What a worktree's removal preflight found.
+struct Preflight {
+    /// Why the work meets the gate.
+    met: String,
+    /// Ignored build output that goes with the worktree.
+    output: Vec<String>,
+    lean_deleted: bool,
+    /// Ignored dirs proven to have a durable copy.
+    copies: Vec<durable::Proven>,
+}
+
+/// Everything that decides whether a worktree may go, short of removing it: clean tree, no git
+/// operation in progress, HEAD meeting the gate, and no ignored file that is not build output.
+/// Never writes to the worktree, and never takes git's optional locks, so a listing can run it.
+fn preflight(
+    wt: &Path,
     gate: &Gate,
     expect: Option<&str>,
     lean: Option<&lean::Claim>,
     durable: &Result<Vec<crate::config::Durable>, String>,
-) -> Result<Result<String, Hold>> {
-    let wt = Path::new(worktree);
-    let dirty = git::run(wt, &["status", "--porcelain=v1", "--untracked-files=all"])?;
+) -> Result<Result<Preflight, Hold>> {
+    let dirty = git::run(
+        wt,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+        ],
+    )?;
     if !dirty.is_empty() {
         let n = dirty.lines().count();
         return Ok(Err(Hold::Keep(format!(
@@ -1406,17 +1967,41 @@ fn remove_worktree(
             durable::Verdict::Failed(why) => return Ok(Err(Hold::Error(why))),
         }
     }
+    Ok(Ok(Preflight {
+        met,
+        output,
+        lean_deleted,
+        copies,
+    }))
+}
+
+/// Removes a clean worktree whose work meets the gate. `Ok(Err)` says why it was kept.
+fn remove_worktree(
+    repo: &Path,
+    worktree: &str,
+    gate: &Gate,
+    expect: Option<&str>,
+    lean: Option<&lean::Claim>,
+    durable: &Result<Vec<crate::config::Durable>, String>,
+) -> Result<Result<String, Hold>> {
+    let pre = match preflight(Path::new(worktree), gate, expect, lean, durable)? {
+        Ok(p) => p,
+        Err(h) => return Ok(Err(h)),
+    };
     git::run(repo, &["worktree", "remove", worktree])
         .context("git worktree remove (without --force)")?;
-    let mut detail = format!("removed {worktree}; {met}");
-    if !output.is_empty() {
-        detail.push_str(&format!("; build output deleted: {}", list_some(&output)));
+    let mut detail = format!("removed {worktree}; {}", pre.met);
+    if !pre.output.is_empty() {
+        detail.push_str(&format!(
+            "; build output deleted: {}",
+            list_some(&pre.output)
+        ));
     }
-    if lean_deleted {
+    if pre.lean_deleted {
         detail.push_str("; sr lean settings deleted");
     }
-    if !copies.is_empty() {
-        let parts: Vec<String> = copies.iter().map(durable::Proven::describe).collect();
+    if !pre.copies.is_empty() {
+        let parts: Vec<String> = pre.copies.iter().map(durable::Proven::describe).collect();
         detail.push_str(&format!("; durable copies verified: {}", parts.join("; ")));
     }
     Ok(Ok(detail))

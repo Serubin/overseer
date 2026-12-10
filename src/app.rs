@@ -14,8 +14,8 @@ use crate::orca::{self, Orca};
 use crate::pipeline::{self, Role};
 use crate::status::{self, Status};
 use crate::{
-    adjudicate, bind, cleanup, db, decisions, detect, doc, flow, git, ingest, spec, store, trust,
-    usage, view,
+    adjudicate, bind, cleanup, db, decisions, detect, doc, flow, git, hint, ingest, spec, store,
+    trust, usage, view,
 };
 
 pub struct Ctx {
@@ -671,7 +671,17 @@ pub fn task_list(
     } else {
         Some(resolve_workspace(&ctx.conn, workspace)?)
     };
+    let held = match hint::refresh(&ctx.conn, ws) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            errln!("sr: warning: cleanup hint skipped: {e:#}");
+            None
+        }
+    };
     let mut rows = view::tasks(&ctx.conn, ws)?;
+    if let Err(e) = hint::annotate(&ctx.conn, &mut rows, held.as_ref()) {
+        errln!("sr: warning: cleanup hint skipped: {e:#}");
+    }
     if mine {
         let ids: Vec<String> = bind::mine_tasks(&ctx.conn, &bind::mine_run(ctx)?)?
             .into_iter()
@@ -694,6 +704,14 @@ pub fn task_list(
         "KIND",
         "STAGE",
         "NEED"
+    );
+    let footers = hint::footers(
+        &rows,
+        current_workspace(&ctx.conn)
+            .ok()
+            .flatten()
+            .map(|w| w.path)
+            .as_deref(),
     );
     for r in rows {
         let waits = if r.waits.is_empty() {
@@ -722,6 +740,11 @@ pub fn task_list(
             Some(run) => format!("{waits}  @{run}"),
             None => waits,
         };
+        let waits = if r.cleanup_eligible == Some(true) {
+            format!("{waits}  CLEAN")
+        } else {
+            waits
+        };
         outln!(
             "{:<6} {:<16} {:<6} {:<20} {:<5} {}{}",
             r.id,
@@ -732,6 +755,9 @@ pub fn task_list(
             r.title,
             waits
         );
+    }
+    for f in footers {
+        outln!("{f}");
     }
     Ok(())
 }
@@ -954,6 +980,7 @@ pub fn task_finish(
             deadline: None,
             to_stderr: false,
             expect_tip: None,
+            scan: Default::default(),
         },
     );
     if !report.failed.is_empty() {
@@ -1012,6 +1039,7 @@ pub fn task_cleanup(
             deadline: None,
             to_stderr: false,
             expect_tip: None,
+            scan: Default::default(),
         },
     );
     if !report.failed.is_empty() {
@@ -1022,6 +1050,150 @@ pub fn task_cleanup(
         );
     }
     Ok(())
+}
+
+/// Cleans up every done or canceled task of a workspace that has something left, then prints
+/// what was removed and what was kept and why. Tasks kept with `--keep-worktree` are left alone.
+pub fn task_cleanup_all(ctx: &mut Ctx, confirm: Option<&str>) -> Result<()> {
+    if let Some(why) = crate::worker::context_at(&ctx.conn, &cwd_top()?)? {
+        bail!(
+            "sr task cleanup --all is a coordinator command, and this looks like a worker: {why}"
+        );
+    }
+    let ws = resolve_workspace(&ctx.conn, confirm)?;
+    let fresh = ctx.sync(None);
+    let scan = cleanup::ScanCell::default();
+    let (mut cleaned, mut kept, mut nothing_left, mut failed) =
+        (Vec::new(), Vec::new(), 0, Vec::new());
+    for row in view::tasks(&ctx.conn, Some(ws))? {
+        if !matches!(row.status, Status::Done | Status::Canceled) {
+            continue;
+        }
+        let id = store::parse_task_id(&row.id)?;
+        if cleanup::leftovers(&ctx.conn, id)?.is_empty() {
+            nothing_left += 1;
+            continue;
+        }
+        if cleanup::kept_on_request(&ctx.conn, id)? {
+            kept.push((
+                id,
+                format!(
+                    "kept on request (--keep-worktree); run `sr task cleanup T-{id}` to remove it"
+                ),
+            ));
+            continue;
+        }
+        let cross = check_workspace(
+            &ctx.conn,
+            id,
+            &CrossWorkspace {
+                action: "task cleanup",
+                confirm,
+                implicit: false,
+            },
+        )?;
+        let rerun_workspace = rerun_workspace(&ctx.conn, id, &cross)?;
+        record_cross(&ctx.conn, id, "coordinator", cross)?;
+        outln!("T-{id}");
+        let report = cleanup::run(
+            &ctx.conn,
+            &ctx.orca,
+            id,
+            &cleanup::Options {
+                keep_worktree: false,
+                orca_state_fresh: fresh,
+                worker_ended: false,
+                rerun_workspace,
+                deadline: None,
+                to_stderr: false,
+                expect_tip: None,
+                scan: scan.clone(),
+            },
+        );
+        if !report.failed.is_empty() {
+            failed.push(format!("T-{id} at {}", report.failed.join(", ")));
+        }
+        let left = cleanup::leftovers(&ctx.conn, id)?;
+        if left.is_empty() && report.failed.is_empty() && !report.terminals_held {
+            cleaned.push((id, removed_line(&report)));
+        } else {
+            kept.push((id, format!("kept: {}", why_kept(&report, id))));
+        }
+    }
+    let selected = cleaned.len() + kept.len();
+    outln!(
+        "summary  {selected} task(s): {} cleaned up, {} kept{}",
+        cleaned.len(),
+        kept.len(),
+        if nothing_left > 0 {
+            format!("; {nothing_left} done or canceled task(s) had nothing left")
+        } else {
+            String::new()
+        }
+    );
+    let mut lines: Vec<(i64, String)> = cleaned.into_iter().chain(kept).collect();
+    lines.sort_by_key(|l| l.0);
+    for (id, line) in lines {
+        outln!("  T-{id:<5} {line}");
+    }
+    if !failed.is_empty() {
+        bail!("cleanup failed for {}; see above", failed.join("; "));
+    }
+    Ok(())
+}
+
+/// `removed worktree, branch, trust; build 13.2 GB` from a cleanup that took its steps.
+fn removed_line(report: &cleanup::Report) -> String {
+    let taken: Vec<&str> = report
+        .steps
+        .iter()
+        .filter(|s| s.outcome == "taken" && s.step != "terminals" && s.step != "build")
+        .map(|s| s.step.as_str())
+        .collect();
+    let mut line = if taken.is_empty() {
+        "nothing left to remove".to_owned()
+    } else {
+        format!("removed {}", taken.join(", "))
+    };
+    let freed = report
+        .steps
+        .iter()
+        .filter(|s| s.step == "build" && s.outcome == "taken")
+        .find_map(|s| {
+            let end = s.detail.find(" freed)")?;
+            let start = s.detail[..end].rfind('(')?;
+            Some(s.detail[start + 1..end].to_owned())
+        });
+    if let Some(f) = freed {
+        line.push_str(&format!("; build {f}"));
+    }
+    line
+}
+
+/// The first reason a step kept something, on one line.
+fn why_kept(report: &cleanup::Report, id: i64) -> String {
+    let consequence =
+        |d: &str| d.contains("its worktree remains") || d.contains("the worktree remains");
+    let step = report
+        .steps
+        .iter()
+        .find(|s| s.step == "terminals" && s.outcome != "taken" && report.terminals_held)
+        .or_else(|| {
+            report.steps.iter().find(|s| {
+                matches!(s.step.as_str(), "worktree" | "branch" | "trust")
+                    && s.outcome != "taken"
+                    && !consequence(&s.detail)
+                    && !s.detail.ends_with("is already gone")
+            })
+        });
+    let Some(step) = step else {
+        return format!("see the step lines above or `sr task show T-{id}`");
+    };
+    let one = step.detail.lines().next().unwrap_or_default();
+    match one.char_indices().nth(240) {
+        Some((i, _)) => format!("{}…", &one[..i]),
+        None => one.to_owned(),
+    }
 }
 
 // ---- config -------------------------------------------------------------------------------

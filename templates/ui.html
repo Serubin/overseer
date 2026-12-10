@@ -32,10 +32,12 @@
   {% for lane in g.lanes %}
     <div class="lane lane-{{ lane.status }}">
       <h3>{{ lane.label }} <span class="count">{{ lane.tasks.len() }}</span></h3>
+      {% for h in lane.hints %}<p class="cleanup-hint">{{ h }}</p>{% endfor %}
       {% for t in lane.tasks %}
       <article class="card"{% match t.closed_event_id %}{% when Some with (e) %} data-closed="{{ t.id }}:{{ e }}"{% when None %}{% endmatch %}>
         <div class="card-head"><span class="id">{{ t.id }}</span> <span class="kind">{{ t.kind }}</span>
-          {% if t.needs_you > 0 %}<span class="badge needs">needs you</span>{% endif %}</div>
+          {% if t.needs_you > 0 %}<span class="badge needs">needs you</span>{% endif %}
+          {% if let Some(true) = t.cleanup_eligible %}<span class="chip chip-clean">clean up</span>{% endif %}</div>
         <div class="title">{{ t.title }}</div>
         {% match t.stage %}{% when Some with (s) %}<div class="chips"><span class="chip chip-stage chip-stage-{{ s }}">{{ t.stage_label.as_deref().unwrap_or("") }}</span></div>{% when None %}{% endmatch %}
         {% if !t.waits.is_empty() %}<div class="chips">{% for w in t.waits %}<span class="chip chip-{{ w }}">{{ w }}</span>{% endfor %}</div>{% endif %}

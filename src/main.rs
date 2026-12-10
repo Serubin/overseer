@@ -751,16 +751,35 @@ enum TaskCmd {
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
     },
-    /// Retry cleanup for a done or canceled task, by the same rules as done and cancel.
+    /// Retry cleanup for a done or canceled task, by the same rules as done and cancel. With
+    /// --all, clean up every done or canceled task of the workspace that has something left and
+    /// print what was removed, and what was kept and why.
     Cleanup {
-        task: String,
+        #[arg(required_unless_present = "all")]
+        task: Option<String>,
+        /// Every done or canceled task of the workspace; tasks kept with --keep-worktree stay.
+        #[arg(long, conflicts_with_all = ["task", "worker_ended", "keep_worktree"])]
+        all: bool,
         /// Keep the worktree, branch and trust; still release settled worker terminals.
         #[arg(long)]
         keep_worktree: bool,
-        /// Confirm that workers Orca no longer reports have ended, so cleanup may proceed.
+        /// Confirm that a worker has ended when sr's process probe cannot prove it: Orca keeps
+        /// its terminal, reports it abandoned, or no longer reports it. Never covers a process
+        /// sr can see.
         #[arg(long)]
         worker_ended: bool,
-        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        /// Required to act on a task in another workspace (with --all: the workspace to clean
+        /// up): that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
+    },
+    /// List open tasks whose PRs merged or closed, or whose work landed on the trunk. With
+    /// --apply, mark the merged and landed ones done and clean them up. Never cancels a task.
+    Sweep {
+        /// Mark merged and landed tasks done, then run cleanup on them.
+        #[arg(long)]
+        apply: bool,
+        /// Required outside a workspace: that workspace's path or Orca id.
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
     },
@@ -782,6 +801,7 @@ impl Cmd {
                 | TaskCmd::Bind { .. }
                 | TaskCmd::Unbind { .. }
                 | TaskCmd::Advance { .. } => true,
+                TaskCmd::Sweep { apply, .. } => *apply,
                 TaskCmd::List { .. } | TaskCmd::Show { .. } => false,
             },
             Cmd::Plan(p) => match p {
@@ -949,16 +969,24 @@ fn run(cli: Cli) -> Result<()> {
             ),
             TaskCmd::Cleanup {
                 task,
+                all,
                 keep_worktree,
                 worker_ended,
                 confirm_workspace,
-            } => app::task_cleanup(
-                &mut ctx,
-                &task,
-                keep_worktree,
-                worker_ended,
-                confirm_workspace.as_deref(),
-            ),
+            } => match task {
+                Some(task) if !all => app::task_cleanup(
+                    &mut ctx,
+                    &task,
+                    keep_worktree,
+                    worker_ended,
+                    confirm_workspace.as_deref(),
+                ),
+                _ => app::task_cleanup_all(&mut ctx, confirm_workspace.as_deref()),
+            },
+            TaskCmd::Sweep {
+                apply,
+                confirm_workspace,
+            } => sr::sweep::run(&mut ctx, apply, confirm_workspace.as_deref()),
         },
         Cmd::Plan(p) => match p {
             PlanCmd::Submit { file } => flow::plan_submit(&mut ctx, &file),
