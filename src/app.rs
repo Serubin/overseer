@@ -2,6 +2,7 @@
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -755,9 +756,21 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     });
     let elsewhere = current.as_ref().is_none_or(|c| c.id != target.id);
     let run_chat = row.run.as_deref().map(|r| bind::chat_status(ctx, r));
+    let (base, base_kind, base_task): (Option<String>, String, Option<i64>) = ctx.conn.query_row(
+        "SELECT base, base_kind, base_task_id FROM task WHERE id = ?1",
+        params![id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let base_task = base_task.map(|p| format!("T-{p}"));
     if json {
+        let mut task = serde_json::to_value(&row)?;
+        if let Some(o) = task.as_object_mut() {
+            o.insert("base".into(), base.clone().into());
+            o.insert("base_kind".into(), base_kind.clone().into());
+            o.insert("base_task".into(), base_task.clone().into());
+        }
         let v = serde_json::json!({
-            "task": row, "run_chat": run_chat, "brief": brief, "questions": questions, "events": events,
+            "task": task, "run_chat": run_chat, "brief": brief, "questions": questions, "events": events,
             "pipeline": pipeline,
             "decisions": decisions,
             "doc": doc,
@@ -784,6 +797,12 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     }
     if let Some(w) = &row.worktree {
         outln!("worktree   {w} ({})", row.branch.as_deref().unwrap_or("-"));
+    }
+    if let Some(b) = &base {
+        let after = base_task
+            .as_ref()
+            .map_or_else(String::new, |t| format!(", after {t}"));
+        outln!("base       {b} ({base_kind}{after})");
     }
     if let Some(u) = &row.pr_url {
         outln!("pr         {u}");
@@ -1058,6 +1077,10 @@ pub fn config_set(key: &str, value: &str) -> Result<()> {
 pub struct StartArgs {
     pub agent: String,
     pub base: Option<String>,
+    /// `--base-local`: start from this local branch, nothing fetched.
+    pub base_local: Option<String>,
+    /// `--after`: start from the branch of this task, nothing fetched.
+    pub after: Option<String>,
     pub fresh: bool,
     /// Bind the task to this chat's Orca run first (`--local-bind`).
     pub local_bind: bool,
@@ -1083,16 +1106,127 @@ struct StartRow {
     default_base: String,
 }
 
+/// Where a new worktree starts.
+enum BaseChoice {
+    /// The repo's base, fetched from origin when there is one.
+    Default,
+    /// `--base`: `origin/<name>` when there is an origin, else the local branch.
+    Remote(String),
+    /// `--base-local`: `refs/heads/<name>`, nothing fetched.
+    Local(String),
+    /// `--after`: the recorded branch of another task, nothing fetched.
+    After { task: i64, branch: String },
+}
+
+impl BaseChoice {
+    fn is_local(&self) -> bool {
+        matches!(self, BaseChoice::Local(_) | BaseChoice::After { .. })
+    }
+}
+
+/// The workspace and repo of `id`.
+fn workspace_and_repo(conn: &Connection, id: i64) -> Result<(i64, i64)> {
+    Ok(conn.query_row(
+        "SELECT w.id, w.repo_id FROM task t JOIN workspace w ON w.id = t.workspace_id
+         WHERE t.id = ?1",
+        params![id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
+}
+
+/// Resolves and checks the base `args` ask for, reading only; a refusal changes nothing.
+/// The second value is the `cross_workspace` event body for an `--after` task in another
+/// workspace.
+fn resolve_base(
+    ctx: &Ctx,
+    id: i64,
+    args: &StartArgs,
+    repo: &Path,
+) -> Result<(BaseChoice, Option<String>)> {
+    if let Some(name) = &args.base {
+        flow::check_base_name(repo, name)?;
+        return Ok((BaseChoice::Remote(name.clone()), None));
+    }
+    if let Some(name) = &args.base_local {
+        flow::check_base_name(repo, name)?;
+        if !git::ref_exists(repo, &format!("refs/heads/{name}")) {
+            bail!("no local branch {name}");
+        }
+        return Ok((BaseChoice::Local(name.clone()), None));
+    }
+    let Some(after) = &args.after else {
+        return Ok((BaseChoice::Default, None));
+    };
+    let pred = store::parse_task_id(after)?;
+    require_task(&ctx.conn, pred)?;
+    if pred == id {
+        bail!("T-{id} cannot start after itself");
+    }
+    let (own_ws, own_repo) = workspace_and_repo(&ctx.conn, id)?;
+    let (pred_ws, pred_repo) = workspace_and_repo(&ctx.conn, pred)?;
+    if pred_repo != own_repo {
+        bail!("T-{pred} is in another repo; its branch is not in this one");
+    }
+    let st = status::task_status(&ctx.conn, pred)?;
+    if st == Status::Canceled {
+        bail!("T-{pred} is canceled");
+    }
+    let branch: Option<String> = ctx.conn.query_row(
+        "SELECT branch FROM task WHERE id = ?1",
+        params![pred],
+        |r| r.get(0),
+    )?;
+    let branch = branch.with_context(|| {
+        format!("T-{pred} has no branch (it has not started, or its kind has none), so nothing to start after")
+    })?;
+    if !git::ref_exists(repo, &format!("refs/heads/{branch}")) {
+        bail!("T-{pred}'s branch {branch} no longer exists");
+    }
+    let cross = if pred_ws == own_ws {
+        None
+    } else {
+        check_workspace(
+            &ctx.conn,
+            pred,
+            &CrossWorkspace {
+                action: &format!("task start --after T-{pred}"),
+                confirm: args.confirm_workspace.as_deref(),
+                implicit: false,
+            },
+        )?
+    };
+    Ok((BaseChoice::After { task: pred, branch }, cross))
+}
+
 pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
     ctx.sync(None);
     let id = store::parse_task_id(task)?;
     require_task(&ctx.conn, id)?;
+    // `--confirm-workspace` can only name one workspace: with a predecessor elsewhere it names
+    // the predecessor's, so the task itself must already be in the current workspace.
+    let mut own_confirm = args.confirm_workspace.as_deref();
+    if let Some(after) = &args.after
+        && let Ok(pred) = store::parse_task_id(after)
+        && store::task_exists(&ctx.conn, pred)?
+    {
+        let (own_ws, own_repo) = workspace_and_repo(&ctx.conn, id)?;
+        let (pred_ws, pred_repo) = workspace_and_repo(&ctx.conn, pred)?;
+        if pred_repo == own_repo && pred_ws != own_ws {
+            if current_workspace(&ctx.conn)?.is_none_or(|c| c.id != own_ws) {
+                bail!(
+                    "T-{pred} is in another workspace than T-{id}, and --confirm-workspace can \
+                     name only one; start T-{id} from its own workspace to confirm T-{pred}'s"
+                );
+            }
+            own_confirm = None;
+        }
+    }
     let cross = check_workspace(
         &ctx.conn,
         id,
         &CrossWorkspace {
             action: "task start",
-            confirm: args.confirm_workspace.as_deref(),
+            confirm: own_confirm,
             implicit: false,
         },
     )?;
@@ -1101,6 +1235,24 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
         bail!("T-{id} is {st}");
     }
     args.overrides.validate()?;
+    let (has_worktree, repo_path): (bool, String) = ctx.conn.query_row(
+        "SELECT t.worktree IS NOT NULL, r.path
+         FROM task t JOIN workspace w ON w.id = t.workspace_id JOIN repo r ON r.id = w.repo_id
+         WHERE t.id = ?1",
+        params![id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if has_worktree && (args.base_local.is_some() || args.after.is_some()) {
+        bail!(
+            "T-{id} already has a worktree; the base is fixed when the worktree is created, so \
+             --base-local and --after cannot change it"
+        );
+    }
+    let (choice, base_cross) = if has_worktree {
+        (BaseChoice::Default, None)
+    } else {
+        resolve_base(ctx, id, &args, Path::new(&repo_path))?
+    };
     let mut args = args;
     if let Some(stage) = status::load_facts(&ctx.conn, id)?.stage {
         use crate::pipeline::Stage;
@@ -1143,9 +1295,21 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
     }
     bind_and_guard(ctx, id, &args)?;
     record_cross(&ctx.conn, id, "coordinator", cross)?;
+    if let Some(b) = base_cross {
+        errln!("sr: starting T-{id} after a task in another workspace: {b}");
+        store::add_event(
+            &ctx.conn,
+            id,
+            None,
+            "cross_workspace",
+            "coordinator",
+            Some(&b),
+            None,
+        )?;
+    }
     crate::decisions::record_chat(&ctx.conn, id, "task start");
     let mut stage = "load";
-    let res = start_steps(ctx, id, &args, &mut stage);
+    let res = start_steps(ctx, id, &args, &choice, &mut stage);
     if let Err(e) = &res {
         let body = format!("{stage}: {e:#}");
         if let Err(log_err) =
@@ -1167,7 +1331,13 @@ fn bind_and_guard(ctx: &mut Ctx, id: i64, args: &StartArgs) -> Result<()> {
 }
 
 /// The steps of `task start`; `stage` names the step in progress for the failure event.
-fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static str) -> Result<()> {
+fn start_steps(
+    ctx: &mut Ctx,
+    id: i64,
+    args: &StartArgs,
+    choice: &BaseChoice,
+    stage: &mut &'static str,
+) -> Result<()> {
     let t = ctx.conn.query_row(
         "SELECT t.title, t.kind, t.brief, t.worktree, t.branch, w.path,
                 coalesce(t.orca_run_id, w.orca_run_id), w.id,
@@ -1211,7 +1381,7 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
         }
         _ => {
             *stage = "create_worktree";
-            create_worktree(ctx, id, &t, repo, args.base.as_deref())?
+            create_worktree(ctx, id, &t, repo, choice)?
         }
     };
 
@@ -1348,6 +1518,7 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
                         branch: &branch,
                         brief: &t.brief,
                         target_dir: None,
+                        local_base: None,
                     },
                     "",
                 )?
@@ -1361,6 +1532,7 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
                     branch: &branch,
                     brief: &t.brief,
                     target_dir,
+                    local_base: None,
                 })?
             } else if pipeline {
                 spec::render_builder_plan(&spec::TaskInfo {
@@ -1372,6 +1544,7 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
                     branch: &branch,
                     brief: &t.brief,
                     target_dir,
+                    local_base: None,
                 })?
             } else {
                 spec::render(&spec::SpecInput {
@@ -1648,9 +1821,10 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
                              orca_state, outcome, failed_stage, last_error, role, plan_id,
                              base_sha, head_sha, untracked_at_start, config_role, model, effort,
                              terminal, lean, doc_id, base_pin_sha, base_pin_ref,
-                             base_pin_local, base_pin_at, orca_run_id, decision_snapshot_id)
+                             base_pin_local, base_pin_at, base_pin_source, orca_run_id,
+                             decision_snapshot_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
         params![
             d.task_id,
             ws.dispatch_id,
@@ -1680,6 +1854,7 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
             d.base_pin.map(|b| &b.refname),
             d.base_pin.map(|b| b.local),
             d.base_pin.map(|b| &b.at),
+            d.base_pin.map(|b| b.source.as_str()),
             d.run_id,
             d.decision_snapshot_id,
         ],
@@ -1758,12 +1933,37 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
     })
 }
 
+/// How long the "is the base only local?" probe may take after a failed fetch.
+const HINT_PROBE: Duration = Duration::from_secs(15);
+
+/// The remote start ref for `base`, fetched from origin; the error says how to use a local
+/// branch instead when origin positively has no such branch and a local one exists.
+fn fetch_remote_base(repo: &Path, base: &str) -> Result<String> {
+    let r = format!("origin/{base}");
+    let fetched = git::run(repo, &["fetch", "--quiet", "origin", base]);
+    if fetched.is_ok() && git::ref_exists(repo, &format!("refs/remotes/{r}")) {
+        return Ok(r);
+    }
+    let mut msg = match fetched {
+        Err(e) => format!("{e:#}"),
+        Ok(_) => format!("{r} does not exist after fetch"),
+    };
+    if git::ref_exists(repo, &format!("refs/heads/{base}"))
+        && git::origin_lacks_branch(repo, base, Instant::now() + HINT_PROBE)
+    {
+        msg.push_str(&format!(
+            "; to start from the local branch, pass `--base-local {base}` (or `--after T-n`)"
+        ));
+    }
+    bail!(msg)
+}
+
 fn create_worktree(
     ctx: &Ctx,
     id: i64,
     t: &StartRow,
     repo: &Path,
-    base: Option<&str>,
+    choice: &BaseChoice,
 ) -> Result<(String, String)> {
     let slug = format!("t-{id}");
     let branch = format!("sr/{slug}");
@@ -1774,24 +1974,34 @@ fn create_worktree(
             worktree.display()
         );
     }
-    let base = base.unwrap_or(&t.default_base);
-    let start_ref = if t.remote.is_some() {
-        git::run(repo, &["fetch", "--quiet", "origin", base])?;
-        let r = format!("origin/{base}");
-        if !git::ref_exists(repo, &format!("refs/remotes/{r}")) {
-            bail!("{r} does not exist after fetch");
+    let (base, start_ref) = match choice {
+        BaseChoice::Local(name) => (name.as_str(), format!("refs/heads/{name}")),
+        BaseChoice::After { branch, .. } => (branch.as_str(), format!("refs/heads/{branch}")),
+        BaseChoice::Default | BaseChoice::Remote(_) => {
+            let base = match choice {
+                BaseChoice::Remote(name) => name.as_str(),
+                _ => t.default_base.as_str(),
+            };
+            let start_ref = if t.remote.is_some() {
+                fetch_remote_base(repo, base)?
+            } else {
+                if !git::ref_exists(repo, base) {
+                    bail!("base {base} does not exist and the repo has no origin");
+                }
+                base.to_owned()
+            };
+            (base, start_ref)
         }
-        r
-    } else {
-        if !git::ref_exists(repo, base) {
-            bail!("base {base} does not exist and the repo has no origin");
-        }
-        base.to_owned()
     };
     let wt = worktree.to_string_lossy().into_owned();
     let start_sha = git::run(
         repo,
-        &["rev-parse", "--verify", &format!("{start_ref}^{{commit}}")],
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{start_ref}^{{commit}}"),
+        ],
     )?;
     git::run(
         repo,
@@ -1805,10 +2015,23 @@ fn create_worktree(
             &start_sha,
         ],
     )?;
+    let (kind, base_task) = match choice {
+        BaseChoice::After { task, .. } => ("local", Some(*task)),
+        c if c.is_local() => ("local", None),
+        _ => ("remote", None),
+    };
+    let from = if choice.is_local() {
+        format!("local {base} ({start_sha})")
+    } else {
+        start_ref
+    };
+    let after = base_task.map_or_else(String::new, |p| format!(", after T-{p}"));
     let tx = ctx.conn.unchecked_transaction()?;
     tx.execute(
-        "UPDATE task SET worktree = ?2, branch = ?3, base = ?4, start_sha = ?5 WHERE id = ?1",
-        params![id, wt, branch, base, start_sha],
+        "UPDATE task SET worktree = ?2, branch = ?3, base = ?4, base_kind = ?5,
+                         base_task_id = ?6, start_sha = ?7
+         WHERE id = ?1",
+        params![id, wt, branch, base, kind, base_task, start_sha],
     )?;
     store::add_event(
         &tx,
@@ -1816,7 +2039,7 @@ fn create_worktree(
         None,
         "worktree_created",
         "sr",
-        Some(&format!("{wt} ({branch} from {start_ref})")),
+        Some(&format!("{wt} ({branch} from {from}){after}")),
         None,
     )?;
     tx.commit()?;

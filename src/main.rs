@@ -601,9 +601,17 @@ enum TaskCmd {
         task: String,
         #[arg(long, default_value = "claude")]
         agent: String,
-        /// Base branch for a new worktree (default: the repo's base).
-        #[arg(long)]
+        /// Base branch for a new worktree (default: the repo's base). With an origin it is
+        /// fetched from there and always wins over a same-named local branch.
+        #[arg(long, conflicts_with_all = ["base_local", "after"])]
         base: Option<String>,
+        /// Start the new worktree from this local branch as it is: nothing is fetched.
+        #[arg(long, value_name = "BRANCH", conflicts_with_all = ["base", "after"])]
+        base_local: Option<String>,
+        /// Start the new worktree from the branch of this task (T-n), as it is: nothing is
+        /// fetched.
+        #[arg(long, value_name = "TASK", conflicts_with_all = ["base", "base_local"])]
+        after: Option<String>,
         /// Start a new Orca task even if the last attempt failed (no --retry-of).
         #[arg(long)]
         fresh: bool,
@@ -819,6 +827,8 @@ fn run(cli: Cli) -> Result<()> {
                 task,
                 agent,
                 base,
+                base_local,
+                after,
                 fresh,
                 local_bind,
                 take,
@@ -831,6 +841,8 @@ fn run(cli: Cli) -> Result<()> {
                 StartArgs {
                     agent,
                     base,
+                    base_local,
+                    after,
                     fresh,
                     local_bind,
                     take,

@@ -157,7 +157,7 @@ pub fn attempts(conn: &Connection, task_id: i64) -> Result<Vec<AttemptRow>> {
     let mut stmt = conn.prepare(
         "SELECT id, orca_dispatch_id, config_role, role, model, effort, agent, started_at,
                 coalesce(outcome, orca_state), base_pin_sha, base_pin_ref, base_pin_local,
-                base_pin_at
+                base_pin_at, base_pin_source
          FROM attempt WHERE task_id = ?1 ORDER BY id",
     )?;
     let rows = stmt

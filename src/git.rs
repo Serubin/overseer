@@ -82,6 +82,21 @@ pub fn default_base(dir: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Whether origin positively reports no branch `name`: `git ls-remote --exit-code` exits 2.
+/// A network error, a timeout or any other failure is `false`, so it never reads as "missing".
+pub fn origin_lacks_branch(dir: &Path, name: &str, deadline: Instant) -> bool {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(["ls-remote", "--exit-code", "--heads", "origin"])
+        .arg(format!("refs/heads/{name}"))
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    output_by(&mut cmd, Some(deadline)).is_ok_and(|o| o.status.code() == Some(2))
+}
+
 pub fn ref_exists(dir: &Path, r: &str) -> bool {
     run(
         dir,

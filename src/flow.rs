@@ -43,6 +43,11 @@ pub(crate) struct TaskRow {
     pub remote: Option<String>,
     /// The task's own base, else the repo's default.
     pub base: String,
+    /// `local` when the task started from a local branch or a predecessor (`remote` else).
+    pub base_kind: String,
+    /// The task `--after` named, whose branch is `base`.
+    pub base_task_id: Option<i64>,
+    pub start_sha: Option<String>,
     /// The Rust target directory sr recorded for the task, if any.
     pub target_dir: Option<String>,
 }
@@ -52,7 +57,7 @@ pub(crate) fn load_task(conn: &Connection, id: i64) -> Result<TaskRow> {
         "SELECT t.title, t.kind, t.brief, t.worktree, t.branch,
                 coalesce(t.orca_run_id, w.orca_run_id), r.remote,
                 t.legacy, t.review, coalesce(t.base, r.default_base), w.orca_run_id,
-                t.target_dir
+                t.target_dir, t.base_kind, t.base_task_id, t.start_sha
          FROM task t JOIN workspace w ON w.id = t.workspace_id JOIN repo r ON r.id = w.repo_id
          WHERE t.id = ?1",
         params![id],
@@ -72,6 +77,9 @@ pub(crate) fn load_task(conn: &Connection, id: i64) -> Result<TaskRow> {
                 base: r.get(9)?,
                 ws_run: r.get(10)?,
                 target_dir: r.get(11)?,
+                base_kind: r.get(12)?,
+                base_task_id: r.get(13)?,
+                start_sha: r.get(14)?,
             })
         },
     )?)
@@ -117,6 +125,10 @@ impl TaskRow {
             worktree,
             branch: self.branch.as_deref().unwrap_or("-"),
             brief: &self.brief,
+            local_base: (self.base_kind == "local").then_some(spec::LocalBase {
+                branch: &self.base,
+                after: self.base_task_id,
+            }),
         }
     }
 }
@@ -403,14 +415,57 @@ fn require_clean(t: &TaskRow, worktree: &str, before: &str) -> Result<()> {
     Ok(())
 }
 
+/// How a [`PinnedBase`] was resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinSource {
+    /// Fetched `origin/<base>`.
+    Origin,
+    /// Read from the local branch because the repo has no origin.
+    NoOrigin,
+    /// The local branch the task started from (`--base-local`), not fetched.
+    Local,
+    /// The current tip of the branch of the task named by `--after`, not fetched.
+    Predecessor,
+    /// The task's start commit, because its local base branch no longer exists.
+    StartSha,
+}
+
+impl PinSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            PinSource::Origin => "origin",
+            PinSource::NoOrigin => "no_origin",
+            PinSource::Local => "local",
+            PinSource::Predecessor => "predecessor",
+            PinSource::StartSha => "start_sha",
+        }
+    }
+
+    fn parse(s: &str) -> Option<PinSource> {
+        Some(match s {
+            "origin" => PinSource::Origin,
+            "no_origin" => PinSource::NoOrigin,
+            "local" => PinSource::Local,
+            "predecessor" => PinSource::Predecessor,
+            "start_sha" => PinSource::StartSha,
+            _ => return None,
+        })
+    }
+}
+
 /// The base commit a reviewer or validator compares against, fixed when it starts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PinnedBase {
     pub sha: String,
-    /// `origin/<base>`, or the local `<base>` branch when the repo has no origin.
+    /// `origin/<base>`, or the local `<base>` branch when nothing was fetched.
     pub refname: String,
-    /// Read from the local branch because the repo has no origin; nothing was fetched.
+    /// Not fetched: read from a local branch or taken from the task's start commit.
     pub local: bool,
+    pub source: PinSource,
+    /// The task `--after` named, for [`PinSource::Predecessor`]; known only at pin time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<i64>,
     /// UTC, from the clock at the fetch or lookup.
     pub at: String,
 }
@@ -419,7 +474,7 @@ const BASE_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Whether `base` is a plain branch name: valid as `refs/heads/<base>` and not an option.
 /// It ends up in a refspec, so a `:` or a leading `-` must never reach git.
-fn check_base_name(dir: &Path, base: &str) -> Result<()> {
+pub(crate) fn check_base_name(dir: &Path, base: &str) -> Result<()> {
     let ok = !base.is_empty()
         && !base.starts_with('-')
         && git::run_status(dir, &["check-ref-format", &format!("refs/heads/{base}")])
@@ -430,8 +485,78 @@ fn check_base_name(dir: &Path, base: &str) -> Result<()> {
     Ok(())
 }
 
+/// The commit of `refs/heads/<base>`, or `None` when that branch does not exist.
+fn local_tip(wt: &Path, base: &str) -> Result<Option<String>> {
+    let rev = format!("refs/heads/{base}^{{commit}}");
+    if !git::ref_exists(wt, &format!("refs/heads/{base}")) {
+        return Ok(None);
+    }
+    Ok(Some(git::run(
+        wt,
+        &["rev-parse", "--verify", "--end-of-options", &rev],
+    )?))
+}
+
+fn now(conn: &Connection) -> Result<String> {
+    Ok(
+        conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now')", [], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+/// Pins a local-based task to its base branch's tip without fetching, or to its start commit
+/// when that branch is gone.
+fn pin_local_base(conn: &Connection, t: &TaskRow, wt: &Path, what: &str) -> Result<PinnedBase> {
+    let base = t.base.as_str();
+    let (sha, source) = match local_tip(wt, base)? {
+        Some(sha) if t.base_task_id.is_some() => (sha, PinSource::Predecessor),
+        Some(sha) => (sha, PinSource::Local),
+        None => {
+            let start = t.start_sha.as_deref().with_context(|| {
+                format!(
+                    "{}'s base branch {base} no longer exists and it has no recorded start commit",
+                    t.task_ref
+                )
+            })?;
+            let sha = git::run(
+                wt,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{start}^{{commit}}"),
+                ],
+            )
+            .with_context(|| format!("reading {}'s start commit", t.task_ref))?;
+            store::add_event(
+                conn,
+                t.id,
+                None,
+                "base_pin_fallback",
+                "sr",
+                Some(&format!(
+                    "base branch {base} no longer exists; the {what} base is the start commit {sha}"
+                )),
+                None,
+            )?;
+            (sha, PinSource::StartSha)
+        }
+    };
+    Ok(PinnedBase {
+        sha,
+        refname: base.to_owned(),
+        local: true,
+        source,
+        after: t.base_task_id,
+        at: now(conn)?,
+    })
+}
+
 /// Fetches the task's base from origin and returns its commit; with no origin, reads the local
-/// branch. A failed fetch is an error, never a fallback. `what` is `review` or `validation`.
+/// branch. A task that started from a local branch or a predecessor is pinned from that branch
+/// without a fetch. A failed fetch is an error, never a fallback. `what` is `review` or
+/// `validation`.
 pub(crate) fn pin_base(
     conn: &Connection,
     t: &TaskRow,
@@ -441,6 +566,9 @@ pub(crate) fn pin_base(
     let base = t.base.as_str();
     let wt = Path::new(worktree);
     check_base_name(wt, base)?;
+    if t.base_kind == "local" {
+        return pin_local_base(conn, t, wt, what);
+    }
     let (revspec, refname, local) = if t.remote.is_some() {
         let tracking = format!("refs/remotes/origin/{base}");
         let fail = |why: String| -> anyhow::Error {
@@ -506,14 +634,17 @@ pub(crate) fn pin_base(
             e.context(format!("reading {refname} after the fetch"))
         }
     })?;
-    let at: String = conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now')", [], |r| {
-        r.get(0)
-    })?;
     Ok(PinnedBase {
         sha,
         refname,
         local,
-        at,
+        source: if local {
+            PinSource::NoOrigin
+        } else {
+            PinSource::Origin
+        },
+        after: None,
+        at: now(conn)?,
     })
 }
 
@@ -2907,7 +3038,8 @@ pub struct VerdictView {
     pub decision: Option<VerdictDecisionView>,
 }
 
-/// The pin recorded on an attempt (`attempt` columns from `first`).
+/// The pin recorded on an attempt (`attempt` columns from `first`: sha, ref, local, time,
+/// source).
 pub(crate) fn pin_from_row(
     r: &rusqlite::Row<'_>,
     first: usize,
@@ -2916,11 +3048,21 @@ pub(crate) fn pin_from_row(
     let refname: Option<String> = r.get(first + 1)?;
     let local: Option<bool> = r.get(first + 2)?;
     let at: Option<String> = r.get(first + 3)?;
+    let source: Option<String> = r.get(first + 4)?;
     Ok(match (sha, refname, local, at) {
         (Some(sha), Some(refname), Some(local), Some(at)) => Some(PinnedBase {
             sha,
             refname,
             local,
+            source: source
+                .as_deref()
+                .and_then(PinSource::parse)
+                .unwrap_or(if local {
+                    PinSource::NoOrigin
+                } else {
+                    PinSource::Origin
+                }),
+            after: None,
             at,
         }),
         _ => None,
@@ -2945,6 +3087,7 @@ fn latest_verdict(conn: &Connection, task_id: i64, role: &str) -> Result<Option<
         .query_row(
             "SELECT a.orca_dispatch_id, v.result, v.head_sha, v.submitted_at, v.body,
                     a.base_pin_sha, a.base_pin_ref, a.base_pin_local, a.base_pin_at,
+                    a.base_pin_source,
                     d.decision, d.note, d.actor, d.decided_at, p.revision, p.steps
              FROM verdict v JOIN attempt a ON a.id = v.attempt_id JOIN plan p ON p.id = v.plan_id
                   LEFT JOIN verdict_decision d ON d.verdict_id = v.id
@@ -2956,12 +3099,12 @@ fn latest_verdict(conn: &Connection, task_id: i64, role: &str) -> Result<Option<
                 let invalid_steps = serde_json::from_value::<ValidationReport>(report.clone())
                     .map(|v| v.invalid_steps())
                     .unwrap_or_default();
-                let decision: Option<String> = r.get(9)?;
-                let steps: String = r.get(14)?;
+                let decision: Option<String> = r.get(10)?;
+                let steps: String = r.get(15)?;
                 Ok(VerdictView {
                     dispatch_id: r.get(0)?,
                     result: r.get(1)?,
-                    plan_revision: r.get(13)?,
+                    plan_revision: r.get(14)?,
                     plan_steps: serde_json::from_str(&steps).unwrap_or_default(),
                     head_sha: r.get(2)?,
                     submitted_at: r.get(3)?,
@@ -2971,9 +3114,9 @@ fn latest_verdict(conn: &Connection, task_id: i64, role: &str) -> Result<Option<
                     decision: match decision {
                         Some(decision) => Some(VerdictDecisionView {
                             decision,
-                            note: r.get(10)?,
-                            actor: r.get(11)?,
-                            decided_at: r.get(12)?,
+                            note: r.get(11)?,
+                            actor: r.get(12)?,
+                            decided_at: r.get(13)?,
                         }),
                         None => None,
                     },

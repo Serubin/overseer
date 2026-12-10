@@ -101,7 +101,7 @@ sr task add "Short imperative title" --kind build|debug|misc|doc --brief-file br
 sr task add "..." --brief "one-paragraph brief"
 sr task list            # this workspace; --all for every workspace; --json for parsing
 sr task show T-3        # brief, questions, worker state, recent events; --json available
-sr task start T-3       # worktree + trust + Orca worker; --agent, --base, --fresh, --model, --effort
+sr task start T-3       # worktree + trust + Orca worker; --agent, --base, --base-local, --after T-n, --fresh, --model, --effort
 sr task done T-3 --reason "merged #42"
 sr task cancel T-3 --reason "superseded by T-5"   # both take --keep-worktree, --worker-ended
 sr task cleanup T-3     # retry cleanup on a done or canceled task; same flags
@@ -112,8 +112,10 @@ areas involved, what not to touch, and whether to commit.
 
 **Map before you add several tasks.** Before adding more than one task, list the modules or
 files each one touches. Tasks that overlap go in a stack: start the later one from the
-earlier one's branch with `sr task start T-4 --base <branch of T-3>` instead of running them
-in parallel and rebasing afterwards. Only tasks that touch disjoint areas run in parallel.
+earlier one's branch with `sr task start T-4 --after T-3` instead of running them
+in parallel and rebasing afterwards. `--after` starts from T-3's local branch with no fetch and
+no push; `--base-local <branch>` does the same for any local branch, and `--base <branch>` is
+still the remote branch. `sr` keeps T-3's branch while T-4 is open. Only tasks that touch disjoint areas run in parallel.
 `build` and `debug` tasks run the plan, review and validation pipeline below; `misc` tasks
 run one worker. **Spec and plan-only work is a `doc` task, never a build task** (see Doc
 tasks below): a spec, plan, design or decision record is reference material that is written

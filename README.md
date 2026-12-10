@@ -194,8 +194,19 @@ Orca to discover the new worktree, retrying only while Orca reports it not found
 Orca error fails at once. Options:
 
 - `--agent <agent>`: the Orca agent to start (default `claude`).
-- `--base <branch>`: base for a new worktree (default: the repo's base from `sr init`).
-  Cleanup still judges landed against the repo's base, not this one.
+- `--base <branch>`: base for a new worktree (default: the repo's base from `sr init`). With an
+  origin it is fetched and the worktree starts at `origin/<branch>`, even when a local branch
+  of that name exists. When origin has no such branch but a local one does, the error says to
+  use `--base-local`. Cleanup still judges landed against the repo's base, not this one.
+- `--base-local <branch>`: start from this local branch as it is, with no fetch, even when
+  the repo has an origin. For work built on a branch that is not pushed.
+- `--after T-n`: start from the branch of task T-n, as it is, with no fetch. T-n must have
+  started and not be canceled (a done one is fine), and its branch must still exist. A task in
+  another workspace of the repo needs `--confirm-workspace` naming that workspace; one in
+  another repo is refused. `--base`, `--base-local` and `--after` exclude each other, and
+  `--base-local` and `--after` are refused on a task that already has a worktree: the base is
+  fixed when the worktree is created. `sr task show` prints it (`base`, `base_kind`,
+  `base_task` in `--json`).
 - `--fresh`: after a failed attempt, start a new Orca task instead of retrying the last one
   with `--retry-of`.
 - `--model <id>`, `--effort <level>`: run this worker on another model or effort than its
@@ -353,6 +364,14 @@ and shown by `sr task show` (and in `--json`, as `base` on the review and valida
 was not fetched. If the fetch fails or takes over 60 seconds, `sr task advance` fails with
 `could not fetch origin/<base>`, records `base_fetch_failed`, and starts nothing: fix the
 remote and rerun it. There is no fallback to a stale tracking ref.
+
+A task started with `--base-local` or `--after` is pinned to that local branch's current tip
+without a fetch, and the spec says so ("local branch `sr/t-1` of T-1 at ..., not fetched"). With
+`--after` a reviewer therefore sees only this task's work, even after the predecessor gained
+fix commits. If the base branch has been deleted, the pin falls back to the task's start commit,
+records `base_pin_fallback`, and the spec says the branch no longer exists. The build spec of
+such a task tells the builder it may `git merge` the base to pick up later commits and must
+never rebase onto it, since a rebase rewrites reviewed commits and voids their review.
 
 **`step_invalid`.** A validator marks a step `step_invalid` only when the step itself is
 wrong: it expects something the plan's own facts contradict, or cannot be run as written
@@ -672,7 +691,10 @@ closing. The steps run in order:
    worker may still be running, and never touches ignored files that are not build output, a
    directory with a nested git repo under it, anything behind a symlink, or a directory at the
    task's path that its repo does not list as a worktree.
-4. **Branch:** delete `sr/t-<n>` once its worktree is gone.
+4. **Branch:** delete `sr/t-<n>` once its worktree is gone. A branch that is the local base
+   of an open task (started with `--after` it, or `--base-local` naming it) is kept, and the
+   step says `local base of T-<m>`; the next `sr task cleanup` after those tasks close deletes
+   it.
 5. **Trust:** drop the worktree's trust entries from each recorded `.claude.json`.
 
 Only work that meets the repo's done-when rule is removed. For `pushed` and `pr` the task's

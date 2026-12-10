@@ -4,7 +4,7 @@ use anyhow::Result;
 use askama::Template;
 
 use crate::decisions::ReviewLog;
-use crate::flow::PinnedBase;
+use crate::flow::{PinSource, PinnedBase};
 
 #[derive(Template)]
 #[template(path = "worker_spec.md", escape = "none")]
@@ -33,6 +33,30 @@ pub struct SpecInput<'a> {
     pub target_dir: Option<&'a str>,
 }
 
+/// The local branch a task started from, for the builder specs.
+#[derive(Clone, Copy)]
+pub struct LocalBase<'a> {
+    pub branch: &'a str,
+    /// The task `--after` named.
+    pub after: Option<i64>,
+}
+
+/// Text that may sit inside backticks in a spec: ASCII graphic, no backtick, `<` or `>`.
+fn is_safe_text(s: &str) -> bool {
+    s.bytes()
+        .all(|c| c.is_ascii_graphic() && !matches!(c, b'`' | b'<' | b'>'))
+}
+
+/// The builder specs' base-branch paragraph; a name that is not plain text is an error.
+fn local_base_note<'a>(t: &TaskInfo<'a>) -> Result<Option<LocalBase<'a>>> {
+    match t.local_base {
+        Some(b) if !is_safe_text(b.branch) || b.branch.is_empty() => {
+            anyhow::bail!("not a base branch name for a spec: {:?}", b.branch)
+        }
+        b => Ok(b),
+    }
+}
+
 /// Task fields every pipeline spec carries.
 pub struct TaskInfo<'a> {
     pub task_ref: &'a str,
@@ -45,6 +69,8 @@ pub struct TaskInfo<'a> {
     pub house_rules: Option<&'a str>,
     /// The task's Rust target directory, when sr gives it one.
     pub target_dir: Option<&'a str>,
+    /// Set when the task started from a local branch or a predecessor rather than origin.
+    pub local_base: Option<LocalBase<'a>>,
 }
 
 /// A [`PinnedBase`] as the spec's fixed text. Only sr-generated values reach it: the sha passes
@@ -59,26 +85,40 @@ pub struct Pin<'a> {
 
 impl<'a> Pin<'a> {
     fn new(b: &'a PinnedBase) -> Result<Pin<'a>> {
-        let safe = |s: &str| {
-            s.bytes()
-                .all(|c| c.is_ascii_graphic() && !matches!(c, b'`' | b'<' | b'>'))
-        };
-        if !safe(&b.refname) || !safe(&b.at) {
+        if !is_safe_text(&b.refname) || !is_safe_text(&b.at) {
             anyhow::bail!("not a pinned base: {:?} at {:?}", b.refname, b.at);
         }
-        let (base, describe) = if b.local {
-            (
-                b.refname.as_str(),
-                format!(
-                    "local branch `{}` at {}; this repo has no origin, so it was not fetched",
-                    b.refname, b.at
-                ),
-            )
-        } else {
-            (
+        let name = &b.refname;
+        let (base, describe) = match b.source {
+            PinSource::Origin => (
                 b.refname.strip_prefix("origin/").unwrap_or(&b.refname),
                 format!("{} at {}", b.refname, b.at),
-            )
+            ),
+            PinSource::NoOrigin => (
+                name.as_str(),
+                format!(
+                    "local branch `{name}` at {}; this repo has no origin, so it was not fetched",
+                    b.at
+                ),
+            ),
+            PinSource::Local => (
+                name.as_str(),
+                format!("local branch `{name}` at {}, not fetched", b.at),
+            ),
+            PinSource::Predecessor => (
+                name.as_str(),
+                match b.after {
+                    Some(n) => format!("local branch `{name}` of T-{n} at {}, not fetched", b.at),
+                    None => format!(
+                        "local branch `{name}` of the task this one started after at {}, not fetched",
+                        b.at
+                    ),
+                },
+            ),
+            PinSource::StartSha => (
+                name.as_str(),
+                format!("this task's start commit; its base branch `{name}` no longer exists"),
+            ),
         };
         Ok(Pin {
             sha: sha(&b.sha)?,
@@ -126,6 +166,7 @@ struct Planner<'a> {
 #[derive(Template)]
 #[template(path = "builder_build.md", escape = "none")]
 struct BuilderBuild<'a> {
+    local_base: Option<LocalBase<'a>>,
     house_rules: Option<&'a str>,
     target_dir: Option<&'a str>,
     task_ref: &'a str,
@@ -144,6 +185,7 @@ struct BuilderBuild<'a> {
 #[derive(Template)]
 #[template(path = "builder_followup.md", escape = "none")]
 struct BuilderFollowup<'a> {
+    local_base: Option<LocalBase<'a>>,
     house_rules: Option<&'a str>,
     target_dir: Option<&'a str>,
     task_ref: &'a str,
@@ -444,6 +486,7 @@ pub fn render_builder_build(t: &TaskInfo<'_>, p: &PlanInfo<'_>) -> Result<String
     let [brief_nonce, plan_nonce] = nonces::<2>(&[t.brief, p.body])?;
     let title = one_line(t.title);
     Ok(BuilderBuild {
+        local_base: local_base_note(t)?,
         house_rules: t.house_rules,
         target_dir: safe_dir(t.target_dir),
         task_ref: t.task_ref,
@@ -476,6 +519,7 @@ pub fn render_builder_followup(
         ("review", "Review")
     };
     Ok(BuilderFollowup {
+        local_base: local_base_note(t)?,
         house_rules: t.house_rules,
         target_dir: safe_dir(t.target_dir),
         task_ref: t.task_ref,
@@ -717,6 +761,7 @@ mod tests {
             brief: HOSTILE,
             house_rules: None,
             target_dir: None,
+            local_base: None,
         }
     }
 
@@ -739,6 +784,8 @@ mod tests {
             sha: PIN_SHA.into(),
             refname: "origin/main".into(),
             local: false,
+            source: PinSource::Origin,
+            after: None,
             at: "2026-11-24T10:11:12Z".into(),
         }
     }
@@ -979,6 +1026,8 @@ mod tests {
             sha: PIN_SHA.into(),
             refname: "main".into(),
             local: true,
+            source: PinSource::NoOrigin,
+            after: None,
             at: "2026-11-24T10:11:12Z".into(),
         };
         let steps = vec!["cargo test".to_owned()];
@@ -991,6 +1040,103 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("(origin/main"));
+    }
+
+    fn pin_text(source: PinSource, refname: &str, after: Option<i64>) -> String {
+        let p = PinnedBase {
+            sha: PIN_SHA.into(),
+            refname: refname.into(),
+            local: source != PinSource::Origin,
+            source,
+            after,
+            at: "2026-11-24T10:11:12Z".into(),
+        };
+        let steps = vec!["cargo test".to_owned()];
+        render_validator(&task(), &plan(), &steps, "2222222", &p).unwrap()
+    }
+
+    #[test]
+    fn a_local_base_pin_says_it_was_not_fetched() {
+        let out = pin_text(PinSource::Local, "feature/x", None);
+        assert!(
+            out.contains("(local branch `feature/x` at 2026-11-24T10:11:12Z, not fetched)"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_predecessor_pin_names_the_task() {
+        let out = pin_text(PinSource::Predecessor, "sr/t-1", Some(1));
+        assert!(
+            out.contains("(local branch `sr/t-1` of T-1 at 2026-11-24T10:11:12Z, not fetched)"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_start_commit_pin_says_the_base_branch_is_gone() {
+        let out = pin_text(PinSource::StartSha, "sr/t-1", Some(1));
+        assert!(
+            out.contains("(this task's start commit; its base branch `sr/t-1` no longer exists)"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn an_unsafe_local_base_name_is_never_written_to_a_spec() {
+        let steps = vec!["cargo test".to_owned()];
+        for bad in ["x`y", "x<y", "x>y", "x y", "x\ny"] {
+            let p = PinnedBase {
+                sha: PIN_SHA.into(),
+                refname: bad.into(),
+                local: true,
+                source: PinSource::Local,
+                after: None,
+                at: "2026-11-24T10:11:12Z".into(),
+            };
+            assert!(render_validator(&task(), &plan(), &steps, "2222222", &p).is_err());
+            let t = TaskInfo {
+                local_base: Some(LocalBase {
+                    branch: bad,
+                    after: None,
+                }),
+                ..task()
+            };
+            assert!(render_builder_build(&t, &plan()).is_err(), "{bad:?}");
+            assert!(render_builder_followup(&t, &plan(), false, "f").is_err());
+        }
+    }
+
+    #[test]
+    fn only_local_based_builder_specs_say_to_merge_and_never_rebase() {
+        let plain = render_builder_build(&task(), &plan()).unwrap();
+        assert!(!plain.contains("git merge"), "{plain}");
+        assert!(!plain.contains("## Base branch"));
+        let t = TaskInfo {
+            local_base: Some(LocalBase {
+                branch: "sr/t-1",
+                after: Some(1),
+            }),
+            ..task()
+        };
+        let outs = [
+            render_builder_build(&t, &plan()).unwrap(),
+            render_builder_followup(&t, &plan(), true, "f").unwrap(),
+        ];
+        for out in &outs {
+            assert!(out.contains("`git merge sr/t-1`"), "{out}");
+            assert!(out.contains("(the branch of T-1)"), "{out}");
+            assert!(out.contains("Never rebase onto it"), "{out}");
+        }
+        let plain_branch = TaskInfo {
+            local_base: Some(LocalBase {
+                branch: "feature/x",
+                after: None,
+            }),
+            ..task()
+        };
+        let out = render_builder_build(&plain_branch, &plan()).unwrap();
+        assert!(out.contains("`git merge feature/x`") && !out.contains("the branch of T-"));
     }
 
     #[test]
