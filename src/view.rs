@@ -30,6 +30,8 @@ pub struct TaskRow {
     pub stage_label: Option<String>,
     /// Steps a builder or reviewer flagged with `sr validate suspect` on the approved plan.
     pub suspect_steps: Vec<usize>,
+    /// Steps the latest gate's adjudication waived, or the user did (D-26).
+    pub waived_steps: Vec<usize>,
     /// Open user_input waits, unanswered escalations, a plan awaiting approval that no
     /// question already counts, and a ready task's push decision.
     pub needs_you: usize,
@@ -38,7 +40,7 @@ pub struct TaskRow {
     /// Id of the `done`/`canceled` event that closed the task; `None` while it is open.
     pub closed_event_id: Option<i64>,
     /// Whether cleanup would now remove this closed task's worktree and branch, from the
-    /// offline hint (D-25); `None` when it holds neither or has not been checked.
+    /// offline hint (D-27); `None` when it holds neither or has not been checked.
     pub cleanup_eligible: Option<bool>,
     pub cleanup_hint: Option<String>,
 }
@@ -110,6 +112,7 @@ pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow
                     stage: facts.stage,
                     stage_label: facts.stage.map(|s| s.label().to_owned()),
                     suspect_steps: crate::flow::suspect_steps(conn, id)?,
+                    waived_steps: crate::adjudicate::waived_steps(conn, id)?,
                     waits: facts.open_wait_kinds,
                     running_workers,
                     last_worker: last_worker(conn, id)?,

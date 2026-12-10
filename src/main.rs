@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
+use sr::adjudicate;
 use sr::app::{self, Ctx, InitArgs, StartArgs};
 use sr::config::Overrides;
 use sr::doc;
@@ -79,6 +80,10 @@ enum Cmd {
     /// Validator workers: submit the validation gate's results.
     #[command(subcommand)]
     Validate(ValidateCmd),
+    /// Adjudicator workers: rerun a failed validation step at the base or HEAD, and submit the
+    /// rulings on which failed steps are real.
+    #[command(subcommand)]
+    Adjudicate(AdjudicateCmd),
     /// Delete build output (target/, node_modules/, ...) from task worktrees with no live
     /// worker, without closing any task. Skips a task whose worker may still be running.
     Gc {
@@ -491,6 +496,56 @@ enum ReviewCmd {
     },
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum RerunSide {
+    /// The commit the validator pinned as the base.
+    Base,
+    /// The commit the gate judged.
+    Head,
+}
+
+#[derive(Subcommand)]
+enum AdjudicateCmd {
+    /// Adjudicator: rerun a failed step in an isolated clone (never the task worktree) at the
+    /// pinned base or the judged HEAD. sr records the command, exit status and output, which
+    /// is the evidence a `not_real` ruling can cite. Steps the validator refused are never
+    /// rerun. The command runs under `sh -c` with the clone as its cwd; one argument is the
+    /// shell string itself, several are quoted into one.
+    Exec {
+        /// Your dispatch id, from the Orca preamble.
+        #[arg(long)]
+        dispatch: String,
+        /// The step's number in the plan's VALIDATION list; it must be one you rule on.
+        #[arg(long)]
+        step: usize,
+        /// Which commit to run at.
+        #[arg(long = "at", value_enum)]
+        at: RerunSide,
+        /// Seconds before the command's process group is killed; it can only lower the
+        /// configured `adjudicate.rerun_timeout_secs`.
+        #[arg(long)]
+        timeout: Option<u64>,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Adjudicator: record the rulings. JSON: {"rulings":[{"step":3,"ruling":
+    /// "real|not_real|unsure","reason":"gate_cannot_run|fails_at_base|step_wrong|external_change",
+    /// "action":"waive|fix","evidence":[{"kind":"rerun","base":12,"head":13},{"kind":"refused"},
+    /// {"kind":"plan_fact","quote":"..."}],"why":"...","new_step":"...","assertion_old":"...",
+    /// "assertion_new":"...","fix_check":14}]}: one ruling per failed step. `not_real` needs
+    /// evidence sr can check, or it is rejected and you rule `unsure`. A fix ruling makes sr
+    /// amend the plan's VALIDATION section at once, within the configured cap. Rejected if HEAD
+    /// or a tracked file changed.
+    Submit {
+        /// Your dispatch id, from the Orca preamble.
+        #[arg(long)]
+        dispatch: String,
+        /// The JSON report, or `-` for stdin.
+        #[arg(long, value_name = "PATH")]
+        file: PathBuf,
+    },
+}
+
 #[derive(Subcommand)]
 enum ValidateCmd {
     /// Validator: record each step's result. JSON: {"steps":[{"step":1,"result":
@@ -530,6 +585,11 @@ enum ValidateCmd {
         /// The validator's dispatch id, as `sr task show` lists it.
         #[arg(long)]
         dispatch: String,
+        /// For a verdict an adjudication left to the user: the failed steps that are real and go
+        /// to the builder (comma separated). Without it the user waives the adjudication's
+        /// unsure steps and applies its proposed fixes.
+        #[arg(long, value_delimiter = ',', value_name = "STEPS")]
+        real: Vec<usize>,
         /// A note recorded with the decision.
         #[arg(long)]
         note: Option<String>,
@@ -758,7 +818,7 @@ impl Cmd {
                 }
                 DocCmd::List { .. } | DocCmd::Show { .. } | DocCmd::Diff { .. } => false,
             },
-            Cmd::Review(ReviewCmd::Submit { .. }) | Cmd::Validate(_) => true,
+            Cmd::Review(ReviewCmd::Submit { .. }) | Cmd::Validate(_) | Cmd::Adjudicate(_) => true,
             Cmd::Config(ConfigCmd::Set { .. }) => true,
             Cmd::Config(ConfigCmd::Show { .. }) => false,
             Cmd::Stats { backfill, .. } => *backfill,
@@ -1086,6 +1146,25 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Validate(ValidateCmd::Submit { dispatch, file }) => {
             flow::verdict_submit(&mut ctx, Role::Validator, &dispatch, &file)
         }
+        Cmd::Adjudicate(AdjudicateCmd::Exec {
+            dispatch,
+            step,
+            at,
+            timeout,
+            command,
+        }) => adjudicate::exec(
+            &mut ctx,
+            adjudicate::ExecArgs {
+                dispatch: &dispatch,
+                step,
+                head: matches!(at, RerunSide::Head),
+                timeout,
+                command: &command,
+            },
+        ),
+        Cmd::Adjudicate(AdjudicateCmd::Submit { dispatch, file }) => {
+            adjudicate::submit(&mut ctx, &dispatch, &file)
+        }
         Cmd::Validate(ValidateCmd::Suspect {
             dispatch,
             step,
@@ -1094,6 +1173,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Validate(ValidateCmd::Accept {
             task,
             dispatch,
+            real,
             note,
             confirm_workspace,
         }) => flow::validate_decide(
@@ -1103,6 +1183,7 @@ fn run(cli: Cli) -> Result<()> {
                 dispatch: &dispatch,
                 accept: true,
                 note: note.as_deref(),
+                real,
                 confirm: confirm_workspace.as_deref(),
             },
         ),
@@ -1118,6 +1199,7 @@ fn run(cli: Cli) -> Result<()> {
                 dispatch: &dispatch,
                 accept: false,
                 note: Some(&changes),
+                real: Vec::new(),
                 confirm: confirm_workspace.as_deref(),
             },
         ),

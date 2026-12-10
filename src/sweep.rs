@@ -1,4 +1,4 @@
-//! `sr task sweep` (D-25): finds open tasks whose PRs merged or closed, or whose work landed,
+//! `sr task sweep` (D-27): finds open tasks whose PRs merged or closed, or whose work landed,
 //! and with `--apply` marks the merged and landed ones done and cleans them up.
 
 use std::path::Path;

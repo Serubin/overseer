@@ -14,8 +14,8 @@ use crate::orca::{self, Orca};
 use crate::pipeline::{self, Role};
 use crate::status::{self, Status};
 use crate::{
-    bind, cleanup, db, decisions, detect, doc, flow, git, hint, ingest, spec, store, trust, usage,
-    view,
+    adjudicate, bind, cleanup, db, decisions, detect, doc, flow, git, hint, ingest, spec, store,
+    trust, usage, view,
 };
 
 pub struct Ctx {
@@ -52,6 +52,7 @@ impl Ctx {
                     errln!("sr: warning: recording token usage failed: {e:#}");
                 }
                 self.reclaim_parked();
+                crate::adjudicate::sweep(&self.conn);
                 true
             }
             Err(e) => {
@@ -729,6 +730,12 @@ pub fn task_list(
             let steps: Vec<String> = r.suspect_steps.iter().map(usize::to_string).collect();
             format!("{waits}  suspect:{}", steps.join(","))
         };
+        let waits = if r.waived_steps.is_empty() {
+            waits
+        } else {
+            let steps: Vec<String> = r.waived_steps.iter().map(usize::to_string).collect();
+            format!("{waits}  waived:{}", steps.join(","))
+        };
         let waits = match &r.run {
             Some(run) => format!("{waits}  @{run}"),
             None => waits,
@@ -936,8 +943,30 @@ pub fn task_finish(
     }
     let rerun_workspace = rerun_workspace(&ctx.conn, id, &cross)?;
     record_cross(&ctx.conn, id, "coordinator", cross)?;
-    store::add_event(&ctx.conn, id, None, kind, "coordinator", reason, None)?;
+    let waived = if kind == "done" {
+        adjudicate::waived_detail(&ctx.conn, id)
+    } else {
+        None
+    };
+    let detail = match (reason, &waived) {
+        (Some(r), Some(w)) => Some(format!("{r} ({w})")),
+        (None, Some(w)) => Some(w.clone()),
+        (r, None) => r.map(str::to_owned),
+    };
+    store::add_event(
+        &ctx.conn,
+        id,
+        None,
+        kind,
+        "coordinator",
+        detail.as_deref(),
+        None,
+    )?;
     outln!("T-{id} {kind}");
+    if let Some(w) = &waived {
+        outln!("{w}");
+    }
+    adjudicate::remove_task_scratch(&ctx.conn, id);
     let confirm = rerun_flag(&rerun_workspace);
     let report = cleanup::run(
         &ctx.conn,
@@ -1297,6 +1326,7 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
             | Stage::Building
             | Stage::Reviewing
             | Stage::Validating
+            | Stage::Adjudicating
             | Stage::Writing => {
                 bail!("T-{id} already has a worker running (stage {stage})")
             }
@@ -1304,9 +1334,9 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
                 bail!("T-{id} is at stage {stage}; `sr task show T-{id}` says what it waits for")
             }
             Stage::StepInvalid => bail!(
-                "T-{id} is at stage step_invalid: the validator reported a wrong plan step. \
-                 `sr task show T-{id}` shows it and the answer to record (`sr validate accept` or \
-                 `sr validate revise`)"
+                "T-{id} is at stage step_invalid: a validation step is wrong or an adjudication \
+                 left it to the user. `sr task show T-{id}` shows it and the answer to record \
+                 (`sr validate accept` or `sr validate revise`)"
             ),
             other => bail!(
                 "T-{id} is at stage {other} of its pipeline; use `sr task advance T-{id}` \
@@ -1864,6 +1894,7 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
         (false, false, Role::Builder) => "worker started",
         (false, false, Role::Reviewer) => "reviewer started",
         (false, false, Role::Validator) => "validator started",
+        (false, false, Role::Adjudicator) => "adjudicator started",
     };
     let detail = if failed {
         format!(

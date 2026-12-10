@@ -92,7 +92,7 @@ struct Lane {
     status: &'static str,
     label: &'static str,
     tasks: Vec<TaskRow>,
-    /// Cleanup hints for the group, shown in its done lane (D-25).
+    /// Cleanup hints for the group, shown in its done lane (D-27).
     hints: Vec<String>,
 }
 
@@ -453,6 +453,7 @@ mod tests {
             title: title.into(),
             kind: "build".into(),
             suspect_steps: Vec::new(),
+            waived_steps: Vec::new(),
             status,
             repo: "/r".into(),
             workspace: "/r".into(),

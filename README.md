@@ -337,9 +337,9 @@ state change goes through `sr`.
    amended or rebased), sr prints that and runs a full review on the `reviewer` setting.
 5. **Validation gate.** Once a review passes, `sr task advance` starts a fresh validator at the
    reviewed commit, with the base pinned (below). It runs every VALIDATION step and submits one
-   result per step with `sr validate submit`: `pass`, `fail` or `step_invalid`. All must pass.
-   A failure goes back to the builder, and review runs again before the gate. `step_invalid`
-   goes to the user instead (below).
+   result per step with `sr validate submit`: `pass`, `fail`, `step_invalid` or `refused`. All
+   must pass. A step that does not is adjudicated (below); a real failure goes back to the
+   builder, and review runs again before the gate.
 6. **Ready.** A passed gate makes the task `ready`. Ask the user about push and PR. A commit
    after the gate (seen by `sr task show` or `sr task advance`) sends the task back to review.
 
@@ -375,6 +375,29 @@ revision goes through approval, build, review and validation as usual. Both are 
 worker context, for a verdict other than the pending one, and a second time. `step_invalid`
 never counts toward `pipeline.max_failed_rounds`; a real failure in the same verdict counts
 once accepted.
+
+**Adjudicating failed steps.** A validator step may also be `refused`: its constraints forbid
+running it (network, cluster, a push). When a gate verdict has any step that is not `pass`
+(`fail`, `step_invalid` or `refused`), the task waits at `awaiting_adjudication` and
+`sr task advance` starts a fresh `adjudicator` worker (`[adjudicator]` model setting, default
+`claude-opus-5-5`). It reruns steps with `sr adjudicate exec --dispatch <id> --step N --at
+base|head -- <command>`, in a shared clone under the data dir at the validator's pinned base or the
+judged `HEAD`, never in the task worktree, and rules each step with `sr adjudicate submit`:
+
+- `real`: the change caused it; the builder gets only these (stage `validation_failed`).
+- `not_real` (`gate_cannot_run`, `fails_at_base`, `step_wrong` or `external_change`): waived, or
+  fixed. A fix replaces the step's text in an automatic VALIDATION amendment that needs no
+  approval from the user, and the gate reruns on it; at most `adjudicate.max_auto_amendments`
+  (default 2) per plan chain, and never while a step is `unsure`. A `not_real` ruling is accepted
+  only with evidence `sr` checks: a rerun pair, a refusal, or an exact plan quote.
+- `unsure`: stage `step_invalid`, to the user. `sr validate accept` waives the unsure steps and
+  applies proposed fixes; `--real 3,5` sends those steps to the builder instead.
+
+A gate that waives every step does not pass on its own: `ready` needs a passed step and no
+more waived steps than passed ones. Only `real` steps count toward `pipeline.max_failed_rounds`.
+Every waiver is listed by `sr task show` (and `waivers` in `--json`), `sr task list` shows
+`waived:2`, `sr task advance` at `ready` prints them, and `sr task done` records them in the
+`done` event. `[adjudicate] enabled = false` restores the flow above. See D-26.
 
 **Amending VALIDATION.** When a step is already known to be wrong, the coordinator fixes it
 before the gate, without a rebuild, a re-review or a planner run:
@@ -665,7 +688,7 @@ closing. The steps run in order:
    worker's release with `release_pending` (it will auto-release) or `retained` (it never
    will: a user took the terminal over, or a later attempt reused it), or Orca's worker list
    cannot be read, nothing else runs. A worker whose terminal Orca shows ended or stale counts
-   as ended when sr finds no process of it (D-25, below); otherwise close its terminal and
+   as ended when sr finds no process of it (D-27, below); otherwise close its terminal and
    rerun with `--worker-ended`.
 2. **Worktree:** `git worktree remove` without `--force`.
 3. **Build output:** when the worktree is still there, whatever kept it, delete its ignored
@@ -691,7 +714,10 @@ on purpose (the step is `skipped`, and the command exits 0) when:
   bisect in progress;
 - it holds ignored files other than build output (`target/`, `node_modules/`, `.DS_Store`
   and the like): an ignored `.env` or notes file keeps it, though its build output is still
-  deleted;
+  deleted. An ignored directory declared in `cleanup.durable` (default: `investigations/`
+  copied to `~/investigations`) does not keep it once every file under it is proven to
+  exist at the destination, identical or newer there (D-25); otherwise the reason is `ignored
+  files with no verified durable copy`;
 - a nested or bare git repo sits under an ignored path (a `build/_deps/<dep>` checkout, say);
 - any worker that has not reported `worker_done` may still be running, including one Orca
   answers with a stale terminal handle when sr's process probe cannot prove it gone, until you
@@ -720,7 +746,8 @@ and the command exits 1:
   skipped, so trust is never dropped for a worktree that may remain);
 - git fails while checking that the task's branch still exists;
 - an in-progress marker (`rebase-merge`, `MERGE_HEAD` and the like) cannot be checked, or a
-  directory under an ignored path cannot be read while scanning for nested git repos;
+  directory under an ignored path cannot be read while scanning for nested git repos, or a
+  source or destination path cannot be read while checking a durable copy;
 - build output of a kept worktree cannot be scanned or deleted (the build step fails, and
   what it deleted before the error is still reported);
 - a rebase or bisect state file, or the `worktrees/` directory, exists but cannot be read
@@ -761,7 +788,7 @@ every command exit 1 once it has finished; stderr says which kind it was:
 A command that failed reports its own error instead, never "completed". Stderr write errors
 of any kind are ignored.
 
-#### When a worker counts as ended (D-25)
+#### When a worker counts as ended (D-27)
 
 Orca cannot prove that the processes of a worker's terminal are gone, so sr looks itself. On
 Linux it scans `/proc` once per command for processes of your user that carry

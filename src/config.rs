@@ -24,15 +24,19 @@ pub enum ConfigRole {
     ReReview,
     #[serde(rename = "validator")]
     Validator,
+    /// Rules on each failed validation step: real, not real or unsure (D-26).
+    #[serde(rename = "adjudicator")]
+    Adjudicator,
 }
 
 impl ConfigRole {
-    pub const ALL: [ConfigRole; 5] = [
+    pub const ALL: [ConfigRole; 6] = [
         ConfigRole::Planner,
         ConfigRole::Builder,
         ConfigRole::Reviewer,
         ConfigRole::ReReview,
         ConfigRole::Validator,
+        ConfigRole::Adjudicator,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -42,6 +46,7 @@ impl ConfigRole {
             ConfigRole::Reviewer => "reviewer",
             ConfigRole::ReReview => "re-review",
             ConfigRole::Validator => "validator",
+            ConfigRole::Adjudicator => "adjudicator",
         }
     }
 
@@ -56,6 +61,7 @@ impl ConfigRole {
             ConfigRole::Reviewer => ("claude-opus-5-5", "high"),
             ConfigRole::ReReview => ("claude-sonnet-5-5", "high"),
             ConfigRole::Validator => ("claude-haiku-5-5", "high"),
+            ConfigRole::Adjudicator => ("claude-opus-5-5", "high"),
         }
     }
 }
@@ -81,12 +87,23 @@ const LEAN: &str = "lean";
 const LEAN_SCALARS: [&str; 3] = ["enabled", "claude_md", "worker_rules"];
 const LEAN_LISTS: [&str; 4] = ["keep_skills", "hide_skills", "deny_tools", "deny_mcp"];
 const CLAUDE_MD_MODES: [&str; 2] = ["keep", "exclude"];
+const CLEANUP: &str = "cleanup";
+const DURABLE_KEY: &str = "durable";
+/// `cleanup.durable` when the file has no such key.
+pub const DEFAULT_DURABLE: [&str; 1] = ["investigations/=~/investigations"];
 const BUILD: &str = "build";
 const BUILD_BOOLS: [&str; 2] = ["auto_reclaim", "sccache"];
 const BUILD_PATHS: [&str; 3] = ["target_root", "sccache_bin", "sccache_dir"];
 const SIZE_KEY: &str = "sccache_cache_size";
 const ORCA: &str = "orca";
 const ORCA_KEYS: [&str; 1] = ["bin"];
+const ADJUDICATE: &str = "adjudicate";
+const ADJUDICATE_KEYS: [&str; 3] = ["enabled", "max_auto_amendments", "rerun_timeout_secs"];
+/// Bounds for `adjudicate.max_auto_amendments` and `adjudicate.rerun_timeout_secs`.
+const AMENDMENTS_RANGE: std::ops::RangeInclusive<i64> = 0..=10;
+const RERUN_TIMEOUT_RANGE: std::ops::RangeInclusive<i64> = 60..=7200;
+pub const DEFAULT_MAX_AUTO_AMENDMENTS: usize = 2;
+pub const DEFAULT_RERUN_TIMEOUT_SECS: u64 = 1800;
 const DECISIONS: &str = "decisions";
 const DECISIONS_KEYS: [&str; 4] = ["enabled", "model", "effort", "timeout_secs"];
 /// Bounds for `decisions.timeout_secs`.
@@ -272,6 +289,161 @@ impl Default for Lean {
     }
 }
 
+/// One `cleanup.durable` entry: an ignored worktree directory and where its copy lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Durable {
+    /// Worktree-relative, normalised, ending in `/`.
+    pub source: String,
+    /// Absolute and normalised; `None` when the entry starts with `~` and `$HOME` is unusable,
+    /// which makes it declare nothing.
+    pub dest: Option<PathBuf>,
+    /// The entry as shown by `config show`.
+    pub shown: String,
+}
+
+/// The `[cleanup]` section: durable copies that let cleanup remove ignored content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cleanup {
+    pub durable: Vec<Durable>,
+}
+
+/// Parses `"<worktree-relative dir>=<absolute dir>"`; `home` expands a leading `~`.
+fn parse_durable(item: &str, home: Option<&Path>) -> Result<Durable> {
+    let (src, dest) = item
+        .split_once('=')
+        .with_context(|| format!("{item:?} must look like \"investigations/=~/investigations\""))?;
+    if src.contains('\0') || dest.contains('\0') {
+        bail!("{item:?} contains a NUL byte");
+    }
+    if src.starts_with('/') {
+        bail!("source {src:?} must be relative to the worktree");
+    }
+    let bare = src.strip_suffix('/').unwrap_or(src);
+    for part in bare.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            bail!("source {src:?} must be normalised (no empty, . or .. components)");
+        }
+        if part.eq_ignore_ascii_case(".git") {
+            bail!("source {src:?} must not contain a .git component");
+        }
+    }
+    let dest_bare = if dest == "/" {
+        dest
+    } else {
+        dest.strip_suffix('/').unwrap_or(dest)
+    };
+    let (tilde, rest) = if dest_bare == "~" {
+        (true, "")
+    } else if let Some(r) = dest_bare.strip_prefix("~/") {
+        (true, r)
+    } else if dest_bare.starts_with('/') {
+        (false, dest_bare.trim_start_matches('/'))
+    } else {
+        bail!("destination {dest:?} must be absolute or start with ~/");
+    };
+    if dest_bare == "/" {
+        bail!("destination {dest:?} must not be the filesystem root");
+    }
+    if !(tilde && rest.is_empty()) {
+        for part in rest.split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                bail!("destination {dest:?} must be normalised (no empty, . or .. components)");
+            }
+        }
+    }
+    let dest_path = if tilde {
+        home.map(|h| {
+            if rest.is_empty() {
+                h.to_owned()
+            } else {
+                h.join(rest)
+            }
+        })
+    } else {
+        Some(PathBuf::from(dest_bare))
+    };
+    let source = format!("{bare}/");
+    Ok(Durable {
+        shown: format!("{source}={dest_bare}"),
+        source,
+        dest: dest_path,
+    })
+}
+
+/// A home directory fit for expanding `~`: absolute and free of `.` or `..` components.
+fn usable_home(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    use std::path::Component;
+    let h = PathBuf::from(home.filter(|h| !h.is_empty())?);
+    let clean = h.is_absolute()
+        && h.components()
+            .all(|c| !matches!(c, Component::ParentDir | Component::CurDir));
+    clean.then_some(h)
+}
+
+/// The `[cleanup]` settings and their entry; `parse` has already checked them.
+fn load_cleanup(doc: &DocumentMut, home: Option<&Path>) -> (Cleanup, Vec<Entry>) {
+    let file = doc
+        .get(CLEANUP)
+        .and_then(|i| i.as_table_like())
+        .and_then(|t| t.get(DURABLE_KEY))
+        .and_then(Item::as_array);
+    let items: Vec<String> = match file {
+        Some(a) => a
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::to_owned)
+            .collect(),
+        None => DEFAULT_DURABLE.iter().map(|s| (*s).to_owned()).collect(),
+    };
+    let durable: Vec<Durable> = items
+        .iter()
+        .filter_map(|i| parse_durable(i, home).ok())
+        .collect();
+    let shown: Vec<String> = durable.iter().map(|d| d.shown.clone()).collect();
+    let source = if file.is_some() {
+        Source::File
+    } else {
+        Source::Default
+    };
+    let entry = Entry::list(format!("{CLEANUP}.{DURABLE_KEY}"), &shown, source);
+    (Cleanup { durable }, vec![entry])
+}
+
+fn check_cleanup(file: &str, item: &Item) -> Result<()> {
+    let table = item
+        .as_table_like()
+        .with_context(|| format!("{file}: `{CLEANUP}` must be a table"))?;
+    for (key, value) in table.iter() {
+        let at = || format!("{file}: `{CLEANUP}.{key}`");
+        if key != DURABLE_KEY {
+            bail!("{file}: unknown key `{CLEANUP}.{key}`; known in [{CLEANUP}]: {DURABLE_KEY}");
+        }
+        let a = value
+            .as_array()
+            .with_context(|| format!("{} must be an array of strings", at()))?;
+        let mut seen: Vec<Durable> = Vec::new();
+        for v in a.iter() {
+            let v = v
+                .as_str()
+                .with_context(|| format!("{} must be an array of strings", at()))?;
+            let d = parse_durable(v, None).with_context(at)?;
+            if let Some(o) = seen
+                .iter()
+                .find(|o| o.source.starts_with(&d.source) || d.source.starts_with(&o.source))
+            {
+                bail!(
+                    "{}: sources {:?} and {:?} overlap or repeat",
+                    at(),
+                    o.source,
+                    d.source
+                );
+            }
+            seen.push(d);
+        }
+    }
+    Ok(())
+}
+
 /// The `[build]` section: automatic reclaim, per-task Rust target directories and sccache. An
 /// empty string is an unset path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -313,6 +485,26 @@ impl Default for Decisions {
             model: DEFAULT_MINER_MODEL.to_owned(),
             effort: DEFAULT_MINER_EFFORT.to_owned(),
             timeout_secs: DEFAULT_MINER_TIMEOUT_SECS,
+        }
+    }
+}
+
+/// The `[adjudicate]` section: a model rules on failed validation steps (D-26).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Adjudicate {
+    pub enabled: bool,
+    /// Automatic VALIDATION amendments per chain root.
+    pub max_auto_amendments: usize,
+    /// Ceiling for one rerun by `sr adjudicate exec`.
+    pub rerun_timeout_secs: u64,
+}
+
+impl Default for Adjudicate {
+    fn default() -> Self {
+        Adjudicate {
+            enabled: true,
+            max_auto_amendments: DEFAULT_MAX_AUTO_AMENDMENTS,
+            rerun_timeout_secs: DEFAULT_RERUN_TIMEOUT_SECS,
         }
     }
 }
@@ -498,12 +690,16 @@ pub struct Config {
     max_failed_rounds: (usize, Source),
     pub lean: Lean,
     lean_entries: Vec<Entry>,
+    pub cleanup: Cleanup,
+    cleanup_entries: Vec<Entry>,
     pub build: Build,
     /// `orca.bin`; empty when unset.
     pub orca_bin: String,
     build_entries: Vec<Entry>,
     pub decisions: Decisions,
     decisions_entries: Vec<Entry>,
+    pub adjudicate: Adjudicate,
+    adjudicate_entries: Vec<Entry>,
 }
 
 impl Config {
@@ -541,8 +737,10 @@ impl Config {
             self.max_failed_rounds.1,
         ));
         out.extend(self.lean_entries.iter().cloned());
+        out.extend(self.cleanup_entries.iter().cloned());
         out.extend(self.build_entries.iter().cloned());
         out.extend(self.decisions_entries.iter().cloned());
+        out.extend(self.adjudicate_entries.iter().cloned());
         out
     }
 }
@@ -570,6 +768,10 @@ pub fn load() -> Result<Config> {
 }
 
 pub fn load_from(path: &Path) -> Result<Config> {
+    load_with_home(path, std::env::var_os("HOME"))
+}
+
+fn load_with_home(path: &Path, home: Option<std::ffi::OsString>) -> Result<Config> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => Some(t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -618,8 +820,10 @@ pub fn load_from(path: &Path) -> Result<Config> {
         None => (DEFAULT_FAILED_ROUND_CAP, Source::Default),
     };
     let (lean, lean_entries) = load_lean(&doc);
+    let (cleanup, cleanup_entries) = load_cleanup(&doc, usable_home(home).as_deref());
     let (build, orca_bin, build_entries) = load_build(&doc);
     let (decisions, decisions_entries) = load_decisions(&doc);
+    let (adjudicate, adjudicate_entries) = load_adjudicate(&doc);
     Ok(Config {
         path: path.to_owned(),
         exists: text.is_some(),
@@ -628,21 +832,33 @@ pub fn load_from(path: &Path) -> Result<Config> {
         max_failed_rounds,
         lean,
         lean_entries,
+        cleanup,
+        cleanup_entries,
         build,
         orca_bin,
         build_entries,
         decisions,
         decisions_entries,
+        adjudicate,
+        adjudicate_entries,
     })
 }
 
-/// The configured failed-round limit. Re-read only when the file's mtime or size changes, so a
-/// status listing does not parse the file per task and `sr ui` still sees edits.
-pub fn max_failed_rounds() -> Result<usize> {
+/// The pipeline settings every stage derivation reads: the failed-round limit and whether
+/// failed validation steps are adjudicated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PipelineSettings {
+    pub max_failed_rounds: usize,
+    pub adjudicate: bool,
+}
+
+/// Re-read only when the file's mtime or size changes, so a status listing does not parse the
+/// file per task and `sr ui` still sees edits.
+pub fn pipeline_settings() -> Result<PipelineSettings> {
     use std::sync::Mutex;
     use std::time::SystemTime;
     type Stamp = (PathBuf, Option<(SystemTime, u64)>);
-    static CACHE: Mutex<Option<(Stamp, usize)>> = Mutex::new(None);
+    static CACHE: Mutex<Option<(Stamp, PipelineSettings)>> = Mutex::new(None);
     let path = path()?;
     let stamp: Stamp = (
         path.clone(),
@@ -656,9 +872,18 @@ pub fn max_failed_rounds() -> Result<usize> {
     {
         return Ok(*n);
     }
-    let n = load_from(&path)?.max_failed_rounds();
+    let c = load_from(&path)?;
+    let n = PipelineSettings {
+        max_failed_rounds: c.max_failed_rounds(),
+        adjudicate: c.adjudicate.enabled,
+    };
     *cache = Some((stamp, n));
     Ok(n)
+}
+
+/// The configured failed-round limit.
+pub fn max_failed_rounds() -> Result<usize> {
+    Ok(pipeline_settings()?.max_failed_rounds)
 }
 
 /// The `[lean]` settings and one entry per key; `parse` has already checked the types.
@@ -831,6 +1056,47 @@ fn load_decisions(doc: &DocumentMut) -> (Decisions, Vec<Entry>) {
     (d, entries)
 }
 
+/// The `[adjudicate]` settings and one entry per key; `parse` has already checked them.
+fn load_adjudicate(doc: &DocumentMut) -> (Adjudicate, Vec<Entry>) {
+    let get = |key: &str| {
+        doc.get(ADJUDICATE)
+            .and_then(|i| i.as_table_like())
+            .and_then(|t| t.get(key))
+    };
+    let src = |key: &str| {
+        if get(key).is_some() {
+            Source::File
+        } else {
+            Source::Default
+        }
+    };
+    let mut a = Adjudicate::default();
+    if let Some(v) = get("enabled").and_then(Item::as_bool) {
+        a.enabled = v;
+    }
+    if let Some(v) = get("max_auto_amendments").and_then(Item::as_integer) {
+        a.max_auto_amendments = v as usize;
+    }
+    if let Some(v) = get("rerun_timeout_secs").and_then(Item::as_integer) {
+        a.rerun_timeout_secs = v as u64;
+    }
+    let key = |k: &str| format!("{ADJUDICATE}.{k}");
+    let entries = vec![
+        Entry::scalar(key("enabled"), a.enabled.to_string(), src("enabled")),
+        Entry::scalar(
+            key("max_auto_amendments"),
+            a.max_auto_amendments.to_string(),
+            src("max_auto_amendments"),
+        ),
+        Entry::scalar(
+            key("rerun_timeout_secs"),
+            a.rerun_timeout_secs.to_string(),
+            src("rerun_timeout_secs"),
+        ),
+    ];
+    (a, entries)
+}
+
 /// `~/…` expanded against `$HOME`; any other path as given.
 pub fn expand_home(path: &str) -> Result<PathBuf> {
     match path.strip_prefix("~/") {
@@ -863,6 +1129,10 @@ fn parse(path: &Path, text: &str) -> Result<DocumentMut> {
             check_lean(&file.to_string(), item)?;
             continue;
         }
+        if section == CLEANUP {
+            check_cleanup(&file.to_string(), item)?;
+            continue;
+        }
         if section == BUILD {
             check_build(&file.to_string(), item)?;
             continue;
@@ -875,13 +1145,17 @@ fn parse(path: &Path, text: &str) -> Result<DocumentMut> {
             check_decisions(&file.to_string(), item)?;
             continue;
         }
+        if section == ADJUDICATE {
+            check_adjudicate(&file.to_string(), item)?;
+            continue;
+        }
         let keys: &[&str] = if section == COORDINATOR {
             &["subagent_model", "code_review_model"]
         } else if ConfigRole::parse(section).is_some() {
             &ROLE_KEYS
         } else {
             bail!(
-                "{file}: unknown section `{section}`; known: {}, {COORDINATOR}, {PIPELINE}, {LEAN}, {BUILD}, {ORCA}, {DECISIONS}",
+                "{file}: unknown section `{section}`; known: {}, {COORDINATOR}, {PIPELINE}, {LEAN}, {CLEANUP}, {BUILD}, {ORCA}, {DECISIONS}, {ADJUDICATE}",
                 ConfigRole::ALL.map(ConfigRole::as_str).join(", ")
             );
         };
@@ -1041,6 +1315,61 @@ fn check_decisions(file: &str, item: &Item) -> Result<()> {
     Ok(())
 }
 
+fn check_adjudicate(file: &str, item: &Item) -> Result<()> {
+    let table = item
+        .as_table_like()
+        .with_context(|| format!("{file}: `{ADJUDICATE}` must be a table"))?;
+    for (key, value) in table.iter() {
+        let at = || format!("{file}: `{ADJUDICATE}.{key}`");
+        match key {
+            "enabled" => {
+                value
+                    .as_bool()
+                    .with_context(|| format!("{} must be true or false", at()))?;
+            }
+            "max_auto_amendments" => {
+                let n = value
+                    .as_integer()
+                    .with_context(|| format!("{} must be an integer", at()))?;
+                check_amendments(n).with_context(at)?;
+            }
+            "rerun_timeout_secs" => {
+                let n = value
+                    .as_integer()
+                    .with_context(|| format!("{} must be an integer", at()))?;
+                check_rerun_timeout(n).with_context(at)?;
+            }
+            _ => bail!(
+                "{file}: unknown key `{ADJUDICATE}.{key}`; known in [{ADJUDICATE}]: {}",
+                ADJUDICATE_KEYS.join(", ")
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn check_amendments(n: i64) -> Result<()> {
+    if !AMENDMENTS_RANGE.contains(&n) {
+        bail!(
+            "must be a whole number from {} to {} (got {n})",
+            AMENDMENTS_RANGE.start(),
+            AMENDMENTS_RANGE.end()
+        );
+    }
+    Ok(())
+}
+
+fn check_rerun_timeout(n: i64) -> Result<()> {
+    if !RERUN_TIMEOUT_RANGE.contains(&n) {
+        bail!(
+            "must be a whole number of seconds from {} to {} (got {n})",
+            RERUN_TIMEOUT_RANGE.start(),
+            RERUN_TIMEOUT_RANGE.end()
+        );
+    }
+    Ok(())
+}
+
 fn check_timeout(n: i64) -> Result<()> {
     if !TIMEOUT_RANGE.contains(&n) {
         bail!(
@@ -1184,6 +1513,7 @@ pub fn known_keys() -> Vec<String> {
     );
     keys.extend(ORCA_KEYS.map(|k| format!("{ORCA}.{k}")));
     keys.extend(DECISIONS_KEYS.map(|k| format!("{DECISIONS}.{k}")));
+    keys.extend(ADJUDICATE_KEYS.map(|k| format!("{ADJUDICATE}.{k}")));
     keys
 }
 
@@ -1194,6 +1524,9 @@ pub fn set(path: &Path, key: &str, value: &str) -> Result<()> {
             "`{LEAN}.{list}` is a list; edit it by hand in {}",
             path.display()
         );
+    }
+    if key == format!("{CLEANUP}.{DURABLE_KEY}") {
+        bail!("`{key}` is a list; edit it by hand in {}", path.display());
     }
     if !known_keys().iter().any(|k| k == key) {
         bail!(
@@ -1222,6 +1555,26 @@ pub fn set(path: &Path, key: &str, value: &str) -> Result<()> {
     } else if section == ORCA {
         check_abs_path(value).with_context(|| format!("`{key}`"))?;
         toml_edit::value(value)
+    } else if section == ADJUDICATE {
+        match field {
+            "enabled" => toml_edit::value(match value {
+                "true" => true,
+                "false" => false,
+                _ => bail!("`{key}`: must be true or false (got {value:?})"),
+            }),
+            _ => {
+                let n: i64 = value
+                    .parse()
+                    .with_context(|| format!("`{key}`: {value:?} is not a whole number"))?;
+                if field == "max_auto_amendments" {
+                    check_amendments(n)
+                } else {
+                    check_rerun_timeout(n)
+                }
+                .with_context(|| format!("`{key}`"))?;
+                toml_edit::value(n)
+            }
+        }
     } else if section == DECISIONS {
         match field {
             "enabled" => toml_edit::value(match value {
@@ -1328,6 +1681,7 @@ mod tests {
             ("reviewer", "claude-opus-5-5", "high"),
             ("re-review", "claude-sonnet-5-5", "high"),
             ("validator", "claude-haiku-5-5", "high"),
+            ("adjudicator", "claude-opus-5-5", "high"),
         ];
         for (role, model, effort) in want {
             let s = c.role(ConfigRole::parse(role).unwrap());
@@ -1335,14 +1689,86 @@ mod tests {
             assert_eq!(s.source_label(), "default");
         }
         let e = c.entries();
-        assert_eq!(e.len(), 31);
+        assert_eq!(e.len(), 37);
         assert!(e.iter().all(|e| e.source == Source::Default));
-        assert_eq!(e[10].key, "coordinator.subagent_model");
-        assert_eq!(e[10].value, "claude-sonnet-5-5");
-        assert_eq!(e[11].value, "claude-opus-5-5");
-        assert_eq!(e[12].key, "pipeline.max_failed_rounds");
-        assert_eq!(e[12].value, "2");
+        assert_eq!(e[12].key, "coordinator.subagent_model");
+        assert_eq!(e[12].value, "claude-sonnet-5-5");
+        assert_eq!(e[13].value, "claude-opus-5-5");
+        assert_eq!(e[14].key, "pipeline.max_failed_rounds");
+        assert_eq!(e[14].value, "2");
+        let adj: Vec<_> = e
+            .iter()
+            .filter(|e| e.key.starts_with("adjudicate."))
+            .map(|e| (e.key.as_str(), e.value.as_str()))
+            .collect();
+        assert_eq!(
+            adj,
+            [
+                ("adjudicate.enabled", "true"),
+                ("adjudicate.max_auto_amendments", "2"),
+                ("adjudicate.rerun_timeout_secs", "1800"),
+            ]
+        );
+        assert!(c.adjudicate.enabled);
         assert_eq!(c.max_failed_rounds(), DEFAULT_FAILED_ROUND_CAP);
+    }
+
+    #[test]
+    fn adjudicate_settings_come_from_the_file_and_bad_values_name_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(
+            &dir,
+            "[adjudicate]\nenabled = false\nmax_auto_amendments = 0\nrerun_timeout_secs = 60\n",
+        );
+        let c = load_from(&p).unwrap();
+        assert_eq!(
+            (
+                c.adjudicate.enabled,
+                c.adjudicate.max_auto_amendments,
+                c.adjudicate.rerun_timeout_secs
+            ),
+            (false, 0, 60)
+        );
+        for (text, key) in [
+            (
+                "[adjudicate]\nmax_auto_amendments = 11\n",
+                "adjudicate.max_auto_amendments",
+            ),
+            (
+                "[adjudicate]\nmax_auto_amendments = -1\n",
+                "adjudicate.max_auto_amendments",
+            ),
+            (
+                "[adjudicate]\nrerun_timeout_secs = 59\n",
+                "adjudicate.rerun_timeout_secs",
+            ),
+            (
+                "[adjudicate]\nrerun_timeout_secs = 7201\n",
+                "adjudicate.rerun_timeout_secs",
+            ),
+            (
+                "[adjudicate]\nrerun_timeout_secs = \"60\"\n",
+                "adjudicate.rerun_timeout_secs",
+            ),
+            ("[adjudicate]\nenabled = \"yes\"\n", "adjudicate.enabled"),
+            ("[adjudicate]\nenable = true\n", "adjudicate.enable"),
+        ] {
+            let e = err(text);
+            assert!(
+                e.contains("config.toml: ") && e.contains(&format!("`{key}`")),
+                "{text}: {e}"
+            );
+        }
+        let p = dir.path().join("set.toml");
+        set(&p, "adjudicate.max_auto_amendments", "3").unwrap();
+        set(&p, "adjudicate.enabled", "false").unwrap();
+        let c = load_from(&p).unwrap();
+        assert_eq!(
+            (c.adjudicate.enabled, c.adjudicate.max_auto_amendments),
+            (false, 3)
+        );
+        assert!(set(&p, "adjudicate.rerun_timeout_secs", "10").is_err());
+        assert!(set(&p, "adjudicate.enabled", "maybe").is_err());
     }
 
     #[test]
@@ -1906,5 +2332,144 @@ mod tests {
         assert_eq!(c.decisions.model, "claude-sonnet-5-5");
         assert!(set(&p, "decisions.timeout_secs", "5").is_err());
         assert!(set(&p, "decisions.enabled", "maybe").is_err());
+    }
+
+    fn durable_of(text: &str, home: Option<&str>) -> Vec<Durable> {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(&dir, text);
+        load_with_home(&p, home.map(Into::into))
+            .unwrap()
+            .cleanup
+            .durable
+    }
+
+    #[test]
+    fn durable_setting_rejects_relative_root_dotdot_and_git() {
+        let cases = [
+            ("investigations/=../x", "must be absolute or start with ~/"),
+            (
+                "investigations/=relative/x",
+                "must be absolute or start with ~/",
+            ),
+            ("investigations/=/a/../x", "must be normalised"),
+            ("investigations/=/a//x", "must be normalised"),
+            ("investigations/=/a/./x", "must be normalised"),
+            ("investigations/=~/../x", "must be normalised"),
+            ("investigations/=/", "filesystem root"),
+            ("investigations", "must look like"),
+            ("/abs/=/x", "must be relative to the worktree"),
+            ("../up/=/x", "must be normalised"),
+            ("a/./b/=/x", "must be normalised"),
+            ("a//b/=/x", "must be normalised"),
+            ("=/x", "must be normalised"),
+            ("/=/x", "must be relative to the worktree"),
+            ("a/.git/=/x", "must not contain a .git component"),
+            (".GIT/=/x", "must not contain a .git component"),
+            ("a/.Git=/x", "must not contain a .git component"),
+        ];
+        for (item, want) in cases {
+            let e = err(&format!("[cleanup]\ndurable = [{item:?}]\n"));
+            assert!(
+                e.contains("config.toml: ") && e.contains("`cleanup.durable`"),
+                "{e}"
+            );
+            assert!(e.contains(want), "{item:?}: {e}");
+        }
+        for (text, want) in [
+            (
+                "[cleanup]\ndurable = \"x\"\n",
+                "must be an array of strings",
+            ),
+            ("[cleanup]\ndurable = [1]\n", "must be an array of strings"),
+            ("[cleanup]\nother = 1\n", "unknown key `cleanup.other`"),
+            ("cleanup = 1\n", "`cleanup` must be a table"),
+        ] {
+            assert!(err(text).contains(want), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn durable_setting_rejects_overlapping_sources() {
+        for items in [
+            "\"a/=/x\", \"a/b/=/y\"",
+            "\"a/b/=/x\", \"a/=/y\"",
+            "\"a/=/x\", \"a=/y\"",
+        ] {
+            let e = err(&format!("[cleanup]\ndurable = [{items}]\n"));
+            assert!(e.contains("overlap or repeat"), "{items}: {e}");
+        }
+        let ok = durable_of("[cleanup]\ndurable = [\"a/=/x\", \"ab/=/y\"]\n", None);
+        assert_eq!(ok.len(), 2);
+    }
+
+    #[test]
+    fn durable_setting_expands_tilde() {
+        let text = "[cleanup]\ndurable = [\"i/=~/inv/\", \"h/=~\", \"abs/=/data/x/\"]\n";
+        let d = durable_of(text, Some("/home/u"));
+        let dests: Vec<_> = d.iter().map(|d| d.dest.clone()).collect();
+        assert_eq!(
+            dests,
+            [
+                Some(PathBuf::from("/home/u/inv")),
+                Some(PathBuf::from("/home/u")),
+                Some(PathBuf::from("/data/x")),
+            ]
+        );
+        assert_eq!(d[0].source, "i/");
+        assert_eq!(d[0].shown, "i/=~/inv");
+        for home in [None, Some(""), Some("relative"), Some("/h/../x")] {
+            let d = durable_of(text, home);
+            assert_eq!(d[0].dest, None, "{home:?}");
+            assert_eq!(d[1].dest, None, "{home:?}");
+            assert_eq!(d[2].dest, Some(PathBuf::from("/data/x")));
+        }
+    }
+
+    #[test]
+    fn durable_setting_is_shown_and_refused_by_config_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(&dir, "[cleanup]\ndurable = [\"a/=/x\", \"b/=/y\"]\n");
+        let c = load_from(&p).unwrap();
+        let e = lean_entry(&c, "cleanup.durable");
+        assert_eq!((e.value.as_str(), e.source), ("a/=/x,b/=/y", Source::File));
+        assert_eq!(
+            serde_json::to_value(&e).unwrap()["value"],
+            serde_json::json!(["a/=/x", "b/=/y"])
+        );
+        let before = std::fs::read_to_string(&p).unwrap();
+        let e = format!("{:#}", set(&p, "cleanup.durable", "a/=/x").unwrap_err());
+        assert!(e.contains("is a list") && e.contains("by hand"), "{e}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), before);
+    }
+
+    #[test]
+    fn durable_setting_defaults_to_investigations() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = load_with_home(&dir.path().join("none.toml"), Some("/home/u".into())).unwrap();
+        let e = lean_entry(&c, "cleanup.durable");
+        assert_eq!(
+            (e.value.as_str(), e.source),
+            ("investigations/=~/investigations", Source::Default)
+        );
+        assert_eq!(c.cleanup.durable.len(), 1);
+        assert_eq!(c.cleanup.durable[0].source, "investigations/");
+        assert_eq!(
+            c.cleanup.durable[0].dest,
+            Some(PathBuf::from("/home/u/investigations"))
+        );
+        let p = write(&dir, "[cleanup]\ndurable = [\"a/=/x\"]\n");
+        let d = load_from(&p).unwrap().cleanup.durable;
+        assert_eq!(d.len(), 1, "a file value replaces the default");
+        assert_eq!(d[0].source, "a/");
+    }
+
+    #[test]
+    fn durable_setting_empty_list_disables_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(&dir, "[cleanup]\ndurable = []\n");
+        let c = load_from(&p).unwrap();
+        assert!(c.cleanup.durable.is_empty());
+        let e = lean_entry(&c, "cleanup.durable");
+        assert_eq!((e.value.as_str(), e.source), ("(none)", Source::File));
     }
 }

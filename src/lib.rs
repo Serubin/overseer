@@ -3,6 +3,7 @@
 #[macro_use]
 pub mod out;
 
+pub mod adjudicate;
 pub mod app;
 pub mod bind;
 pub mod cleanup;
@@ -12,6 +13,7 @@ pub mod decisions;
 pub mod detect;
 pub mod doc;
 pub mod done;
+pub mod durable;
 pub mod flow;
 pub mod gc;
 pub mod git;

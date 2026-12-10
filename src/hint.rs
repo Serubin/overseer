@@ -1,4 +1,4 @@
-//! The cleanup hint of `sr task list` and `sr ui` (D-25): which closed tasks that still hold a
+//! The cleanup hint of `sr task list` and `sr ui` (D-27): which closed tasks that still hold a
 //! worktree or branch cleanup would now remove, judged without network or Orca calls.
 
 use std::collections::{HashMap, HashSet};

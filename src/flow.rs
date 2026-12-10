@@ -239,7 +239,7 @@ fn approved_plan(conn: &Connection, task_id: i64) -> Result<PlanRow> {
         .context("the task has no approved plan")
 }
 
-fn require_pipeline(t: &TaskRow) -> Result<()> {
+pub(crate) fn require_pipeline(t: &TaskRow) -> Result<()> {
     if t.legacy {
         bail!(
             "{} is a {} task created before the plan, review and validation pipeline was \
@@ -768,8 +768,14 @@ fn amend_refusal(t: &TaskRow, stage: Option<Stage>, plan: Option<&PlanRow>) -> O
             | Stage::AwaitingValidation
             | Stage::ValidationIncomplete
             | Stage::ValidationFailed
+            | Stage::AdjudicationIncomplete
             | Stage::StepInvalid,
         ) => return None,
+        Some(Stage::AwaitingAdjudication | Stage::Adjudicating) => {
+            "the failed gate is being adjudicated; amend at the adjudication's outcome \
+             (validation_failed or step_invalid)"
+                .to_owned()
+        }
         Some(Stage::Validating) => {
             "the gate is running on the current steps; wait for its verdict, then amend at \
              validation_failed or step_invalid"
@@ -804,7 +810,7 @@ fn amend_refusal(t: &TaskRow, stage: Option<Stage>, plan: Option<&PlanRow>) -> O
 }
 
 /// The VALIDATION changes of an amendment against the revision it amends.
-fn amendment_diff(
+pub(crate) fn amendment_diff(
     conn: &Connection,
     task_id: i64,
     p: &PlanRow,
@@ -835,7 +841,7 @@ fn indented_step(prefix: &str, n: usize, text: &str) -> String {
 }
 
 /// The VALIDATION diff as text: `-` removed, `+` added or changed, and moved steps.
-fn diff_text(d: &pipeline::ValidationDiff, from: i64) -> String {
+pub(crate) fn diff_text(d: &pipeline::ValidationDiff, from: i64) -> String {
     let mut out = format!("VALIDATION changes from r{from}:");
     if d.is_empty() {
         out.push_str("\n  (none)");
@@ -1235,7 +1241,7 @@ pub fn plan_decide(
 }
 
 /// What approving an amendment did to a passed review.
-enum ReviewKept {
+pub(crate) enum ReviewKept {
     /// No passed review is waiting on the gate; the stage is where it was.
     NoPassedReview,
     /// The reviewed commit is still HEAD: the review stands.
@@ -1247,7 +1253,7 @@ enum ReviewKept {
 }
 
 /// After approving an amendment: a passed review stands only while HEAD is its commit.
-fn amendment_review_kept(conn: &Connection, t: &TaskRow) -> Result<ReviewKept> {
+pub(crate) fn amendment_review_kept(conn: &Connection, t: &TaskRow) -> Result<ReviewKept> {
     let facts = pipeline::load(conn, t.id)?;
     let Some(plan) = facts.approved_plan() else {
         return Ok(ReviewKept::NoPassedReview);
@@ -1485,6 +1491,9 @@ pub(crate) fn advance(
             }
             start_validator(ctx, t, &facts, agent, ov)
         }
+        Stage::AwaitingAdjudication | Stage::AdjudicationIncomplete => {
+            crate::adjudicate::start(ctx, t, &facts, agent, ov)
+        }
         Stage::ReviewFailed => start_builder(ctx, t, &facts, agent, Some(false), ov),
         Stage::ValidationFailed => start_builder(ctx, t, &facts, agent, Some(true), ov),
         Stage::Ready => {
@@ -1494,10 +1503,15 @@ pub(crate) fn advance(
                     t.task_ref,
                     t.task_ref
                 ),
-                None => outln!(
-                    "{} is ready: review and validation passed at its current HEAD. Ask the user about push and PR.",
-                    t.task_ref
-                ),
+                None => {
+                    outln!(
+                        "{} is ready: review and validation passed at its current HEAD. Ask the user about push and PR.",
+                        t.task_ref
+                    );
+                    for l in crate::adjudicate::ready_lines(&ctx.conn, t.id) {
+                        outln!("{l}");
+                    }
+                }
             }
             Ok(())
         }
@@ -1551,7 +1565,17 @@ fn start_builder(
     let spec_text = match findings {
         None => spec::render_builder_build(&info, &plan.info())?,
         Some(validation) => {
-            let last = facts.attempts.last().context("no verdict to send")?;
+            let want = if validation {
+                Role::Validator
+            } else {
+                Role::Reviewer
+            };
+            let last = facts
+                .attempts
+                .iter()
+                .rev()
+                .find(|a| a.role == want && a.verdict.is_some())
+                .context("no verdict to send")?;
             let text = findings_text(&ctx.conn, last.id, false)?;
             spec::render_builder_followup(&info, &plan.info(), validation, &text)?
         }
@@ -1971,25 +1995,37 @@ fn findings_text(conn: &Connection, attempt_id: i64, prior: bool) -> Result<Stri
             |r| r.get(0),
         )?;
         let steps: Vec<String> = serde_json::from_str(&steps)?;
-        out.push_str(&format!(
-            "Validation gate at {head}: {} of {} step(s) failed",
-            r.failed(),
-            r.steps.len()
-        ));
-        if r.invalid() > 0 {
-            out.push_str(&format!(
-                "; {} more were step_invalid, which the user accepted: not yours to fix",
-                r.invalid()
-            ));
+        let ruled = crate::adjudicate::real_set(conn, attempt_id)?;
+        match &ruled {
+            Some(real) => out.push_str(&format!(
+                "Validation gate at {head}: {} of {} step(s) were ruled real failures; the other \
+                 {} that did not pass were waived, fixed or accepted by the user, and are not \
+                 yours to fix",
+                real.len(),
+                r.steps.len(),
+                r.non_pass_steps().len().saturating_sub(real.len())
+            )),
+            None => {
+                out.push_str(&format!(
+                    "Validation gate at {head}: {} of {} step(s) failed",
+                    r.failed(),
+                    r.steps.len()
+                ));
+                if r.invalid() > 0 {
+                    out.push_str(&format!(
+                        "; {} more were step_invalid, which the user accepted: not yours to fix",
+                        r.invalid()
+                    ));
+                }
+            }
         }
         out.push_str(".\n");
-        for s in r
-            .steps
-            .iter()
-            .filter(|s| !prior || s.result == StepOutcome::Fail)
-        {
+        for s in r.steps.iter().filter(|s| match &ruled {
+            Some(real) => real.contains(&s.step),
+            None => !prior || matches!(s.result, StepOutcome::Fail | StepOutcome::Refused),
+        }) {
             let text = steps.get(s.step - 1).map_or("", String::as_str);
-            let invalid = s.result == StepOutcome::StepInvalid;
+            let invalid = s.result == StepOutcome::StepInvalid && ruled.is_none();
             out.push_str(&format!(
                 "\nStep {} ({}): {}\n",
                 s.step,
@@ -2077,7 +2113,13 @@ pub(crate) fn validated_head(conn: &Connection, id: i64) -> Result<Option<String
     if pipeline::derive_stage(&facts) != Some(Stage::Ready) {
         return Ok(None);
     }
-    let Some(last) = facts.attempts.last() else {
+    // The gate verdict, which an adjudicator's attempt may follow.
+    let Some(last) = facts
+        .attempts
+        .iter()
+        .rev()
+        .find(|a| a.role == Role::Validator && a.verdict.is_some())
+    else {
         return Ok(None);
     };
     Ok(Some(conn.query_row(
@@ -2201,6 +2243,9 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
             _ => "fail",
         };
         let mut s = format!("{head}: {} of {} steps failed", r.failed(), r.steps.len());
+        if r.refused() > 0 {
+            s.push_str(&format!(" ({} refused)", r.refused()));
+        }
         if r.invalid() > 0 {
             s.push_str(&format!(", {} step_invalid", r.invalid()));
         }
@@ -2208,7 +2253,7 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
             r.pass(),
             s,
             serde_json::to_string(&r)?,
-            Some((r.failed(), r.invalid())),
+            Some((r.failed(), r.invalid(), r.refused())),
         )
     };
     let summary = record_verdict(
@@ -2309,8 +2354,8 @@ struct Submission<'a> {
     pass: bool,
     summary: String,
     body: &'a str,
-    /// A validation's `(failed, step_invalid)` step counts.
-    steps: Option<(usize, usize)>,
+    /// A validation's `(failed, step_invalid, refused)` step counts; `failed` includes refused.
+    steps: Option<(usize, usize, usize)>,
 }
 
 /// Why the worktree no longer matches the judged commit: HEAD moved or a tracked file changed.
@@ -2410,8 +2455,8 @@ fn record_verdict(conn: &mut Connection, v: &Submission) -> Result<String> {
     )?;
     tx.execute(
         "INSERT INTO verdict(task_id, attempt_id, role, plan_id, result, head_sha, body, event_id,
-                             failed_steps, invalid_steps)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                             failed_steps, invalid_steps, refused_steps)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             v.task_id,
             v.attempt_id,
@@ -2421,8 +2466,9 @@ fn record_verdict(conn: &mut Connection, v: &Submission) -> Result<String> {
             v.head_sha,
             v.body,
             ev,
-            v.steps.map(|(failed, _)| failed as i64),
-            v.steps.map_or(0, |(_, invalid)| invalid as i64)
+            v.steps.map(|(failed, _, _)| failed as i64),
+            v.steps.map_or(0, |(_, invalid, _)| invalid as i64),
+            v.steps.map(|(_, _, refused)| refused as i64)
         ],
     )?;
     tx.commit()?;
@@ -2562,6 +2608,12 @@ pub fn validate_suspect(ctx: &mut Ctx, dispatch: &str, step: usize, evidence: &s
              validate submit`), not as a suspect flag"
         );
     }
+    if role == Role::Adjudicator {
+        bail!(
+            "an adjudicator rules on a wrong step as `not_real` in its adjudication (`sr \
+             adjudicate submit`), not as a suspect flag"
+        );
+    }
     if config_role.as_deref() == Some("planner") {
         bail!("a planner writes the plan; fix the step in the plan itself");
     }
@@ -2644,22 +2696,36 @@ struct PendingValidation {
     dispatch_id: String,
     head_sha: String,
     report: ValidationReport,
+    /// The verdict has an adjudication (D-26), which left it to the user.
+    adjudicated: bool,
 }
 
 /// The latest validator verdict, if it reported `step_invalid` and has no decision yet.
 fn pending_step_invalid(conn: &Connection, task_id: i64) -> Result<Option<PendingValidation>> {
-    let row: Option<(i64, String, String, String, bool)> = conn
+    let row: Option<(i64, String, String, String, bool, bool)> = conn
         .query_row(
             "SELECT v.id, a.orca_dispatch_id, v.head_sha, v.body,
-                    EXISTS(SELECT 1 FROM verdict_decision d WHERE d.verdict_id = v.id)
+                    EXISTS(SELECT 1 FROM verdict_decision d WHERE d.verdict_id = v.id),
+                    EXISTS(SELECT 1 FROM adjudication j WHERE j.verdict_id = v.id)
              FROM verdict v JOIN attempt a ON a.id = v.attempt_id
-             WHERE v.task_id = ?1 AND v.role = 'validator' AND v.invalid_steps > 0
+             WHERE v.task_id = ?1 AND v.role = 'validator'
+               AND (v.invalid_steps > 0
+                    OR EXISTS(SELECT 1 FROM adjudication j WHERE j.verdict_id = v.id))
              ORDER BY v.id DESC LIMIT 1",
             params![task_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((verdict_id, dispatch_id, head_sha, body, decided)) = row else {
+    let Some((verdict_id, dispatch_id, head_sha, body, decided, adjudicated)) = row else {
         return Ok(None);
     };
     if decided {
@@ -2670,6 +2736,7 @@ fn pending_step_invalid(conn: &Connection, task_id: i64) -> Result<Option<Pendin
         dispatch_id,
         head_sha,
         report: serde_json::from_str(&body)?,
+        adjudicated,
     }))
 }
 
@@ -2678,6 +2745,8 @@ pub struct ValidateDecide<'a> {
     pub dispatch: &'a str,
     pub accept: bool,
     pub note: Option<&'a str>,
+    /// Steps the user names real when accepting an adjudicated verdict: they go to the builder.
+    pub real: Vec<usize>,
     pub confirm: Option<&'a str>,
 }
 
@@ -2735,13 +2804,40 @@ pub fn validate_decide(ctx: &mut Ctx, d: ValidateDecide<'_>) -> Result<()> {
     if !d.accept && note.is_none() {
         bail!("say which changes the user wants");
     }
-    let list = v
-        .report
-        .invalid_steps()
-        .iter()
-        .map(usize::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
+    let mut real = d.real.clone();
+    real.sort_unstable();
+    real.dedup();
+    if !real.is_empty() {
+        if !d.accept {
+            bail!("--real goes with accept: it names the steps that go to the builder");
+        }
+        if !v.adjudicated {
+            bail!(
+                "--real is for a verdict the adjudication left to the user; this one is a \
+                 plain step_invalid, whose real failures already go to the builder"
+            );
+        }
+        let non_pass = v.report.non_pass_steps();
+        if let Some(bad) = real.iter().find(|n| !non_pass.contains(n)) {
+            bail!(
+                "step {bad} is not a failed step of this validation ({})",
+                non_pass
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
+    let list = if v.adjudicated {
+        crate::adjudicate::unsure_steps(&ctx.conn, v.verdict_id)?
+    } else {
+        v.report.invalid_steps()
+    }
+    .iter()
+    .map(usize::to_string)
+    .collect::<Vec<_>>()
+    .join(", ");
     let (kind, decision) = if d.accept {
         ("step_invalid_accepted", "accepted")
     } else {
@@ -2752,6 +2848,15 @@ pub fn validate_decide(ctx: &mut Ctx, d: ValidateDecide<'_>) -> Result<()> {
         v.dispatch_id,
         short(&v.head_sha)
     );
+    if !real.is_empty() {
+        body.push_str(&format!(
+            "; the user named step(s) {} real",
+            real.iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     if let Some(n) = note {
         body.push_str(&format!(": {n}"));
     }
@@ -2780,17 +2885,66 @@ pub fn validate_decide(ctx: &mut Ctx, d: ValidateDecide<'_>) -> Result<()> {
         },
     );
     let ev = store::add_event(&tx, id, None, kind, "coordinator", Some(&body), None)?;
+    let amendment = if d.accept && v.adjudicated {
+        let gate = crate::adjudicate::latest_gate(&tx, id)?
+            .filter(|g| g.verdict_id == v.verdict_id)
+            .context("internal: the pending verdict is not the latest gate")?;
+        crate::adjudicate::apply_fixes_for_user(&tx, id, &gate, &real)?
+    } else {
+        None
+    };
+    let real_json = (!real.is_empty())
+        .then(|| serde_json::to_string(&real))
+        .transpose()?;
     tx.execute(
-        "INSERT INTO verdict_decision(verdict_id, decision, note, actor, event_id)
-         VALUES (?1, ?2, ?3, 'coordinator', ?4)",
-        params![v.verdict_id, decision, note, ev],
+        "INSERT INTO verdict_decision(verdict_id, decision, note, actor, event_id, real_steps,
+                                      amendment_plan_id)
+         VALUES (?1, ?2, ?3, 'coordinator', ?4, ?5, ?6)",
+        params![v.verdict_id, decision, note, ev, real_json, amendment],
     )?;
+    let kept = if amendment.is_some() {
+        Some(amendment_review_kept(&tx, &t)?)
+    } else {
+        None
+    };
     tx.commit()?;
-    outln!(
-        "{} validation {}: step_invalid on step(s) {list} {decision}",
-        t.task_ref,
-        v.dispatch_id
-    );
+    if v.adjudicated {
+        outln!(
+            "{} validation {}: the adjudication's unsure step(s) {list} {decision}{}",
+            t.task_ref,
+            v.dispatch_id,
+            if real.is_empty() {
+                String::new()
+            } else {
+                format!("; step(s) {} go to the builder", steps_list(&real))
+            }
+        );
+        if let Some(pid) = amendment {
+            let rev: i64 = ctx.conn.query_row(
+                "SELECT revision FROM plan WHERE id = ?1",
+                params![pid],
+                |r| r.get(0),
+            )?;
+            outln!(
+                "the proposed fix(es) are applied as VALIDATION amendment r{rev} (approved by the user)"
+            );
+        }
+        match kept {
+            Some(ReviewKept::HeadMoved(msg)) => outln!("{msg}"),
+            Some(ReviewKept::Unchecked(why)) => errln!(
+                "sr: warning: HEAD could not be read ({why}); `sr task advance {}` checks it again \
+                 before the gate",
+                t.task_ref
+            ),
+            _ => {}
+        }
+    } else {
+        outln!(
+            "{} validation {}: step_invalid on step(s) {list} {decision}",
+            t.task_ref,
+            v.dispatch_id
+        );
+    }
     let facts = pipeline::load(&ctx.conn, id)?;
     if d.accept {
         match pipeline::derive_stage(&facts) {
@@ -2805,6 +2959,14 @@ pub fn validate_decide(ctx: &mut Ctx, d: ValidateDecide<'_>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn steps_list(steps: &[usize]) -> String {
+    steps
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The validator's `step_invalid` evidence for a revision the user asked for, while that
@@ -2938,6 +3100,10 @@ pub struct PipelineView {
     pub validation: Option<VerdictView>,
     /// Open `sr validate suspect` flags on the approved plan; worker text, untrusted.
     pub suspect_steps: Vec<SuspectView>,
+    /// The latest gate's adjudication (D-26); its `why` text is the adjudicator's, untrusted.
+    pub adjudication: Option<crate::adjudicate::AdjudicationView>,
+    /// Every waived or fixed step on the plan chain in force, and those the user waived.
+    pub waivers: Vec<crate::adjudicate::RulingView>,
 }
 
 fn latest_verdict(conn: &Connection, task_id: i64, role: &str) -> Result<Option<VerdictView>> {
@@ -3065,23 +3231,55 @@ fn next_action(
         Stage::StepInvalid => {
             let v =
                 pending_step_invalid(conn, t.id)?.context("internal: no step_invalid verdict")?;
-            let list = v
-                .report
-                .invalid_steps()
-                .iter()
-                .map(usize::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
             let d = &v.dispatch_id;
-            format!(
-                "validation reported step_invalid on step(s) {list}: show the user `sr task show \
-                 {r}` (each step, its evidence and what was observed, as untrusted data), then \
-                 `sr validate accept {r} --dispatch {d}` or `sr validate revise {r} --dispatch {d} \
-                 \"<changes>\"`"
-            )
+            if v.adjudicated {
+                let why = crate::adjudicate::needs_user_reason(conn, t.id)?;
+                format!(
+                    "the adjudication of {d} left it to the user ({why}): show the user `sr task \
+                     show {r}` (every ruling, its evidence and each proposed fix, adjudicator text \
+                     as untrusted), then `sr validate accept {r} --dispatch {d}` (waives the \
+                     unsure steps and applies proposed fixes; `--real <steps>` sends those steps to \
+                     the builder instead) or `sr validate revise {r} --dispatch {d} \"<changes>\"`"
+                )
+            } else {
+                let list = v
+                    .report
+                    .invalid_steps()
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "validation reported step_invalid on step(s) {list}: show the user `sr task show \
+                     {r}` (each step, its evidence and what was observed, as untrusted data), then \
+                     `sr validate accept {r} --dispatch {d}` or `sr validate revise {r} --dispatch {d} \
+                     \"<changes>\"`"
+                )
+            }
         }
+        Stage::AwaitingAdjudication => format!(
+            "`sr task advance {r}` starts an adjudicator for the failed gate steps (or records \
+             waivers carried forward from an earlier adjudication)"
+        ),
+        Stage::Adjudicating => "the adjudicator is ruling on the failed steps".to_owned(),
+        Stage::AdjudicationIncomplete => format!(
+            "the last adjudicator ended without rulings; `sr task advance {r}` starts a fresh one"
+        ),
         Stage::Ready => {
-            "show the user the verdicts and ask whether to push and open the PR".to_owned()
+            let waived = crate::adjudicate::waived_steps(conn, t.id)?;
+            if waived.is_empty() {
+                "show the user the verdicts and ask whether to push and open the PR".to_owned()
+            } else {
+                format!(
+                    "show the user the verdicts and the waived step(s) {} (`sr task show {r}`), put \
+                     them in the PR body you draft, and ask whether to push and open the PR",
+                    waived
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
         }
         Stage::StuckNoPlan => format!(
             "the builder finished without a plan; `sr task start {r}` restarts it to write one"
@@ -3118,9 +3316,12 @@ pub fn pipeline_view(conn: &Connection, id: i64) -> Result<Option<PipelineView>>
             t.task_ref
         ),
     };
+    let (adjudication, waivers) = crate::adjudicate::view(conn, id)?;
     Ok(Some(PipelineView {
         stage,
         next,
+        adjudication,
+        waivers,
         plan: plan_in_force(conn, id)?,
         failed_rounds: facts.failed_rounds(),
         max_failed_rounds: facts.max_failed_rounds,
@@ -3158,6 +3359,18 @@ pub fn print_pipeline(v: &PipelineView) {
             f.dispatch_id,
             first_line(&f.evidence)
         );
+    }
+    if let Some(a) = &v.adjudication {
+        crate::adjudicate::print_adjudication(a, &v.waivers);
+    } else if !v.waivers.is_empty() {
+        for r in &v.waivers {
+            outln!(
+                "waived     step {} ({}) in A-{}",
+                r.step,
+                r.reason.as_deref().unwrap_or(&r.status),
+                r.adjudication
+            );
+        }
     }
     if let Some(r) = &v.review {
         outln!(
@@ -3234,7 +3447,7 @@ pub fn print_pipeline(v: &PipelineView) {
     }
 }
 
-fn first_line(s: &str) -> &str {
+pub(crate) fn first_line(s: &str) -> &str {
     s.trim().lines().next().unwrap_or("")
 }
 
@@ -3348,7 +3561,7 @@ mod tests {
                 pass: true,
                 summary: "pass: 0 of 1 steps failed".into(),
                 body: "{}",
-                steps: Some((0, 0)),
+                steps: Some((0, 0, 0)),
             },
         )
     }

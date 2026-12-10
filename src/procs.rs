@@ -1,4 +1,4 @@
-//! Process probe (D-25): which processes of this user belong to a worker's terminal or run in
+//! Process probe (D-27): which processes of this user belong to a worker's terminal or run in
 //! its worktree, read from `/proc` on Linux.
 
 use std::collections::HashSet;
