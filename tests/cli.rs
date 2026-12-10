@@ -5576,6 +5576,7 @@ fn lean_can_be_turned_off() {
     let env = setup(false);
     env.init();
     env.sr(&["config", "set", "lean.enabled", "false"]);
+    env.sr(&["config", "set", "hooks.enabled", "false"]);
     env.sr(&["task", "add", "Lean"]);
     let out = env.sr(&["task", "start", "T-1"]);
     assert!(out.contains("lean      off\n"), "{out}");
@@ -5669,6 +5670,228 @@ fn config_show_lists_the_lean_keys() {
     assert_eq!(mcp["value"], json!(["mcp__claude_ai_*"]));
     let e = env.sr_err(&["config", "set", "lean.deny_mcp", "x"]);
     assert!(e.contains("is a list"), "{e}");
+}
+
+// ---- worker hooks (D-25) ------------------------------------------------------------------
+
+/// Runs `sr worker-hook stop` in `dir` with `input` on stdin.
+fn stop_hook(env: &Env, dir: &Path, input: &str, extra_env: &[(&str, &str)]) -> Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = env
+        .cmd_in(dir, &["worker-hook", "stop"], extra_env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn start_registers_the_stop_hook_before_worker_start() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "Hooks"]);
+    let out = env.sr(&["task", "start", "T-1"]);
+    assert!(out.contains("hooks     on\n"), "{out}");
+    let seen: Value =
+        serde_json::from_str(&fs::read_to_string(env.root.join("lean1.json")).unwrap()).unwrap();
+    let hook = &seen["hooks"]["Stop"][0]["hooks"][0];
+    let sr = env!("CARGO_BIN_EXE_sr");
+    assert_eq!(hook["type"], "command");
+    assert_eq!(
+        hook["command"],
+        format!("'{sr}' worker-hook stop || true"),
+        "{seen}"
+    );
+    assert_eq!(hook["timeout"], 30);
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn hooks_can_be_turned_off() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["config", "set", "hooks.enabled", "false"]);
+    env.sr(&["task", "add", "Hooks"]);
+    let out = env.sr(&["task", "start", "T-1"]);
+    assert!(out.contains("hooks     off\n"), "{out}");
+    assert!(out.contains("lean      on\n"), "{out}");
+    let seen: Value =
+        serde_json::from_str(&fs::read_to_string(env.root.join("lean1.json")).unwrap()).unwrap();
+    assert!(seen.get("hooks").is_none(), "{seen}");
+}
+
+#[test]
+fn hooks_stay_on_when_lean_is_off() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["config", "set", "lean.enabled", "false"]);
+    env.sr(&["task", "add", "Hooks"]);
+    let out = env.sr(&["task", "start", "T-1"]);
+    assert!(
+        out.contains("lean      off\n") && out.contains("hooks     on\n"),
+        "{out}"
+    );
+    let seen: Value =
+        serde_json::from_str(&fs::read_to_string(env.root.join("lean1.json")).unwrap()).unwrap();
+    assert_eq!(
+        seen.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["hooks"]
+    );
+}
+
+#[test]
+fn a_tracked_settings_file_skips_the_hooks_with_a_printed_line() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "Hooks"]);
+    env.sr(&["task", "start", "T-1"]);
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    git(&wt, &["add", "-f", ".claude/settings.local.json"]);
+    git(&wt, &["commit", "-q", "-m", "track"]);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "succeeded", "liveness": "exited"}]));
+    let out = env.sr_in(&env.repo, &["task", "start", "T-1", "--fresh"], &[]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("hooks     skipped: "), "{stdout}");
+    assert!(stdout.contains("lean      skipped: "), "{stdout}");
+    assert!(
+        stderr.contains("sr: worker hooks skipped for T-1: "),
+        "{stderr}"
+    );
+}
+
+/// T-1 started and bound to `term_hook`, as Orca's worker list reports it.
+fn hooked_worker(env: &Env) -> PathBuf {
+    env.init();
+    env.sr(&["task", "add", "Hooks"]);
+    env.sr(&["task", "start", "T-1"]);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "running", "liveness": "live", "terminal": "term_hook"}]));
+    env.repo.join(".claude/worktrees/t-1")
+}
+
+#[test]
+fn the_stop_hook_blocks_a_worker_that_has_not_handed_back() {
+    let env = setup(false);
+    let wt = hooked_worker(&env);
+    let input = json!({"session_id": "s", "cwd": wt, "stop_hook_active": false}).to_string();
+    let out = stop_hook(&env, &wt, &input, &[("ORCA_TERMINAL_HANDLE", "term_hook")]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["decision"], "block");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("--type worker_done") && reason.contains("--dispatch-id ctx_fake1"),
+        "{reason}"
+    );
+    let events = env.task("T-1")["events"].to_string();
+    assert!(events.contains("stop_blocked"), "{events}");
+
+    // The second stop in a row is never blocked.
+    let again = json!({"session_id": "s", "cwd": wt, "stop_hook_active": true}).to_string();
+    let out = stop_hook(&env, &wt, &again, &[("ORCA_TERMINAL_HANDLE", "term_hook")]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty(), "{out:?}");
+}
+
+#[test]
+fn the_stop_hook_lets_a_worker_with_an_open_question_stop() {
+    let env = setup(false);
+    let wt = hooked_worker(&env);
+    env.set_inbox(json!([question("msg_q1", "ctx_fake1", "Which parser?")]));
+    let input = json!({"session_id": "s", "cwd": wt}).to_string();
+    let out = stop_hook(&env, &wt, &input, &[("ORCA_TERMINAL_HANDLE", "term_hook")]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    // The hook's own ingest recorded the question; an ingest failure would also allow.
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let open: i64 = db(&env)
+        .query_row(
+            "SELECT count(*) FROM question WHERE answer IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(open, 1);
+}
+
+#[test]
+fn the_stop_hook_never_blocks_what_it_cannot_tie_to_a_dispatch() {
+    let env = setup(false);
+    let wt = hooked_worker(&env);
+    let input = json!({"session_id": "s", "cwd": wt}).to_string();
+    for vars in [
+        vec![],
+        vec![("ORCA_TERMINAL_HANDLE", "term_other")],
+        vec![
+            ("ORCA_TERMINAL_HANDLE", "term_hook"),
+            ("SR_DB", "/nonexistent/sr.db"),
+        ],
+    ] {
+        let out = stop_hook(&env, &wt, &input, &vars);
+        assert_eq!(out.status.code(), Some(0), "{vars:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{vars:?}: {out:?}");
+    }
+    // The coordinator's checkout is no worker's worktree.
+    let out = stop_hook(
+        &env,
+        &env.repo,
+        &json!({"cwd": env.repo}).to_string(),
+        &[("ORCA_TERMINAL_HANDLE", "term_hook")],
+    );
+    assert!(out.stdout.is_empty(), "{out:?}");
+}
+
+#[test]
+fn the_stop_hook_fails_open_on_bad_input_and_when_switched_off() {
+    let env = setup(false);
+    let wt = hooked_worker(&env);
+    let vars = [("ORCA_TERMINAL_HANDLE", "term_hook")];
+    let out = stop_hook(&env, &wt, "not json", &vars);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("allowing stop"),
+        "{out:?}"
+    );
+    env.sr(&["config", "set", "hooks.enabled", "false"]);
+    let input = json!({"session_id": "s", "cwd": wt}).to_string();
+    let out = stop_hook(&env, &wt, &input, &vars);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty(), "{out:?}");
+}
+
+#[test]
+fn config_show_lists_hooks_enabled() {
+    let env = setup(false);
+    fs::remove_file(env.root.join("config.toml")).unwrap();
+    let out = env.sr(&["config", "show"]);
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("hooks.enabled"))
+        .unwrap();
+    assert!(line.contains("true") && line.ends_with("default"), "{line}");
+    env.sr(&["config", "set", "hooks.enabled", "false"]);
+    let out = env.sr(&["config", "show"]);
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("hooks.enabled"))
+        .unwrap();
+    assert!(line.contains("false") && line.ends_with("file"), "{line}");
+    let e = env.sr_err(&["config", "set", "hooks.enabled", "maybe"]);
+    assert!(e.contains("true or false"), "{e}");
 }
 
 #[test]
@@ -9007,7 +9230,8 @@ fn start_delivers_the_build_env_even_with_lean_off() {
     start_plain(&env, &[]);
     let text = fs::read_to_string(env.root.join("lean1.json")).unwrap();
     let v: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(v.as_object().unwrap().len(), 1, "{text}");
+    let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["env", "hooks"], "{text}");
     assert_eq!(v["env"]["RUSTC_WRAPPER"], bin.to_str().unwrap());
     let conn = rusqlite::Connection::open(&env.db).unwrap();
     let lean: String = conn

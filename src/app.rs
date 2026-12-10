@@ -1428,6 +1428,7 @@ fn start_steps(ctx: &mut Ctx, id: i64, args: &StartArgs, stage: &mut &'static st
         setting.source_label()
     );
     outln!("lean      {}", started.lean);
+    outln!("hooks     {}", started.hooks);
     outln!("build     {}", started.build);
     outln!("worktree  {worktree} ({branch})");
     outln!("dispatch  {}", started.dispatch_id);
@@ -1529,6 +1530,8 @@ pub(crate) struct Started {
     pub what: &'static str,
     /// What the lean step did, as `sr task start` prints it.
     pub lean: String,
+    /// What registering the worker hooks did, as `sr task start` prints it.
+    pub hooks: String,
     /// sccache and the target directory, as `sr task start` prints them.
     pub build: String,
 }
@@ -1556,17 +1559,38 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
         ));
     }
     build_env.extend(sccache.env());
-    let (lean, env_out) = lean::prepare_with_env(
+    let hook_cmd = if cfg.hooks.enabled {
+        Some(crate::hook::stop_command())
+    } else {
+        None
+    };
+    let hook_cmd_text = match &hook_cmd {
+        Some(Ok(c)) => Some(c.as_str()),
+        _ => None,
+    };
+    let (lean, env_out, mut hooks_out) = lean::prepare_with_env(
         Path::new(d.worktree),
         &cfg.lean,
         &lean::accounts_from_env(),
         &ctx.conn,
         d.task_id,
         &build_env,
+        hook_cmd_text,
     );
+    if let Some(Err(e)) = &hook_cmd {
+        hooks_out = crate::hook::Outcome::Skipped(format!("{e:#}"));
+    }
     if let lean::Outcome::Skipped(why) = &lean {
         errln!("sr: lean settings skipped for {task_ref}: {why}");
     }
+    if let crate::hook::Outcome::Skipped(why) = &hooks_out {
+        errln!("sr: worker hooks skipped for {task_ref}: {why}");
+    }
+    let hooks_line = match &d.placement {
+        Placement::Agent { agent, .. } if *agent != "claude" => hooks_out.line(Some(agent), false),
+        Placement::Terminal(_) => hooks_out.line(None, true),
+        Placement::Agent { .. } => hooks_out.line(None, false),
+    };
     let mut build = format!("{}; {}", sccache.start_line(), target.line());
     match (&env_out, &d.placement) {
         (lean::EnvOutcome::Skipped(why), _) => {
@@ -1754,6 +1778,7 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
         dispatch_id: ws.dispatch_id,
         what,
         lean: lean.line(),
+        hooks: hooks_line,
         build,
     })
 }
