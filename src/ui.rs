@@ -92,6 +92,8 @@ struct Lane {
     status: &'static str,
     label: &'static str,
     tasks: Vec<TaskRow>,
+    /// Cleanup hints for the group, shown in its done lane (D-27).
+    hints: Vec<String>,
 }
 
 struct Group {
@@ -146,11 +148,20 @@ pub fn render(rows: Vec<TaskRow>, group_by: GroupBy, token: &str, now: String) -
                     status: s.as_str(),
                     label: label(*s),
                     tasks: rows.iter().filter(|r| r.status == *s).cloned().collect(),
+                    hints: Vec::new(),
                 })
                 .filter(|l| {
                     !l.tasks.is_empty() || !matches!(l.status, "done" | "canceled" | "failed")
                 })
-                .collect();
+                .collect::<Vec<Lane>>();
+            let mut lanes = lanes;
+            let hints = crate::hint::footers(&rows, None);
+            let at = ["done", "canceled"]
+                .iter()
+                .find_map(|st| lanes.iter().position(|l| l.status == *st));
+            if let (false, Some(i)) = (hints.is_empty(), at) {
+                lanes[i].hints = hints;
+            }
             Group {
                 name,
                 needs_you,
@@ -266,7 +277,13 @@ pub fn serve(ctx: &mut Ctx, port: Option<u16>) -> Result<()> {
                     [],
                     |r| r.get(0),
                 )?;
-                match view::tasks(&ctx.conn, None).and_then(|rows| render(rows, group, &token, now))
+                match view::tasks(&ctx.conn, None)
+                    .and_then(|mut rows| {
+                        // The cache only: a page render never runs git.
+                        crate::hint::annotate(&ctx.conn, &mut rows, None)?;
+                        Ok(rows)
+                    })
+                    .and_then(|rows| render(rows, group, &token, now))
                 {
                     Ok(html) => respond(html.into_bytes(), 200, "text/html; charset=utf-8"),
                     Err(e) => {
@@ -436,6 +453,7 @@ mod tests {
             title: title.into(),
             kind: "build".into(),
             suspect_steps: Vec::new(),
+            waived_steps: Vec::new(),
             status,
             repo: "/r".into(),
             workspace: "/r".into(),
@@ -459,9 +477,27 @@ mod tests {
                 started_at: "now".into(),
             }),
             closed_event_id: None,
+            cleanup_eligible: None,
+            cleanup_hint: None,
             stage: None,
             stage_label: None,
         }
+    }
+
+    #[test]
+    fn eligible_cleanup_shows_a_chip_and_a_line_above_the_done_lane() {
+        let mut done = row("T-2", Status::Done, "finished", 0);
+        done.cleanup_eligible = Some(true);
+        done.running_workers = 0;
+        let mut kept = row("T-3", Status::Done, "dirty", 0);
+        kept.cleanup_eligible = Some(false);
+        kept.running_workers = 0;
+        let html = render(vec![done, kept], GroupBy::Repo, TOK, "now".into()).unwrap();
+        assert_eq!(html.matches("chip-clean").count(), 1, "{html}");
+        assert!(
+            html.contains("1 kept worktree can now be cleaned up: run `sr task cleanup --all"),
+            "{html}"
+        );
     }
 
     #[test]

@@ -22,7 +22,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0011_validation_amendment.sql"),
     include_str!("migrations/0012_build_cache.sql"),
     include_str!("migrations/0013_user_decisions.sql"),
-    include_str!("migrations/0014_local_base.sql"),
+    include_str!("migrations/0014_adjudication.sql"),
+    include_str!("migrations/0015_cleanup_hint.sql"),
+    include_str!("migrations/0016_local_base.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -954,7 +956,7 @@ mod tests {
 
     #[test]
     fn local_base_migration_keeps_old_tasks_remote_and_checks_the_new_columns() {
-        let conn = open_memory_at(13).unwrap();
+        let conn = open_memory_at(15).unwrap();
         seed(&conn);
         conn.execute(
             "INSERT INTO attempt(task_id, orca_dispatch_id) VALUES (1, 'ctx_old')",
@@ -1119,5 +1121,129 @@ mod tests {
             .unwrap();
         conn.execute("UPDATE task SET orca_run_id = NULL", [])
             .unwrap();
+    }
+
+    /// `(name, sql)` of every trigger and index on `attempt`, sorted.
+    fn attempt_schema(conn: &Connection) -> Vec<(String, String)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name, coalesce(sql, '') FROM sqlite_master
+                 WHERE tbl_name = 'attempt' AND type IN ('trigger', 'index') ORDER BY name",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn attempt_rows(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn.prepare("SELECT * FROM attempt ORDER BY id").unwrap();
+        let n = stmt.column_count();
+        stmt.query_map([], |r| {
+            let vals: Vec<rusqlite::types::Value> =
+                (0..n).map(|i| r.get(i)).collect::<rusqlite::Result<_>>()?;
+            Ok(format!("{vals:?}"))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn migration_0014_keeps_attempt_triggers_and_rows() {
+        let conn = open_memory_at(13).unwrap();
+        seed(&conn);
+        conn.execute_batch(
+            "INSERT INTO plan(task_id, revision, body, sha256, steps, event_id)
+               VALUES (1, 1, 'p', 'abc', '[]', 1);
+             INSERT INTO attempt(task_id, orca_dispatch_id, role, plan_id, config_role, model,
+                                 effort, base_pin_sha, base_pin_local, orca_run_id, outcome)
+               VALUES (1, 'ctx_1', 'validator', 1, 'validator', 'm', 'high', 'abc', 1, 'run_a',
+                       'succeeded');
+             INSERT INTO attempt(task_id, orca_dispatch_id) VALUES (1, 'ctx_2');
+             INSERT INTO verdict(task_id, attempt_id, role, plan_id, result, head_sha, body, event_id)
+               VALUES (1, 1, 'validator', 1, 'fail', 'h', '{}', 1);",
+        )
+        .unwrap();
+        let schema = attempt_schema(&conn);
+        let rows = attempt_rows(&conn);
+        assert!(
+            schema.iter().any(|(n, _)| n == "attempt_identity_fixed")
+                && schema.iter().any(|(n, _)| n == "attempt_no_delete"),
+            "{schema:?}"
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO attempt(task_id, orca_dispatch_id, role) VALUES (1, 'ctx_3', 'adjudicator')",
+                [],
+            )
+            .is_err(),
+            "the old CHECK refuses the new role"
+        );
+
+        apply(&conn, 14, MIGRATIONS[13]).unwrap();
+        assert_eq!(attempt_schema(&conn), schema, "triggers and indexes");
+        assert_eq!(attempt_rows(&conn), rows, "rows");
+        let broken: Vec<String> = conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(broken.is_empty(), "{broken:?}");
+
+        conn.execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id, role, config_role)
+             VALUES (1, 'ctx_3', 'adjudicator', 'adjudicator')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO attempt(task_id, orca_dispatch_id, role) VALUES (1, 'ctx_4', 'bogus')",
+                [],
+            )
+            .is_err()
+        );
+        for sql in [
+            "UPDATE attempt SET role = 'builder' WHERE orca_dispatch_id = 'ctx_1'",
+            "UPDATE attempt SET outcome = 'failed' WHERE orca_dispatch_id = 'ctx_1'",
+            "DELETE FROM attempt",
+        ] {
+            let err = conn.execute(sql, []).unwrap_err().to_string();
+            assert!(err.contains("append-only"), "{sql}: {err}");
+        }
+        let refused: Option<i64> = conn
+            .query_row("SELECT refused_steps FROM verdict", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(refused, None, "old verdicts are not adjudicated");
+
+        conn.execute_batch(
+            "INSERT INTO adjudication(task_id, verdict_id, plan_id, head_sha, signal_ok, event_id)
+               VALUES (1, 1, 1, 'h', 1, 1);
+             INSERT INTO adjudication_ruling(adjudication_id, step, step_sha256, ruling)
+               VALUES (1, 1, 'x', 'real');",
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO adjudication_ruling(adjudication_id, step, step_sha256, ruling)
+                 VALUES (1, 2, 'x', 'not_real')",
+                [],
+            )
+            .is_err(),
+            "a not_real ruling needs a reason and an action"
+        );
+        for sql in [
+            "UPDATE adjudication SET real_count = 5",
+            "DELETE FROM adjudication",
+            "UPDATE adjudication_ruling SET why = 'x'",
+            "DELETE FROM adjudication_ruling",
+        ] {
+            let err = conn.execute(sql, []).unwrap_err().to_string();
+            assert!(err.contains("append-only"), "{sql}: {err}");
+        }
     }
 }

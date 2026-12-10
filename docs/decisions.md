@@ -265,6 +265,9 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-13 in part: steps 2 and 3 test the repo's `done_when` rule instead of
   landed only, and step 1 releases a worker that reported `worker_done` even while its
   terminal is live. Every other rule here stands.
+- **Superseded by:** D-27 in part: a worker Orca forgot, or reports `abandoned`, needs
+  `--worker-ended` only when sr's process probe cannot prove that none of its processes is
+  left; a process the probe finds blocks even with the flag.
 
 ## D-13: Per-repo "done when", automatic done, releasing reported workers
 
@@ -348,6 +351,12 @@ except to add a `Superseded by` line.
   `head_moved` and leaves it open, since the stored `ready` is checked against HEAD only by
   `sr task show` and `advance`. Its cleanup then removes the worktree and deletes the
   branch only at that validated commit. A manual `sr task done` is unaffected.
+- **Superseded by:** D-27 in part: a reported worker whose terminal Orca keeps (`retained`),
+  or cannot resolve (`release_unknown`), no longer needs `--worker-ended` when the process
+  probe finds no process of the worker.
+- **Superseded by:** D-27 in part: the `pr` rule is also met when every commit of the task is
+  in an open or merged `git spr` PR whose head is exactly that commit, and an unmet verdict
+  names the landed reason as well as the remote one.
 
 ## D-14: Plan, review and validation-gate pipeline for build and debug tasks
 
@@ -702,6 +711,10 @@ except to add a `Superseded by` line.
   passes the gate or skips the cap. `sr` cannot authenticate its caller, so the accept and
   revise checks stop role confusion, not a worker set on forging a decision (as in D-14).
 
+- **Superseded by:** D-26 in part: a validator's `step_invalid` no longer goes straight to the
+  user. It is adjudicated like any non-passing step, and only an `unsure` ruling or too
+  little real signal reaches the user.
+
 ## D-20: Tasks can bind to the calling chat's run
 
 - **Date:** 2026-12-01
@@ -888,6 +901,10 @@ except to add a `Superseded by` line.
   confusion, not a forged call. Flag evidence is worker text; it is size-capped, shown as
   untrusted and only ever holds the gate until the coordinator acts.
 
+- **Superseded by:** D-26 in part: a VALIDATION amendment an adjudicator writes under
+  fix-the-step does not wait for the user's approval, within the limits D-26 sets; an
+  adjudicated gate's real failed round counts on every revision of the chain.
+
 ## D-23: Reclaiming build output automatically, and Rust caches on the cache disk
 
 - **Date:** 2026-12-07
@@ -974,6 +991,9 @@ except to add a `Superseded by` line.
   rounds; deleting in `sccache_dir`, `/mnt/cache/bazel` or under the root other than a task's
   recorded leaf; creating the root; installing sccache or the timer; background deletion, a
   lock against concurrent starts and `--json` for gc; recording or discovering the Orca path.
+- **Superseded by:** D-27 in part: a retained terminal that Orca shows ended is cleaned up
+  in full, and not only of build output, when the process probe finds no process of the worker.
+  Build output only stays the result when the probe cannot tell.
 
 ## D-24: Reviewers check the work against the user's decisions, mined from the chat
 
@@ -1062,3 +1082,249 @@ except to add a `Superseded by` line.
   before approval; the log for the planner, builder, validator or doc reviewers (D-18);
   sandboxing a reviewer from transcripts; chats `sr` never saw a command from; redacting
   secrets inside a decision.
+
+## D-25: Cleanup removes ignored directories that already have a durable copy
+
+- **Date:** 2026-12-10
+- **Decision:** `remove_worktree` no longer keeps a worktree for an ignored directory declared
+  in `cleanup.durable` when every file under it is proven present at the destination. The
+  setting is a list of `"<worktree-relative dir>=<absolute dir>"` in `config.toml`, edited by
+  hand; the default is `["investigations/=~/investigations"]`, and a file value replaces it
+  (`[]` turns the feature off). Config load rejects sources that are not normalised, contain
+  `.git` in any case, or overlap, and destinations that are not absolute or contain `..`; an
+  unusable `$HOME` makes a `~` entry declare nothing.
+  - **Eligible.** An ignored entry under a declared source that an ignore rule matches itself
+    and that holds no tracked file. Classified after lean-owned and build output; everything
+    before it (dirty tree, in-progress git operation, expected HEAD, gate, nested repos) runs
+    first and is unchanged, so a copy never stands in for committed or pushed work.
+  - **Proof, per path.** The destination root is canonicalised once; it must exist, be a
+    directory and lie outside the worktree. Trees are walked with `symlink_metadata`. A
+    directory needs a directory. A symlink needs a symlink with the same target. A regular
+    file needs a regular file with another `(st_dev, st_ino)` and either the same bytes, or
+    different bytes with destination mtime greater than the source's, destination birth time
+    greater than the source's mtime, and neither mtime more than 2 s in the future. Anything
+    else, including FIFOs, a missing destination path or a filesystem with no birth time,
+    keeps the worktree with `ignored files with no verified durable copy: <paths and why>`.
+    An unreadable path is a `failed` step.
+  - **Output.** The removal detail adds `durable copies verified: <dir> → <root> (N identical,
+    M newer at the destination: <paths>)`. The removal is still `git worktree remove` without
+    `--force`. Reclaim and `sr gc` never delete these entries; only a whole-worktree removal
+    does.
+  - **T-105.** Bulk cleanup and the sweep re-run `cleanup::run`, so they inherit the check.
+- **Why:** Investigation briefs make workers keep `investigations/<dir>` in the worktree (the
+  worker spec confines writes to it). It is ignored and not build output, so cleanup refused,
+  every time: 7 of 16 leaked dual-write worktrees were this, each already copied to
+  `~/investigations` by the coordinator.
+- **Why birth time as well as mtime:** Destination mtime alone would accept this sequence: the
+  coordinator copies, the worker edits the source, someone edits the destination; the
+  worker's last edit would be lost. A destination created after the source's last
+  modification was copied from its final state, so any difference is a later edit made only at
+  the destination.
+- **Rejected:** Workers writing straight to `~/investigations` needs the worker spec's
+  worktree-only rule relaxed, lets concurrent workers collide and leaves sr unable to tell
+  whether the work it deletes went anywhere. Having sr copy out then remove makes sr write
+  into `~` and needs a merge policy for a destination that exists and differs; it can be added
+  later as an explicit `--copy-out` into a non-existent destination, followed by the same proof.
+- **Risks:** An editor that saves by writing a new file and renaming it over the destination
+  resets its birth time, so the sequence above would pass; every file accepted as newer is
+  named in the event, so it can be audited. Whoever can write the destination can forge
+  "identical" by writing the same bytes, which equals having the copy. A file changed between
+  the check and `git worktree remove` is a window cleanup already has for build output.
+- **Out of scope:** Workers writing outside the worktree, sr copying content out, Bazel
+  symlinks, spr PR detection, the retry sweep and stale records of worktrees removed by hand
+  (T-105).
+
+
+## D-26: Adjudicating failed validation steps
+
+- **Date:** 2026-12-10
+- **Decision:** Amends D-19 and D-22; neither is superseded as a whole. Before a failed
+  validation goes to the builder or the user, a fresh `adjudicator` worker rules on each
+  non-passing step. This records the user's two decisions of 2026-12-09: "I would like the
+  LLM to handle that and decide when a validation failure is real vs when its not real", and,
+  when a failure is not real, "LLM should decide whether to waive and continue or waive +
+  autofix step. Depending the context."
+  - **Flow.** A validator verdict with any step that is not `pass` (`fail`, `step_invalid` or
+    the new `refused`) stops at stage `awaiting_adjudication` (status `review`), ahead of the
+    round cap like `step_invalid`. `sr task advance` then either records waivers carried
+    forward, with no worker, or starts the adjudicator: stage `adjudicating`, and
+    `adjudication_incomplete` when it ends without a ruling. An adjudicator that ends without a
+    ruling counts toward the three no-verdict attempts like a reviewer or validator. Config:
+    `[adjudicate] enabled` (default true), `max_auto_amendments` (default 2, range 0 to 10) and
+    `rerun_timeout_secs` (default 1800, range 60 to 7200), and the role `adjudicator` (default
+    `claude-opus-5-5`, `high`). With `enabled = false` the flow is exactly D-19 and D-22, and
+    verdicts written before this change are never adjudicated (`verdict.refused_steps` is NULL).
+  - **Rulings.** Each step gets `real` (the change caused it; it goes to the builder as
+    before), `not_real` or `unsure`. A `not_real` ruling has a reason, `gate_cannot_run`,
+    `fails_at_base`, `step_wrong` or `external_change`, and an action, `waive` or `fix`.
+    The next stage is the first that applies: any `unsure`, or only waivers with too little
+    real signal, is `step_invalid` and goes to the user; any `real` is `validation_failed`
+    and the builder gets only the real steps; any `fix` is applied by an automatic
+    amendment, so `awaiting_validation` and the gate reruns on the new steps; only waivers,
+    with enough signal, is `ready`. A fix ruling is applied even when a real step sits beside
+    it, and the real failure is kept: the gate verdict stays in force on its older revision
+    until the builder has been sent it.
+  - **Evidence, not only judgement.** `sr adjudicate exec --dispatch --step N --at base|head --
+    <command>` reruns a step in a shared clone under `<sr data dir>/scratch/adjudicate/T-n/a<attempt>/`
+    at the validator's pinned base (D-19) or the judged HEAD. It never touches the task
+    worktree, creates no git worktree, takes no hooks or config from the repo, and refuses a
+    scratch path that is not a plain directory under its root. The row, `adjudication_rerun`, holds the command,
+    exit status, a first 2 KiB and last 6 KiB excerpt and a hash of the full output with the
+    checkout path masked; the worker sees it in a nonced `SR-RERUN` block as untrusted output.
+    Steps the validator refused, as a result or as a legacy `fail` whose evidence starts
+    `refused:`, are never rerun. A timeout kills the process group and is evidence for neither
+    side. `sr adjudicate submit` accepts a `not_real` ruling only with evidence sr checks:
+    a rerun pair (this attempt's, one per side, the same command, finished), a `refused` the
+    validator reported, or a `plan_fact` quote of at least 20 characters that is in the plan
+    text and not in the step's own text. `fails_at_base` and `external_change` need a pair
+    that fails with the same exit status at both sides; a pair that passes at the base and
+    fails at HEAD cannot waive a step alone. Anything else is rejected with "rule it
+    `unsure`", and the adjudicator may submit again.
+  - **Waive and fix.** A waiver stops the step blocking the gate. A fix names `new_step`, and
+    the exact `assertion_old` and `assertion_new`, and the HEAD rerun of the corrected step.
+    `pipeline::replace_steps` replaces each fixed step's lines in place and leaves every other
+    byte; sr re-checks the result with `splice_validation`, the step diff (exactly the fixed
+    numbers, none added, removed or renumbered), `scope_section` and the size limits. sr
+    cannot judge that the new assertion is as strong as the old one, so it shows both and the
+    amendment diff wherever the amendment appears; a replacement that drops the assertion is
+    submitted as a waiver with its `why`.
+  - **Change to D-22.** D-22 has every VALIDATION amendment wait for the user's approval. An
+    amendment an adjudicator writes under fix-the-step does not: sr records it as approved,
+    actor `adjudicator:<dispatch>`, in the same transaction as the rulings. It covers only
+    steps ruled `not_real` in that adjudication, never adds, removes or renumbers a step,
+    is never applied while a ruling is `unsure`, and there are at most `max_auto_amendments` per chain
+    root (0 turns it off). User amendments through `sr plan amend-validation` are unchanged,
+    but refused at `awaiting_adjudication` and `adjudicating`. An approved amendment still
+    closes open suspect flags.
+  - **Real signal.** A gate whose steps are all waived does not pass on its own: `ready`
+    needs at least one passed step and no more waived steps than passed ones. Otherwise the
+    outcome goes to the user at `step_invalid` with the reason `too little real signal`. The
+    user's accept is their call and is not subject to the rule. `sr validate accept` gets
+    `--real <steps>`: without it the user waives the unsure steps and any proposed fix is
+    applied as an amendment the user approves; with it those steps go to the builder.
+  - **Carried forward.** An earlier waiver on the same plan chain carries forward, with no
+    worker, when the step text is byte-identical and either the gate refused it again or the
+    HEAD and pinned base are the same as when it was ruled. A new HEAD adjudicates a
+    base-dependent waiver again, so a new failure cannot hide behind an old waiver.
+  - **Rounds.** `verdict.result` stays `pass|fail`. A gate with an adjudication counts as a
+    failed round if and only if a step was ruled `real`, or the user named one, on any
+    revision of the chain; a waived or fixed step never counts, and an amendment no longer
+    clears a real round. Verdicts without an adjudication keep D-19 and D-22.
+  - **Independence.** The adjudicator is a fresh worker, never the validator. Its spec has
+    the fixed constraints first, then the plan, the failed steps, the validator's evidence,
+    open suspect flags and carried waivers, each in its own nonced block (D-14), and says that
+    doubt means `unsure`, that a failure the change could have caused is never `not_real` on
+    judgement alone, and that step commands run only through `sr adjudicate exec`.
+  - **Visibility.** Migration 0014: append-only `adjudication`, `adjudication_ruling` and
+    `adjudication_rerun`, `verdict.refused_steps`, `verdict_decision.real_steps` and the
+    amendment it applied, and the `attempt` table rebuilt to admit the role. `sr task show` and its
+    JSON list the adjudication, each waiver with its reason, action, evidence, reruns and
+    amendment diff, and the adjudicator's `why` as untrusted text; `sr task list` shows
+    `waived:N`; `sr task advance` at `ready` prints `ready with N waived step(s)`; and `sr task
+    done` and automatic done (D-13) add `waived: steps ...` to the `done` event. A task with
+    waivers still closes automatically at `ready`, as the user decided.
+  - **T-67.** The suspect-flag change keys flags to the revision the worker read. Rulings are
+    keyed the same way, to the gate verdict's revision and the step's text hash, and an
+    automatic amendment changes text in place and never renumbers, so a flag on an untouched
+    step keeps its number. Either lands first; the second rebases over `open_suspects` and
+    `superseded_gate`, which this change extends to adjudicator attempts.
+- **Why:** Of 26 non-pass validator steps in `sr.db`, most were not code faults: the gate was
+  not allowed to run a network or cluster step (T-68, T-20, T-58, T-40), the failure was
+  already present at the base (T-47's Cargo.lock; sanic-review T-73 and T-82's new
+  advisories), or the step was wrong (T-37, T-41, T-43, T-58). Each cost a builder round it
+  could not act on, or a stop for the user.
+- **Trade-offs accepted:** An adjudication costs a worker and up to two cold builds, bounded by
+  the rerun timeout. A wrong `not_real` hides a real bug until the user reads the waivers,
+  which is why it needs checked evidence and is shown at `ready`, in the PR body the
+  coordinator drafts and in the `done` record. sr checks the form of the assertion fields, not
+  their meaning, so a fix can weaken a step; the diff and both assertions are shown.
+  Automatic done can close a task that has waivers. Rerun excerpts are stored like validator
+  evidence and secrets a step prints are not redacted.
+- **Risks:** A validator steered by the code under test can write misleading evidence or a
+  false `refused`. Its text is untrusted and in its own block, `not_real` needs evidence sr
+  checks, the base-passes-HEAD-fails rule holds, and the real-signal rule limits what waivers
+  can pass. `sr` cannot sandbox a rerun's network or secrets (as in D-14); the spec and sr's
+  refusal of refused steps are the limit. `sr` cannot authenticate its caller, so these checks stop role
+  confusion, not a worker set on forging a ruling.
+- **Out of scope, deliberately:** Sandboxing reruns; rerunning a refused step; adjudicating
+  review findings; doc tasks (D-18); rewriting verdicts written before this change; Bazel, LFS
+  and submodule warm-up for the clones; T-67's mapping; UI beyond the stage.
+
+## D-27: Cleanup proves a worker ended, sweeps merged tasks and cleans a workspace in bulk
+
+- **Date:** 2026-12-10
+- **Decision:** Supersedes in part D-12, D-13 and D-23 (see their `Superseded by` lines). T-105
+  takes the cleanup half of T-94's addendum; T-94 keeps recording an answer whose asker is
+  gone.
+  - **Process probe.** `procs::scan` reads `/proc` once per command (Linux only; elsewhere
+    every probe is inconclusive and nothing changes). A same-uid, non-zombie process other than
+    sr matches a worker when its environment holds `ORCA_TERMINAL_HANDLE=<handle>` as a whole
+    entry, or its working directory is the worktree or below it (compared by path component,
+    after `canonicalize`, with a ` (deleted)` suffix stripped). An environment over 2 MiB
+    counts as a match for every handle. The processes of the sccache binary sr configures for
+    workers are ignored: its shared server inherits the first worker's handle and outlives it.
+    Absence is only evidence when the scan saw a process whose environment has
+    `ORCA_RUNTIME_SOURCE_INCARNATION=<the `_meta.runtimeId` of Orca's answer for that
+    terminal>`; sr's own process counts, so sr must run inside the runtime it asks. Otherwise
+    the probe is inconclusive.
+  - **`terminals` step.** For a reported worker whose `worker-release` answers `retained` or
+    fails with `release_unknown`, a worker Orca no longer knows (`dispatch_not_found`) and one
+    it reports `abandoned`: the terminal shown ended (`connected: false` with an `exitCause`)
+    or stale, with no process found, counts as ended and records `worker_ended_proven` (actor
+    `sr`). A process found blocks and is not cleared by `--worker-ended`, which still clears
+    what sr cannot see (inconclusive probe, terminal ended or stale). A live or detached
+    terminal and an Orca error block as before. `succeeded` and `failed` outcomes are treated
+    alike, and a failed `worker-release` other than `release_unknown` is still an error. Without
+    proof, a retained terminal of a `succeeded` worker keeps D-23's build-output-only result.
+  - **Retained terminals are never closed by sr.** The terminal may be the user's Orca or
+    Orca Mobile tab. Every hold and every cleared retained terminal prints
+    `orca terminal close --terminal <handle>`; sr passes no `close` to Orca.
+  - **`pr` rule and git spr.** `git spr` puts each commit up as its own PR from
+    `spr/<branch>/<commit-id>`, a head it deletes on merge, and the commit carries a
+    `commit-id:` trailer. The rule is also met when every commit of `trunk..tip` (at most 20)
+    has a `commit-id` and an open or merged same-repo PR from that head whose `headRefOid` is
+    exactly that commit. `<branch>` is `githubBranch` of the repo's `.spr.yml` (a plain line,
+    at most 64 KiB, a valid branch name), else the trunk. A commit without a trailer, or with a
+    PR for another commit, is uncovered and keeps the work.
+  - **`sr task sweep [--apply]`.** Coordinator only. Lists open tasks of the workspace with a
+    branch as `merged`, `landed`, `partly merged`, `closed (not merged)`, `open`, `no PR` or
+    `lookup failed`. `--apply` marks merged and landed tasks done (a `done` event from `sr`
+    starting `sweep:`, `pr_url` set) and runs the normal cleanup with the repo's rule. It skips
+    tasks that are in progress, waiting or need attention, and a merged task whose branch has
+    commits after the merged PR's head. It never cancels a task. Unlike D-13's automatic done
+    it may close a pipeline task at any stage, because it is an explicit command.
+  - **`sr task cleanup --all`.** Cleans up every done or canceled task of the workspace that
+    has a worktree, branch or unreleased worker left, then prints what was removed and what was
+    kept and why. A task whose latest worktree step was skipped for `--keep-worktree` is left
+    alone and listed; `sr task cleanup T-n` without the flag lifts it. It refuses
+    `--worker-ended`, `--keep-worktree` and a task id, and refuses worker context.
+  - **List and UI hint.** Migration 0015 adds `cleanup_hint`. `sr task list` re-checks, oldest
+    first within 1 s (`SR_HINT_BUDGET_MS`), cached checks older than 300 s without network, Orca
+    calls or writes to a worktree, and marks tasks cleanup would now remove with `CLEAN` and a
+    footer naming `sr task cleanup --all`. `--json` adds `cleanup_eligible` and
+    `cleanup_hint`. `sr ui` shows the cache and never checks.
+  - **Worktrees removed by hand.** The `worktree` step prunes git's stale registration of a
+    missing worktree when it is the only stale one, and otherwise names `git worktree prune`;
+    the branch and trust steps then finish.
+- **Why:** In sanic-review, seven tasks sat under retained terminals sr could never prove ended,
+  two under a `release_unknown` that `--worker-ended` did not even clear, and three merged PRs
+  were never marked done; the dual-write worktrees leaked because spr PRs are invisible to a
+  lookup by `sr/t-<n>` and cleanup ran only once, at close. Orca cannot prove a terminal's
+  processes are gone, and sr had no evidence of its own, so every case fell back to the
+  coordinator's word.
+- **Trade-offs accepted:** One more `/proc` pass per command that releases a worker, and one
+  per `task list` that re-checks. A long-running daemon a worker left behind (a Gradle server)
+  blocks cleanup until its owner stops it. The list hint is advisory: cleanup asks Orca again.
+  A long spr stack can exceed automatic detection's 4 s budget and stay `unknown`; the sweep has
+  no budget.
+- **Threat model:** Workers and the user share a uid (D-23). The probe guards against sr's own
+  wrong conclusions and Orca's unprovable records, not a hostile same-uid process: one that
+  clears its environment and leaves the worktree, or makes itself non-dumpable, escapes it. A
+  process of another uid is never looked at. Calibration proves this `/proc` sees Orca's
+  runtime, not every process of a terminal; a terminal in a separate PID namespace would
+  escape. A worker started between the probe and the removal is D-21's accepted race.
+- **Out of scope:** sr closing, killing or releasing anything the user owns; cancelling a task
+  whose PR closed; network PR lookups in `sr task list`, the UI or automatic done; free-text PR
+  search; spr setups other than `git spr`; probes other than Linux's; running cleanup on a
+  schedule; T-94's `sr answer`; investigation directories in worktrees and Bazel `bazel-*`
+  symlinks (their own tasks).

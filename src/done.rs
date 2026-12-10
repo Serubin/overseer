@@ -1,8 +1,11 @@
 //! When a task's work counts as done (D-13): the repo's `done_when` rule and the gate that tests it.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -90,18 +93,104 @@ pub struct Gate {
     deadline: Option<Instant>,
     /// A doc task's gate (D-18): met only at this commit, whatever the repo's rule.
     unchanged: Option<String>,
+    /// Offline (list hint): read refs as last fetched, never fetch or ask gh; `Some` holds the
+    /// PR recorded for the task, which is all the `pr` rule may go by.
+    offline: Option<Option<String>>,
     trunk_ref: OnceCell<Result<String, String>>,
     remote_ref: OnceCell<Result<Option<(String, String)>, String>>,
-    pr: OnceCell<Result<Option<String>, PrError>>,
+    gh_repo: OnceCell<Result<String, PrError>>,
+    /// Same-repo PRs from the task's remote branch.
+    pr: OnceCell<Result<Vec<Pr>, PrError>>,
+    /// Same-repo PRs from each spr head looked up, by head.
+    spr: RefCell<HashMap<String, Result<Vec<Pr>, PrError>>>,
+    /// The commits of a tip and their spr PRs, by tip.
+    prs: RefCell<HashMap<String, CommitLookup>>,
 }
+
+/// The commits of a tip with their spr PRs, or why they could not be looked up.
+type CommitLookup = Result<Rc<Vec<CommitPrs>>, PrError>;
 
 /// Why the `pr` rule could not look up a PR; `instead` is set when the cause is the repo's
 /// configuration, so retrying cannot help.
 #[derive(Debug, Clone)]
-struct PrError {
-    why: String,
-    instead: Option<DoneWhen>,
+pub struct PrError {
+    pub why: String,
+    pub instead: Option<DoneWhen>,
 }
+
+/// A same-repo PR as `gh pr list` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pr {
+    pub number: i64,
+    /// `OPEN`, `MERGED` or `CLOSED`.
+    pub state: String,
+    pub url: String,
+    /// The commit the PR's head branch is at.
+    pub head_oid: Option<String>,
+}
+
+impl Pr {
+    pub fn merged(&self) -> bool {
+        self.state == "MERGED"
+    }
+
+    /// Open or merged: the work is on GitHub or in the trunk.
+    pub fn live(&self) -> bool {
+        matches!(self.state.as_str(), "OPEN" | "MERGED")
+    }
+}
+
+/// One commit of a task and the spr PRs from its `spr/<branch>/<commit-id>` head.
+#[derive(Debug, Clone)]
+pub struct CommitPrs {
+    pub sha: String,
+    pub commit_id: Option<String>,
+    pub prs: Vec<Pr>,
+}
+
+impl CommitPrs {
+    /// An open or merged PR whose head is exactly this commit, merged first.
+    pub fn covering(&self) -> Option<&Pr> {
+        let at = |p: &&Pr| p.live() && p.head_oid.as_deref() == Some(self.sha.as_str());
+        self.prs
+            .iter()
+            .filter(at)
+            .find(|p| p.merged())
+            .or_else(|| self.prs.iter().find(at))
+    }
+
+    /// Whether a PR for exactly this commit was closed without merging.
+    pub fn closed(&self) -> bool {
+        self.prs
+            .iter()
+            .any(|p| p.state == "CLOSED" && p.head_oid.as_deref() == Some(self.sha.as_str()))
+    }
+}
+
+/// A task's PRs: from its own branch, and one per commit from spr's heads.
+#[derive(Debug, Clone)]
+pub struct TaskPrs {
+    pub branch: Vec<Pr>,
+    pub commits: Vec<CommitPrs>,
+}
+
+impl TaskPrs {
+    /// Whether any commit carries a `commit-id` trailer, so spr matching applies.
+    pub fn has_spr(&self) -> bool {
+        self.commits.iter().any(|c| c.commit_id.is_some())
+    }
+
+    /// The commits no open or merged spr PR covers.
+    pub fn uncovered(&self) -> Vec<&CommitPrs> {
+        self.commits
+            .iter()
+            .filter(|c| c.covering().is_none())
+            .collect()
+    }
+}
+
+/// Commits spr matching looks at per task; a longer stack is not judged.
+const SPR_MAX_COMMITS: usize = 20;
 
 /// An error that retrying cannot fix: the repo's configuration rules out a check, so
 /// done-when should be `instead`.
@@ -156,9 +245,13 @@ impl Gate {
             shared,
             deadline,
             unchanged: None,
+            offline: None,
             trunk_ref: OnceCell::new(),
             remote_ref: OnceCell::new(),
+            gh_repo: OnceCell::new(),
             pr: OnceCell::new(),
+            spr: RefCell::new(HashMap::new()),
+            prs: RefCell::new(HashMap::new()),
         }
     }
 
@@ -167,6 +260,13 @@ impl Gate {
         let mut g = Gate::new(repo, DoneWhen::Merged, "", false, branch, Vec::new(), None);
         g.unchanged = Some(start.to_owned());
         g
+    }
+
+    /// This gate without network: refs as last fetched, and the `pr` rule met only by the PR
+    /// recorded for the task (`pr_url`) on a pushed tip.
+    pub fn offline(mut self, pr_url: Option<String>) -> Self {
+        self.offline = Some(pr_url);
+        self
     }
 
     pub fn done_when(&self) -> DoneWhen {
@@ -182,11 +282,24 @@ impl Gate {
         }
     }
 
-    /// The PR URL the `pr` rule found, if it looked one up and found one.
+    /// The PR URL the `pr` rule found, if it looked one up and found one: the branch's PR,
+    /// else the first spr PR.
     pub fn pr_url(&self) -> Option<String> {
-        self.pr
-            .get()
-            .and_then(|r| r.as_ref().ok().cloned().flatten())
+        let branch = self.pr.get().and_then(|r| {
+            r.as_ref()
+                .ok()?
+                .iter()
+                .find(|p| p.live())
+                .map(|p| p.url.clone())
+        });
+        branch.or_else(|| {
+            self.prs.borrow().values().find_map(|r| {
+                r.as_ref()
+                    .ok()?
+                    .iter()
+                    .find_map(|c| c.covering().map(|p| p.url.clone()))
+            })
+        })
     }
 
     /// Set when an `Unknown` verdict comes from the repo's configuration rather than a failure
@@ -212,17 +325,32 @@ impl Gate {
         let primary = match self.done_when {
             DoneWhen::Merged => return self.landed(tip),
             DoneWhen::Pushed => self.on_remote(tip)?,
-            DoneWhen::Pr => match self.on_remote(tip)? {
-                Verdict::Met(d) => self.with_pr(d),
-                v => v,
-            },
+            DoneWhen::Pr => {
+                let branch = match self.on_remote(tip)? {
+                    Verdict::Met(d) => self.with_pr(d),
+                    v => v,
+                };
+                if matches!(branch, Verdict::Unmet(_)) {
+                    match self.spr_verdict(tip) {
+                        Spr::Met(d) => return Ok(Verdict::Met(d)),
+                        Spr::Unmet(d) => Verdict::Unmet(format!("{} and {d}", branch.detail())),
+                        Spr::Unknown(d) => {
+                            Verdict::Unknown(format!("{}; spr matching: {d}", branch.detail()))
+                        }
+                        Spr::NotApplicable => branch,
+                    }
+                } else {
+                    branch
+                }
+            }
         };
         if matches!(primary, Verdict::Met(_)) {
             return Ok(primary);
         }
-        match self.landed(tip) {
-            Ok(v @ Verdict::Met(_)) => Ok(v),
-            _ => Ok(primary),
+        match (self.landed(tip), primary) {
+            (Ok(v @ Verdict::Met(_)), _) => Ok(v),
+            (Ok(Verdict::Unmet(l)), Verdict::Unmet(p)) => Ok(Verdict::Unmet(format!("{p}; {l}"))),
+            (_, primary) => Ok(primary),
         }
     }
 
@@ -241,7 +369,8 @@ impl Gate {
         })
     }
 
-    fn landed(&self, tip: &str) -> Result<Verdict> {
+    /// Whether everything `tip` changes is on the trunk (D-12).
+    pub fn landed(&self, tip: &str) -> Result<Verdict> {
         let base = match self.trunk_ref() {
             Ok(b) => b,
             Err(why) => return Ok(Verdict::Unknown(why.clone())),
@@ -286,18 +415,151 @@ impl Gate {
     }
 
     fn with_pr(&self, pushed: String) -> Verdict {
-        let rb = match self.remote_ref() {
-            Ok(Some((rb, _))) => rb.clone(),
-            _ => self.branch.clone(),
-        };
-        match self
-            .pr
-            .get_or_init(|| find_pr(&self.repo, &rb, self.deadline))
-        {
-            Ok(Some(url)) => Verdict::Met(format!("{pushed} and PR {url} is open or merged")),
-            Ok(None) => Verdict::Unmet(format!("no open or merged PR from {rb}")),
+        let rb = self.pr_head();
+        if let Some(recorded) = &self.offline {
+            return match recorded {
+                Some(url) => Verdict::Met(format!("{pushed} and PR {url} was recorded")),
+                None => {
+                    Verdict::Unmet(format!("no PR is recorded for {rb}, and checking needs gh"))
+                }
+            };
+        }
+        match self.branch_prs() {
+            Ok(prs) => match prs.iter().find(|p| p.live()) {
+                Some(p) => Verdict::Met(format!("{pushed} and PR {} is open or merged", p.url)),
+                None => Verdict::Unmet(format!("no open or merged PR from {rb}")),
+            },
             Err(e) => Verdict::Unknown(e.why.clone()),
         }
+    }
+
+    /// The branch the task's PRs come from on origin.
+    fn pr_head(&self) -> String {
+        self.remote_branch_name()
+            .unwrap_or_else(|_| self.branch.clone())
+    }
+
+    fn gh_repo(&self) -> &Result<String, PrError> {
+        self.gh_repo.get_or_init(|| {
+            origin_gh_repo(&self.repo, self.deadline).map_err(|e| pr_error("look up PRs", &e))
+        })
+    }
+
+    /// Same-repo PRs from the task's remote branch.
+    pub fn branch_pr_list(&self) -> Result<Vec<Pr>, PrError> {
+        self.branch_prs().clone()
+    }
+
+    /// Why `gh` cannot be pointed at origin, when it cannot.
+    pub fn gh_error(&self) -> Option<String> {
+        self.gh_repo().as_ref().err().map(|e| e.why.clone())
+    }
+
+    fn branch_prs(&self) -> &Result<Vec<Pr>, PrError> {
+        self.pr.get_or_init(|| {
+            let gh = self.gh_repo().as_ref().map_err(Clone::clone)?;
+            list_prs(&self.repo, gh, &self.pr_head(), self.deadline)
+                .map_err(|e| pr_error("look up PRs", &e))
+        })
+    }
+
+    fn spr_prs(&self, gh: &str, head: &str) -> Result<Vec<Pr>, PrError> {
+        if let Some(r) = self.spr.borrow().get(head) {
+            return r.clone();
+        }
+        let r =
+            list_prs(&self.repo, gh, head, self.deadline).map_err(|e| pr_error("look up PRs", &e));
+        self.spr.borrow_mut().insert(head.to_owned(), r.clone());
+        r
+    }
+
+    /// The task's PRs at `tip`: the branch's, and for each commit with a `commit-id` trailer the
+    /// one from its spr head.
+    pub fn task_prs(&self, tip: &str) -> Result<TaskPrs, PrError> {
+        let branch = self.branch_prs().as_ref().map_err(Clone::clone)?.clone();
+        let commits = self.commit_prs(tip)?;
+        Ok(TaskPrs {
+            branch,
+            commits: commits.as_ref().clone(),
+        })
+    }
+
+    /// The commits of `trunk..tip`, each with its spr PRs.
+    fn commit_prs(&self, tip: &str) -> Result<Rc<Vec<CommitPrs>>, PrError> {
+        if let Some(r) = self.prs.borrow().get(tip) {
+            return r.clone();
+        }
+        let r = self.commit_prs_uncached(tip);
+        self.prs.borrow_mut().insert(tip.to_owned(), r.clone());
+        r
+    }
+
+    fn commit_prs_uncached(&self, tip: &str) -> Result<Rc<Vec<CommitPrs>>, PrError> {
+        let fail = |why: String| PrError { why, instead: None };
+        let gh = self.gh_repo().as_ref().map_err(Clone::clone)?;
+        let trunk = self.trunk_ref().as_ref().map_err(|e| fail(e.clone()))?;
+        let commits = commit_ids(&self.repo, trunk, tip).map_err(|e| fail(format!("{e:#}")))?;
+        let spr_branch = spr_branch(&self.repo, &self.trunk);
+        let mut out = Vec::new();
+        for (sha, commit_id) in commits {
+            let prs = match &commit_id {
+                Some(id) => self.spr_prs(gh, &format!("spr/{spr_branch}/{id}"))?,
+                None => Vec::new(),
+            };
+            out.push(CommitPrs {
+                sha,
+                commit_id,
+                prs,
+            });
+        }
+        Ok(Rc::new(out))
+    }
+
+    /// Whether spr PRs cover every commit of `tip`.
+    fn spr_verdict(&self, tip: &str) -> Spr {
+        if !self.has_remote || self.offline.is_some() {
+            return Spr::NotApplicable;
+        }
+        let commits = match self.commit_prs(tip) {
+            Ok(c) => c,
+            Err(e) if e.why.contains(SPR_TOO_LONG) => return Spr::Unknown(e.why),
+            Err(_) => return Spr::NotApplicable,
+        };
+        if commits.iter().all(|c| c.commit_id.is_none()) {
+            return Spr::NotApplicable;
+        }
+        let missing: Vec<&CommitPrs> = commits.iter().filter(|c| c.covering().is_none()).collect();
+        if missing.is_empty() {
+            let urls: Vec<&str> = commits
+                .iter()
+                .filter_map(|c| c.covering().map(|p| p.url.as_str()))
+                .collect();
+            return Spr::Met(format!(
+                "each of its {} commit(s) is in an open or merged spr PR ({})",
+                commits.len(),
+                urls.join(", ")
+            ));
+        }
+        let shorts: Vec<&str> = missing
+            .iter()
+            .map(|c| &c.sha[..c.sha.len().min(7)])
+            .collect();
+        Spr::Unmet(format!(
+            "{} of {} commits has no matching spr PR ({})",
+            missing.len(),
+            commits.len(),
+            shorts.join(", ")
+        ))
+    }
+
+    /// Reuses a trunk fetch another gate already made.
+    pub fn seed_trunk(&self, r: Result<String, String>) {
+        let _ = self.trunk_ref.set(r);
+    }
+
+    /// The trunk this gate has resolved, if a check needed it.
+    pub fn trunk_if_fetched(&self) -> Option<Result<String, String>> {
+        self.trunk_ref.get().cloned()
     }
 
     /// The repo's trunk: `origin/<trunk>` freshly fetched with a remote, else the local branch.
@@ -307,6 +569,13 @@ impl Gate {
                 return Ok(format!("refs/heads/{}", self.trunk));
             }
             let tracking = format!("refs/remotes/origin/{}", self.trunk);
+            if self.offline.is_some() {
+                return if git::ref_exists(&self.repo, &tracking) {
+                    Ok(tracking)
+                } else {
+                    Err(format!("origin/{} has not been fetched", self.trunk))
+                };
+            }
             match git::fetch_by(
                 &self.repo,
                 &["fetch", "--quiet", "origin", &self.trunk],
@@ -371,6 +640,9 @@ impl Gate {
         self.remote_ref.get_or_init(|| {
             let rb = self.remote_branch_name()?;
             let full = format!("refs/remotes/origin/{rb}");
+            if self.offline.is_some() {
+                return Ok(git::ref_exists(&self.repo, &full).then_some((rb, full)));
+            }
             let spec = format!("+refs/heads/{rb}:{full}");
             match git::fetch_by(
                 &self.repo,
@@ -391,19 +663,29 @@ impl Gate {
     }
 }
 
-/// The URL of a same-repo PR from `head` that is open or merged, via `gh` (`$SR_GH`).
-fn find_pr(repo: &Path, head: &str, deadline: Option<Instant>) -> Result<Option<String>, PrError> {
-    lookup_pr(repo, head, deadline).map_err(|e| PrError {
-        why: format!("could not look up PRs with gh: {e:#}"),
+enum Spr {
+    Met(String),
+    Unmet(String),
+    Unknown(String),
+    /// No commit carries a `commit-id`, there is no origin, or the lookup failed in a way the
+    /// branch rule already reports.
+    NotApplicable,
+}
+
+const SPR_TOO_LONG: &str = "more than 20 commits; spr matching is bounded";
+
+fn pr_error(what: &str, e: &anyhow::Error) -> PrError {
+    PrError {
+        why: format!("could not {what} with gh: {e:#}"),
         instead: e
             .chain()
             .find_map(|c| c.downcast_ref::<Unusable>())
             .map(|u| u.instead),
-    })
+    }
 }
 
-fn lookup_pr(repo: &Path, head: &str, deadline: Option<Instant>) -> Result<Option<String>> {
-    let gh_repo = origin_gh_repo(repo, deadline)?;
+/// Same-repo PRs, in any state, whose head branch is `head`, via `gh` (`$SR_GH`).
+fn list_prs(repo: &Path, gh_repo: &str, head: &str, deadline: Option<Instant>) -> Result<Vec<Pr>> {
     let mut cmd = Command::new(gh_bin());
     cmd.current_dir(repo).env("GH_PROMPT_DISABLED", "1").args([
         "pr",
@@ -414,7 +696,7 @@ fn lookup_pr(repo: &Path, head: &str, deadline: Option<Instant>) -> Result<Optio
         "--state",
         "all",
         "--json",
-        "number,state,url,isCrossRepository",
+        "number,state,url,isCrossRepository,headRefOid",
         "--limit",
         "20",
     ]);
@@ -429,15 +711,91 @@ fn lookup_pr(repo: &Path, head: &str, deadline: Option<Instant>) -> Result<Optio
     let prs = prs.as_array().context("gh pr list did not print a list")?;
     Ok(prs
         .iter()
-        .find(|p| {
-            p.get("isCrossRepository").and_then(Value::as_bool) == Some(false)
-                && matches!(
-                    p.get("state").and_then(Value::as_str),
-                    Some("OPEN" | "MERGED")
-                )
+        .filter(|p| p.get("isCrossRepository").and_then(Value::as_bool) == Some(false))
+        .filter_map(|p| {
+            Some(Pr {
+                number: p.get("number")?.as_i64()?,
+                state: p.get("state")?.as_str()?.to_owned(),
+                url: p.get("url")?.as_str()?.to_owned(),
+                head_oid: p
+                    .get("headRefOid")
+                    .and_then(Value::as_str)
+                    .map(str::to_ascii_lowercase),
+            })
         })
-        .and_then(|p| p.get("url").and_then(Value::as_str))
-        .map(str::to_owned))
+        .collect())
+}
+
+/// The commits of `trunk..tip`, oldest first, each with its `commit-id` trailer.
+fn commit_ids(repo: &Path, trunk: &str, tip: &str) -> Result<Vec<(String, Option<String>)>> {
+    let trunk_sha = raw_commit(repo, trunk)?;
+    let tip_sha = raw_commit(repo, tip)?;
+    let scratch = Scratch::new(repo)?;
+    let max = format!("--max-count={}", SPR_MAX_COMMITS + 1);
+    let (_, list) = scratch.git(
+        &[
+            "rev-list",
+            "--reverse",
+            &max,
+            &format!("{trunk_sha}..{tip_sha}"),
+        ],
+        &[0],
+    )?;
+    let shas: Vec<&str> = list.lines().collect();
+    let msg = tempfile::NamedTempFile::new().context("creating a scratch file")?;
+    let mut out = Vec::new();
+    for sha in shas {
+        let (_, body) = scratch.git(&["log", "-1", "--format=%B", sha], &[0])?;
+        std::fs::write(msg.path(), format!("{body}\n"))?;
+        let path = msg.path().to_string_lossy().into_owned();
+        let (_, trailers) = scratch.git(&["interpret-trailers", "--parse", &path], &[0])?;
+        out.push((sha.to_owned(), commit_id_of(&trailers)));
+    }
+    // Only an spr stack is bounded; a long branch with no `commit-id` is not one.
+    if out.len() > SPR_MAX_COMMITS && out.iter().any(|(_, id)| id.is_some()) {
+        bail!("{SPR_TOO_LONG}");
+    }
+    Ok(out)
+}
+
+/// The `commit-id` of `git interpret-trailers --parse` output: the last such trailer, key
+/// matched case-blind, value 8 to 40 hex digits, lowercased.
+fn commit_id_of(trailers: &str) -> Option<String> {
+    trailers.lines().rev().find_map(|l| {
+        let (key, value) = l.split_once(':')?;
+        let value = value.trim();
+        (key.trim().eq_ignore_ascii_case("commit-id")
+            && (8..=40).contains(&value.len())
+            && value.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| value.to_ascii_lowercase())
+    })
+}
+
+/// The branch spr pushes under: `githubBranch` of `<repo>/.spr.yml`, else the trunk.
+fn spr_branch(repo: &Path, trunk: &str) -> String {
+    let named = || -> Option<String> {
+        let mut text = String::new();
+        std::fs::File::open(repo.join(".spr.yml"))
+            .ok()?
+            .take(64 * 1024 + 1)
+            .read_to_string(&mut text)
+            .ok()?;
+        if text.len() > 64 * 1024 {
+            return None;
+        }
+        let value = text.lines().find_map(|l| l.strip_prefix("githubBranch:"))?;
+        let value = value.split(" #").next()?.trim().trim_matches(['"', '\'']);
+        let plain = |c: char| c.is_ascii_alphanumeric() || "._-/".contains(c);
+        let valid = !value.is_empty()
+            && value.chars().all(plain)
+            && !value.contains("..")
+            && !value.contains("//")
+            && !value.starts_with(['-', '.', '/'])
+            && !value.ends_with(['.', '/'])
+            && !value.ends_with(".lock");
+        valid.then(|| value.to_owned())
+    };
+    named().unwrap_or_else(|| trunk.to_owned())
 }
 
 fn gh_bin() -> std::ffi::OsString {
@@ -725,6 +1083,59 @@ mod tests {
             Vec::new(),
             None,
         )
+    }
+
+    #[test]
+    fn commit_id_trailer_is_parsed_case_blind_without_a_space() {
+        assert_eq!(
+            commit_id_of("commit-id:b6454656").as_deref(),
+            Some("b6454656")
+        );
+        assert_eq!(
+            commit_id_of("Signed-off-by: x\nCommit-Id: ABCDEF12").as_deref(),
+            Some("abcdef12")
+        );
+        for bad in [
+            "commit-id: zzzzzzzz",
+            "commit-id: abc123",
+            "commit-id:",
+            "other: abcdef12",
+            &format!("commit-id: {}", "a".repeat(41)),
+        ] {
+            assert_eq!(commit_id_of(bad), None, "{bad}");
+        }
+        // The real pipeline: git normalises `commit-id:b6454656`, and the parse reads it.
+        let dir = tempfile::tempdir().unwrap();
+        let msg = dir.path().join("m");
+        std::fs::write(&msg, "subject\n\nbody\n\ncommit-id:b6454656\n").unwrap();
+        let parsed = git_in(
+            dir.path(),
+            &["interpret-trailers", "--parse", msg.to_str().unwrap()],
+        );
+        assert_eq!(commit_id_of(&parsed).as_deref(), Some("b6454656"));
+    }
+
+    #[test]
+    fn spr_yml_falls_back_to_the_trunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        assert_eq!(spr_branch(repo, "main"), "main", "missing file");
+        let write = |t: &str| std::fs::write(repo.join(".spr.yml"), t).unwrap();
+        write("githubRepoOwner: a\ngithubRepoName: b\n");
+        assert_eq!(spr_branch(repo, "main"), "main", "no key");
+        write("githubBranch: develop\n");
+        assert_eq!(spr_branch(repo, "main"), "develop");
+        write("githubRepoName: b\ngithubBranch: \"release/1.0\" # note\n");
+        assert_eq!(spr_branch(repo, "main"), "release/1.0");
+        for bad in ["a..b", "-x", "a b", "a//b", "x.lock", "", "a;b"] {
+            write(&format!("githubBranch: {bad}\n"));
+            assert_eq!(spr_branch(repo, "main"), "main", "{bad:?}");
+        }
+        write(&format!(
+            "# {}\ngithubBranch: develop\n",
+            "x".repeat(70 * 1024)
+        ));
+        assert_eq!(spr_branch(repo, "main"), "main", "oversized file");
     }
 
     #[test]
