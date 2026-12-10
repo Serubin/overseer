@@ -45,3 +45,5 @@ a { color: inherit; }
   border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; cursor: pointer; }
 .toggle[aria-pressed="true"] { color: var(--fg); border-color: var(--muted); }
 .sr-pending .card[data-closed] { display: none; }
+.chip-clean { background: transparent; border: 1px solid var(--line); }
+.cleanup-hint { margin: 0 0 .5rem; font-size: .85em; opacity: .85; }

@@ -61,6 +61,7 @@ pub(crate) fn ignored(wt: &Path) -> Result<Vec<String>> {
     let status = git::run(
         wt,
         &[
+            "--no-optional-locks",
             "status",
             "--porcelain=v1",
             "-z",

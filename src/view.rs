@@ -37,6 +37,10 @@ pub struct TaskRow {
     pub last_worker: Option<WorkerRow>,
     /// Id of the `done`/`canceled` event that closed the task; `None` while it is open.
     pub closed_event_id: Option<i64>,
+    /// Whether cleanup would now remove this closed task's worktree and branch, from the
+    /// offline hint (D-25); `None` when it holds neither or has not been checked.
+    pub cleanup_eligible: Option<bool>,
+    pub cleanup_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -110,6 +114,8 @@ pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow
                     running_workers,
                     last_worker: last_worker(conn, id)?,
                     closed_event_id,
+                    cleanup_eligible: None,
+                    cleanup_hint: None,
                 })
             },
         )

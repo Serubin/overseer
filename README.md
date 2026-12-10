@@ -652,6 +652,8 @@ models with different prices.
 sr task done T-1 --reason "merged #42"
 sr task cancel T-1 --reason "superseded by T-3"
 sr task cleanup T-1          # retry cleanup on a done or canceled task
+sr task cleanup --all        # every done or canceled task of the workspace that has something left
+sr task sweep [--apply]      # open tasks whose PRs merged or closed, or whose work landed
 ```
 
 Both close the task first, then clean up after it (D-12). Cleanup never stops the task from
@@ -662,8 +664,9 @@ closing. The steps run in order:
    answers `released`. If any other worker may still be running, Orca answers a reported
    worker's release with `release_pending` (it will auto-release) or `retained` (it never
    will: a user took the terminal over, or a later attempt reused it), or Orca's worker list
-   cannot be read, nothing else runs. Close a `retained` worker's terminal, then rerun with
-   `--worker-ended`; see below.
+   cannot be read, nothing else runs. A worker whose terminal Orca shows ended or stale counts
+   as ended when sr finds no process of it (D-25, below); otherwise close its terminal and
+   rerun with `--worker-ended`.
 2. **Worktree:** `git worktree remove` without `--force`.
 3. **Build output:** when the worktree is still there, whatever kept it, delete its ignored
    build output (`target/`, `node_modules/`, `dist/` and the other directories listed under
@@ -691,9 +694,13 @@ on purpose (the step is `skipped`, and the command exits 0) when:
   deleted;
 - a nested or bare git repo sits under an ignored path (a `build/_deps/<dep>` checkout, say);
 - any worker that has not reported `worker_done` may still be running, including one Orca
-  answers with a stale terminal handle until you pass `--worker-ended`;
-- Orca answers a reported worker's release with `release_pending`, or with `retained` and
-  you have not yet closed its terminal and reran with `--worker-ended`;
+  answers with a stale terminal handle when sr's process probe cannot prove it gone, until you
+  pass `--worker-ended`;
+- a process of a worker is still running (its environment has the terminal's handle, or its
+  working directory is in the worktree); `--worker-ended` does not cover it;
+- Orca answers a reported worker's release with `release_pending`, or with `retained` or
+  `release_unknown` when the probe cannot prove the worker gone and you have not yet passed
+  `--worker-ended`;
 - automatic done detection closed a build or debug task, and the worktree's `HEAD` or the
   branch tip is no longer the commit the passing validation checked. (It only closes such a
   task at that commit; if the tip has moved, it records `head_moved` and leaves the task
@@ -743,41 +750,122 @@ A reader that goes away never stops a command: a closed pipe (`sr task cancel T-
 every command exit 1 once it has finished; stderr says which kind it was:
 
 - A command that changes state (`init`, `repo set`, `task add`, `start`, `advance`, `done`,
-  `cancel`, `cleanup`, `plan submit`, `plan approve`, `plan request-changes`,
+  `cancel`, `cleanup`, `sweep --apply`, `plan submit`, `plan approve`, `plan request-changes`,
   `review submit`, `validate submit`, `answer`, `note`, `gc` without `--dry-run`) prints
   `` sr: `sr task cancel` completed; only its output was lost ``. It did run: check
   `sr task show T-1` instead of running it again.
-- A read-only command (`task list`, `task show`, `plan status`, `plan show`, `questions`,
+- A read-only command (`task list`, `task show`, `task sweep`, `plan status`, `plan show`, `questions`,
   `repo show`, `gc --dry-run`, `ui`) prints `` sr: `sr task list` lost its output ``, and is safe to run
   again. An automatic done it made on the way is not repeated.
 
 A command that failed reports its own error instead, never "completed". Stderr write errors
 of any kind are ignored.
 
-A worker Orca no longer reports blocks cleanup, because Orca forgetting a dispatch does not
-prove the worker ended. Check that it has (close a leftover terminal with the `orca terminal
-close --terminal <handle>` the event names), then rerun with `--worker-ended`. The flag
-overrides only these cases: a terminal Orca answers as `terminal_handle_stale`, a terminal
-Orca shows as ended (disconnected, with an exit cause such as `operator_close`), and an
-attempt with no recorded terminal. A terminal Orca still shows live or detached, or any other
-Orca error, keeps blocking.
+#### When a worker counts as ended (D-25)
 
-A worker that reported `worker_done` but whose release Orca answers `retained` (any reason:
-`ownership_transferred`, `user_takeover`, `user_kept`, `user_requested`, `external_terminal`,
-`identity_unproven`, `no_owned_resource`) never auto-releases. Close its terminal, then rerun
-with `--worker-ended`: sr asks Orca about the terminal (the recorded one, or the one
-`worker-show` names), and clears the worker only when it is ended or stale. Without the flag
-sr makes no extra Orca call and the message says to close the terminal and rerun. `release_pending`
-still waits for Orca. Each override is recorded as a `worker_ended_confirmed` event; pass the
-flag only once you know the worker is gone.
+Orca cannot prove that the processes of a worker's terminal are gone, so sr looks itself. On
+Linux it scans `/proc` once per command for processes of your user that carry
+`ORCA_TERMINAL_HANDLE=<the worker's terminal>` in their environment, or whose working directory
+is the task's worktree or below it. The processes of the sccache binary sr sets up for Rust
+workers are ignored. The scan proves absence only when it can see Orca's terminal processes: it
+must find a process (sr's own counts) whose `ORCA_RUNTIME_SOURCE_INCARNATION` is the runtime id
+Orca's `terminal show` answered with. Run `sr` in an Orca terminal of the same runtime; from
+another host, PID namespace or a `hidepid` mount the probe is inconclusive.
 
-One case needs no flag for the build output (D-23). A worker that reported `succeeded` whose
-`retained` terminal Orca already shows ended (disconnected, with an exit cause) no longer stops
-the `build` step: the `terminals` step is `skipped` with the reason, `worktree`, `branch` and
-`trust` are `skipped` ("only build output is reclaimed"), and the build output goes, including
-the task's target directory. The worktree and branch stay, and `--worker-ended` still gives
-the full cleanup. A `failed` outcome, a stale handle, a live or detached terminal and an Orca
-error keep today's hold on everything.
+A worker counts as ended, without `--worker-ended`, when Orca shows its terminal ended
+(disconnected, with an exit cause such as `operator_close`) or stale and the probe finds no
+process, in these cases, for a `succeeded` and a `failed` worker alike:
+
+- Orca answers the worker's release with `retained` (any reason: `ownership_transferred`,
+  `user_takeover`, `user_kept`, `user_requested`, `external_terminal`, `identity_unproven`,
+  `no_owned_resource`);
+- Orca answers it with `release_unknown` (the recorded terminal no longer resolves);
+- Orca no longer knows the dispatch (`dispatch_not_found`);
+- Orca reports the dispatch `abandoned`.
+
+The proof is recorded as a `worker_ended_proven` event from `sr`. sr never closes a terminal
+Orca keeps for you: the step names `orca terminal close --terminal <handle>` so you can tidy
+the tab.
+
+A **process the probe finds blocks cleanup, and `--worker-ended` does not clear it**: the hold
+names each pid. A live or detached terminal and any other Orca error keep blocking as well.
+When the probe is inconclusive, the old rules apply and the hold says why:
+
+- `--worker-ended` clears a terminal Orca shows ended or stale, and an attempt with no recorded
+  terminal; each use is recorded as a `worker_ended_confirmed` event. Pass it only once you
+  know the worker is gone.
+- A worker that reported `succeeded` whose `retained` terminal Orca shows ended still lets the
+  build output go (D-23): `worktree`, `branch` and `trust` are `skipped` ("only build output is
+  reclaimed"), and the task's target directory goes too.
+- `release_pending` still waits for Orca.
+
+A long-running daemon a worker started (a Gradle or Bazel server) keeps its worktree as its
+working directory and so blocks cleanup until it exits; the hold names it. A process that
+clears its environment and leaves the worktree is not seen.
+
+#### Clean up a whole workspace
+
+```sh
+sr task cleanup --all [--confirm-workspace <workspace>]
+```
+
+Runs the cleanup above for every done or canceled task of the workspace that still has a
+worktree, a branch or an unreleased worker, then prints a summary:
+
+```
+summary  12 tasks: 9 cleaned up, 3 kept; 40 done or canceled task(s) had nothing left
+  T-49  removed worktree, branch, trust; build 13.2 GB
+  T-70  kept: worker ctx_2e5aaabb9026 ... rerun `sr task cleanup T-70 --worker-ended`
+  T-41  kept on request (--keep-worktree); run `sr task cleanup T-41` to remove it
+```
+
+It conflicts with a task id, `--worker-ended` (that confirmation is per task) and
+`--keep-worktree`, and it is refused from a worker. A task whose worktree step was skipped for
+`--keep-worktree` is left alone; run `sr task cleanup T-n` without the flag to lift that. The
+exit status is 1 when any step failed. Nothing runs it on a schedule: removing worktrees stays
+a command you choose to run, and `sr task list` tells you when (below).
+
+`sr task list` marks closed tasks that still hold a worktree or branch and that cleanup would
+now remove with `CLEAN`, and ends with `3 kept worktrees can now be cleaned up: run `sr task
+cleanup --all``. The check uses no network, Orca call or worktree write: it reads refs as last
+fetched, judges the `pr` rule only by a recorded PR, and runs the process probe with sr's own
+runtime id. Results are cached for 300 s; a listing re-checks the oldest within 1 s
+(`SR_HINT_BUDGET_MS`), and the rest show their cached result with its age, or `not checked
+yet`. `--json` adds `cleanup_eligible` and `cleanup_hint`. `sr ui` shows the cache only, as a
+chip on a card and a line above the done lane. The hint is advisory: cleanup asks Orca again.
+
+A worktree you removed yourself is not a dead end: with it gone, cleanup finishes the branch
+and trust steps, and drops git's stale registration of it (`git worktree prune`) when it is the
+only stale one; if others are stale too it names the command and prunes nothing.
+
+#### Mark merged tasks done
+
+```sh
+sr task sweep                # list; changes nothing
+sr task sweep --apply        # mark merged and landed tasks done, then clean them up
+```
+
+Coordinator only. For each open task of the workspace with a branch it looks up the task's PRs
+with `gh` (no budget): those from its remote branch, and for each commit with a `commit-id:`
+trailer the `git spr` PR from `spr/<branch>/<commit-id>`. It prints one line per task:
+`merged` (the branch's PR, or every spr PR, merged), `landed` (the work is on the trunk,
+whatever gh says), `partly merged (n of m spr PRs)`, `closed (not merged)`, `open`, `no PR` or
+`lookup failed: <why>`. `--apply` marks the merged and landed ones done (reason `sweep: ...`,
+`pr_url` set) and runs their cleanup with the repo's done-when rule, so a task marked done may
+still keep its worktree, and the summary says why. It skips a task that is in progress,
+waiting or needs attention (run `sr task done` once settled) and a merged task whose branch has
+commits after the PR's merged head. It never cancels: a closed PR may be superseded or
+reopened, so the line names `sr task cancel T-n --reason "..."`. Unlike automatic done
+detection, it may mark a pipeline task done at any stage.
+
+#### `git spr` and the `pr` rule
+
+`git spr` pushes each commit as its own PR from `spr/<branch>/<commit-id>` (the branch is
+`githubBranch` of the repo's `.spr.yml`, else the trunk) and deletes that branch when the PR
+merges. The `pr` rule is also met when every commit of the task (at most 20) carries a
+`commit-id:` trailer and has an open or merged same-repo PR from its head whose head commit is
+exactly that commit. An amended commit, or one without a trailer, is not covered. An unmet
+verdict names both the remote reason and the landed one.
 
 ### Reclaim disk space
 
@@ -1057,4 +1145,5 @@ explicit `--port` fails if that port is taken.
 | `SR_DETECT_MAX` | tasks automatic done detection checks per command (default 2; 0 turns it off) |
 | `SR_DETECT_BUDGET_MS` | network and Orca time for those checks and their automatic cleanups, per command, in ms (default 4000) |
 | `SR_DETECT_TTL_SECS` | how long a check result is reused, in seconds (default 120, 300 after a failure) |
+| `SR_HINT_BUDGET_MS` | time `sr task list` spends re-checking which closed tasks cleanup would now remove, in ms (default 1000) |
 | `SR_PANIC_LOG` | debugging: file each panic message is appended to (never truncated) as well as stderr, for when stderr is closed; the tests use it |

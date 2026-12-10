@@ -265,6 +265,9 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-13 in part: steps 2 and 3 test the repo's `done_when` rule instead of
   landed only, and step 1 releases a worker that reported `worker_done` even while its
   terminal is live. Every other rule here stands.
+- **Superseded by:** D-25 in part: a worker Orca forgot, or reports `abandoned`, needs
+  `--worker-ended` only when sr's process probe cannot prove that none of its processes is
+  left; a process the probe finds blocks even with the flag.
 
 ## D-13: Per-repo "done when", automatic done, releasing reported workers
 
@@ -348,6 +351,12 @@ except to add a `Superseded by` line.
   `head_moved` and leaves it open, since the stored `ready` is checked against HEAD only by
   `sr task show` and `advance`. Its cleanup then removes the worktree and deletes the
   branch only at that validated commit. A manual `sr task done` is unaffected.
+- **Superseded by:** D-25 in part: a reported worker whose terminal Orca keeps (`retained`),
+  or cannot resolve (`release_unknown`), no longer needs `--worker-ended` when the process
+  probe finds no process of the worker.
+- **Superseded by:** D-25 in part: the `pr` rule is also met when every commit of the task is
+  in an open or merged `git spr` PR whose head is exactly that commit, and an unmet verdict
+  names the landed reason as well as the remote one.
 
 ## D-14: Plan, review and validation-gate pipeline for build and debug tasks
 
@@ -974,6 +983,9 @@ except to add a `Superseded by` line.
   rounds; deleting in `sccache_dir`, `/mnt/cache/bazel` or under the root other than a task's
   recorded leaf; creating the root; installing sccache or the timer; background deletion, a
   lock against concurrent starts and `--json` for gc; recording or discovering the Orca path.
+- **Superseded by:** D-25 in part: a retained terminal that Orca shows ended is cleaned up
+  in full, and not only of build output, when the process probe finds no process of the worker.
+  Build output only stays the result when the probe cannot tell.
 
 ## D-24: Reviewers check the work against the user's decisions, mined from the chat
 
@@ -1062,3 +1074,82 @@ except to add a `Superseded by` line.
   before approval; the log for the planner, builder, validator or doc reviewers (D-18);
   sandboxing a reviewer from transcripts; chats `sr` never saw a command from; redacting
   secrets inside a decision.
+
+## D-25: Cleanup proves a worker ended, sweeps merged tasks and cleans a workspace in bulk
+
+- **Date:** 2026-12-10
+- **Decision:** Supersedes in part D-12, D-13 and D-23 (see their `Superseded by` lines). T-105
+  takes the cleanup half of T-94's addendum; T-94 keeps recording an answer whose asker is
+  gone.
+  - **Process probe.** `procs::scan` reads `/proc` once per command (Linux only; elsewhere
+    every probe is inconclusive and nothing changes). A same-uid, non-zombie process other than
+    sr matches a worker when its environment holds `ORCA_TERMINAL_HANDLE=<handle>` as a whole
+    entry, or its working directory is the worktree or below it (compared by path component,
+    after `canonicalize`, with a ` (deleted)` suffix stripped). An environment over 2 MiB
+    counts as a match for every handle. The processes of the sccache binary sr configures for
+    workers are ignored: its shared server inherits the first worker's handle and outlives it.
+    Absence is only evidence when the scan saw a process whose environment has
+    `ORCA_RUNTIME_SOURCE_INCARNATION=<the `_meta.runtimeId` of Orca's answer for that
+    terminal>`; sr's own process counts, so sr must run inside the runtime it asks. Otherwise
+    the probe is inconclusive.
+  - **`terminals` step.** For a reported worker whose `worker-release` answers `retained` or
+    fails with `release_unknown`, a worker Orca no longer knows (`dispatch_not_found`) and one
+    it reports `abandoned`: the terminal shown ended (`connected: false` with an `exitCause`)
+    or stale, with no process found, counts as ended and records `worker_ended_proven` (actor
+    `sr`). A process found blocks and is not cleared by `--worker-ended`, which still clears
+    what sr cannot see (inconclusive probe, terminal ended or stale). A live or detached
+    terminal and an Orca error block as before. `succeeded` and `failed` outcomes are treated
+    alike, and a failed `worker-release` other than `release_unknown` is still an error. Without
+    proof, a retained terminal of a `succeeded` worker keeps D-23's build-output-only result.
+  - **Retained terminals are never closed by sr.** The terminal may be the user's Orca or
+    Orca Mobile tab. Every hold and every cleared retained terminal prints
+    `orca terminal close --terminal <handle>`; sr passes no `close` to Orca.
+  - **`pr` rule and git spr.** `git spr` puts each commit up as its own PR from
+    `spr/<branch>/<commit-id>`, a head it deletes on merge, and the commit carries a
+    `commit-id:` trailer. The rule is also met when every commit of `trunk..tip` (at most 20)
+    has a `commit-id` and an open or merged same-repo PR from that head whose `headRefOid` is
+    exactly that commit. `<branch>` is `githubBranch` of the repo's `.spr.yml` (a plain line,
+    at most 64 KiB, a valid branch name), else the trunk. A commit without a trailer, or with a
+    PR for another commit, is uncovered and keeps the work.
+  - **`sr task sweep [--apply]`.** Coordinator only. Lists open tasks of the workspace with a
+    branch as `merged`, `landed`, `partly merged`, `closed (not merged)`, `open`, `no PR` or
+    `lookup failed`. `--apply` marks merged and landed tasks done (a `done` event from `sr`
+    starting `sweep:`, `pr_url` set) and runs the normal cleanup with the repo's rule. It skips
+    tasks that are in progress, waiting or need attention, and a merged task whose branch has
+    commits after the merged PR's head. It never cancels a task. Unlike D-13's automatic done
+    it may close a pipeline task at any stage, because it is an explicit command.
+  - **`sr task cleanup --all`.** Cleans up every done or canceled task of the workspace that
+    has a worktree, branch or unreleased worker left, then prints what was removed and what was
+    kept and why. A task whose latest worktree step was skipped for `--keep-worktree` is left
+    alone and listed; `sr task cleanup T-n` without the flag lifts it. It refuses
+    `--worker-ended`, `--keep-worktree` and a task id, and refuses worker context.
+  - **List and UI hint.** Migration 0014 adds `cleanup_hint`. `sr task list` re-checks, oldest
+    first within 1 s (`SR_HINT_BUDGET_MS`), cached checks older than 300 s without network, Orca
+    calls or writes to a worktree, and marks tasks cleanup would now remove with `CLEAN` and a
+    footer naming `sr task cleanup --all`. `--json` adds `cleanup_eligible` and
+    `cleanup_hint`. `sr ui` shows the cache and never checks.
+  - **Worktrees removed by hand.** The `worktree` step prunes git's stale registration of a
+    missing worktree when it is the only stale one, and otherwise names `git worktree prune`;
+    the branch and trust steps then finish.
+- **Why:** In sanic-review, seven tasks sat under retained terminals sr could never prove ended,
+  two under a `release_unknown` that `--worker-ended` did not even clear, and three merged PRs
+  were never marked done; the dual-write worktrees leaked because spr PRs are invisible to a
+  lookup by `sr/t-<n>` and cleanup ran only once, at close. Orca cannot prove a terminal's
+  processes are gone, and sr had no evidence of its own, so every case fell back to the
+  coordinator's word.
+- **Trade-offs accepted:** One more `/proc` pass per command that releases a worker, and one
+  per `task list` that re-checks. A long-running daemon a worker left behind (a Gradle server)
+  blocks cleanup until its owner stops it. The list hint is advisory: cleanup asks Orca again.
+  A long spr stack can exceed automatic detection's 4 s budget and stay `unknown`; the sweep has
+  no budget.
+- **Threat model:** Workers and the user share a uid (D-23). The probe guards against sr's own
+  wrong conclusions and Orca's unprovable records, not a hostile same-uid process: one that
+  clears its environment and leaves the worktree, or makes itself non-dumpable, escapes it. A
+  process of another uid is never looked at. Calibration proves this `/proc` sees Orca's
+  runtime, not every process of a terminal; a terminal in a separate PID namespace would
+  escape. A worker started between the probe and the removal is D-21's accepted race.
+- **Out of scope:** sr closing, killing or releasing anything the user owns; cancelling a task
+  whose PR closed; network PR lookups in `sr task list`, the UI or automatic done; free-text PR
+  search; spr setups other than `git spr`; probes other than Linux's; running cleanup on a
+  schedule; T-94's `sr answer`; investigation directories in worktrees and Bazel `bazel-*`
+  symlinks (their own tasks).

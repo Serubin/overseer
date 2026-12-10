@@ -32,6 +32,7 @@ case "$1 $2" in
   "orchestration worker-release")
     if [ -f "$FAKE_DIR/release_sleep" ]; then sleep "$(cat "$FAKE_DIR/release_sleep")"; fi
     if [ -f "$FAKE_DIR/release_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
+    if [ -f "$FAKE_DIR/release_unknown" ]; then echo '{"ok":false,"error":{"code":"release_unknown","message":"The recorded terminal no longer resolves; whether its process is gone cannot be proven."}}'; exit 1; fi
     reason=""
     if [ -f "$FAKE_DIR/release_reason" ]; then reason=",\"reason\":\"$(cat "$FAKE_DIR/release_reason")\""; fi
     printf '{"ok":true,"result":{"dispatchId":"%s","state":"%s"%s}}\n' "$4" "$(cat "$FAKE_DIR/release_state" 2>/dev/null || echo released)" "$reason" ;;
@@ -56,13 +57,17 @@ case "$1 $2" in
     if [ -f "$FAKE_DIR/worker_show_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
     term=""
     if [ -f "$FAKE_DIR/worker_terminal" ]; then term=",\"terminal\":\"$(cat "$FAKE_DIR/worker_terminal")\""; fi
-    printf '{"ok":true,"result":{"state":"ready","liveness":"live"%s}}\n' "$term" ;;
+    wstate=ready
+    if [ -f "$FAKE_DIR/worker_abandoned" ]; then wstate=abandoned; fi
+    printf '{"ok":true,"result":{"state":"%s","liveness":"live"%s}}\n' "$wstate" "$term" ;;
   "terminal show")
+    meta=""
+    if [ -f "$FAKE_DIR/runtime_id" ]; then meta=",\"_meta\":{\"runtimeId\":\"$(cat "$FAKE_DIR/runtime_id")\"}"; fi
     if [ -f "$FAKE_DIR/terminal_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
-    if [ -f "$FAKE_DIR/terminal_gone" ]; then echo '{"ok":false,"error":{"code":"terminal_handle_stale","message":"terminal_handle_stale"}}'; exit 1; fi
-    if [ -f "$FAKE_DIR/terminal_closed" ]; then echo '{"ok":true,"result":{"terminal":{"handle":"'"$4"'","connected":false,"writable":false,"orphaned":true,"exitCause":{"kind":"operator_close"}}}}'; exit 0; fi
-    if [ -f "$FAKE_DIR/terminal_detached" ]; then echo '{"ok":true,"result":{"terminal":{"handle":"'"$4"'","connected":false}}}'; exit 0; fi
-    echo '{"ok":true,"result":{"terminal":{"handle":"'"$4"'","connected":true}}}' ;;
+    if [ -f "$FAKE_DIR/terminal_gone" ]; then echo '{"ok":false,"error":{"code":"terminal_handle_stale","message":"terminal_handle_stale"}'"$meta"'}'; exit 1; fi
+    if [ -f "$FAKE_DIR/terminal_closed" ]; then echo '{"ok":true,"result":{"terminal":{"handle":"'"$4"'","connected":false,"writable":false,"orphaned":true,"exitCause":{"kind":"operator_close"}}}'"$meta"'}'; exit 0; fi
+    if [ -f "$FAKE_DIR/terminal_detached" ]; then echo '{"ok":true,"result":{"terminal":{"handle":"'"$4"'","connected":false}}'"$meta"'}'; exit 0; fi
+    echo '{"ok":true,"result":{"terminal":{"handle":"'"$4"'","connected":true}}'"$meta"'}' ;;
   "orchestration worker-start")
     if [ -f "$FAKE_DIR/fail_terminal" ]; then
       case " $* " in *" --terminal "*)
@@ -119,6 +124,10 @@ if [ -f "$FAKE_DIR/gh_sleep" ]; then
   i=$(( $(cat "$FAKE_DIR/gh_sleep") * 10 ))
   while [ "$i" -gt 0 ] && kill -0 "$PPID" 2>/dev/null; do sleep 0.1; i=$((i - 1)); done
 fi
+prev=""; head=""
+for a in "$@"; do [ "$prev" = "--head" ] && head="$a"; prev="$a"; done
+per=$(printf '%s' "$head" | tr '/' '_')
+if [ -f "$FAKE_DIR/prs_$per.json" ]; then cat "$FAKE_DIR/prs_$per.json"; exit 0; fi
 if [ -f "$FAKE_DIR/prs.json" ]; then cat "$FAKE_DIR/prs.json"; exit 0; fi
 echo "fake gh: not authenticated" >&2; exit 4
 "#;
@@ -310,6 +319,12 @@ impl Env {
             .env_remove("ORCA_WORKTREE_ID")
             .env_remove("ORCA_TERMINAL_HANDLE")
             .env_remove("ORCA_CLI_COMMAND");
+        // A run inside a real Orca terminal must not leak its identity into the probe.
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_some_and(|k| k.starts_with("ORCA_")) {
+                cmd.env_remove(k);
+            }
+        }
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -2769,9 +2784,10 @@ fn unpushed_commit_keeps_the_work_when_done_when_pushed() {
     git(&wt, &["commit", "-q", "--allow-empty", "-m", "later"]);
     env.sr(&["task", "done", "T-1"]);
     let w = step(&env, "worktree");
+    assert!(w.contains("is not on origin/sr/t-1; "), "{w}");
     assert!(
-        w.contains("is not on origin/sr/t-1 (done when pushed)"),
-        "{w}"
+        w.contains("whose changes are not on origin/main (done when pushed)"),
+        "an unmet verdict names the landed reason too: {w}"
     );
     assert!(wt.is_dir());
     assert!(branch_exists(&env, "sr/t-1"));
@@ -10711,4 +10727,1011 @@ fn user_decisions_cache_and_failure() {
         2,
         "the builder and the reviewer started"
     );
+}
+
+// ---- process probe (D-25) -------------------------------------------------------------------
+
+/// A runtime id of this test alone: parallel tests share `/proc`, so a shared id would let one
+/// test's calibrated `sr` vouch for another's.
+fn runtime_of(env: &Env) -> String {
+    format!("rt_{}", env.root.file_name().unwrap().to_str().unwrap())
+}
+
+/// Orca's answers carry this test's runtime id; `sr_cal` runs `sr` inside that runtime.
+fn calibrate(env: &Env) {
+    fs::write(env.root.join("runtime_id"), runtime_of(env)).unwrap();
+}
+
+impl Env {
+    /// `sr` in the repo with the environment of a process inside Orca's runtime.
+    fn sr_cal(&self, args: &[&str]) -> Output {
+        let rt = runtime_of(self);
+        self.sr_in(
+            &self.repo,
+            args,
+            &[("ORCA_RUNTIME_SOURCE_INCARNATION", &rt)],
+        )
+    }
+}
+
+/// A `sleep` kept alive for a test, killed on drop.
+struct Sleeper(std::process::Child);
+
+impl Sleeper {
+    fn spawn(handle: Option<&str>, cwd: &Path) -> Sleeper {
+        let mut c = Command::new("sleep");
+        c.arg("60")
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(h) = handle {
+            c.env("ORCA_TERMINAL_HANDLE", h);
+        }
+        Sleeper(c.spawn().unwrap())
+    }
+
+    fn kill(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// `reported_task` for a worker that reported `failed`.
+fn reported_failed_task(env: &Env, terminal: &str) -> PathBuf {
+    let wt = reported_task(env, Some(terminal));
+    env.set_inbox(json!([{"id": "msg_d", "run_id": "run_fake", "type": "worker_done",
+        "from_handle": "term_x", "to_handle": "run:run_fake", "subject": "failed", "body": "no",
+        "created_at": "2026-11-20T11:00:00Z",
+        "payload": json!({"taskId": "task_fake1", "dispatchId": "ctx_fake1", "outcome": "failed"}).to_string()}]));
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+        "state": "failed", "liveness": "live", "terminal": terminal}]));
+    wt
+}
+
+fn assert_cleaned(env: &Env, wt: &Path) {
+    assert!(!wt.exists(), "{:?}", steps(env, "worktree"));
+    assert!(!branch_exists(env, "sr/t-1"));
+    assert_untrusted(env, wt);
+}
+
+#[test]
+fn retained_ended_terminal_with_no_process_is_cleaned_up_without_worker_ended() {
+    let env = setup(false);
+    let wt = reported_task(&env, Some("term_probe_a"));
+    retain(&env, "ownership_transferred");
+    fs::write(env.root.join("terminal_closed"), "").unwrap();
+    calibrate(&env);
+
+    ok(&env.sr_cal(&["task", "done", "T-1"]));
+    assert_cleaned(&env, &wt);
+    let proven = events_of(&env, "T-1", "worker_ended_proven");
+    assert_eq!(proven.len(), 1, "{proven:?}");
+    assert!(
+        proven[0].contains("term_probe_a has ended (operator_close)"),
+        "{proven:?}"
+    );
+    assert!(
+        proven[0].contains("scanned; Orca runtime rt_"),
+        "{proven:?}"
+    );
+    assert!(confirmations(&env).is_empty());
+    assert_eq!(events_of(&env, "T-1", "worker_released").len(), 1);
+    let t = step(&env, "terminals");
+    assert!(t.starts_with("taken: "), "{t}");
+    assert!(
+        t.contains("Orca still lists terminal term_probe_a; close it with `orca terminal close --terminal term_probe_a`"),
+        "{t}"
+    );
+    assert!(!env.log().contains("terminal close"), "{}", env.log());
+}
+
+#[test]
+fn retained_failed_worker_with_no_process_is_cleaned_up() {
+    let env = setup(false);
+    let wt = reported_failed_task(&env, "term_probe_b");
+    retain(&env, "ownership_transferred");
+    fs::write(env.root.join("terminal_closed"), "").unwrap();
+    calibrate(&env);
+
+    ok(&env.sr_cal(&["task", "done", "T-1"]));
+    assert_cleaned(&env, &wt);
+    assert_eq!(events_of(&env, "T-1", "worker_ended_proven").len(), 1);
+    assert!(step(&env, "terminals").contains("reported failed"));
+}
+
+#[test]
+fn release_unknown_with_stale_terminal_and_no_process_is_cleaned_up() {
+    let env = setup(false);
+    let wt = reported_task(&env, Some("term_probe_c"));
+    fs::write(env.root.join("release_unknown"), "").unwrap();
+    fs::write(env.root.join("terminal_gone"), "").unwrap();
+    calibrate(&env);
+
+    ok(&env.sr_cal(&["task", "done", "T-1"]));
+    assert_cleaned(&env, &wt);
+    let proven = events_of(&env, "T-1", "worker_ended_proven");
+    assert_eq!(proven.len(), 1, "{proven:?}");
+    assert!(
+        proven[0].contains("answers its terminal term_probe_c as stale"),
+        "{proven:?}"
+    );
+    assert!(proven[0].contains("release_unknown"), "{proven:?}");
+}
+
+#[test]
+fn release_unknown_with_inconclusive_probe_needs_worker_ended() {
+    let env = setup(false);
+    let wt = reported_task(&env, Some("term_probe_d"));
+    fs::write(env.root.join("release_unknown"), "").unwrap();
+    fs::write(env.root.join("terminal_gone"), "").unwrap();
+
+    ok(&env.sr_in(&env.repo, &["task", "done", "T-1"], &[]));
+    assert!(wt.is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let t = step(&env, "terminals");
+    assert!(t.starts_with("skipped: "), "{t}");
+    assert!(
+        t.contains("Orca cannot resolve its terminal term_probe_d (release_unknown"),
+        "{t}"
+    );
+    assert!(t.contains("sr task cleanup T-1 --worker-ended"), "{t}");
+    assert!(t.contains("cannot see Orca's terminal processes"), "{t}");
+    assert!(events_of(&env, "T-1", "worker_ended_proven").is_empty());
+
+    ok(&env.sr_in(
+        &env.repo,
+        &["task", "cleanup", "T-1", "--worker-ended"],
+        &[],
+    ));
+    assert_cleaned(&env, &wt);
+    assert_eq!(confirmations(&env).len(), 1);
+}
+
+#[test]
+fn process_with_the_terminal_handle_blocks_even_with_worker_ended() {
+    let env = setup(false);
+    let handle = format!("term_probe_e_{}", std::process::id());
+    let wt = reported_task(&env, Some(&handle));
+    retain(&env, "ownership_transferred");
+    fs::write(env.root.join("terminal_closed"), "").unwrap();
+    calibrate(&env);
+    let mut sleeper = Sleeper::spawn(Some(&handle), &env.root);
+    let pid = sleeper.0.id();
+
+    ok(&env.sr_cal(&["task", "done", "T-1"]));
+    assert!(wt.is_dir());
+    let t = step(&env, "terminals");
+    assert!(
+        t.contains(&format!(
+            "pid {pid} (sleep): has ORCA_TERMINAL_HANDLE {handle}"
+        )),
+        "{t}"
+    );
+
+    ok(&env.sr_cal(&["task", "cleanup", "T-1", "--worker-ended"]));
+    assert!(wt.is_dir(), "the flag does not cover a process sr can see");
+    assert!(confirmations(&env).is_empty());
+    let t = steps(&env, "terminals").pop().unwrap();
+    assert!(t.contains(&format!("pid {pid}")), "{t}");
+
+    sleeper.kill();
+    ok(&env.sr_cal(&["task", "cleanup", "T-1"]));
+    assert_cleaned(&env, &wt);
+}
+
+#[test]
+fn process_in_the_worktree_blocks_cleanup() {
+    let env = setup(false);
+    let wt = reported_task(&env, Some("term_probe_f"));
+    retain(&env, "ownership_transferred");
+    fs::write(env.root.join("terminal_closed"), "").unwrap();
+    calibrate(&env);
+    let mut sleeper = Sleeper::spawn(None, &wt);
+    let pid = sleeper.0.id();
+
+    ok(&env.sr_cal(&["task", "done", "T-1"]));
+    assert!(wt.is_dir());
+    let t = step(&env, "terminals");
+    assert!(
+        t.contains(&format!("pid {pid} (sleep): has its working directory in")),
+        "{t}"
+    );
+    assert!(t.contains(wt.to_str().unwrap()), "{t}");
+
+    sleeper.kill();
+    ok(&env.sr_cal(&["task", "cleanup", "T-1"]));
+    assert_cleaned(&env, &wt);
+}
+
+#[test]
+fn uncalibrated_probe_keeps_the_old_hold() {
+    let env = setup(false);
+    let wt = reported_task(&env, Some("term_probe_g"));
+    retain(&env, "ownership_transferred");
+    fs::write(env.root.join("terminal_closed"), "").unwrap();
+    // Orca names a runtime no process of this machine carries.
+    fs::write(env.root.join("runtime_id"), "rt_not_visible").unwrap();
+
+    ok(&env.sr_cal(&["task", "done", "T-1"]));
+    assert!(wt.is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let t = step(&env, "terminals");
+    assert!(
+        t.starts_with("skipped: Orca keeps terminal term_probe_g"),
+        "{t}"
+    );
+    assert!(
+        t.contains("reported succeeded and has ended (operator_close)"),
+        "{t}"
+    );
+    assert!(events_of(&env, "T-1", "worker_ended_proven").is_empty());
+    for s in ["worktree", "branch", "trust"] {
+        assert!(
+            step(&env, s).ends_with("only build output is reclaimed"),
+            "{s}"
+        );
+    }
+}
+
+#[test]
+fn live_or_detached_terminal_never_counts_as_ended() {
+    for detached in [false, true] {
+        let env = setup(false);
+        let wt = reported_task(&env, Some("term_probe_h"));
+        retain(&env, "ownership_transferred");
+        if detached {
+            fs::write(env.root.join("terminal_detached"), "").unwrap();
+        }
+        calibrate(&env);
+        for flag in [false, true] {
+            let mut args = vec!["task", if flag { "cleanup" } else { "done" }, "T-1"];
+            if flag {
+                args.push("--worker-ended");
+            }
+            ok(&env.sr_cal(&args));
+            assert!(wt.is_dir(), "detached={detached} flag={flag}");
+            assert!(branch_exists(&env, "sr/t-1"));
+            assert!(
+                steps(&env, "terminals")
+                    .pop()
+                    .unwrap()
+                    .contains("orca terminal close --terminal term_probe_h")
+            );
+        }
+        assert!(events_of(&env, "T-1", "worker_ended_proven").is_empty());
+        assert!(confirmations(&env).is_empty());
+    }
+}
+
+#[test]
+fn abandoned_dispatch_with_stale_terminal_counts_as_ended() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "abandoned", "liveness": "live", "terminal": "term_probe_i"}]));
+    fs::write(env.root.join("worker_abandoned"), "").unwrap();
+    fs::write(env.root.join("terminal_gone"), "").unwrap();
+    calibrate(&env);
+
+    // The probe cannot see Orca: only the coordinator's word clears it.
+    ok(&env.sr_in(&env.repo, &["task", "done", "T-1"], &[]));
+    assert!(
+        wt.is_dir(),
+        "{:?} {:?}",
+        steps(&env, "terminals"),
+        steps(&env, "worktree")
+    );
+    let t = step(&env, "terminals");
+    assert!(t.contains("Orca reports ctx_fake1 abandoned"), "{t}");
+    assert!(t.contains("sr task cleanup T-1 --worker-ended"), "{t}");
+
+    ok(&env.sr_cal(&["task", "cleanup", "T-1"]));
+    assert_cleaned(&env, &wt);
+    assert_eq!(events_of(&env, "T-1", "worker_ended_proven").len(), 1);
+    assert!(confirmations(&env).is_empty());
+}
+
+#[test]
+fn abandoned_dispatch_with_a_flag_is_cleared_when_the_probe_is_inconclusive() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "abandoned", "liveness": "live", "terminal": "term_probe_j"}]));
+    fs::write(env.root.join("worker_abandoned"), "").unwrap();
+    fs::write(env.root.join("terminal_gone"), "").unwrap();
+    ok(&env.sr_in(&env.repo, &["task", "done", "T-1", "--worker-ended"], &[]));
+    assert_cleaned(&env, &wt);
+    assert_eq!(confirmations(&env).len(), 1);
+}
+
+// ---- spr PRs ----------------------------------------------------------------------------------
+
+/// A `pr`-rule task whose commits carry spr `commit-id` trailers and are not pushed as
+/// `sr/t-1`; returns its worktree and the commits, oldest first.
+fn spr_task(env: &Env, ids: &[&str]) -> (PathBuf, Vec<String>) {
+    env.init_as("pr");
+    env.sr(&["task", "add", "Spr"]);
+    env.sr(&["task", "start", "T-1"]);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "succeeded", "liveness": "exited"}]));
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    for id in ids {
+        fs::write(wt.join(format!("{id}.txt")), "x\n").unwrap();
+        git(&wt, &["add", "."]);
+        git(
+            &wt,
+            &[
+                "commit",
+                "-q",
+                "-m",
+                &format!("feature {id}"),
+                "-m",
+                &format!("commit-id:{id}"),
+            ],
+        );
+    }
+    let shas = git(&wt, &["rev-list", "--reverse", "main..HEAD"])
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    fs::write(env.root.join("prs_sr_t-1.json"), "[]").unwrap();
+    (wt, shas)
+}
+
+fn pr_json(number: u32, state: &str, head: &str) -> Value {
+    json!({"number": number, "state": state, "url": format!("https://example.invalid/pr/{number}"),
+           "isCrossRepository": false, "headRefOid": head})
+}
+
+fn spr_head(env: &Env, branch: &str, id: &str, prs: Vec<Value>) {
+    fs::write(
+        env.root.join(format!("prs_spr_{branch}_{id}.json")),
+        json!(prs).to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn pr_rule_is_met_by_spr_prs_whose_head_is_each_commit() {
+    let env = setup(true);
+    let (wt, shas) = spr_task(&env, &["aaaaaaa1", "bbbbbbb2"]);
+    spr_head(
+        &env,
+        "main",
+        "aaaaaaa1",
+        vec![pr_json(11, "OPEN", &shas[0])],
+    );
+    spr_head(
+        &env,
+        "main",
+        "bbbbbbb2",
+        vec![pr_json(12, "MERGED", &shas[1])],
+    );
+
+    env.sr(&["task", "done", "T-1"]);
+    let w = step(&env, "worktree");
+    assert!(w.starts_with("taken: removed"), "{w}");
+    assert!(
+        w.contains("each of its 2 commit(s) is in an open or merged spr PR"),
+        "{w}"
+    );
+    assert!(!wt.exists());
+    assert!(!branch_exists(&env, "sr/t-1"));
+    let url = &env.task("T-1")["task"]["pr_url"];
+    assert_eq!(
+        url, "https://example.invalid/pr/11",
+        "the first commit's PR"
+    );
+}
+
+#[test]
+fn pr_rule_is_unmet_when_one_spr_commit_has_no_matching_pr() {
+    let env = setup(true);
+    let (wt, shas) = spr_task(&env, &["aaaaaaa1", "bbbbbbb2"]);
+    spr_head(
+        &env,
+        "main",
+        "aaaaaaa1",
+        vec![pr_json(11, "OPEN", &shas[0])],
+    );
+    // The second PR's head is another commit: the commit was amended after it was pushed.
+    spr_head(
+        &env,
+        "main",
+        "bbbbbbb2",
+        vec![pr_json(12, "OPEN", &shas[0])],
+    );
+
+    env.sr(&["task", "done", "T-1"]);
+    assert!(wt.is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let w = step(&env, "worktree");
+    assert!(w.starts_with("skipped: kept"), "{w}");
+    assert!(
+        w.contains(&format!(
+            "1 of 2 commits has no matching spr PR ({})",
+            &shas[1][..7]
+        )),
+        "{w}"
+    );
+    assert!(
+        w.contains("origin has no branch sr/t-1, so it is not pushed and "),
+        "{w}"
+    );
+    assert!(w.contains("whose changes are not on origin/main"), "{w}");
+}
+
+#[test]
+fn a_commit_without_a_commit_id_is_never_covered() {
+    let env = setup(true);
+    let (wt, shas) = spr_task(&env, &["aaaaaaa1"]);
+    git(&wt, &["commit", "-q", "--allow-empty", "-m", "plain"]);
+    spr_head(
+        &env,
+        "main",
+        "aaaaaaa1",
+        vec![pr_json(11, "OPEN", &shas[0])],
+    );
+    env.sr(&["task", "done", "T-1"]);
+    assert!(wt.is_dir());
+    assert!(step(&env, "worktree").contains("1 of 2 commits has no matching spr PR"));
+}
+
+#[test]
+fn spr_branch_comes_from_spr_yml() {
+    let env = setup(true);
+    let (wt, shas) = spr_task(&env, &["aaaaaaa1"]);
+    fs::write(env.repo.join(".spr.yml"), "githubBranch: develop\n").unwrap();
+    spr_head(
+        &env,
+        "develop",
+        "aaaaaaa1",
+        vec![pr_json(11, "OPEN", &shas[0])],
+    );
+    // A PR under the trunk's name must not count.
+    spr_head(&env, "main", "aaaaaaa1", vec![]);
+
+    env.sr(&["task", "done", "T-1"]);
+    let gh = fs::read_to_string(env.root.join("gh.log")).unwrap();
+    assert!(gh.contains("--head spr/develop/aaaaaaa1"), "{gh}");
+    assert!(!gh.contains("--head spr/main/"), "{gh}");
+    assert!(!wt.exists(), "{}", step(&env, "worktree"));
+}
+
+// ---- worktrees removed outside sr ----------------------------------------------------------
+
+/// A landed task closed with `--keep-worktree`, so the worktree, branch and trust remain.
+fn kept_task(env: &Env) -> PathBuf {
+    let wt = settled_task(env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    env.sr(&["task", "done", "T-1", "--keep-worktree"]);
+    assert!(wt.is_dir());
+    wt
+}
+
+#[test]
+fn cleanup_finishes_branch_and_trust_after_the_worktree_was_removed_by_hand() {
+    let env = setup(false);
+    let wt = kept_task(&env);
+    git(
+        &env.repo,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
+
+    env.sr(&["task", "cleanup", "T-1"]);
+    let w = steps(&env, "worktree").pop().unwrap();
+    assert!(
+        w.starts_with("skipped: ") && w.ends_with("is already gone"),
+        "{w}"
+    );
+    assert!(
+        !branch_exists(&env, "sr/t-1"),
+        "{:?}",
+        steps(&env, "branch")
+    );
+    assert_untrusted(&env, &wt);
+}
+
+#[test]
+fn cleanup_prunes_only_the_tasks_own_stale_registration() {
+    let env = setup(false);
+    let wt = kept_task(&env);
+    fs::remove_dir_all(&wt).unwrap();
+    env.sr(&["task", "cleanup", "T-1"]);
+    let w = steps(&env, "worktree").pop().unwrap();
+    assert_eq!(
+        w,
+        format!("taken: pruned the stale registration of {}", wt.display())
+    );
+    assert!(
+        !branch_exists(&env, "sr/t-1"),
+        "{:?}",
+        steps(&env, "branch")
+    );
+    assert_untrusted(&env, &wt);
+
+    let env = setup(false);
+    let wt = kept_task(&env);
+    let other = env.root.join("other-wt");
+    git(
+        &env.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other",
+            other.to_str().unwrap(),
+        ],
+    );
+    fs::remove_dir_all(&other).unwrap();
+    fs::remove_dir_all(&wt).unwrap();
+    env.sr(&["task", "cleanup", "T-1"]);
+    let w = steps(&env, "worktree").pop().unwrap();
+    assert!(w.starts_with("skipped: "), "{w}");
+    assert!(
+        w.contains("git worktree prune") && w.contains(other.to_str().unwrap()),
+        "{w}"
+    );
+    assert!(branch_exists(&env, "sr/t-1"), "nothing was pruned");
+    assert!(git(&env.repo, &["worktree", "list", "--porcelain"]).contains(wt.to_str().unwrap()));
+}
+
+#[test]
+fn removed_worktree_with_release_unknown_finishes_cleanup() {
+    let env = setup(false);
+    let wt = reported_task(&env, Some("term_probe_k"));
+    git(
+        &env.repo,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
+    fs::write(env.root.join("release_unknown"), "").unwrap();
+    fs::write(env.root.join("terminal_gone"), "").unwrap();
+    calibrate(&env);
+
+    ok(&env.sr_cal(&["task", "done", "T-1"]));
+    assert!(
+        !branch_exists(&env, "sr/t-1"),
+        "{:?}",
+        steps(&env, "branch")
+    );
+    assert_untrusted(&env, &wt);
+    assert_eq!(events_of(&env, "T-1", "worker_ended_proven").len(), 1);
+}
+
+// ---- sweep and cleanup --all ------------------------------------------------------------------
+
+/// `n` started tasks, each with a commit of its own, whose workers all reported success.
+fn many_tasks(env: &Env, done_when: &str, n: usize) -> Vec<PathBuf> {
+    env.init_as(done_when);
+    let mut workers = Vec::new();
+    let mut wts = Vec::new();
+    for i in 1..=n {
+        env.sr(&["task", "add", &format!("Task {i}")]);
+        env.sr(&["task", "start", &format!("T-{i}")]);
+        workers.push(
+            json!({"dispatchId": format!("ctx_fake{i}"), "taskId": format!("task_fake{i}"),
+                            "state": "succeeded", "liveness": "exited"}),
+        );
+        let wt = env.repo.join(format!(".claude/worktrees/t-{i}"));
+        fs::write(wt.join(format!("feature{i}.txt")), "x\n").unwrap();
+        git(&wt, &["add", "."]);
+        git(&wt, &["commit", "-q", "-m", &format!("feature {i}")]);
+        fs::write(env.root.join(format!("prs_sr_t-{i}.json")), "[]").unwrap();
+        wts.push(wt);
+    }
+    env.set_workers(json!(workers));
+    wts
+}
+
+fn tip_of(env: &Env, n: usize) -> String {
+    git(&env.repo, &["rev-parse", &format!("sr/t-{n}")])
+}
+
+fn branch_prs(env: &Env, n: usize, prs: Vec<Value>) {
+    fs::write(
+        env.root.join(format!("prs_sr_t-{n}.json")),
+        json!(prs).to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn sweep_lists_merged_closed_and_open_prs_without_changing_anything() {
+    let env = setup(true);
+    many_tasks(&env, "merged", 4);
+    branch_prs(&env, 1, vec![pr_json(31, "MERGED", &tip_of(&env, 1))]);
+    branch_prs(&env, 2, vec![pr_json(32, "CLOSED", &tip_of(&env, 2))]);
+    branch_prs(&env, 3, vec![pr_json(33, "OPEN", &tip_of(&env, 3))]);
+
+    let out = env.sr(&["task", "sweep"]);
+    let line = |t: &str| {
+        out.lines()
+            .find(|l| l.starts_with(t))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert!(
+        line("T-1").contains("merged") && line("T-1").contains("pr/31"),
+        "{out}"
+    );
+    assert!(
+        line("T-1").contains(&format!("(head {})", &tip_of(&env, 1)[..7])),
+        "{out}"
+    );
+    assert!(line("T-2").contains("closed (not merged)"), "{out}");
+    assert!(
+        line("T-3").contains("open") && line("T-3").contains("pr/33"),
+        "{out}"
+    );
+    assert!(line("T-4").contains("no PR"), "{out}");
+    assert!(out.contains("sr task cancel T-2 --reason"), "{out}");
+    assert!(
+        out.contains("nothing was changed; run `sr task sweep --apply`"),
+        "{out}"
+    );
+    for t in ["T-1", "T-2", "T-3", "T-4"] {
+        for kind in ["done", "canceled", "cleanup_worktree"] {
+            assert!(events_of(&env, t, kind).is_empty(), "{t} {kind}");
+        }
+    }
+}
+
+#[test]
+fn sweep_apply_marks_merged_tasks_done_and_cleans_up() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reach(&env, &mut p, "validation_failed");
+    env.sr(&["repo", "set", "--done-when", "pr"]);
+    env.push_branch(&p.wt);
+    let tip = tip_of(&env, 1);
+    fs::write(
+        env.root.join("prs_sr_t-1.json"),
+        json!([pr_json(30, "MERGED", &tip)]).to_string(),
+    )
+    .unwrap();
+    assert_eq!(env.task("T-1")["task"]["status"], "review");
+
+    let out = env.sr(&["task", "sweep", "--apply"]);
+    assert!(
+        out.contains("T-1 done (sweep: PR https://example.invalid/pr/30 merged"),
+        "{out}"
+    );
+    let done = events_of(&env, "T-1", "done");
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert!(done[0].starts_with("sweep: "), "{done:?}");
+    assert_eq!(
+        env.task("T-1")["task"]["pr_url"],
+        "https://example.invalid/pr/30"
+    );
+    assert_eq!(env.task("T-1")["task"]["status"], "done");
+    assert!(!p.wt.exists(), "{:?}", steps(&env, "worktree"));
+    assert!(!branch_exists(&env, "sr/t-1"));
+}
+
+#[test]
+fn sweep_apply_skips_a_branch_with_commits_after_the_merged_head() {
+    let env = setup(true);
+    let wts = many_tasks(&env, "merged", 1);
+    branch_prs(&env, 1, vec![pr_json(31, "MERGED", &tip_of(&env, 1))]);
+    git(
+        &wts[0],
+        &["commit", "-q", "--allow-empty", "-m", "after the merge"],
+    );
+
+    let out = env.sr(&["task", "sweep", "--apply"]);
+    assert!(
+        out.contains("skipped: sr/t-1 has commits after the merged PR head"),
+        "{out}"
+    );
+    assert!(events_of(&env, "T-1", "done").is_empty());
+    assert!(wts[0].is_dir());
+}
+
+#[test]
+fn sweep_apply_never_cancels_a_closed_pr() {
+    let env = setup(true);
+    let wts = many_tasks(&env, "merged", 1);
+    branch_prs(&env, 1, vec![pr_json(32, "CLOSED", &tip_of(&env, 1))]);
+    let out = env.sr(&["task", "sweep", "--apply"]);
+    assert!(
+        out.contains("closed (not merged)") && out.contains("sr task cancel T-1"),
+        "{out}"
+    );
+    for kind in ["done", "canceled"] {
+        assert!(events_of(&env, "T-1", kind).is_empty(), "{kind}");
+    }
+    assert!(wts[0].is_dir());
+    assert_eq!(env.task("T-1")["task"]["status"], "review");
+}
+
+#[test]
+fn sweep_is_refused_in_worker_context() {
+    let env = setup(true);
+    let wts = many_tasks(&env, "merged", 1);
+    branch_prs(&env, 1, vec![pr_json(31, "MERGED", &tip_of(&env, 1))]);
+    let out = env.sr_in(&wts[0], &["task", "sweep", "--apply"], &[]);
+    let err = refused(&out);
+    assert!(
+        err.contains("coordinator command") && err.contains("worker"),
+        "{err}"
+    );
+    assert!(events_of(&env, "T-1", "done").is_empty());
+}
+
+#[test]
+fn sweep_apply_marks_a_task_with_merged_spr_prs_done() {
+    let env = setup(true);
+    let (wt, shas) = spr_task(&env, &["aaaaaaa1", "bbbbbbb2"]);
+    spr_head(
+        &env,
+        "main",
+        "aaaaaaa1",
+        vec![pr_json(11, "MERGED", &shas[0])],
+    );
+    spr_head(
+        &env,
+        "main",
+        "bbbbbbb2",
+        vec![pr_json(12, "MERGED", &shas[1])],
+    );
+
+    let listed = env.sr(&["task", "sweep"]);
+    assert!(
+        listed.contains("merged") && listed.contains("2 spr PR(s)"),
+        "{listed}"
+    );
+    ok(&env.sr_in(&env.repo, &["task", "sweep", "--apply"], &[]));
+    let done = events_of(&env, "T-1", "done");
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert!(done[0].starts_with("sweep: 2 spr PR(s) merged"), "{done:?}");
+    assert!(!wt.exists(), "{:?}", steps(&env, "worktree"));
+}
+
+#[test]
+fn sweep_reports_partly_merged_spr_stacks() {
+    let env = setup(true);
+    let (wt, shas) = spr_task(&env, &["aaaaaaa1", "bbbbbbb2"]);
+    spr_head(
+        &env,
+        "main",
+        "aaaaaaa1",
+        vec![pr_json(11, "MERGED", &shas[0])],
+    );
+    spr_head(
+        &env,
+        "main",
+        "bbbbbbb2",
+        vec![pr_json(12, "OPEN", &shas[1])],
+    );
+    let out = env.sr(&["task", "sweep", "--apply"]);
+    assert!(out.contains("partly merged (1 of 2 spr PRs)"), "{out}");
+    assert!(events_of(&env, "T-1", "done").is_empty());
+    assert!(wt.is_dir());
+}
+
+#[test]
+fn sweep_apply_marks_a_landed_task_done_without_a_pr() {
+    let env = setup(true);
+    let wts = many_tasks(&env, "pr", 1);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    git(&env.repo, &["push", "-q", "origin", "main"]);
+
+    let out = env.sr(&["task", "sweep", "--apply"]);
+    assert!(out.contains("landed"), "{out}");
+    let done = events_of(&env, "T-1", "done");
+    assert_eq!(done, ["sweep: its work is on origin/main"], "{done:?}");
+    assert!(!wts[0].exists(), "{:?}", steps(&env, "worktree"));
+}
+
+#[test]
+fn sweep_apply_leaves_a_working_task_for_the_coordinator() {
+    let env = setup(true);
+    let wts = many_tasks(&env, "merged", 1);
+    branch_prs(&env, 1, vec![pr_json(31, "MERGED", &tip_of(&env, 1))]);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "ready", "liveness": "live", "terminal": "term_w"}]));
+    let out = env.sr(&["task", "sweep", "--apply"]);
+    assert!(
+        out.contains("skipped: in_progress; run `sr task done T-1` yourself once settled"),
+        "{out}"
+    );
+    assert!(events_of(&env, "T-1", "done").is_empty());
+    assert!(wts[0].is_dir());
+}
+
+#[test]
+fn cleanup_all_cleans_every_closed_task_and_summarizes_kept_ones() {
+    let env = setup(false);
+    let wts = many_tasks(&env, "merged", 2);
+    // Closed before the work landed, so cleanup kept both.
+    env.sr(&["task", "done", "T-1"]);
+    env.sr(&["task", "done", "T-2"]);
+    assert!(wts[0].is_dir() && wts[1].is_dir());
+    git(&env.repo, &["cherry-pick", "sr/t-1", "sr/t-2"]);
+    fs::write(wts[1].join("scratch.txt"), "mine\n").unwrap();
+
+    let out = env.sr(&["task", "cleanup", "--all"]);
+    assert!(
+        out.contains("summary  2 task(s): 1 cleaned up, 1 kept"),
+        "{out}"
+    );
+    let t1 = out
+        .lines()
+        .find(|l| l.trim_start().starts_with("T-1 ") && l.contains("removed"))
+        .unwrap_or_default();
+    assert!(t1.contains("removed worktree, branch"), "{out}");
+    let t2 = out
+        .lines()
+        .rev()
+        .find(|l| l.trim_start().starts_with("T-2 "))
+        .unwrap_or_default();
+    assert!(
+        t2.contains("kept: ") && t2.contains("uncommitted or untracked"),
+        "{out}"
+    );
+    assert!(!wts[0].exists() && !branch_exists(&env, "sr/t-1"));
+    assert!(
+        wts[1].join("scratch.txt").exists(),
+        "the uncommitted file is untouched"
+    );
+    assert!(branch_exists(&env, "sr/t-2"));
+}
+
+#[test]
+fn cleanup_all_refuses_worker_ended() {
+    let env = setup(false);
+    many_tasks(&env, "merged", 1);
+    let err = env.sr_err(&["task", "cleanup", "--all", "--worker-ended"]);
+    assert!(err.contains("cannot be used with"), "{err}");
+    let err = env.sr_err(&["task", "cleanup", "--all", "--keep-worktree"]);
+    assert!(err.contains("cannot be used with"), "{err}");
+    let err = env.sr_err(&["task", "cleanup", "--all", "T-1"]);
+    assert!(err.contains("cannot be used with"), "{err}");
+}
+
+#[test]
+fn cleanup_all_never_removes_unpushed_work() {
+    let env = setup(true);
+    let wts = many_tasks(&env, "pr", 1);
+    env.sr(&["task", "done", "T-1"]);
+    let out = env.sr(&["task", "cleanup", "--all"]);
+    assert!(out.contains("1 task(s): 0 cleaned up, 1 kept"), "{out}");
+    assert!(wts[0].is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
+}
+
+#[test]
+fn cleanup_all_skips_a_task_kept_with_keep_worktree_until_lifted() {
+    let env = setup(false);
+    let wts = many_tasks(&env, "merged", 1);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    env.sr(&["task", "done", "T-1", "--keep-worktree"]);
+
+    let out = env.sr(&["task", "cleanup", "--all"]);
+    assert!(
+        out.contains("kept on request (--keep-worktree); run `sr task cleanup T-1` to remove it"),
+        "{out}"
+    );
+    assert!(wts[0].is_dir());
+
+    env.sr(&["task", "cleanup", "T-1"]);
+    assert!(!wts[0].exists());
+    let out = env.sr(&["task", "cleanup", "--all"]);
+    assert!(!out.contains("T-1 "), "{out}");
+    assert!(out.contains("had nothing left"), "{out}");
+}
+
+// ---- cleanup hint in sr task list ----------------------------------------------------------
+
+fn list_rows(env: &Env) -> Vec<Value> {
+    serde_json::from_str(&env.sr(&["task", "list", "--json"])).unwrap()
+}
+
+fn row_of<'a>(rows: &'a [Value], id: &str) -> &'a Value {
+    rows.iter().find(|r| r["id"] == id).unwrap()
+}
+
+#[test]
+fn task_list_shows_eligible_kept_worktrees_without_network() {
+    let env = setup(true);
+    let wt = settled_task(&env);
+    env.sr(&["task", "done", "T-1"]);
+    assert!(wt.is_dir(), "unlanded work is kept at close");
+    // The work lands; the test updates origin/main, sr never fetches.
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    git(&env.repo, &["push", "-q", "origin", "main"]);
+
+    let (orca0, gh0) = (env.log().lines().count(), env.gh_calls());
+    let trace = env.root.join("trace2.json");
+    let t = trace.to_str().unwrap();
+    let out = env.sr_in(&env.repo, &["task", "list"], &[("GIT_TRACE2_EVENT", t)]);
+    let out = ok(&out);
+    let t1 = out.lines().find(|l| l.starts_with("T-1")).unwrap();
+    assert!(t1.contains("CLEAN"), "{out}");
+    assert!(
+        out.contains("1 kept worktree can now be cleaned up: run `sr task cleanup --all`"),
+        "{out}"
+    );
+    let (orca1, gh1) = (env.log().lines().count(), env.gh_calls());
+    ok(&env.sr_in(&env.repo, &["task", "list"], &[]));
+    let orca2 = env.log().lines().count();
+    assert_eq!(gh1, gh0, "the hint never asks gh");
+    assert_eq!(
+        orca2 - orca1,
+        orca1 - orca0,
+        "a list makes the same Orca calls with the hint cached or computed"
+    );
+    let trace = fs::read_to_string(&trace).unwrap();
+    assert!(
+        !trace.contains("\"fetch\""),
+        "the hint never fetches: {trace}"
+    );
+    assert!(wt.is_dir(), "a listing removes nothing");
+}
+
+#[test]
+fn task_list_hint_respects_keep_worktree() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    env.sr(&["task", "done", "T-1", "--keep-worktree"]);
+    let out = env.sr(&["task", "list"]);
+    assert!(
+        !out.contains("CLEAN") && !out.contains("cleaned up"),
+        "{out}"
+    );
+    let rows = list_rows(&env);
+    let row = row_of(&rows, "T-1");
+    assert_eq!(row["cleanup_eligible"], false);
+    assert!(
+        row["cleanup_hint"]
+            .as_str()
+            .unwrap()
+            .starts_with("kept on request"),
+        "{row}"
+    );
+    assert!(wt.is_dir());
+}
+
+#[test]
+fn task_list_json_has_cleanup_eligibility() {
+    let env = setup(false);
+    let wts = many_tasks(&env, "merged", 2);
+    env.sr(&["task", "done", "T-1"]);
+    env.sr(&["task", "done", "T-2"]);
+    git(&env.repo, &["cherry-pick", "sr/t-1", "sr/t-2"]);
+    fs::write(wts[1].join("scratch.txt"), "mine\n").unwrap();
+
+    let rows = list_rows(&env);
+    assert_eq!(row_of(&rows, "T-1")["cleanup_eligible"], true, "{rows:?}");
+    let two = row_of(&rows, "T-2");
+    assert_eq!(two["cleanup_eligible"], false, "{two}");
+    assert!(
+        two["cleanup_hint"]
+            .as_str()
+            .unwrap()
+            .contains("uncommitted"),
+        "{two}"
+    );
+    assert!(wts[1].join("scratch.txt").exists());
+}
+
+#[test]
+fn cleanup_all_is_refused_in_worker_context() {
+    let env = setup(false);
+    let wts = many_tasks(&env, "merged", 1);
+    env.sr(&["task", "done", "T-1"]);
+    let err = refused(&env.sr_in(&wts[0], &["task", "cleanup", "--all"], &[]));
+    assert!(err.contains("coordinator command"), "{err}");
+    assert!(wts[0].is_dir());
 }

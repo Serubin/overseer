@@ -128,6 +128,7 @@ fn try_run(
                     deadline: Some(deadline),
                     to_stderr: true,
                     expect_tip: validated,
+                    scan: Default::default(),
                 },
                 Some(gate),
             );

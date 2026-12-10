@@ -127,6 +127,9 @@ impl Orca {
         if !out.status.success() {
             return Err(OrcaFailure {
                 code: error_code(&out.stdout),
+                runtime_id: json_stream(&out.stdout)
+                    .ok()
+                    .and_then(|d| d.iter().find_map(doc_runtime_id)),
                 message: out.failure_message(),
             }
             .into());
@@ -149,10 +152,24 @@ impl Orca {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        Ok(self.json_with_runtime_by(args, deadline)?.0)
+    }
+
+    /// `json_by`, with the `_meta.runtimeId` of the answer's envelope.
+    pub fn json_with_runtime_by<I, S>(
+        &self,
+        args: I,
+        deadline: Option<Instant>,
+    ) -> Result<(Value, Option<String>)>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let out = self.run_by(args, deadline)?;
         let docs = json_stream(&out)?;
         let doc = docs.into_iter().next().context("orca printed no JSON")?;
-        envelope_result(doc)
+        let runtime = doc_runtime_id(&doc);
+        Ok((envelope_result(doc)?, runtime))
     }
 }
 
@@ -160,6 +177,8 @@ impl Orca {
 #[derive(Debug)]
 pub struct OrcaFailure {
     pub code: Option<String>,
+    /// The `_meta.runtimeId` of the failure's envelope, when it carried one.
+    pub runtime_id: Option<String>,
     message: String,
 }
 
@@ -176,6 +195,11 @@ pub fn failure_code(e: &anyhow::Error) -> Option<&str> {
     e.downcast_ref::<OrcaFailure>()?.code.as_deref()
 }
 
+/// The `_meta.runtimeId` of an error Orca itself reported, if it gave one.
+pub fn failure_runtime_id(e: &anyhow::Error) -> Option<&str> {
+    e.downcast_ref::<OrcaFailure>()?.runtime_id.as_deref()
+}
+
 /// True when Orca itself answered that the worktree selector matched nothing.
 pub fn is_selector_not_found(e: &anyhow::Error) -> bool {
     e.downcast_ref::<OrcaFailure>()
@@ -186,6 +210,7 @@ fn envelope_result(doc: Value) -> Result<Value> {
     if doc.get("ok").and_then(Value::as_bool) == Some(false) {
         return Err(OrcaFailure {
             code: doc_error_code(&doc),
+            runtime_id: doc_runtime_id(&doc),
             message: format!("orca reported failure: {}", compact(&doc)),
         }
         .into());
@@ -225,6 +250,11 @@ fn json_error(d: &Value) -> Option<&Value> {
 
 fn doc_error_code(d: &Value) -> Option<String> {
     json_error(d)?.get("code")?.as_str().map(str::to_owned)
+}
+
+fn doc_runtime_id(d: &Value) -> Option<String> {
+    let id = d.get("_meta")?.get("runtimeId")?.as_str()?;
+    (!id.is_empty()).then(|| id.to_owned())
 }
 
 fn error_code(stdout: &str) -> Option<String> {

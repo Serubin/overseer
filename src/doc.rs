@@ -1076,6 +1076,7 @@ fn close_out(
             deadline: None,
             to_stderr: false,
             expect_tip: None,
+            scan: Default::default(),
         },
     );
     if !report.failed.is_empty() {
