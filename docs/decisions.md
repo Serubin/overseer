@@ -1062,3 +1062,77 @@ except to add a `Superseded by` line.
   before approval; the log for the planner, builder, validator or doc reviewers (D-18);
   sandboxing a reviewer from transcripts; chats `sr` never saw a command from; redacting
   secrets inside a decision.
+
+## D-25: Stop hook gate for workers
+
+- **Date:** 2026-12-10
+- **Decision:** sr registers a Claude Code `Stop` hook for every Claude worker it dispatches
+  (builder, planner, doc writer, reviewer, re-review, validator, doc reviewer, retries and
+  reused terminals). The hook blocks the worker's stop until it has handed back to sr or Orca.
+  Nothing in D-17 is superseded; the hook rides the same file.
+  - **File and command.** `hooks.Stop` in the task worktree's `.claude/settings.local.json`,
+    next to the lean content, with one command: `'<sr>' worker-hook stop || true` and a 30 s
+    timeout. `<sr>` is a shell-quoted absolute path: the `sr` on `PATH` when it resolves to the
+    running binary (a package manager's symlink survives upgrades), else `current_exe()`. A
+    Stop hook blocks on exit code 2, and a stale or foreign `sr` without the subcommand exits 2
+    on a clap usage error, so `|| true` leaves JSON on stdout as the only way to block.
+  - **What the hook does.** It reads `stop_hook_active` and `cwd` from stdin (capped at 1 MiB),
+    allows when `stop_hook_active` is true or `hooks.enabled` is false, and otherwise ties the
+    session to the newest attempt whose `terminal` is `ORCA_TERMINAL_HANDLE`, in a worktree
+    equal to the git toplevel of `cwd` or the path in `ORCA_WORKTREE_ID`. It runs `ingest`
+    first (no reclaim, done detection or usage recording) so a `worker_done` or question sent
+    a moment ago counts. An attempt that has ended (`outcome` set, or Orca state or liveness
+    terminal) is allowed.
+  - **Role table.** Any role is allowed by an unanswered `question` or `escalation` of its
+    attempt. Otherwise:
+
+    | Role | Allowed by | Missing command named in the block |
+    |---|---|---|
+    | reviewer | a `verdict` for the attempt | `sr review submit --dispatch <id> --file <report.json>` |
+    | validator | a `verdict` for the attempt | `sr validate submit --dispatch <id> --file <report.json>` |
+    | doc reviewer | its `doc_verdict` | `sr review submit --dispatch <id> --file <report.json>` |
+    | planner | the task's latest `plan` is this attempt's and has no `plan_decision` | `sr plan submit --file <path>`, then `orca orchestration ask` |
+    | doc writer | the task's latest `doc` is this attempt's and has no decision | `sr doc submit <file>` |
+    | builder | the same plan rule as the planner; otherwise `worker_done` | `orca orchestration send … --type worker_done …` |
+
+    The command follows the worker's own latest revision: once the user has approved it, a
+    planner, doc writer or builder is only missing `worker_done`; after changes were requested
+    a builder with its own plan is missing the plan submit, not `worker_done`.
+
+    "Latest and undecided" keeps a stale revision from allowing a stop: after changes are
+    requested on r1, a planner that stops without r2 is blocked. The reason fills in the
+    dispatch id, Orca task id and terminal handle from the attempt and the environment, using
+    only values made of id characters, and says a blocker goes through `orca orchestration
+    ask` or an escalation. A block also appends a `stop_blocked` task event, best effort.
+  - **Fail open.** Any error (bad stdin, missing config or database, ingest failure, a query
+    error) prints one `sr worker-hook: <err>; allowing stop` line on stderr, nothing on stdout,
+    and exits 0. A panic is caught and treated the same. A missing `ORCA_TERMINAL_HANDLE`, an
+    unknown terminal, another worktree or a database that does not exist all allow: the
+    coordinator and ad hoc sessions are never blocked, and the hook never creates a database.
+  - **Lean off and skipped files.** The gate does not depend on lean. With `lean.enabled =
+    false` the file holds only `hooks` (and `env`). A tracked file, a file that is not sr's or
+    was edited, and a `.claude` symlink skip the hooks the way they skip lean; the start prints
+    `hooks     skipped: <why>` and `sr: worker hooks skipped for T-n: <why>` on stderr. Every
+    start prints a `hooks` line next to `lean`: `on`, `off`, or `skipped: <why>`, with `on;
+    <agent> does not read .claude/settings.local.json` for a non-claude agent and `on; applies
+    only if that session started with it` for a reused terminal.
+  - **Switch.** `sr config set hooks.enabled false` leaves `hooks` out of the file on the next
+    dispatch and prints `hooks     off`. The hook also reads the key when it runs, so a running
+    session stops being gated at once. `sr config show` lists it.
+- **Why:** A reviewer or validator that ends without a verdict was caught only afterwards
+  (three in a row make the task `needs_attention` at `stuck_no_verdict`), and a builder or
+  planner that stopped silently left the task stalled until someone looked.
+- **Trade-offs accepted:** Claude Code snapshots hooks at session start, so a worker placed in
+  a reused terminal is gated only if that session started with the file; the start line says
+  so. The hook costs one ingest (`orca orchestration inbox` and `worker-list`) per stop. The
+  state is the printed line only: no column records it on the attempt.
+- **Threat model:** The gate is a nudge, not a boundary. A worker can edit its settings file or
+  set `hooks.enabled`; the edit changes the file's hash, so the next dispatch prints
+  `skipped`. Stdin is data: size-capped, parsed as JSON, and `cwd` is used only to find a git
+  toplevel, never executed or put in a shell. The block reason is built from database and
+  environment values only. It cannot trap a session: exit code 0 on every path, `stop_hook_active`
+  is honoured, and Claude Code treats the 30 s timeout as non-blocking.
+- **Out of scope, deliberately:** Every other hook event (SubagentStop, PreToolUse and the
+  rest); pipeline stages, round limits and the `stuck_no_verdict` rule; making non-claude
+  agents honour the gate; a per-attempt column for hook state; registering the hook into
+  sessions that are already running.

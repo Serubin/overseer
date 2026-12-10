@@ -15,6 +15,7 @@ pub mod done;
 pub mod flow;
 pub mod gc;
 pub mod git;
+pub mod hook;
 pub mod ingest;
 pub mod lean;
 pub mod orca;

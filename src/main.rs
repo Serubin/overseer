@@ -139,6 +139,9 @@ enum Cmd {
     /// Global settings: the model and effort each worker role runs on.
     #[command(subcommand)]
     Config(ConfigCmd),
+    /// Claude Code hook entry points that sr registers for workers.
+    #[command(subcommand, hide = true)]
+    WorkerHook(WorkerHookCmd),
     /// Token usage of workers by task, role and model, read from their Claude transcripts.
     ///
     /// The weighted column is relative to the input price, not dollars: input + 1.25 × cache
@@ -242,9 +245,18 @@ enum ConfigCmd {
     /// Set one key in the config file, keeping its other content. Keys: <role>.model and
     /// <role>.effort for planner, builder, reviewer, re-review and validator;
     /// coordinator.subagent_model and coordinator.code_review_model;
-    /// pipeline.max_failed_rounds (1 to 20, default 2); and decisions.enabled, .model, .effort
-    /// and .timeout_secs (10 to 1800, default 180).
+    /// pipeline.max_failed_rounds (1 to 20, default 2); decisions.enabled, .model, .effort
+    /// and .timeout_secs (10 to 1800, default 180); lean.enabled, lean.claude_md and
+    /// lean.worker_rules; and hooks.enabled (true or false), which turns the Stop hook that
+    /// holds a worker until it hands back to sr or Orca on or off.
     Set { key: String, value: String },
+}
+
+#[derive(Subcommand)]
+enum WorkerHookCmd {
+    /// Stop hook: block a worker's stop until it has handed back to sr or Orca. Reads the hook
+    /// input from stdin; always exits 0.
+    Stop,
 }
 
 #[derive(Subcommand)]
@@ -741,6 +753,7 @@ impl Cmd {
             Cmd::Review(ReviewCmd::Submit { .. }) | Cmd::Validate(_) => true,
             Cmd::Config(ConfigCmd::Set { .. }) => true,
             Cmd::Config(ConfigCmd::Show { .. }) => false,
+            Cmd::WorkerHook(_) => false,
             Cmd::Stats { backfill, .. } => *backfill,
             Cmd::Gc { dry_run, .. } => !dry_run,
             Cmd::Questions { .. } | Cmd::Ui { .. } => false,
@@ -752,6 +765,13 @@ fn run(cli: Cli) -> Result<()> {
     match &cli.cmd {
         Cmd::Config(ConfigCmd::Show { json }) => return app::config_show(*json),
         Cmd::Config(ConfigCmd::Set { key, value }) => return app::config_set(key, value),
+        Cmd::WorkerHook(WorkerHookCmd::Stop) => {
+            // A panic must not block the stop; Claude Code reads exit 0 with no JSON as allow.
+            if std::panic::catch_unwind(sr::hook::stop_main).is_err() {
+                errln!("sr worker-hook: internal error; allowing stop");
+            }
+            return Ok(());
+        }
         _ => {}
     }
     let db_path = match cli.db {
@@ -1152,7 +1172,7 @@ fn run(cli: Cli) -> Result<()> {
                 parked,
             },
         ),
-        Cmd::Config(_) => unreachable!("handled before the database opens"),
+        Cmd::Config(_) | Cmd::WorkerHook(_) => unreachable!("handled before the database opens"),
         Cmd::Ui { port } => sr::ui::serve(&mut ctx, port),
     }
 }

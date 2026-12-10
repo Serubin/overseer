@@ -626,6 +626,26 @@ both keys: excluding `CLAUDE.md` with nothing in its place would drop the rules 
 The skill and tool names are fixed lists tied to Claude Code 2.1.x; a name Claude Code does
 not know is ignored, and a new default skill or tool stays visible until the list is updated.
 
+### Worker hooks
+
+The same file carries a Claude Code `Stop` hook, `sr worker-hook stop`, that holds a worker
+until it has handed back to sr or Orca (D-25). A builder must send `worker_done`, a planner
+must `sr plan submit`, a doc writer `sr doc submit`, a reviewer `sr review submit` and a
+validator `sr validate submit`; an open question or escalation through Orca also lets a worker
+stop. Otherwise the stop is blocked with a reason that names the missing command. The hook
+never blocks twice in a row, and fails open on any error and for any session it cannot tie to
+a dispatch, so the coordinator is never held. It does not depend on `lean.enabled`.
+
+Each start prints `hooks     on`, `off` or `skipped: <why>` after the `lean` line. A skipped
+file (tracked, edited or not sr's) skips the hooks the same way it skips lean. Claude Code
+reads hooks when a session starts, so a worker placed in a reused terminal is gated only if
+that session started with the file. Turn it off with `sr config set hooks.enabled false`:
+
+```toml
+[hooks]
+enabled = true                  # false: no Stop hook in new worker worktrees; running ones stop being gated
+```
+
 ### Token usage
 
 When an attempt has settled for a minute, sr reads its Claude transcripts and records the

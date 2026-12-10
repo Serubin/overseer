@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::config::{self, ClaudeMd, Lean};
-use crate::{git, sha256};
+use crate::{git, hook, sha256};
 
 /// Denies every claude.ai connector and nothing else, so user and repo MCP servers survive.
 pub const DEFAULT_DENY_MCP: [&str; 1] = ["mcp__claude_ai_*"];
@@ -340,12 +340,14 @@ pub fn prepare(
     conn: &Connection,
     task_id: i64,
 ) -> Outcome {
-    prepare_with_env(worktree, cfg, accounts, conn, task_id, &[]).0
+    prepare_with_env(worktree, cfg, accounts, conn, task_id, &[], None).0
 }
 
-/// [`prepare`], also delivering `env` through the settings file's `env` object. With lean off
-/// and `env` given, the file holds only `env`; the lean outcome stays `Off`. With lean off and no
-/// `env`, a file sr wrote earlier is emptied so it cannot keep stale variables.
+/// [`prepare`], also delivering `env` through the settings file's `env` object and the Stop
+/// hook `hooks` (the command line, see [`hook::stop_command`]) through its `hooks` object.
+/// With lean off, the file holds only `env` and `hooks`; the lean outcome stays `Off`. With
+/// lean off, no `env` and no hooks, a file sr wrote earlier is emptied so it cannot keep stale
+/// variables or a gate that is now off.
 pub fn prepare_with_env(
     worktree: &Path,
     cfg: &Lean,
@@ -353,15 +355,17 @@ pub fn prepare_with_env(
     conn: &Connection,
     task_id: i64,
     env: &[(String, String)],
-) -> (Outcome, EnvOutcome) {
+    hooks: Option<&str>,
+) -> (Outcome, EnvOutcome, hook::Outcome) {
     if !cfg.enabled
         && env.is_empty()
+        && hooks.is_none()
         && !matches!(
             claim(conn, task_id, &worktree.to_string_lossy()),
             Ok(Some(_))
         )
     {
-        return (Outcome::Off, EnvOutcome::Nothing);
+        return (Outcome::Off, EnvOutcome::Nothing, hook::Outcome::Off);
     }
     let mut value = if cfg.enabled {
         settings(cfg, accounts)
@@ -373,18 +377,26 @@ pub fn prepare_with_env(
             env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
         value["env"] = Value::Object(vars);
     }
+    if let Some(cmd) = hooks {
+        value["hooks"] = hook::settings(cmd);
+    }
     let skipped = |why: String| {
         let lean = if cfg.enabled {
             Outcome::Skipped(why.clone())
         } else {
             Outcome::Off
         };
-        let env = if env.is_empty() {
+        let env_out = if env.is_empty() {
             EnvOutcome::Nothing
         } else {
-            EnvOutcome::Skipped(why)
+            EnvOutcome::Skipped(why.clone())
         };
-        (lean, env)
+        let hooks_out = if hooks.is_some() {
+            hook::Outcome::Skipped(why)
+        } else {
+            hook::Outcome::Off
+        };
+        (lean, env_out, hooks_out)
     };
     match write(worktree, &value, conn, task_id) {
         Ok(Some(why)) => skipped(why),
@@ -398,6 +410,11 @@ pub fn prepare_with_env(
                 EnvOutcome::Nothing
             } else {
                 EnvOutcome::Written
+            },
+            if hooks.is_some() {
+                hook::Outcome::Written
+            } else {
+                hook::Outcome::Off
             },
         ),
         Err(e) => skipped(format!("{e:#}")),
@@ -814,6 +831,133 @@ mod tests {
             "{out:?}"
         );
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "{}\n");
+    }
+
+    const HOOK_CMD: &str = "'/opt/sr' worker-hook stop";
+
+    fn with_hooks(wt: &Path, cfg: &Lean, c: &Connection) -> (Outcome, hook::Outcome) {
+        let (lean, _, hooks) = prepare_with_env(wt, cfg, &[], c, 1, &[], Some(HOOK_CMD));
+        (lean, hooks)
+    }
+
+    #[test]
+    fn hooks_register_a_stop_command_that_cannot_block_by_exit_code() {
+        let repo = repo();
+        let c = conn();
+        let (lean, hooks) = with_hooks(repo.path(), &Lean::default(), &c);
+        assert_eq!((lean, hooks), (Outcome::Written, hook::Outcome::Written));
+        let v: Value =
+            serde_json::from_slice(&std::fs::read(repo.path().join(SETTINGS_FILE)).unwrap())
+                .unwrap();
+        let stop = &v["hooks"]["Stop"];
+        assert_eq!(stop.as_array().unwrap().len(), 1);
+        let h = &stop[0]["hooks"][0];
+        assert_eq!(h["type"], "command");
+        assert_eq!(h["command"], format!("{HOOK_CMD} || true"));
+        assert_eq!(h["timeout"], 30);
+        assert_eq!(v["enableWorkflows"], false, "lean content stays");
+    }
+
+    #[test]
+    fn lean_off_with_hooks_on_writes_only_the_hooks() {
+        let repo = repo();
+        let c = conn();
+        let cfg = Lean {
+            enabled: false,
+            ..Lean::default()
+        };
+        let (lean, hooks) = with_hooks(repo.path(), &cfg, &c);
+        assert_eq!((lean, hooks), (Outcome::Off, hook::Outcome::Written));
+        let v: Value =
+            serde_json::from_slice(&std::fs::read(repo.path().join(SETTINGS_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(v.as_object().unwrap().keys().collect::<Vec<_>>(), ["hooks"]);
+    }
+
+    #[test]
+    fn hooks_off_writes_no_hooks_key_and_empties_an_old_one() {
+        let repo = repo();
+        let c = conn();
+        let cfg = Lean::default();
+        with_hooks(repo.path(), &cfg, &c);
+        let (_, _, hooks) = prepare_with_env(repo.path(), &cfg, &[], &c, 1, &[], None);
+        assert_eq!(hooks, hook::Outcome::Off);
+        let v: Value =
+            serde_json::from_slice(&std::fs::read(repo.path().join(SETTINGS_FILE)).unwrap())
+                .unwrap();
+        assert!(v.get("hooks").is_none(), "{v}");
+
+        let off = Lean {
+            enabled: false,
+            ..Lean::default()
+        };
+        with_hooks(repo.path(), &off, &c);
+        let (lean, _, hooks) = prepare_with_env(repo.path(), &off, &[], &c, 1, &[], None);
+        assert_eq!((lean, hooks), (Outcome::Off, hook::Outcome::Off));
+        let v: Value =
+            serde_json::from_slice(&std::fs::read(repo.path().join(SETTINGS_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(v, json!({}), "a gate that is now off leaves nothing behind");
+    }
+
+    #[test]
+    fn hooks_with_nothing_else_on_leave_no_file_when_off() {
+        let repo = repo();
+        let off = Lean {
+            enabled: false,
+            ..Lean::default()
+        };
+        let (lean, env, hooks) = prepare_with_env(repo.path(), &off, &[], &conn(), 1, &[], None);
+        assert_eq!(
+            (lean, env, hooks),
+            (Outcome::Off, EnvOutcome::Nothing, hook::Outcome::Off)
+        );
+        assert!(!repo.path().join(".claude").exists());
+    }
+
+    #[test]
+    fn hooks_are_skipped_for_tracked_foreign_and_symlinked_files() {
+        let c = conn();
+        let cfg = Lean::default();
+
+        let tracked = repo();
+        let f = tracked.path().join(SETTINGS_FILE);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, "{}\n").unwrap();
+        git_in(tracked.path(), &["add", "-f", SETTINGS_FILE]);
+        git_in(tracked.path(), &["commit", "-q", "-m", "track"]);
+        let (_, hooks) = with_hooks(tracked.path(), &cfg, &c);
+        assert!(
+            matches!(&hooks, hook::Outcome::Skipped(w) if w.contains("tracked")),
+            "{hooks:?}"
+        );
+
+        let foreign = repo();
+        let f = foreign.path().join(SETTINGS_FILE);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, "{\"mine\": true}\n").unwrap();
+        let off = Lean {
+            enabled: false,
+            ..Lean::default()
+        };
+        let (lean, hooks) = with_hooks(foreign.path(), &off, &c);
+        assert_eq!(
+            lean,
+            Outcome::Off,
+            "lean was never on, so it has nothing to skip"
+        );
+        assert!(
+            matches!(&hooks, hook::Outcome::Skipped(w) if w.contains("not the file sr wrote")),
+            "{hooks:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "{\"mine\": true}\n");
+
+        let linked = repo();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), linked.path().join(".claude")).unwrap();
+        let (_, hooks) = with_hooks(linked.path(), &cfg, &c);
+        assert!(matches!(hooks, hook::Outcome::Skipped(_)), "{hooks:?}");
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
     #[test]
