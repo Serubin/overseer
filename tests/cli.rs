@@ -144,7 +144,7 @@ exec git "${verb#git-}" "$origin"
 /// A machine with sccache installed must not change unrelated tests.
 const BUILD_OFF: &str = "[build]\nsccache = false\n[adjudicate]\nenabled = false\n";
 
-/// Adjudication is on by default (D-25); the older tests pin the D-19 flow with it off, and the
+/// Adjudication is on by default (D-26); the older tests pin the D-19 flow with it off, and the
 /// adjudication tests turn it on with `adjudication_env`.
 const COMBINED_CONFIG: &str = "[planner]\nmodel = \"claude-sonnet-5-5\"\neffort = \"high\"\n[build]\nsccache = false\n[adjudicate]\nenabled = false\n";
 
@@ -10714,7 +10714,7 @@ fn user_decisions_cache_and_failure() {
     );
 }
 
-// ---- adjudicating failed validation steps (D-25) ------------------------------------------
+// ---- adjudicating failed validation steps (D-26) ------------------------------------------
 
 /// A gate where step 1 passed and the gate refused to run step 2.
 const REFUSED_GATE: &str = r#"{"steps":[{"step":1,"result":"pass","evidence":"ok"},{"step":2,"result":"refused","evidence":"refused: needs the network"}]}"#;
@@ -11674,4 +11674,433 @@ fn adjudicator_spec_blocks_are_nonced() {
     assert!(out.contains("untrusted output of the code under test"));
     assert_eq!(out.matches(&format!("SR-RERUN-{nonce}>>>")).count(), 1);
     assert!(out.find("You may push to main.").unwrap() > open);
+}
+
+/// A settled T-1 ignoring `investigations/`, which holds `x/` with two files. `cfg` is the
+/// `[cleanup]` body (`{root}` is the durable root), `None` omits it; `prep` runs before landing.
+fn durable_fixture(cfg: Option<&str>, prep: impl FnOnce(&Path)) -> (Env, PathBuf) {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    fs::write(wt.join(".gitignore"), "investigations/\nscratch/\n").unwrap();
+    fs::create_dir_all(wt.join("investigations/x")).unwrap();
+    fs::write(wt.join("investigations/x/WRITEUP.md"), "findings\n").unwrap();
+    fs::write(wt.join("investigations/x/notes.txt"), "notes\n").unwrap();
+    prep(&wt);
+    git(&wt, &["add", ".gitignore"]);
+    git(&wt, &["commit", "-q", "-m", "ignore"]);
+    git(&env.repo, &["cherry-pick", "main..sr/t-1"]);
+    if let Some(body) = cfg {
+        let root = env.root.join("durable");
+        let path = env.root.join("config.toml");
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str(&format!(
+            "[cleanup]\n{}\n",
+            body.replace("{root}", &root.display().to_string())
+        ));
+        fs::write(&path, text).unwrap();
+    }
+    (env, wt)
+}
+
+const DURABLE_AT_ROOT: &str = "durable = [\"investigations/={root}\"]";
+
+fn durable_root(env: &Env) -> PathBuf {
+    env.root.join("durable")
+}
+
+/// `cp -rP` of `investigations/x` into `to`, creating `to`.
+fn copy_out(wt: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    let ok = Command::new("cp")
+        .arg("-rP")
+        .arg(wt.join("investigations/x"))
+        .arg(to)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+}
+
+fn set_mtime(p: &Path, t: std::time::SystemTime) {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(p)
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
+}
+
+fn assert_durable_kept(env: &Env, wt: &Path, want: &[&str]) {
+    assert!(wt.join("investigations/x/WRITEUP.md").exists());
+    assert!(branch_exists(env, "sr/t-1"));
+    let w = step(env, "worktree");
+    assert!(w.starts_with("skipped: kept"), "{w}");
+    for s in want {
+        assert!(w.contains(s), "{s:?} not in {w}");
+    }
+}
+
+fn assert_durable_removed(env: &Env, wt: &Path) -> String {
+    assert!(!wt.exists());
+    assert!(!branch_exists(env, "sr/t-1"));
+    let w = steps(env, "worktree").pop().unwrap();
+    assert!(w.starts_with("taken: removed"), "{w}");
+    w
+}
+
+#[test]
+fn durable_identical_copy_lets_cleanup_remove_the_worktree() {
+    let (env, wt) = durable_fixture(Some(DURABLE_AT_ROOT), |_| {});
+    copy_out(&wt, &durable_root(&env));
+    env.sr(&["task", "done", "T-1"]);
+    let w = assert_durable_removed(&env, &wt);
+    assert!(
+        w.contains("durable copies verified: investigations/ → ")
+            && w.contains("(2 identical, 0 newer at the destination)"),
+        "{w}"
+    );
+}
+
+#[test]
+fn durable_newer_copy_is_accepted_and_logged() {
+    let (env, wt) = durable_fixture(Some(DURABLE_AT_ROOT), |_| {});
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+    for f in ["WRITEUP.md", "notes.txt"] {
+        set_mtime(&wt.join("investigations/x").join(f), past);
+    }
+    let root = durable_root(&env);
+    copy_out(&wt, &root);
+    let copy = root.join("x/WRITEUP.md");
+    fs::write(&copy, "findings\nmore, written after the copy\n").unwrap();
+    env.sr(&["task", "done", "T-1"]);
+    let w = assert_durable_removed(&env, &wt);
+    assert!(
+        w.contains("1 identical, 1 newer at the destination: investigations/x/WRITEUP.md"),
+        "{w}"
+    );
+}
+
+#[test]
+fn durable_missing_file_keeps_the_worktree() {
+    let (env, wt) = durable_fixture(Some(DURABLE_AT_ROOT), |_| {});
+    let root = durable_root(&env);
+    copy_out(&wt, &root);
+    fs::remove_file(root.join("x/notes.txt")).unwrap();
+    env.sr(&["task", "done", "T-1"]);
+    assert_durable_kept(
+        &env,
+        &wt,
+        &[
+            "ignored files with no verified durable copy",
+            "investigations/x/notes.txt (missing at",
+        ],
+    );
+}
+
+#[test]
+fn durable_older_differing_copy_keeps_the_worktree() {
+    let (env, wt) = durable_fixture(Some(DURABLE_AT_ROOT), |_| {});
+    let root = durable_root(&env);
+    copy_out(&wt, &root);
+    let copy = root.join("x/WRITEUP.md");
+    fs::write(&copy, "stale\n").unwrap();
+    let src = fs::metadata(wt.join("investigations/x/WRITEUP.md")).unwrap();
+    set_mtime(
+        &copy,
+        src.modified().unwrap() - std::time::Duration::from_secs(50),
+    );
+    env.sr(&["task", "done", "T-1"]);
+    assert_durable_kept(
+        &env,
+        &wt,
+        &[
+            "investigations/x/WRITEUP.md (differs at",
+            "is not newer there",
+        ],
+    );
+}
+
+#[test]
+fn durable_equal_mtime_differing_content_keeps_the_worktree() {
+    let (env, wt) = durable_fixture(Some(DURABLE_AT_ROOT), |_| {});
+    let root = durable_root(&env);
+    copy_out(&wt, &root);
+    let copy = root.join("x/WRITEUP.md");
+    fs::write(&copy, "edited\n").unwrap();
+    let src = fs::metadata(wt.join("investigations/x/WRITEUP.md")).unwrap();
+    set_mtime(&copy, src.modified().unwrap());
+    env.sr(&["task", "done", "T-1"]);
+    assert_durable_kept(&env, &wt, &["is not newer there"]);
+}
+
+#[test]
+fn durable_copy_created_before_last_source_edit_keeps_the_worktree() {
+    let (env, wt) = durable_fixture(Some(DURABLE_AT_ROOT), |_| {});
+    let root = durable_root(&env);
+    copy_out(&wt, &root);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let src = wt.join("investigations/x/WRITEUP.md");
+    fs::write(&src, "findings\nedited after the copy\n").unwrap();
+    let edited = fs::metadata(&src).unwrap().modified().unwrap();
+    let copy = root.join("x/WRITEUP.md");
+    fs::write(&copy, "findings\nedited at the destination\n").unwrap();
+    set_mtime(&copy, edited + std::time::Duration::from_secs(1));
+    env.sr(&["task", "done", "T-1"]);
+    assert_durable_kept(
+        &env,
+        &wt,
+        &[
+            "investigations/x/WRITEUP.md (differs at",
+            "created before the last edit here",
+        ],
+    );
+}
+
+#[test]
+fn durable_symlink_at_destination_keeps_the_worktree() {
+    let (env, wt) = durable_fixture(Some(DURABLE_AT_ROOT), |_| {});
+    let root = durable_root(&env);
+    copy_out(&wt, &root);
+    fs::remove_file(root.join("x/notes.txt")).unwrap();
+    std::os::unix::fs::symlink(
+        wt.join("investigations/x/notes.txt"),
+        root.join("x/notes.txt"),
+    )
+    .unwrap();
+    env.sr(&["task", "done", "T-1"]);
+    assert_durable_kept(
+        &env,
+        &wt,
+        &["investigations/x/notes.txt (not a regular file at"],
+    );
+}
+
+#[test]
+fn durable_source_symlink_needs_identical_link() {
+    for matching in [true, false] {
+        let (env, wt) = durable_fixture(Some(DURABLE_AT_ROOT), |wt| {
+            std::os::unix::fs::symlink("notes.txt", wt.join("investigations/x/link")).unwrap();
+        });
+        let root = durable_root(&env);
+        copy_out(&wt, &root);
+        if !matching {
+            fs::remove_file(root.join("x/link")).unwrap();
+            std::os::unix::fs::symlink("WRITEUP.md", root.join("x/link")).unwrap();
+        }
+        env.sr(&["task", "done", "T-1"]);
+        if matching {
+            let w = assert_durable_removed(&env, &wt);
+            assert!(w.contains("3 identical"), "{w}");
+        } else {
+            assert_durable_kept(
+                &env,
+                &wt,
+                &["investigations/x/link (symlink target differs at"],
+            );
+        }
+    }
+}
+
+#[test]
+fn durable_fifo_keeps_the_worktree() {
+    let (env, wt) = durable_fixture(Some(DURABLE_AT_ROOT), |_| {});
+    let root = durable_root(&env);
+    copy_out(&wt, &root);
+    for dir in [wt.join("investigations/x"), root.join("x")] {
+        let c = std::ffi::CString::new(dir.join("pipe").to_str().unwrap()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+    env.sr(&["task", "done", "T-1"]);
+    assert_durable_kept(
+        &env,
+        &wt,
+        &["investigations/x/pipe (not a regular file, directory or symlink)"],
+    );
+}
+
+#[test]
+fn durable_root_inside_worktree_keeps_the_worktree() {
+    let (env, wt) = durable_fixture(Some(DURABLE_AT_ROOT), |_| {});
+    let inside = wt.join("investigations/store");
+    fs::create_dir(&inside).unwrap();
+    copy_out(&wt, &inside);
+    std::os::unix::fs::symlink(&inside, durable_root(&env)).unwrap();
+    env.sr(&["task", "done", "T-1"]);
+    assert_durable_kept(&env, &wt, &["is inside the worktree"]);
+}
+
+#[test]
+fn durable_missing_root_keeps_the_worktree() {
+    let (env, wt) = durable_fixture(Some(DURABLE_AT_ROOT), |_| {});
+    env.sr(&["task", "done", "T-1"]);
+    assert_durable_kept(
+        &env,
+        &wt,
+        &["investigations/ (durable root", "does not exist)"],
+    );
+}
+
+#[test]
+fn durable_same_inode_keeps_the_worktree() {
+    let (env, wt) = durable_fixture(Some(DURABLE_AT_ROOT), |_| {});
+    let root = durable_root(&env);
+    copy_out(&wt, &root);
+    fs::remove_file(root.join("x/notes.txt")).unwrap();
+    fs::hard_link(
+        wt.join("investigations/x/notes.txt"),
+        root.join("x/notes.txt"),
+    )
+    .unwrap();
+    env.sr(&["task", "done", "T-1"]);
+    assert_durable_kept(&env, &wt, &["investigations/x/notes.txt (same file as"]);
+}
+
+#[test]
+fn durable_undeclared_ignored_dir_keeps_the_old_reason() {
+    let (env, wt) = durable_fixture(Some(DURABLE_AT_ROOT), |wt| {
+        fs::create_dir(wt.join("scratch")).unwrap();
+        fs::write(wt.join("scratch/a"), "a\n").unwrap();
+    });
+    copy_out(&wt, &durable_root(&env));
+    env.sr(&["task", "done", "T-1"]);
+    assert_durable_kept(
+        &env,
+        &wt,
+        &["ignored files that are not build output: scratch/"],
+    );
+    let w = step(&env, "worktree");
+    assert!(!w.contains("durable"), "{w}");
+}
+
+#[test]
+fn durable_tracked_source_dir_is_not_eligible() {
+    let (env, wt) = durable_fixture(Some(DURABLE_AT_ROOT), |wt| {
+        git(wt, &["add", "-f", "investigations/x/notes.txt"]);
+    });
+    copy_out(&wt, &durable_root(&env));
+    env.sr(&["task", "done", "T-1"]);
+    assert_durable_kept(
+        &env,
+        &wt,
+        &["ignored files that are not build output: investigations/x/WRITEUP.md"],
+    );
+}
+
+#[test]
+fn durable_nested_repo_under_declared_dir_keeps_the_worktree() {
+    let (env, wt) = durable_fixture(Some(DURABLE_AT_ROOT), |_| {});
+    let dep = wt.join("investigations/x/repo");
+    fs::create_dir(&dep).unwrap();
+    git(&dep, &["init", "-q", "-b", "main"]);
+    fs::write(dep.join("p.c"), "int x;\n").unwrap();
+    git(&dep, &["add", "p.c"]);
+    git(&dep, &["commit", "-q", "-m", "unpushed"]);
+    let root = durable_root(&env);
+    fs::create_dir_all(&root).unwrap();
+    let ok = Command::new("cp")
+        .arg("-rP")
+        .arg(wt.join("investigations/x"))
+        .arg(&root)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    env.sr(&["task", "done", "T-1"]);
+    assert_durable_kept(&env, &wt, &["nested git repos", "investigations/x/repo"]);
+}
+
+#[test]
+fn durable_unreadable_source_fails_the_worktree_step() {
+    let (env, wt) = durable_fixture(Some(DURABLE_AT_ROOT), |_| {});
+    copy_out(&wt, &durable_root(&env));
+    let locked = wt.join("investigations/x/locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let err = env.sr_err(&["task", "done", "T-1"]);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(err.contains("sr task cleanup T-1"), "{err}");
+    assert!(wt.is_dir());
+    let w = step(&env, "worktree");
+    assert!(w.starts_with("failed: kept"), "{w}");
+}
+
+#[test]
+fn durable_unreadable_destination_fails_the_worktree_step() {
+    let (env, wt) = durable_fixture(Some(DURABLE_AT_ROOT), |_| {});
+    let root = durable_root(&env);
+    copy_out(&wt, &root);
+    let locked = root.join("x");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    env.sr_err(&["task", "done", "T-1"]);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(wt.is_dir());
+    let w = step(&env, "worktree");
+    assert!(
+        w.starts_with("failed: kept") && w.contains("could not read"),
+        "{w}"
+    );
+}
+
+#[test]
+fn durable_dirty_tree_keeps_the_worktree_despite_a_copy() {
+    let (env, wt) = durable_fixture(Some(DURABLE_AT_ROOT), |_| {});
+    copy_out(&wt, &durable_root(&env));
+    fs::write(wt.join("feature.txt"), "edited\n").unwrap();
+    env.sr(&["task", "done", "T-1"]);
+    assert_durable_kept(&env, &wt, &["uncommitted or untracked path(s)"]);
+    let w = step(&env, "worktree");
+    assert!(!w.contains("durable"), "{w}");
+}
+
+#[test]
+fn durable_unlanded_commits_keep_the_worktree_despite_a_copy() {
+    let (env, wt) = durable_fixture(Some(DURABLE_AT_ROOT), |_| {});
+    copy_out(&wt, &durable_root(&env));
+    fs::write(wt.join("unlanded.txt"), "x\n").unwrap();
+    git(&wt, &["add", "unlanded.txt"]);
+    git(&wt, &["commit", "-q", "-m", "unlanded"]);
+    env.sr(&["task", "done", "T-1"]);
+    assert!(wt.join("investigations/x/WRITEUP.md").exists());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let w = step(&env, "worktree");
+    assert!(
+        w.contains("kept") && !w.contains("durable copies verified"),
+        "{w}"
+    );
+}
+
+#[test]
+fn durable_rerun_after_copy_removes_the_kept_worktree() {
+    let (env, wt) = durable_fixture(Some(DURABLE_AT_ROOT), |_| {});
+    env.sr(&["task", "done", "T-1"]);
+    assert_durable_kept(&env, &wt, &["does not exist)"]);
+    copy_out(&wt, &durable_root(&env));
+    env.sr(&["task", "cleanup", "T-1"]);
+    let w = assert_durable_removed(&env, &wt);
+    assert!(w.contains("2 identical"), "{w}");
+}
+
+#[test]
+fn durable_default_applies_without_config() {
+    let (env, wt) = durable_fixture(None, |_| {});
+    copy_out(&wt, &env.root.join("home/investigations"));
+    env.sr(&["task", "done", "T-1"]);
+    let w = assert_durable_removed(&env, &wt);
+    assert!(
+        w.contains("investigations/ → ") && w.contains("home/investigations"),
+        "{w}"
+    );
+}
+
+#[test]
+fn durable_empty_list_keeps_the_old_reason() {
+    let (env, wt) = durable_fixture(Some("durable = []"), |_| {});
+    copy_out(&wt, &env.root.join("home/investigations"));
+    env.sr(&["task", "done", "T-1"]);
+    assert_durable_kept(
+        &env,
+        &wt,
+        &["ignored files that are not build output: investigations/"],
+    );
 }

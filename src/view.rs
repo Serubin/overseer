@@ -30,7 +30,7 @@ pub struct TaskRow {
     pub stage_label: Option<String>,
     /// Steps a builder or reviewer flagged with `sr validate suspect` on the approved plan.
     pub suspect_steps: Vec<usize>,
-    /// Steps the latest gate's adjudication waived, or the user did (D-25).
+    /// Steps the latest gate's adjudication waived, or the user did (D-26).
     pub waived_steps: Vec<usize>,
     /// Open user_input waits, unanswered escalations, a plan awaiting approval that no
     /// question already counts, and a ready task's push decision.

@@ -12,7 +12,7 @@ use crate::done::{self, DoneWhen, Gate, Uncheckable, Verdict};
 use crate::orca::Orca;
 use crate::reclaim::{self, Inodes, is_build_output, list_some, nested_repos};
 use crate::status::AttemptFacts;
-use crate::{git, lean, orca, store, trust};
+use crate::{durable, git, lean, orca, store, trust};
 
 /// The repo state files that mean a git operation is still in progress in a worktree.
 const IN_PROGRESS: [&str; 6] = [
@@ -381,6 +381,9 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
                 gate,
                 opts.expect_tip.as_deref(),
                 claim.as_ref(),
+                &crate::config::load()
+                    .map(|c| c.cleanup.durable)
+                    .map_err(|e| format!("{e:#}")),
             ) {
                 Ok(Ok(d)) => {
                     if let Err(e) = lean::forget(conn, id, &worktree) {
@@ -1308,6 +1311,7 @@ fn remove_worktree(
     gate: &Gate,
     expect: Option<&str>,
     lean: Option<&lean::Claim>,
+    durable: &Result<Vec<crate::config::Durable>, String>,
 ) -> Result<Result<String, Hold>> {
     let wt = Path::new(worktree);
     let dirty = git::run(wt, &["status", "--porcelain=v1", "--untracked-files=all"])?;
@@ -1366,11 +1370,41 @@ fn remove_worktree(
             kept.push(entry.to_owned());
         }
     }
+    let mut copies = Vec::new();
     if !kept.is_empty() {
-        return Ok(Err(Hold::Keep(format!(
-            "ignored files that are not build output: {}",
-            list_some(&kept)
-        ))));
+        let declared = match durable {
+            Ok(d) => d.as_slice(),
+            Err(e) => {
+                return Ok(Err(Hold::Error(format!(
+                    "could not load the config to find durable copies: {e}"
+                ))));
+            }
+        };
+        let (mut candidates, mut undeclared) = (Vec::new(), Vec::new());
+        for entry in &kept {
+            match durable::declaring(declared, entry) {
+                Some(d) if durable::source_is_eligible(wt, &d.source)? => {
+                    candidates.push((d, entry.as_str()));
+                }
+                _ => undeclared.push(entry.clone()),
+            }
+        }
+        if !undeclared.is_empty() {
+            return Ok(Err(Hold::Keep(format!(
+                "ignored files that are not build output: {}",
+                list_some(&undeclared)
+            ))));
+        }
+        match durable::verify(wt, &candidates) {
+            durable::Verdict::Copied(p) => copies = p,
+            durable::Verdict::Refused(why) => {
+                return Ok(Err(Hold::Keep(format!(
+                    "ignored files with no verified durable copy: {}",
+                    list_some(&why)
+                ))));
+            }
+            durable::Verdict::Failed(why) => return Ok(Err(Hold::Error(why))),
+        }
     }
     git::run(repo, &["worktree", "remove", worktree])
         .context("git worktree remove (without --force)")?;
@@ -1380,6 +1414,10 @@ fn remove_worktree(
     }
     if lean_deleted {
         detail.push_str("; sr lean settings deleted");
+    }
+    if !copies.is_empty() {
+        let parts: Vec<String> = copies.iter().map(durable::Proven::describe).collect();
+        detail.push_str(&format!("; durable copies verified: {}", parts.join("; ")));
     }
     Ok(Ok(detail))
 }
@@ -2033,6 +2071,11 @@ mod tests {
     /// A linked worktree whose branch is already on `main`, with sr's lean file written.
     /// `dir_ignored` ignores `.claude/` as a whole, as a global gitignore does.
     fn lean_worktree(dir_ignored: bool) -> LeanWorktree {
+        lean_worktree_ignoring(if dir_ignored { ".claude/\n" } else { "" })
+    }
+
+    /// As `lean_worktree`, with `gitignore` committed on the base when it is not empty.
+    fn lean_worktree_ignoring(gitignore: &str) -> LeanWorktree {
         let dir = tempfile::tempdir().unwrap();
         let repo = std::fs::canonicalize(dir.path()).unwrap().join("repo");
         std::fs::create_dir(&repo).unwrap();
@@ -2040,8 +2083,8 @@ mod tests {
         git_in(&repo, &["config", "core.excludesFile", "/dev/null"]);
         std::fs::write(repo.join("a"), "x").unwrap();
         git_in(&repo, &["add", "a"]);
-        if dir_ignored {
-            std::fs::write(repo.join(".gitignore"), ".claude/\n").unwrap();
+        if !gitignore.is_empty() {
+            std::fs::write(repo.join(".gitignore"), gitignore).unwrap();
             git_in(&repo, &["add", ".gitignore"]);
         }
         git_in(&repo, &["commit", "-q", "-m", "one"]);
@@ -2092,7 +2135,37 @@ mod tests {
             &gate,
             None,
             claim.as_ref(),
+            &Ok(Vec::new()),
         )
+    }
+
+    #[test]
+    fn bazel_links_do_not_hold_the_worktree_but_a_real_bazel_bin_does() {
+        let w = lean_worktree_ignoring("/bazel-*\n");
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("payload"), "keep").unwrap();
+        for name in ["bazel-bin", "bazel-out", "bazel-testlogs", "bazel-wt"] {
+            std::os::unix::fs::symlink(outside.path(), w.wt.join(name)).unwrap();
+        }
+        let detail = remove(&w).unwrap().unwrap_or_else(|h| panic!("{h:?}"));
+        assert!(detail.contains("bazel-bin"), "{detail}");
+        assert!(!w.wt.exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("payload")).unwrap(),
+            "keep"
+        );
+
+        let w = lean_worktree_ignoring("/bazel-*\n");
+        std::fs::create_dir(w.wt.join("bazel-bin")).unwrap();
+        std::fs::write(w.wt.join("bazel-bin/f"), "x").unwrap();
+        let Err(Hold::Keep(why)) = remove(&w).unwrap() else {
+            panic!("expected a hold");
+        };
+        assert!(
+            why.contains("ignored files that are not build output") && why.contains("bazel-bin/"),
+            "{why}"
+        );
+        assert!(w.wt.join("bazel-bin/f").is_file());
     }
 
     #[test]

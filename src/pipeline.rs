@@ -34,7 +34,7 @@ pub enum Role {
     Builder,
     Reviewer,
     Validator,
-    /// Rules on the failed steps of a validation verdict (D-25).
+    /// Rules on the failed steps of a validation verdict (D-26).
     Adjudicator,
 }
 
@@ -78,7 +78,7 @@ pub enum Stage {
     /// A validator reported a wrong plan step, or an adjudication left a step `unsure` or too
     /// little real signal; the user decides before anything else runs.
     StepInvalid,
-    /// A failed gate verdict waits for its adjudication (D-25).
+    /// A failed gate verdict waits for its adjudication (D-26).
     AwaitingAdjudication,
     Adjudicating,
     AdjudicationIncomplete,
@@ -226,12 +226,12 @@ impl StepInvalidDecision {
 }
 
 /// Whether a gate's waived steps leave enough real signal for `ready`: at least one step
-/// passed, and the waived steps do not outnumber the passed ones (D-25).
+/// passed, and the waived steps do not outnumber the passed ones (D-26).
 pub fn real_signal(passed: usize, waived: usize) -> bool {
     passed >= 1 && passed >= waived
 }
 
-/// What an adjudication ruled on one failed gate verdict, as stage derivation reads it (D-25).
+/// What an adjudication ruled on one failed gate verdict, as stage derivation reads it (D-26).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AdjudicationFacts {
     pub id: i64,
@@ -262,7 +262,7 @@ pub struct VerdictFacts {
     pub failed_steps: Option<usize>,
     pub invalid_steps: usize,
     pub decision: Option<StepInvalidDecision>,
-    /// Validator verdicts written since adjudication (D-25) only: the refused steps. `None`
+    /// Validator verdicts written since adjudication (D-26) only: the refused steps. `None`
     /// verdicts are never adjudicated.
     pub refused_steps: Option<usize>,
     pub adjudication: Option<AdjudicationFacts>,
@@ -1522,7 +1522,7 @@ pub fn parse_validation(raw: &str, step_count: usize) -> Result<ValidationReport
     Ok(r)
 }
 
-// ---- adjudication (D-25) ------------------------------------------------------------------
+// ---- adjudication (D-26) ------------------------------------------------------------------
 
 pub const MAX_WHY_BYTES: usize = 1024;
 pub const MAX_NEW_STEP_BYTES: usize = 4 * 1024;
@@ -3142,7 +3142,7 @@ mod tests {
         );
     }
 
-    // ---- adjudication (D-25) ----
+    // ---- adjudication (D-26) ----
 
     fn gate_with(adj: Option<AdjudicationFacts>, user_real: usize) -> PipelineFacts {
         let mut p = approved();

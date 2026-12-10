@@ -2696,7 +2696,7 @@ struct PendingValidation {
     dispatch_id: String,
     head_sha: String,
     report: ValidationReport,
-    /// The verdict has an adjudication (D-25), which left it to the user.
+    /// The verdict has an adjudication (D-26), which left it to the user.
     adjudicated: bool,
 }
 
@@ -3100,7 +3100,7 @@ pub struct PipelineView {
     pub validation: Option<VerdictView>,
     /// Open `sr validate suspect` flags on the approved plan; worker text, untrusted.
     pub suspect_steps: Vec<SuspectView>,
-    /// The latest gate's adjudication (D-25); its `why` text is the adjudicator's, untrusted.
+    /// The latest gate's adjudication (D-26); its `why` text is the adjudicator's, untrusted.
     pub adjudication: Option<crate::adjudicate::AdjudicationView>,
     /// Every waived or fixed step on the plan chain in force, and those the user waived.
     pub waivers: Vec<crate::adjudicate::RulingView>,

@@ -1,4 +1,4 @@
--- Adjudicating failed validation steps (D-25).
+-- Adjudicating failed validation steps (D-26).
 -- Rebuilds `attempt`, which needs foreign keys off; db::migrate handles that.
 
 -- SQLite cannot alter a CHECK, so `attempt` is rebuilt to admit the adjudicator role. Dropping

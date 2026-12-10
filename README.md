@@ -397,7 +397,7 @@ A gate that waives every step does not pass on its own: `ready` needs a passed s
 more waived steps than passed ones. Only `real` steps count toward `pipeline.max_failed_rounds`.
 Every waiver is listed by `sr task show` (and `waivers` in `--json`), `sr task list` shows
 `waived:2`, `sr task advance` at `ready` prints them, and `sr task done` records them in the
-`done` event. `[adjudicate] enabled = false` restores the flow above. See D-25.
+`done` event. `[adjudicate] enabled = false` restores the flow above. See D-26.
 
 **Amending VALIDATION.** When a step is already known to be wrong, the coordinator fixes it
 before the gate, without a rebuild, a re-review or a planner run:
@@ -711,7 +711,10 @@ on purpose (the step is `skipped`, and the command exits 0) when:
   bisect in progress;
 - it holds ignored files other than build output (`target/`, `node_modules/`, `.DS_Store`
   and the like): an ignored `.env` or notes file keeps it, though its build output is still
-  deleted;
+  deleted. An ignored directory declared in `cleanup.durable` (default: `investigations/`
+  copied to `~/investigations`) does not keep it once every file under it is proven to
+  exist at the destination, identical or newer there (D-25); otherwise the reason is `ignored
+  files with no verified durable copy`;
 - a nested or bare git repo sits under an ignored path (a `build/_deps/<dep>` checkout, say);
 - any worker that has not reported `worker_done` may still be running, including one Orca
   answers with a stale terminal handle until you pass `--worker-ended`;
@@ -736,7 +739,8 @@ and the command exits 1:
   skipped, so trust is never dropped for a worktree that may remain);
 - git fails while checking that the task's branch still exists;
 - an in-progress marker (`rebase-merge`, `MERGE_HEAD` and the like) cannot be checked, or a
-  directory under an ignored path cannot be read while scanning for nested git repos;
+  directory under an ignored path cannot be read while scanning for nested git repos, or a
+  source or destination path cannot be read while checking a durable copy;
 - build output of a kept worktree cannot be scanned or deleted (the build step fails, and
   what it deleted before the error is still reported);
 - a rebase or bisect state file, or the `worktrees/` directory, exists but cannot be read

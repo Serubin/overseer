@@ -1,4 +1,4 @@
-//! Adjudicating failed validation steps (D-25): a fresh worker rules on each non-pass step of a
+//! Adjudicating failed validation steps (D-26): a fresh worker rules on each non-pass step of a
 //! gate verdict as `real`, `not_real` or `unsure`, from evidence sr records itself.
 
 use std::io::Read as _;

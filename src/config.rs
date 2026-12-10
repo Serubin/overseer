@@ -24,7 +24,7 @@ pub enum ConfigRole {
     ReReview,
     #[serde(rename = "validator")]
     Validator,
-    /// Rules on each failed validation step: real, not real or unsure (D-25).
+    /// Rules on each failed validation step: real, not real or unsure (D-26).
     #[serde(rename = "adjudicator")]
     Adjudicator,
 }
@@ -87,6 +87,10 @@ const LEAN: &str = "lean";
 const LEAN_SCALARS: [&str; 3] = ["enabled", "claude_md", "worker_rules"];
 const LEAN_LISTS: [&str; 4] = ["keep_skills", "hide_skills", "deny_tools", "deny_mcp"];
 const CLAUDE_MD_MODES: [&str; 2] = ["keep", "exclude"];
+const CLEANUP: &str = "cleanup";
+const DURABLE_KEY: &str = "durable";
+/// `cleanup.durable` when the file has no such key.
+pub const DEFAULT_DURABLE: [&str; 1] = ["investigations/=~/investigations"];
 const BUILD: &str = "build";
 const BUILD_BOOLS: [&str; 2] = ["auto_reclaim", "sccache"];
 const BUILD_PATHS: [&str; 3] = ["target_root", "sccache_bin", "sccache_dir"];
@@ -285,6 +289,161 @@ impl Default for Lean {
     }
 }
 
+/// One `cleanup.durable` entry: an ignored worktree directory and where its copy lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Durable {
+    /// Worktree-relative, normalised, ending in `/`.
+    pub source: String,
+    /// Absolute and normalised; `None` when the entry starts with `~` and `$HOME` is unusable,
+    /// which makes it declare nothing.
+    pub dest: Option<PathBuf>,
+    /// The entry as shown by `config show`.
+    pub shown: String,
+}
+
+/// The `[cleanup]` section: durable copies that let cleanup remove ignored content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cleanup {
+    pub durable: Vec<Durable>,
+}
+
+/// Parses `"<worktree-relative dir>=<absolute dir>"`; `home` expands a leading `~`.
+fn parse_durable(item: &str, home: Option<&Path>) -> Result<Durable> {
+    let (src, dest) = item
+        .split_once('=')
+        .with_context(|| format!("{item:?} must look like \"investigations/=~/investigations\""))?;
+    if src.contains('\0') || dest.contains('\0') {
+        bail!("{item:?} contains a NUL byte");
+    }
+    if src.starts_with('/') {
+        bail!("source {src:?} must be relative to the worktree");
+    }
+    let bare = src.strip_suffix('/').unwrap_or(src);
+    for part in bare.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            bail!("source {src:?} must be normalised (no empty, . or .. components)");
+        }
+        if part.eq_ignore_ascii_case(".git") {
+            bail!("source {src:?} must not contain a .git component");
+        }
+    }
+    let dest_bare = if dest == "/" {
+        dest
+    } else {
+        dest.strip_suffix('/').unwrap_or(dest)
+    };
+    let (tilde, rest) = if dest_bare == "~" {
+        (true, "")
+    } else if let Some(r) = dest_bare.strip_prefix("~/") {
+        (true, r)
+    } else if dest_bare.starts_with('/') {
+        (false, dest_bare.trim_start_matches('/'))
+    } else {
+        bail!("destination {dest:?} must be absolute or start with ~/");
+    };
+    if dest_bare == "/" {
+        bail!("destination {dest:?} must not be the filesystem root");
+    }
+    if !(tilde && rest.is_empty()) {
+        for part in rest.split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                bail!("destination {dest:?} must be normalised (no empty, . or .. components)");
+            }
+        }
+    }
+    let dest_path = if tilde {
+        home.map(|h| {
+            if rest.is_empty() {
+                h.to_owned()
+            } else {
+                h.join(rest)
+            }
+        })
+    } else {
+        Some(PathBuf::from(dest_bare))
+    };
+    let source = format!("{bare}/");
+    Ok(Durable {
+        shown: format!("{source}={dest_bare}"),
+        source,
+        dest: dest_path,
+    })
+}
+
+/// A home directory fit for expanding `~`: absolute and free of `.` or `..` components.
+fn usable_home(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    use std::path::Component;
+    let h = PathBuf::from(home.filter(|h| !h.is_empty())?);
+    let clean = h.is_absolute()
+        && h.components()
+            .all(|c| !matches!(c, Component::ParentDir | Component::CurDir));
+    clean.then_some(h)
+}
+
+/// The `[cleanup]` settings and their entry; `parse` has already checked them.
+fn load_cleanup(doc: &DocumentMut, home: Option<&Path>) -> (Cleanup, Vec<Entry>) {
+    let file = doc
+        .get(CLEANUP)
+        .and_then(|i| i.as_table_like())
+        .and_then(|t| t.get(DURABLE_KEY))
+        .and_then(Item::as_array);
+    let items: Vec<String> = match file {
+        Some(a) => a
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::to_owned)
+            .collect(),
+        None => DEFAULT_DURABLE.iter().map(|s| (*s).to_owned()).collect(),
+    };
+    let durable: Vec<Durable> = items
+        .iter()
+        .filter_map(|i| parse_durable(i, home).ok())
+        .collect();
+    let shown: Vec<String> = durable.iter().map(|d| d.shown.clone()).collect();
+    let source = if file.is_some() {
+        Source::File
+    } else {
+        Source::Default
+    };
+    let entry = Entry::list(format!("{CLEANUP}.{DURABLE_KEY}"), &shown, source);
+    (Cleanup { durable }, vec![entry])
+}
+
+fn check_cleanup(file: &str, item: &Item) -> Result<()> {
+    let table = item
+        .as_table_like()
+        .with_context(|| format!("{file}: `{CLEANUP}` must be a table"))?;
+    for (key, value) in table.iter() {
+        let at = || format!("{file}: `{CLEANUP}.{key}`");
+        if key != DURABLE_KEY {
+            bail!("{file}: unknown key `{CLEANUP}.{key}`; known in [{CLEANUP}]: {DURABLE_KEY}");
+        }
+        let a = value
+            .as_array()
+            .with_context(|| format!("{} must be an array of strings", at()))?;
+        let mut seen: Vec<Durable> = Vec::new();
+        for v in a.iter() {
+            let v = v
+                .as_str()
+                .with_context(|| format!("{} must be an array of strings", at()))?;
+            let d = parse_durable(v, None).with_context(at)?;
+            if let Some(o) = seen
+                .iter()
+                .find(|o| o.source.starts_with(&d.source) || d.source.starts_with(&o.source))
+            {
+                bail!(
+                    "{}: sources {:?} and {:?} overlap or repeat",
+                    at(),
+                    o.source,
+                    d.source
+                );
+            }
+            seen.push(d);
+        }
+    }
+    Ok(())
+}
+
 /// The `[build]` section: automatic reclaim, per-task Rust target directories and sccache. An
 /// empty string is an unset path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,7 +489,7 @@ impl Default for Decisions {
     }
 }
 
-/// The `[adjudicate]` section: a model rules on failed validation steps (D-25).
+/// The `[adjudicate]` section: a model rules on failed validation steps (D-26).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Adjudicate {
     pub enabled: bool,
@@ -531,6 +690,8 @@ pub struct Config {
     max_failed_rounds: (usize, Source),
     pub lean: Lean,
     lean_entries: Vec<Entry>,
+    pub cleanup: Cleanup,
+    cleanup_entries: Vec<Entry>,
     pub build: Build,
     /// `orca.bin`; empty when unset.
     pub orca_bin: String,
@@ -576,6 +737,7 @@ impl Config {
             self.max_failed_rounds.1,
         ));
         out.extend(self.lean_entries.iter().cloned());
+        out.extend(self.cleanup_entries.iter().cloned());
         out.extend(self.build_entries.iter().cloned());
         out.extend(self.decisions_entries.iter().cloned());
         out.extend(self.adjudicate_entries.iter().cloned());
@@ -606,6 +768,10 @@ pub fn load() -> Result<Config> {
 }
 
 pub fn load_from(path: &Path) -> Result<Config> {
+    load_with_home(path, std::env::var_os("HOME"))
+}
+
+fn load_with_home(path: &Path, home: Option<std::ffi::OsString>) -> Result<Config> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => Some(t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -654,6 +820,7 @@ pub fn load_from(path: &Path) -> Result<Config> {
         None => (DEFAULT_FAILED_ROUND_CAP, Source::Default),
     };
     let (lean, lean_entries) = load_lean(&doc);
+    let (cleanup, cleanup_entries) = load_cleanup(&doc, usable_home(home).as_deref());
     let (build, orca_bin, build_entries) = load_build(&doc);
     let (decisions, decisions_entries) = load_decisions(&doc);
     let (adjudicate, adjudicate_entries) = load_adjudicate(&doc);
@@ -665,6 +832,8 @@ pub fn load_from(path: &Path) -> Result<Config> {
         max_failed_rounds,
         lean,
         lean_entries,
+        cleanup,
+        cleanup_entries,
         build,
         orca_bin,
         build_entries,
@@ -960,6 +1129,10 @@ fn parse(path: &Path, text: &str) -> Result<DocumentMut> {
             check_lean(&file.to_string(), item)?;
             continue;
         }
+        if section == CLEANUP {
+            check_cleanup(&file.to_string(), item)?;
+            continue;
+        }
         if section == BUILD {
             check_build(&file.to_string(), item)?;
             continue;
@@ -982,7 +1155,7 @@ fn parse(path: &Path, text: &str) -> Result<DocumentMut> {
             &ROLE_KEYS
         } else {
             bail!(
-                "{file}: unknown section `{section}`; known: {}, {COORDINATOR}, {PIPELINE}, {LEAN}, {BUILD}, {ORCA}, {DECISIONS}, {ADJUDICATE}",
+                "{file}: unknown section `{section}`; known: {}, {COORDINATOR}, {PIPELINE}, {LEAN}, {CLEANUP}, {BUILD}, {ORCA}, {DECISIONS}, {ADJUDICATE}",
                 ConfigRole::ALL.map(ConfigRole::as_str).join(", ")
             );
         };
@@ -1352,6 +1525,9 @@ pub fn set(path: &Path, key: &str, value: &str) -> Result<()> {
             path.display()
         );
     }
+    if key == format!("{CLEANUP}.{DURABLE_KEY}") {
+        bail!("`{key}` is a list; edit it by hand in {}", path.display());
+    }
     if !known_keys().iter().any(|k| k == key) {
         bail!(
             "unknown key `{key}`; known keys: {}",
@@ -1513,7 +1689,7 @@ mod tests {
             assert_eq!(s.source_label(), "default");
         }
         let e = c.entries();
-        assert_eq!(e.len(), 36);
+        assert_eq!(e.len(), 37);
         assert!(e.iter().all(|e| e.source == Source::Default));
         assert_eq!(e[12].key, "coordinator.subagent_model");
         assert_eq!(e[12].value, "claude-sonnet-5-5");
@@ -2156,5 +2332,144 @@ mod tests {
         assert_eq!(c.decisions.model, "claude-sonnet-5-5");
         assert!(set(&p, "decisions.timeout_secs", "5").is_err());
         assert!(set(&p, "decisions.enabled", "maybe").is_err());
+    }
+
+    fn durable_of(text: &str, home: Option<&str>) -> Vec<Durable> {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(&dir, text);
+        load_with_home(&p, home.map(Into::into))
+            .unwrap()
+            .cleanup
+            .durable
+    }
+
+    #[test]
+    fn durable_setting_rejects_relative_root_dotdot_and_git() {
+        let cases = [
+            ("investigations/=../x", "must be absolute or start with ~/"),
+            (
+                "investigations/=relative/x",
+                "must be absolute or start with ~/",
+            ),
+            ("investigations/=/a/../x", "must be normalised"),
+            ("investigations/=/a//x", "must be normalised"),
+            ("investigations/=/a/./x", "must be normalised"),
+            ("investigations/=~/../x", "must be normalised"),
+            ("investigations/=/", "filesystem root"),
+            ("investigations", "must look like"),
+            ("/abs/=/x", "must be relative to the worktree"),
+            ("../up/=/x", "must be normalised"),
+            ("a/./b/=/x", "must be normalised"),
+            ("a//b/=/x", "must be normalised"),
+            ("=/x", "must be normalised"),
+            ("/=/x", "must be relative to the worktree"),
+            ("a/.git/=/x", "must not contain a .git component"),
+            (".GIT/=/x", "must not contain a .git component"),
+            ("a/.Git=/x", "must not contain a .git component"),
+        ];
+        for (item, want) in cases {
+            let e = err(&format!("[cleanup]\ndurable = [{item:?}]\n"));
+            assert!(
+                e.contains("config.toml: ") && e.contains("`cleanup.durable`"),
+                "{e}"
+            );
+            assert!(e.contains(want), "{item:?}: {e}");
+        }
+        for (text, want) in [
+            (
+                "[cleanup]\ndurable = \"x\"\n",
+                "must be an array of strings",
+            ),
+            ("[cleanup]\ndurable = [1]\n", "must be an array of strings"),
+            ("[cleanup]\nother = 1\n", "unknown key `cleanup.other`"),
+            ("cleanup = 1\n", "`cleanup` must be a table"),
+        ] {
+            assert!(err(text).contains(want), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn durable_setting_rejects_overlapping_sources() {
+        for items in [
+            "\"a/=/x\", \"a/b/=/y\"",
+            "\"a/b/=/x\", \"a/=/y\"",
+            "\"a/=/x\", \"a=/y\"",
+        ] {
+            let e = err(&format!("[cleanup]\ndurable = [{items}]\n"));
+            assert!(e.contains("overlap or repeat"), "{items}: {e}");
+        }
+        let ok = durable_of("[cleanup]\ndurable = [\"a/=/x\", \"ab/=/y\"]\n", None);
+        assert_eq!(ok.len(), 2);
+    }
+
+    #[test]
+    fn durable_setting_expands_tilde() {
+        let text = "[cleanup]\ndurable = [\"i/=~/inv/\", \"h/=~\", \"abs/=/data/x/\"]\n";
+        let d = durable_of(text, Some("/home/u"));
+        let dests: Vec<_> = d.iter().map(|d| d.dest.clone()).collect();
+        assert_eq!(
+            dests,
+            [
+                Some(PathBuf::from("/home/u/inv")),
+                Some(PathBuf::from("/home/u")),
+                Some(PathBuf::from("/data/x")),
+            ]
+        );
+        assert_eq!(d[0].source, "i/");
+        assert_eq!(d[0].shown, "i/=~/inv");
+        for home in [None, Some(""), Some("relative"), Some("/h/../x")] {
+            let d = durable_of(text, home);
+            assert_eq!(d[0].dest, None, "{home:?}");
+            assert_eq!(d[1].dest, None, "{home:?}");
+            assert_eq!(d[2].dest, Some(PathBuf::from("/data/x")));
+        }
+    }
+
+    #[test]
+    fn durable_setting_is_shown_and_refused_by_config_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(&dir, "[cleanup]\ndurable = [\"a/=/x\", \"b/=/y\"]\n");
+        let c = load_from(&p).unwrap();
+        let e = lean_entry(&c, "cleanup.durable");
+        assert_eq!((e.value.as_str(), e.source), ("a/=/x,b/=/y", Source::File));
+        assert_eq!(
+            serde_json::to_value(&e).unwrap()["value"],
+            serde_json::json!(["a/=/x", "b/=/y"])
+        );
+        let before = std::fs::read_to_string(&p).unwrap();
+        let e = format!("{:#}", set(&p, "cleanup.durable", "a/=/x").unwrap_err());
+        assert!(e.contains("is a list") && e.contains("by hand"), "{e}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), before);
+    }
+
+    #[test]
+    fn durable_setting_defaults_to_investigations() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = load_with_home(&dir.path().join("none.toml"), Some("/home/u".into())).unwrap();
+        let e = lean_entry(&c, "cleanup.durable");
+        assert_eq!(
+            (e.value.as_str(), e.source),
+            ("investigations/=~/investigations", Source::Default)
+        );
+        assert_eq!(c.cleanup.durable.len(), 1);
+        assert_eq!(c.cleanup.durable[0].source, "investigations/");
+        assert_eq!(
+            c.cleanup.durable[0].dest,
+            Some(PathBuf::from("/home/u/investigations"))
+        );
+        let p = write(&dir, "[cleanup]\ndurable = [\"a/=/x\"]\n");
+        let d = load_from(&p).unwrap().cleanup.durable;
+        assert_eq!(d.len(), 1, "a file value replaces the default");
+        assert_eq!(d[0].source, "a/");
+    }
+
+    #[test]
+    fn durable_setting_empty_list_disables_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(&dir, "[cleanup]\ndurable = []\n");
+        let c = load_from(&p).unwrap();
+        assert!(c.cleanup.durable.is_empty());
+        let e = lean_entry(&c, "cleanup.durable");
+        assert_eq!((e.value.as_str(), e.source), ("(none)", Source::File));
     }
 }
