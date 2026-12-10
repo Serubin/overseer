@@ -11735,3 +11735,74 @@ fn cleanup_all_is_refused_in_worker_context() {
     assert!(err.contains("coordinator command"), "{err}");
     assert!(wts[0].is_dir());
 }
+
+#[test]
+fn a_long_branch_without_commit_ids_is_kept_not_failed_and_sweeps() {
+    let env = setup(true);
+    let wt = settled_task_as(&env, "pr");
+    fs::write(env.root.join("prs_sr_t-1.json"), "[]").unwrap();
+    for _ in 0..21 {
+        git(&wt, &["commit", "-q", "--allow-empty", "-m", "more"]);
+    }
+    // Unpushed work is kept with a plain skip, not an spr-matching error.
+    let out = env.sr_in(&env.repo, &["task", "done", "T-1"], &[]);
+    ok(&out);
+    let w = step(&env, "worktree");
+    assert!(w.starts_with("skipped: kept"), "{w}");
+    assert!(!w.contains("spr matching"), "{w}");
+    assert!(wt.is_dir());
+}
+
+#[test]
+fn sweep_reports_a_merged_branch_pr_on_a_long_branch() {
+    let env = setup(true);
+    let wts = many_tasks(&env, "merged", 1);
+    for _ in 0..21 {
+        git(&wts[0], &["commit", "-q", "--allow-empty", "-m", "more"]);
+    }
+    branch_prs(&env, 1, vec![pr_json(31, "MERGED", &tip_of(&env, 1))]);
+    let out = env.sr(&["task", "sweep"]);
+    assert!(
+        out.contains("merged") && !out.contains("lookup failed"),
+        "{out}"
+    );
+}
+
+#[test]
+fn sweep_without_origin_lists_landed_work_and_does_not_fail() {
+    let env = setup(false);
+    many_tasks(&env, "merged", 2);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    let out = env.sr(&["task", "sweep"]);
+    assert!(
+        out.contains("has no origin remote, so only landed work can be found"),
+        "{out}"
+    );
+    let line = |t: &str| {
+        out.lines()
+            .find(|l| l.starts_with(t))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert!(line("T-1").contains("landed"), "{out}");
+    assert!(line("T-2").contains("no PR"), "{out}");
+    assert!(!out.contains("lookup failed"), "{out}");
+}
+
+#[test]
+fn sweep_with_gh_unusable_says_so_once_and_does_not_fail() {
+    let env = setup(true);
+    many_tasks(&env, "merged", 2);
+    // An origin URL gh cannot be pointed at.
+    git(
+        &env.repo,
+        &["config", "remote.origin.url", "/some/local/path"],
+    );
+    git(
+        &env.repo,
+        &["config", "--unset", &format!("url.{GH_FETCH}.insteadOf")],
+    );
+    let out = env.sr(&["task", "sweep"]);
+    assert_eq!(out.matches("gh cannot be used for").count(), 1, "{out}");
+    assert!(!out.contains("lookup failed"), "{out}");
+}

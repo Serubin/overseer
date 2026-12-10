@@ -445,6 +445,16 @@ impl Gate {
         })
     }
 
+    /// Same-repo PRs from the task's remote branch.
+    pub fn branch_pr_list(&self) -> Result<Vec<Pr>, PrError> {
+        self.branch_prs().clone()
+    }
+
+    /// Why `gh` cannot be pointed at origin, when it cannot.
+    pub fn gh_error(&self) -> Option<String> {
+        self.gh_repo().as_ref().err().map(|e| e.why.clone())
+    }
+
     fn branch_prs(&self) -> &Result<Vec<Pr>, PrError> {
         self.pr.get_or_init(|| {
             let gh = self.gh_repo().as_ref().map_err(Clone::clone)?;
@@ -732,9 +742,6 @@ fn commit_ids(repo: &Path, trunk: &str, tip: &str) -> Result<Vec<(String, Option
         &[0],
     )?;
     let shas: Vec<&str> = list.lines().collect();
-    if shas.len() > SPR_MAX_COMMITS {
-        bail!("{SPR_TOO_LONG}");
-    }
     let msg = tempfile::NamedTempFile::new().context("creating a scratch file")?;
     let mut out = Vec::new();
     for sha in shas {
@@ -743,6 +750,10 @@ fn commit_ids(repo: &Path, trunk: &str, tip: &str) -> Result<Vec<(String, Option
         let path = msg.path().to_string_lossy().into_owned();
         let (_, trailers) = scratch.git(&["interpret-trailers", "--parse", &path], &[0])?;
         out.push((sha.to_owned(), commit_id_of(&trailers)));
+    }
+    // Only an spr stack is bounded; a long branch with no `commit-id` is not one.
+    if out.len() > SPR_MAX_COMMITS && out.iter().any(|(_, id)| id.is_some()) {
+        bail!("{SPR_TOO_LONG}");
     }
     Ok(out)
 }

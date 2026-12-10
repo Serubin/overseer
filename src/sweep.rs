@@ -116,6 +116,7 @@ pub fn run(ctx: &mut Ctx, apply: bool, confirm: Option<&str>) -> Result<()> {
     }
 
     let mut trunk_ref = None;
+    let mut gh_noted = false;
     let (mut failed, mut found_any) = (0, false);
     let mut work = Vec::new();
     for c in candidates {
@@ -132,9 +133,16 @@ pub fn run(ctx: &mut Ctx, apply: bool, confirm: Option<&str>) -> Result<()> {
         if let Some(r) = &trunk_ref {
             gate.seed_trunk(Clone::clone(r));
         }
+        let gh_note = if has_remote { gate.gh_error() } else { None };
+        if let Some(why) = &gh_note
+            && !gh_noted
+        {
+            outln!("gh cannot be used for {repo_path}, so only landed work can be found: {why}");
+            gh_noted = true;
+        }
         let found = match &tip {
             Err(e) => Found::Failed(format!("{}: {e:#}", c.branch)),
-            Ok(tip) => classify(&gate, tip, &trunk),
+            Ok(tip) => classify(&gate, tip, &trunk, has_remote && gh_note.is_none()),
         };
         if trunk_ref.is_none() {
             trunk_ref = gate.trunk_if_fetched();
@@ -238,8 +246,15 @@ fn close_body(found: &Found, trunk: &str) -> Option<(String, Option<String>)> {
 }
 
 /// Classifies one task from its PRs and whether its work is on the trunk.
-fn classify(gate: &Gate, tip: &str, trunk: &str) -> Found {
-    let prs = gate.task_prs(tip);
+fn classify(gate: &Gate, tip: &str, trunk: &str, lookup: bool) -> Found {
+    let prs = if lookup {
+        gate.task_prs(tip)
+    } else {
+        Ok(TaskPrs {
+            branch: Vec::new(),
+            commits: Vec::new(),
+        })
+    };
     let landed = |gate: &Gate| match gate.landed(tip) {
         Ok(Verdict::Met(_)) => Some(Found::Landed {
             trunk: format!("origin/{trunk}"),
@@ -248,7 +263,16 @@ fn classify(gate: &Gate, tip: &str, trunk: &str) -> Found {
     };
     let prs = match prs {
         Ok(p) => p,
-        Err(e) => return landed(gate).unwrap_or(Found::Failed(e.why)),
+        Err(e) => {
+            // A failed per-commit lookup must not hide the branch's own merged PR.
+            let branch = TaskPrs {
+                branch: gate.branch_pr_list().unwrap_or_default(),
+                commits: Vec::new(),
+            };
+            return merged(&branch)
+                .or_else(|| landed(gate))
+                .unwrap_or(Found::Failed(e.why));
+        }
     };
     if let Some(m) = merged(&prs) {
         return m;
