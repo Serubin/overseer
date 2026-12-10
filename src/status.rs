@@ -192,7 +192,9 @@ pub fn derive(f: &TaskFacts) -> Status {
             | Stage::ReviewIncomplete
             | Stage::AwaitingValidation
             | Stage::ValidationFailed
-            | Stage::ValidationIncomplete,
+            | Stage::ValidationIncomplete
+            | Stage::AwaitingAdjudication
+            | Stage::AdjudicationIncomplete,
         ) => return Status::Review,
         _ => {}
     }
@@ -471,12 +473,15 @@ mod tests {
             Stage::AwaitingValidation,
             Stage::ValidationFailed,
             Stage::ValidationIncomplete,
+            Stage::AwaitingAdjudication,
+            Stage::AdjudicationIncomplete,
         ] {
             assert_eq!(derive(&f(s, built.clone())), Status::Review, "{s}");
         }
         for (s, role) in [
             (Stage::Reviewing, Role::Reviewer),
             (Stage::Validating, Role::Validator),
+            (Stage::Adjudicating, Role::Adjudicator),
         ] {
             let a = vec![ended("succeeded"), as_role(running(), role)];
             assert_eq!(derive(&f(s, a)), Status::Review, "{s}");

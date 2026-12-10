@@ -335,7 +335,10 @@ fn close(
     } else {
         None
     };
-    let body = format!("auto: {detail} (done when {})", dw.as_str());
+    let mut body = format!("auto: {detail} (done when {})", dw.as_str());
+    if let Some(w) = crate::adjudicate::waived_detail(&tx, id) {
+        body.push_str(&format!("; {w}"));
+    }
     store::add_event(&tx, id, None, "done", "sr", Some(&body), None)?;
     if let Some(url) = pr_url {
         tx.execute(

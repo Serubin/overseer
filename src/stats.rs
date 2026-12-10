@@ -174,7 +174,14 @@ fn collect(ctx: &Ctx, ws: Option<i64>, since: Option<&str>) -> Result<Stats> {
         }
     }
     let mut by_role: Vec<Row> = by_role.into_values().collect();
-    let order = ["planner", "builder", "reviewer", "re-review", "validator"];
+    let order = [
+        "planner",
+        "builder",
+        "reviewer",
+        "re-review",
+        "validator",
+        "adjudicator",
+    ];
     by_role.sort_by_key(|r| {
         order
             .iter()
