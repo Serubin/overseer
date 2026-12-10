@@ -1095,6 +1095,10 @@ except to add a `Superseded by` line.
     | doc writer | the task's latest `doc` is this attempt's and has no decision | `sr doc submit <file>` |
     | builder | the same plan rule as the planner; otherwise `worker_done` | `orca orchestration send … --type worker_done …` |
 
+    The command follows the worker's own latest revision: once the user has approved it, a
+    planner, doc writer or builder is only missing `worker_done`; after changes were requested
+    a builder with its own plan is missing the plan submit, not `worker_done`.
+
     "Latest and undecided" keeps a stale revision from allowing a stop: after changes are
     requested on r1, a planner that stops without r2 is blocked. The reason fills in the
     dispatch id, Orca task id and terminal handle from the attempt and the environment, using

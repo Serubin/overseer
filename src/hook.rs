@@ -337,10 +337,31 @@ fn decide(conn: &Connection, handle: &str, worktrees: &[PathBuf]) -> Result<Opti
     if handed_back {
         return Ok(None);
     }
+    // The user's decision on this attempt's own latest revision picks the missing command: an
+    // approved plan or doc is only waiting for `worker_done`, a revised one needs a new submit.
+    let own_decision = |sql: &str| -> Result<Option<String>> {
+        Ok(conn
+            .query_row(sql, params![a.id, a.task_id], |r| r.get(0))
+            .optional()?)
+    };
+    let submit_missing = match kind {
+        Kind::Planner | Kind::Builder => own_decision(
+            "SELECT d.decision FROM plan p JOIN plan_decision d ON d.plan_id = p.id
+             WHERE p.attempt_id = ?1 AND p.task_id = ?2
+               AND p.revision = (SELECT MAX(revision) FROM plan WHERE task_id = ?2)",
+        )?,
+        Kind::DocWriter => own_decision(
+            "SELECT d.decision FROM doc p JOIN doc_decision d ON d.doc_id = p.id
+             WHERE p.attempt_id = ?1 AND p.task_id = ?2
+               AND p.revision = (SELECT MAX(revision) FROM doc WHERE task_id = ?2)",
+        )?,
+        _ => None,
+    }
+    .map_or(kind != Kind::Builder, |d| d == "changes_requested");
     Ok(Some(Block {
         task_id: a.task_id,
         attempt_id: a.id,
-        reason: reason(&a, handle, kind),
+        reason: reason(&a, handle, kind, submit_missing),
     }))
 }
 
@@ -354,28 +375,30 @@ fn ident<'a>(v: &'a str, placeholder: &'a str) -> &'a str {
     if ok { v } else { placeholder }
 }
 
-fn reason(a: &Row, handle: &str, kind: Kind) -> String {
+/// `submit_missing`: a planner, doc writer or builder still owes its plan or doc, not `worker_done`.
+fn reason(a: &Row, handle: &str, kind: Kind, submit_missing: bool) -> String {
     let dispatch = ident(&a.dispatch, "<dispatch id>");
     let from = ident(handle, "<your terminal handle>");
     let orca_task = a
         .orca_task
         .as_deref()
         .map_or("<task id>", |t| ident(t, "<task id>"));
+    let worker_done = format!(
+        "orca orchestration send --from {from} --type worker_done --subject \"<short status>\" \
+         --body \"<what you did, what you found, what is left>\" --task-id {orca_task} \
+         --dispatch-id {dispatch} --outcome succeeded"
+    );
     let missing = match kind {
         Kind::Reviewer | Kind::DocReviewer => {
             format!("sr review submit --dispatch {dispatch} --file <report.json>")
         }
         Kind::Validator => format!("sr validate submit --dispatch {dispatch} --file <report.json>"),
-        Kind::Planner => format!(
+        Kind::Planner | Kind::Builder if submit_missing => format!(
             "sr plan submit --file <path>, then orca orchestration ask --from {from} \
              --question \"<the plan is submitted; awaiting approval>\""
         ),
-        Kind::Builder => format!(
-            "orca orchestration send --from {from} --type worker_done --subject \"<short status>\" \
-             --body \"<what you did, what you found, what is left>\" --task-id {orca_task} \
-             --dispatch-id {dispatch} --outcome succeeded"
-        ),
-        Kind::DocWriter => "sr doc submit <file>".to_owned(),
+        Kind::DocWriter if submit_missing => "sr doc submit <file>".to_owned(),
+        Kind::Planner | Kind::Builder | Kind::DocWriter => worker_done,
     };
     format!(
         "sr: T-{} ({}, dispatch {dispatch}) has not handed back to sr or Orca, so it cannot \
@@ -657,6 +680,93 @@ mod tests {
         )
         .unwrap();
         assert_eq!(blocked(&conn, &dir), None);
+    }
+
+    fn decide_plan(conn: &Connection, plan_id: i64, decision: &str) {
+        conn.execute(
+            "INSERT INTO plan_decision(plan_id, decision, note, actor, event_id)
+             VALUES (?1, ?2, 'n', 'u', ?3)",
+            params![plan_id, decision, event(conn)],
+        )
+        .unwrap();
+    }
+
+    const SUBMIT_PLAN: &str = "sr plan submit --file <path>, then orca orchestration ask";
+    const WORKER_DONE: &str = "--type worker_done";
+
+    #[test]
+    fn an_approved_plan_or_doc_leaves_only_worker_done_missing() {
+        let (conn, dir) = seed("build");
+        let a = attempt(&conn, None, "planner", None);
+        let p = plan(&conn, 1, a);
+        decide_plan(&conn, p, "approved");
+        let r = reason_of(&conn, &dir);
+        assert!(
+            r.contains(WORKER_DONE) && r.contains("--dispatch-id ctx_planner"),
+            "{r}"
+        );
+        assert!(!r.contains("sr plan submit"), "{r}");
+
+        let (conn, dir) = seed("doc");
+        let a = attempt(&conn, None, "builder", None);
+        let d = doc(&conn, 1, a);
+        conn.execute(
+            "INSERT INTO doc_decision(doc_id, decision, note, actor, event_id)
+             VALUES (?1, 'approved', 'n', 'u', ?2)",
+            params![d, event(&conn)],
+        )
+        .unwrap();
+        let r = reason_of(&conn, &dir);
+        assert!(
+            r.contains(WORKER_DONE) && !r.contains("sr doc submit"),
+            "{r}"
+        );
+    }
+
+    #[test]
+    fn a_revision_with_changes_requested_still_needs_a_new_submit() {
+        let (conn, dir) = seed("build");
+        let a = attempt(&conn, None, "planner", None);
+        let p = plan(&conn, 1, a);
+        decide_plan(&conn, p, "changes_requested");
+        let r = reason_of(&conn, &dir);
+        assert!(r.contains(SUBMIT_PLAN) && !r.contains(WORKER_DONE), "{r}");
+
+        let (conn, dir) = seed("doc");
+        let a = attempt(&conn, None, "builder", None);
+        let d = doc(&conn, 1, a);
+        conn.execute(
+            "INSERT INTO doc_decision(doc_id, decision, note, actor, event_id)
+             VALUES (?1, 'changes_requested', 'n', 'u', ?2)",
+            params![d, event(&conn)],
+        )
+        .unwrap();
+        let r = reason_of(&conn, &dir);
+        assert!(
+            r.contains("sr doc submit <file>") && !r.contains(WORKER_DONE),
+            "{r}"
+        );
+    }
+
+    #[test]
+    fn a_builder_whose_own_plan_needs_changes_is_told_to_resubmit() {
+        let (conn, dir) = seed("build");
+        let a = attempt(&conn, None, "builder", None);
+        let p = plan(&conn, 1, a);
+        decide_plan(&conn, p, "changes_requested");
+        let r = reason_of(&conn, &dir);
+        assert!(r.contains(SUBMIT_PLAN) && !r.contains(WORKER_DONE), "{r}");
+        assert!(r.contains("builder"), "{r}");
+        // An approved plan of its own leaves the builder with worker_done.
+        let (conn, dir) = seed("build");
+        let a = attempt(&conn, None, "builder", None);
+        let p = plan(&conn, 1, a);
+        decide_plan(&conn, p, "approved");
+        let r = reason_of(&conn, &dir);
+        assert!(
+            r.contains(WORKER_DONE) && !r.contains("sr plan submit"),
+            "{r}"
+        );
     }
 
     #[test]
