@@ -5674,12 +5674,12 @@ fn config_show_lists_the_lean_keys() {
 
 // ---- worker hooks (D-25) ------------------------------------------------------------------
 
-/// Runs `sr worker-hook stop` in `dir` with `input` on stdin.
-fn stop_hook(env: &Env, dir: &Path, input: &str, extra_env: &[(&str, &str)]) -> Output {
+/// Runs `sr worker-hook <sub>` in `dir` with `input` on stdin.
+fn run_hook(env: &Env, sub: &str, dir: &Path, input: &str, extra_env: &[(&str, &str)]) -> Output {
     use std::io::Write;
     use std::process::Stdio;
     let mut child = env
-        .cmd_in(dir, &["worker-hook", "stop"], extra_env)
+        .cmd_in(dir, &["worker-hook", sub], extra_env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -5692,6 +5692,10 @@ fn stop_hook(env: &Env, dir: &Path, input: &str, extra_env: &[(&str, &str)]) -> 
         .write_all(input.as_bytes())
         .unwrap();
     child.wait_with_output().unwrap()
+}
+
+fn stop_hook(env: &Env, dir: &Path, input: &str, extra_env: &[(&str, &str)]) -> Output {
+    run_hook(env, "stop", dir, input, extra_env)
 }
 
 #[test]
@@ -5712,6 +5716,13 @@ fn start_registers_the_stop_hook_before_worker_start() {
         "{seen}"
     );
     assert_eq!(hook["timeout"], 30);
+    let start = &seen["hooks"]["SessionStart"][0];
+    assert_eq!(start["matcher"], "compact");
+    assert_eq!(
+        start["hooks"][0]["command"],
+        format!("'{sr}' worker-hook session-start || true"),
+        "{seen}"
+    );
     let wt = env.repo.join(".claude/worktrees/t-1");
     assert_eq!(git(&wt, &["status", "--porcelain"]), "");
 }
@@ -5871,6 +5882,179 @@ fn the_stop_hook_fails_open_on_bad_input_and_when_switched_off() {
     let out = stop_hook(&env, &wt, &input, &vars);
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty(), "{out:?}");
+}
+
+fn compact_input(wt: &Path, source: &str) -> String {
+    json!({"hook_event_name": "SessionStart", "source": source, "session_id": "s", "cwd": wt})
+        .to_string()
+}
+
+#[test]
+fn worker_hook_session_start_fails_open() {
+    let env = setup(false);
+    let wt = hooked_worker(&env);
+    for vars in [vec![], vec![("ORCA_TERMINAL_HANDLE", "term_hook")]] {
+        let out = run_hook(&env, "session-start", &wt, "not json", &vars);
+        assert_eq!(out.status.code(), Some(0), "{vars:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{vars:?}: {out:?}");
+    }
+    let out = run_hook(
+        &env,
+        "session-start",
+        &wt,
+        "not json",
+        &[("ORCA_TERMINAL_HANDLE", "term_hook")],
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("; no context injected"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn worker_hook_session_start_injects_for_a_tied_session() {
+    let env = setup(false);
+    let wt = hooked_worker(&env);
+    db(&env)
+        .execute("UPDATE attempt SET terminal = 'term_hook'", [])
+        .unwrap();
+    let vars = [("ORCA_TERMINAL_HANDLE", "term_hook")];
+    let out = run_hook(
+        &env,
+        "session-start",
+        &wt,
+        &compact_input(&wt, "compact"),
+        &vars,
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    let text = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    for want in [
+        "Task: T-1 Hooks",
+        "Dispatch: ctx_fake1",
+        "Plan: none submitted yet.",
+        "sr plan submit --file <path>",
+    ] {
+        assert!(text.contains(want), "{want}\n{text}");
+    }
+    assert!(!db_events(&env, "context_reinjected").is_empty());
+
+    for source in ["startup", "resume", "clear"] {
+        let out = run_hook(
+            &env,
+            "session-start",
+            &wt,
+            &compact_input(&wt, source),
+            &vars,
+        );
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stdout.is_empty(), "{source}: {out:?}");
+    }
+    let out = run_hook(
+        &env,
+        "session-start",
+        &wt,
+        &compact_input(&wt, "compact"),
+        &[("ORCA_TERMINAL_HANDLE", "term_other")],
+    );
+    assert!(out.stdout.is_empty(), "{out:?}");
+}
+
+#[test]
+fn worker_hook_context_prints_the_untruncated_state() {
+    let env = setup(false);
+    let _wt = hooked_worker(&env);
+    let detail = "界界界界界界界界界界\n".repeat(5_000);
+    let body = json!({"result": "fail", "findings": [{
+        "severity": "blocker", "area": "code", "location": "src/a.rs:1",
+        "summary": "Leaks a handle", "detail": detail,
+    }]})
+    .to_string();
+    {
+        let c = db(&env);
+        let ev = |kind: &str| {
+            c.execute(
+                "INSERT INTO task_event(task_id, kind, actor) VALUES (1, ?1, 'test')",
+                [kind],
+            )
+            .unwrap();
+            c.last_insert_rowid()
+        };
+        c.execute(
+            "INSERT INTO plan(task_id, revision, body, sha256, steps, event_id)
+             VALUES (1, 1, 'b', ?1, '[]', ?2)",
+            rusqlite::params!["1".repeat(64), ev("plan")],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO plan_decision(plan_id, decision, actor, event_id)
+             VALUES (1, 'approved', 'u', ?1)",
+            [ev("plan_decision")],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id, role, config_role)
+             VALUES (1, 'ctx_rev1', 'reviewer', 'reviewer')",
+            [],
+        )
+        .unwrap();
+        let reviewer = c.last_insert_rowid();
+        c.execute(
+            "INSERT INTO verdict(task_id, attempt_id, role, plan_id, result, head_sha, body, event_id)
+             VALUES (1, ?1, 'reviewer', 1, 'fail', ?2, ?3, ?4)",
+            rusqlite::params![reviewer, "e".repeat(40), body, ev("verdict")],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id, orca_task_id, config_role, terminal, plan_id)
+             VALUES (1, 'ctx_fix1', 'task_fix', 'builder', 'term_hook', 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let out = env.sr(&["worker-hook", "context", "--dispatch", "ctx_fix1"]);
+    assert!(out.contains("fix round for review findings"), "{out}");
+    assert!(!out.contains("cut at"), "{out}");
+    assert!(out.chars().count() > 50_000, "{}", out.chars().count());
+    assert_eq!(out.matches("界界界界界界界界界界").count(), 5_000);
+    assert_eq!(out.matches("<<<SR-STATE-").count(), 1);
+
+    // The hook itself stays under the cap and names this command.
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    let vars = [("ORCA_TERMINAL_HANDLE", "term_hook")];
+    let out = run_hook(
+        &env,
+        "session-start",
+        &wt,
+        &compact_input(&wt, "compact"),
+        &vars,
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let text = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(text.chars().count() <= 8_000, "{}", text.chars().count());
+    assert!(
+        text.contains("`sr worker-hook context --dispatch ctx_fix1`"),
+        "{text}"
+    );
+
+    let e = env.sr_err(&["worker-hook", "context", "--dispatch", "ctx_missing"]);
+    assert!(e.contains("ctx_missing"), "{e}");
+}
+
+#[test]
+fn worker_hook_help_lists_both_hooks() {
+    let env = setup(false);
+    let out = env.sr(&["worker-hook", "--help"]);
+    assert!(
+        out.contains("session-start") && out.contains("context"),
+        "{out}"
+    );
 }
 
 #[test]

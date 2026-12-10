@@ -636,6 +636,15 @@ stop. Otherwise the stop is blocked with a reason that names the missing command
 never blocks twice in a row, and fails open on any error and for any session it cannot tie to
 a dispatch, so the coordinator is never held. It does not depend on `lean.enabled`.
 
+A second hook, a `SessionStart` hook with matcher `compact` (`sr worker-hook session-start`),
+re-injects the task state after a worker's context is compacted (D-26): the task, the worker's
+role and dispatch, the approved plan revision and sha, the pinned base, the open blocker and
+`should_fix` findings or failed gate steps its fix round was sent, and the fixed constraints
+that matter after compaction. Worker-written text sits in a delimited untrusted block; the
+output is capped at 8,000 characters, and a cut one names the command that prints the rest,
+`sr worker-hook context --dispatch <id>`. The hook injects nothing, and exits 0, for a session
+it cannot tie to a running dispatch or on any error.
+
 Each start prints `hooks     on`, `off` or `skipped: <why>` after the `lean` line. A skipped
 file (tracked, edited or not sr's) skips the hooks the same way it skips lean. Claude Code
 reads hooks when a session starts, so a worker placed in a reused terminal is gated only if
@@ -643,7 +652,7 @@ that session started with the file. Turn it off with `sr config set hooks.enable
 
 ```toml
 [hooks]
-enabled = true                  # false: no Stop hook in new worker worktrees; running ones stop being gated
+enabled = true                  # false: no Stop or SessionStart hook in new worker worktrees; running ones stop acting
 ```
 
 ### Token usage

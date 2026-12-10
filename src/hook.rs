@@ -1,5 +1,10 @@
-//! Claude Code hooks for workers (D-25): the Stop gate that blocks a worker from ending its
-//! turn before it has handed back to sr or Orca.
+//! Claude Code hooks for workers: the Stop gate that blocks a worker from ending its turn before
+//! it has handed back to sr or Orca (D-25), and the SessionStart hook that re-injects task state
+//! after compaction (D-26, in [`compact`]).
+
+mod compact;
+
+pub use compact::{context_main, session_start_main, session_start_with};
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -41,19 +46,26 @@ impl Outcome {
     }
 }
 
-/// The `hooks` object for the settings file. `|| true` keeps a foreign or stale `sr`, which
-/// exits 2 on a usage error, from blocking every stop: only JSON on stdout may block.
-pub fn settings(command: &str) -> Value {
-    json!({ "Stop": [{ "hooks": [{
-        "type": "command",
-        "command": format!("{command} || true"),
-        "timeout": TIMEOUT_SECS,
-    }] }] })
+/// The `hooks` object for the settings file; `sr` is [`sr_path`]. `|| true` keeps a foreign or
+/// stale `sr`, which exits 2 on a usage error, from blocking every stop: only JSON on stdout may
+/// block.
+pub fn settings(sr: &str) -> Value {
+    let hook = |sub: &str| {
+        json!({
+            "type": "command",
+            "command": format!("{sr} worker-hook {sub} || true"),
+            "timeout": TIMEOUT_SECS,
+        })
+    };
+    json!({
+        "Stop": [{ "hooks": [hook("stop")] }],
+        "SessionStart": [{ "matcher": "compact", "hooks": [hook("session-start")] }],
+    })
 }
 
-/// `<sr> worker-hook stop` with a shell-quoted absolute path to this binary. The `sr` on
-/// `PATH` is used when it is this binary, because a package manager's symlink outlives upgrades.
-pub fn stop_command() -> Result<String> {
+/// A shell-quoted absolute path to this binary. The `sr` on `PATH` is used when it is this
+/// binary, because a package manager's symlink outlives upgrades.
+pub fn sr_path() -> Result<String> {
     let exe = std::env::current_exe().context("finding the sr binary")?;
     let real = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
     let on_path = std::env::var_os("PATH").and_then(|paths| {
@@ -66,7 +78,7 @@ pub fn stop_command() -> Result<String> {
     let Some(path) = path.to_str() else {
         bail!("the sr path is not valid UTF-8");
     };
-    Ok(format!("{} worker-hook stop", shell_quote(path)))
+    Ok(shell_quote(path))
 }
 
 fn shell_quote(s: &str) -> String {
@@ -102,6 +114,8 @@ pub struct Block {
 struct Input {
     cwd: Option<String>,
     stop_hook_active: bool,
+    event: Option<String>,
+    source: Option<String>,
 }
 
 fn parse_input(raw: &[u8]) -> Result<Input> {
@@ -118,7 +132,27 @@ fn parse_input(raw: &[u8]) -> Result<Input> {
             .get("stop_hook_active")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        event: v
+            .get("hook_event_name")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        source: v.get("source").and_then(Value::as_str).map(str::to_owned),
     })
+}
+
+/// The directories the session may be running in: the git toplevel of `cwd`, and the path in
+/// `ORCA_WORKTREE_ID`.
+fn session_worktrees(cwd: Option<&str>, env: &Env, deps: &Deps<'_>) -> Vec<PathBuf> {
+    let mut worktrees: Vec<PathBuf> = Vec::new();
+    if let Some(top) = cwd.and_then(|c| (deps.toplevel)(c)) {
+        worktrees.push(PathBuf::from(top));
+    }
+    if let Some(id) = &env.worktree_id {
+        worktrees.push(PathBuf::from(
+            id.split_once("::").map_or(id.as_str(), |(_, p)| p),
+        ));
+    }
+    worktrees
 }
 
 /// What the hook touches outside its inputs, so tests can stand in for each.
@@ -190,15 +224,7 @@ pub fn stop_with(raw: &[u8], env: &Env, deps: &Deps<'_>) -> Result<Option<Block>
         return Ok(None);
     };
     (deps.refresh)(&mut conn)?;
-    let mut worktrees: Vec<PathBuf> = Vec::new();
-    if let Some(top) = input.cwd.as_deref().and_then(|c| (deps.toplevel)(c)) {
-        worktrees.push(PathBuf::from(top));
-    }
-    if let Some(id) = &env.worktree_id {
-        worktrees.push(PathBuf::from(
-            id.split_once("::").map_or(id.as_str(), |(_, p)| p),
-        ));
-    }
+    let worktrees = session_worktrees(input.cwd.as_deref(), env, deps);
     let block = decide(&conn, handle, &worktrees)?;
     if let Some(b) = &block {
         // Best effort: a failure to record must not change the decision.
@@ -243,54 +269,111 @@ struct Row {
     task_id: i64,
     dispatch: String,
     orca_task: Option<String>,
+    terminal: Option<String>,
     role: Option<String>,
     config_role: Option<String>,
     doc_id: Option<i64>,
     running: bool,
+    plan_id: Option<i64>,
+    spec_path: Option<String>,
+    base_pin_sha: Option<String>,
+    base_pin_ref: Option<String>,
+    base_pin_at: Option<String>,
+    base_sha: Option<String>,
+    head_sha: Option<String>,
 }
 
-/// Decides whether the attempt that owns `handle` in one of `worktrees` may stop.
-fn decide(conn: &Connection, handle: &str, worktrees: &[PathBuf]) -> Result<Option<Block>> {
-    let Some(a) = conn
+/// An attempt with its task's fields and the role it plays.
+struct Tied {
+    a: Row,
+    kind: Kind,
+    title: String,
+    worktree: Option<String>,
+    branch: Option<String>,
+}
+
+/// The attempt whose row matches `clause` (a `WHERE` tail taking `?1`).
+fn attempt_row(conn: &Connection, clause: &str, arg: &str) -> Result<Option<Row>> {
+    Ok(conn
         .query_row(
             &format!(
-                "SELECT id, task_id, orca_dispatch_id, orca_task_id, role, config_role, doc_id,
-                        {RUNNING_SQL}
-                 FROM attempt WHERE terminal = ?1 ORDER BY id DESC LIMIT 1"
+                "SELECT id, task_id, orca_dispatch_id, orca_task_id, terminal, role, config_role,
+                        doc_id, {RUNNING_SQL}, plan_id, spec_path, base_pin_sha, base_pin_ref,
+                        base_pin_at, base_sha, head_sha
+                 FROM attempt WHERE {clause}"
             ),
-            params![handle],
+            params![arg],
             |r| {
                 Ok(Row {
                     id: r.get(0)?,
                     task_id: r.get(1)?,
                     dispatch: r.get(2)?,
                     orca_task: r.get(3)?,
-                    role: r.get(4)?,
-                    config_role: r.get(5)?,
-                    doc_id: r.get(6)?,
-                    running: r.get(7)?,
+                    terminal: r.get(4)?,
+                    role: r.get(5)?,
+                    config_role: r.get(6)?,
+                    doc_id: r.get(7)?,
+                    running: r.get(8)?,
+                    plan_id: r.get(9)?,
+                    spec_path: r.get(10)?,
+                    base_pin_sha: r.get(11)?,
+                    base_pin_ref: r.get(12)?,
+                    base_pin_at: r.get(13)?,
+                    base_sha: r.get(14)?,
+                    head_sha: r.get(15)?,
                 })
             },
         )
-        .optional()?
-    else {
+        .optional()?)
+}
+
+/// Joins an attempt to its task and classifies its role.
+fn tie(conn: &Connection, a: Row) -> Result<Tied> {
+    let (task_kind, title, worktree, branch): (String, String, Option<String>, Option<String>) =
+        conn.query_row(
+            "SELECT kind, title, worktree, branch FROM task WHERE id = ?1",
+            params![a.task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+    let kind = match (a.role.as_deref(), a.doc_id) {
+        (Some("reviewer"), Some(_)) => Kind::DocReviewer,
+        (Some("reviewer"), None) => Kind::Reviewer,
+        (Some("validator"), _) => Kind::Validator,
+        _ if task_kind == "doc" => Kind::DocWriter,
+        _ if a.config_role.as_deref() == Some("planner") => Kind::Planner,
+        _ => Kind::Builder,
+    };
+    Ok(Tied {
+        a,
+        kind,
+        title,
+        worktree,
+        branch,
+    })
+}
+
+/// The newest attempt on terminal `handle`, if it is running in one of `worktrees`.
+fn session_attempt(conn: &Connection, handle: &str, worktrees: &[PathBuf]) -> Result<Option<Tied>> {
+    let Some(a) = attempt_row(conn, "terminal = ?1 ORDER BY id DESC LIMIT 1", handle)? else {
         return Ok(None);
     };
-    let (task_kind, task_worktree): (String, Option<String>) = conn.query_row(
-        "SELECT kind, worktree FROM task WHERE id = ?1",
-        params![a.task_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let t = tie(conn, a)?;
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
-    let Some(wt) = task_worktree.map(|w| canon(Path::new(&w))) else {
+    let Some(wt) = t.worktree.as_deref().map(|w| canon(Path::new(w))) else {
         return Ok(None);
     };
-    if !worktrees.iter().any(|w| canon(w) == wt) {
+    if !worktrees.iter().any(|w| canon(w) == wt) || !t.a.running {
         return Ok(None);
     }
-    if !a.running {
+    Ok(Some(t))
+}
+
+/// Decides whether the attempt that owns `handle` in one of `worktrees` may stop.
+fn decide(conn: &Connection, handle: &str, worktrees: &[PathBuf]) -> Result<Option<Block>> {
+    let Some(tied) = session_attempt(conn, handle, worktrees)? else {
         return Ok(None);
-    }
+    };
+    let (a, kind) = (&tied.a, tied.kind);
     let asked: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM question
                        WHERE attempt_id = ?1 AND answer IS NULL
@@ -301,14 +384,6 @@ fn decide(conn: &Connection, handle: &str, worktrees: &[PathBuf]) -> Result<Opti
     if asked {
         return Ok(None);
     }
-    let kind = match (a.role.as_deref(), a.doc_id) {
-        (Some("reviewer"), Some(_)) => Kind::DocReviewer,
-        (Some("reviewer"), None) => Kind::Reviewer,
-        (Some("validator"), _) => Kind::Validator,
-        _ if task_kind == "doc" => Kind::DocWriter,
-        _ if a.config_role.as_deref() == Some("planner") => Kind::Planner,
-        _ => Kind::Builder,
-    };
     let exists = |sql: &str| -> Result<bool> {
         Ok(conn.query_row(
             &format!("SELECT EXISTS({sql})"),
@@ -361,22 +436,28 @@ fn decide(conn: &Connection, handle: &str, worktrees: &[PathBuf]) -> Result<Opti
     Ok(Some(Block {
         task_id: a.task_id,
         attempt_id: a.id,
-        reason: reason(&a, handle, kind, submit_missing),
+        reason: reason(a, handle, kind, submit_missing),
     }))
 }
 
 /// An id safe to quote into the reason: DB and env values are data, so anything outside the
 /// usual id characters becomes a placeholder.
 fn ident<'a>(v: &'a str, placeholder: &'a str) -> &'a str {
+    ident_with(v, b"", placeholder)
+}
+
+/// [`ident`] that also admits the bytes in `extra`.
+fn ident_with<'a>(v: &'a str, extra: &[u8], placeholder: &'a str) -> &'a str {
     let ok = !v.is_empty()
         && v.len() <= 128
         && v.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.:@-".contains(&b));
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:@-".contains(&b) || extra.contains(&b));
     if ok { v } else { placeholder }
 }
 
-/// `submit_missing`: a planner, doc writer or builder still owes its plan or doc, not `worker_done`.
-fn reason(a: &Row, handle: &str, kind: Kind, submit_missing: bool) -> String {
+/// The command that hands the attempt back, as the Stop hook names it. `submit_missing`: a
+/// planner, doc writer or builder still owes its plan or doc, not `worker_done`.
+fn hand_back(a: &Row, handle: &str, kind: Kind, submit_missing: bool) -> String {
     let dispatch = ident(&a.dispatch, "<dispatch id>");
     let from = ident(handle, "<your terminal handle>");
     let orca_task = a
@@ -388,7 +469,7 @@ fn reason(a: &Row, handle: &str, kind: Kind, submit_missing: bool) -> String {
          --body \"<what you did, what you found, what is left>\" --task-id {orca_task} \
          --dispatch-id {dispatch} --outcome succeeded"
     );
-    let missing = match kind {
+    match kind {
         Kind::Reviewer | Kind::DocReviewer => {
             format!("sr review submit --dispatch {dispatch} --file <report.json>")
         }
@@ -399,7 +480,13 @@ fn reason(a: &Row, handle: &str, kind: Kind, submit_missing: bool) -> String {
         ),
         Kind::DocWriter if submit_missing => "sr doc submit <file>".to_owned(),
         Kind::Planner | Kind::Builder | Kind::DocWriter => worker_done,
-    };
+    }
+}
+
+fn reason(a: &Row, handle: &str, kind: Kind, submit_missing: bool) -> String {
+    let dispatch = ident(&a.dispatch, "<dispatch id>");
+    let from = ident(handle, "<your terminal handle>");
+    let missing = hand_back(a, handle, kind, submit_missing);
     format!(
         "sr: T-{} ({}, dispatch {dispatch}) has not handed back to sr or Orca, so it cannot \
          stop yet. Run: {missing}. If you are blocked, ask with `orca orchestration ask --from \
@@ -414,9 +501,9 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    const HANDLE: &str = "term_1";
+    pub(super) const HANDLE: &str = "term_1";
 
-    fn seed(kind: &str) -> (Connection, tempfile::TempDir) {
+    pub(super) fn seed(kind: &str) -> (Connection, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let wt = std::fs::canonicalize(dir.path()).unwrap();
         let conn = db::open_memory().unwrap();
@@ -433,7 +520,7 @@ mod tests {
         (conn, dir)
     }
 
-    fn attempt(
+    pub(super) fn attempt(
         conn: &Connection,
         role: Option<&str>,
         config_role: &str,
@@ -1097,17 +1184,37 @@ mod tests {
 
     #[test]
     fn the_settings_shape_and_command_quoting() {
-        let v = settings("'/opt/sr' worker-hook stop");
+        let v = settings("'/opt/sr'");
         let hook = &v["Stop"][0]["hooks"][0];
         assert_eq!(hook["type"], "command");
         assert_eq!(hook["command"], "'/opt/sr' worker-hook stop || true");
         assert_eq!(hook["timeout"], 30);
         assert_eq!(shell_quote("/a b/it's"), "'/a b/it'\\''s'");
-        let cmd = stop_command().unwrap();
-        assert!(
-            cmd.ends_with("' worker-hook stop") && cmd.starts_with("'/"),
-            "{cmd}"
+        let sr = sr_path().unwrap();
+        assert!(sr.ends_with('\'') && sr.starts_with("'/"), "{sr}");
+    }
+
+    #[test]
+    fn settings_register_both_hooks() {
+        let v = settings("'/opt/sr'");
+        assert_eq!(v["Stop"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            v["Stop"][0]["hooks"][0]["command"],
+            "'/opt/sr' worker-hook stop || true"
         );
+        let start = &v["SessionStart"];
+        assert_eq!(start.as_array().unwrap().len(), 1);
+        assert_eq!(start[0]["matcher"], "compact");
+        let hook = &start[0]["hooks"][0];
+        assert_eq!(hook["type"], "command");
+        assert!(
+            hook["command"]
+                .as_str()
+                .unwrap()
+                .ends_with("worker-hook session-start || true"),
+            "{hook}"
+        );
+        assert_eq!(hook["timeout"], 30);
     }
 
     #[test]
