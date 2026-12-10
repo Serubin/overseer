@@ -763,19 +763,20 @@ fn reclaim(wt: &Path, dry_run: bool, seen: &mut Inodes, out: &mut Reclaim) -> Re
     let dev = worktree_dev(wt)?;
     let mut entries = Vec::new();
     for e in ignored(wt)? {
-        if is_build_output(wt, &e)? {
-            entries.push(e);
+        let link = is_bazel_link(wt, &e)?;
+        if link || is_junk_or_listed_dir(wt, &e)? {
+            entries.push((e, link));
         }
     }
-    let names: Vec<&str> = entries.iter().map(String::as_str).collect();
+    let names: Vec<&str> = entries.iter().map(|(e, _)| e.as_str()).collect();
     let repos = nested_repos(wt, &names).map_err(anyhow::Error::msg)?;
 
     let mut todo = Vec::new();
-    for e in &entries {
+    for (e, link) in &entries {
         if let Some(r) = repos.iter().find(|r| overlaps(e, r)) {
             out.skipped
                 .push(format!("{e} (holds a nested git repo: {r})"));
-        } else if let Some(why) = unsafe_path(wt, e)? {
+        } else if let Some(why) = if *link { None } else { unsafe_path(wt, e)? } {
             out.skipped.push(format!("{e} ({why})"));
         } else {
             match measure(
@@ -937,11 +938,39 @@ const BUILD_OUTPUT: [&str; 15] = [
     "coverage",
 ];
 const IGNORED_JUNK: [&str; 1] = [".DS_Store"];
+/// Convenience symlinks Bazel creates at the workspace root, besides `bazel-<workspace dir>`.
+const BAZEL_LINKS: [&str; 3] = ["bazel-bin", "bazel-out", "bazel-testlogs"];
+
+/// Whether `entry` is one of Bazel's root convenience symlinks: a bare name, a symlink on disk,
+/// ignored and untracked. The link is only ever unlinked, never followed.
+fn is_bazel_link(wt: &Path, entry: &str) -> Result<bool> {
+    let workspace = wt
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| format!("bazel-{n}"));
+    if entry.contains('/') || !(BAZEL_LINKS.contains(&entry) || workspace.as_deref() == Some(entry))
+    {
+        return Ok(false);
+    }
+    match std::fs::symlink_metadata(wt.join(entry)) {
+        Ok(m) if m.file_type().is_symlink() => {}
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => bail!("could not read {entry}: {e}"),
+    }
+    let (ignored, _) = git::run_status(wt, &["check-ignore", "-q", "--", entry])?;
+    Ok(ignored && git::run(wt, &["ls-files", "-z", "--", entry])?.is_empty())
+}
 
 /// Whether an ignored entry from `git status --ignored=matching` is build output: a junk file,
-/// or anything under an allowlisted directory that an ignore rule matches itself and that holds
-/// no tracked file. A directory whose files merely match a rule like `*.local` is not one.
+/// a root Bazel symlink, or anything under an allowlisted directory that an ignore rule matches
+/// itself and that holds no tracked file. A directory whose files merely match a rule like
+/// `*.local` is not one.
 pub(crate) fn is_build_output(wt: &Path, entry: &str) -> Result<bool> {
+    Ok(is_bazel_link(wt, entry)? || is_junk_or_listed_dir(wt, entry)?)
+}
+
+fn is_junk_or_listed_dir(wt: &Path, entry: &str) -> Result<bool> {
     let name = entry.rsplit('/').next().unwrap_or_default();
     if !entry.ends_with('/') && IGNORED_JUNK.contains(&name) {
         return Ok(true);
@@ -1300,5 +1329,126 @@ mod tests {
             "{t:?}"
         );
         assert!(leaf.is_dir());
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    }
+
+    /// A repo in `<tmp>/ws` that ignores `/bazel-*`, and a separate directory for the output base.
+    fn bazel_workspace() -> (tempfile::TempDir, PathBuf, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = std::fs::canonicalize(tmp.path()).unwrap().join("ws");
+        std::fs::create_dir(&wt).unwrap();
+        git_in(&wt, &["init", "-q", "-b", "main"]);
+        git_in(&wt, &["config", "core.excludesFile", "/dev/null"]);
+        std::fs::write(wt.join(".gitignore"), "/bazel-*\n").unwrap();
+        git_in(&wt, &["add", ".gitignore"]);
+        git_in(&wt, &["commit", "-q", "-m", "one"]);
+        (tmp, wt, tempfile::tempdir().unwrap())
+    }
+
+    #[test]
+    fn bazel_links_at_the_root_are_build_output() {
+        let (_tmp, wt, ob) = bazel_workspace();
+        let link = |name: &str, to: &Path| std::os::unix::fs::symlink(to, wt.join(name)).unwrap();
+        std::fs::write(ob.path().join("file"), "x").unwrap();
+        link("bazel-bin", ob.path());
+        link("bazel-out", &ob.path().join("file"));
+        link("bazel-testlogs", &ob.path().join("missing"));
+        link("bazel-ws", &wt.join("inside"));
+        std::fs::create_dir(wt.join("inside")).unwrap();
+        for p in ["bazel-bin", "bazel-out", "bazel-testlogs", "bazel-ws"] {
+            assert!(is_build_output(&wt, p).unwrap(), "{p}");
+        }
+
+        link("bazel-other", ob.path());
+        link("bazel-notws", ob.path());
+        std::fs::create_dir(wt.join("sub")).unwrap();
+        link("sub/bazel-bin", ob.path());
+        for p in ["bazel-other", "bazel-notws", "sub/bazel-bin", "bazel-bin/"] {
+            assert!(!is_build_output(&wt, p).unwrap(), "{p}");
+        }
+
+        let (_tmp2, real, _ob2) = bazel_workspace();
+        std::fs::create_dir(real.join("bazel-bin")).unwrap();
+        std::fs::write(real.join("bazel-out"), "x").unwrap();
+        for p in ["bazel-bin/", "bazel-bin", "bazel-out"] {
+            assert!(!is_build_output(&real, p).unwrap(), "{p}");
+        }
+
+        let (_tmp3, tracked, ob3) = bazel_workspace();
+        std::os::unix::fs::symlink(ob3.path(), tracked.join("bazel-testlogs")).unwrap();
+        assert!(is_build_output(&tracked, "bazel-testlogs").unwrap());
+        git_in(&tracked, &["add", "-f", "bazel-testlogs"]);
+        git_in(&tracked, &["commit", "-q", "-m", "two"]);
+        assert!(!is_build_output(&tracked, "bazel-testlogs").unwrap());
+    }
+
+    #[test]
+    fn a_bazel_link_that_is_not_ignored_is_not_build_output() {
+        let (_tmp, wt, ob) = bazel_workspace();
+        std::fs::write(wt.join(".gitignore"), "").unwrap();
+        std::os::unix::fs::symlink(ob.path(), wt.join("bazel-bin")).unwrap();
+        assert!(!is_build_output(&wt, "bazel-bin").unwrap());
+    }
+
+    #[test]
+    fn reclaim_unlinks_bazel_links_and_leaves_their_targets() {
+        let (_tmp, wt, ob) = bazel_workspace();
+        let payload = ob.path().join("bin/payload");
+        std::fs::create_dir(ob.path().join("bin")).unwrap();
+        std::fs::write(&payload, vec![9u8; 1 << 20]).unwrap();
+        let names = ["bazel-bin", "bazel-out", "bazel-testlogs", "bazel-ws"];
+        for (name, to) in names.iter().zip([
+            ob.path().join("bin"),
+            ob.path().to_path_buf(),
+            ob.path().join("missing"),
+            ob.path().to_path_buf(),
+        ]) {
+            std::os::unix::fs::symlink(to, wt.join(name)).unwrap();
+        }
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+
+        let dry = build_output(&wt, true, &mut Inodes::new());
+        assert_eq!(dry.error, None);
+        assert_eq!(sorted(dry.deleted), names);
+        for n in names {
+            assert!(std::fs::symlink_metadata(wt.join(n)).is_ok(), "{n}");
+        }
+
+        let out = build_output(&wt, false, &mut Inodes::new());
+        assert_eq!(out.error, None);
+        assert_eq!(sorted(out.deleted), names);
+        assert!(out.skipped.is_empty(), "{:?}", out.skipped);
+        for n in names {
+            let err = std::fs::symlink_metadata(wt.join(n)).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{n}");
+        }
+        assert_eq!(std::fs::read(&payload).unwrap(), vec![9u8; 1 << 20]);
+        assert!(out.bytes < 1 << 20, "{}", out.bytes);
+    }
+
+    #[test]
+    fn a_real_bazel_bin_directory_is_kept() {
+        let (_tmp, wt, _ob) = bazel_workspace();
+        std::fs::create_dir(wt.join("bazel-bin")).unwrap();
+        std::fs::write(wt.join("bazel-bin/f"), "x").unwrap();
+        let out = build_output(&wt, false, &mut Inodes::new());
+        assert_eq!(out.error, None);
+        assert!(!out.deleted.iter().any(|d| d.starts_with("bazel-bin")));
+        assert!(wt.join("bazel-bin/f").is_file());
     }
 }
