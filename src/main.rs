@@ -247,8 +247,9 @@ enum ConfigCmd {
     /// coordinator.subagent_model and coordinator.code_review_model;
     /// pipeline.max_failed_rounds (1 to 20, default 2); decisions.enabled, .model, .effort
     /// and .timeout_secs (10 to 1800, default 180); lean.enabled, lean.claude_md and
-    /// lean.worker_rules; and hooks.enabled (true or false), which turns the Stop hook that
-    /// holds a worker until it hands back to sr or Orca on or off.
+    /// lean.worker_rules; and hooks.enabled (true or false), which turns the worker hooks on or
+    /// off: the Stop hook that holds a worker until it hands back to sr or Orca, and the
+    /// SessionStart hook that re-injects task state after compaction.
     Set { key: String, value: String },
 }
 
@@ -257,6 +258,16 @@ enum WorkerHookCmd {
     /// Stop hook: block a worker's stop until it has handed back to sr or Orca. Reads the hook
     /// input from stdin; always exits 0.
     Stop,
+    /// SessionStart hook for source `compact`: print the task state a worker needs after its
+    /// context was compacted, as `additionalContext`. Reads the hook input from stdin; always
+    /// exits 0, and prints nothing for a session that is not a running sr dispatch.
+    SessionStart,
+    /// Print the state `session-start` injects for one dispatch, with no size cap.
+    Context {
+        /// The dispatch id (`ctx_...`).
+        #[arg(long)]
+        dispatch: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -772,6 +783,12 @@ fn run(cli: Cli) -> Result<()> {
             }
             return Ok(());
         }
+        Cmd::WorkerHook(WorkerHookCmd::SessionStart) => {
+            if std::panic::catch_unwind(sr::hook::session_start_main).is_err() {
+                errln!("sr worker-hook: internal error; no context injected");
+            }
+            return Ok(());
+        }
         _ => {}
     }
     let db_path = match cli.db {
@@ -1172,6 +1189,9 @@ fn run(cli: Cli) -> Result<()> {
                 parked,
             },
         ),
+        Cmd::WorkerHook(WorkerHookCmd::Context { dispatch }) => {
+            sr::hook::context_main(&ctx.conn, &dispatch)
+        }
         Cmd::Config(_) | Cmd::WorkerHook(_) => unreachable!("handled before the database opens"),
         Cmd::Ui { port } => sr::ui::serve(&mut ctx, port),
     }

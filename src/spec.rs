@@ -631,7 +631,7 @@ pub fn random_hex(bytes: usize) -> Result<String> {
 }
 
 /// Collapses line breaks so a field cannot add lines outside the brief block.
-fn one_line(s: &str) -> String {
+pub(crate) fn one_line(s: &str) -> String {
     s.split(['\n', '\r'])
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()

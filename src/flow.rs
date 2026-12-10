@@ -1711,7 +1711,7 @@ fn last_review(conn: &Connection, task_id: i64, chain: &[i64]) -> Result<Option<
 /// What a re-review must see closed: the last review's blocking findings and the failed steps of
 /// any failed validation of the revision in force after it. A review counts across the `chain`
 /// of amendments, a validation only on `plan_id`.
-fn prior_findings_text(
+pub(crate) fn prior_findings_text(
     conn: &Connection,
     task_id: i64,
     plan_id: i64,
@@ -1956,7 +1956,7 @@ fn start_validator(
 
 /// The verdict of `attempt_id` as text for the builder, or with `prior` for a re-reviewer. A
 /// validation lists failed steps, and for the builder also passed and `step_invalid` ones.
-fn findings_text(conn: &Connection, attempt_id: i64, prior: bool) -> Result<String> {
+pub(crate) fn findings_text(conn: &Connection, attempt_id: i64, prior: bool) -> Result<String> {
     let (role, body, head, plan_id): (String, String, String, i64) = conn.query_row(
         "SELECT role, body, head_sha, plan_id FROM verdict WHERE attempt_id = ?1",
         params![attempt_id],

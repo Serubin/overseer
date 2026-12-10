@@ -1136,3 +1136,79 @@ except to add a `Superseded by` line.
   rest); pipeline stages, round limits and the `stuck_no_verdict` rule; making non-claude
   agents honour the gate; a per-attempt column for hook state; registering the hook into
   sessions that are already running.
+
+## D-26: Re-inject task state into a worker after compaction
+
+- **Date:** 2026-12-10
+- **Decision:** sr registers a second Claude Code hook beside the D-25 Stop gate: a
+  `SessionStart` hook with matcher `compact`. When a worker's context is compacted, it prints
+  the task state the worker needs as `additionalContext`. It rides the same
+  `.claude/settings.local.json`, the same skip rules and the same `hooks.enabled` switch.
+  - **Registration.** `hooks.SessionStart[0]` is `{"matcher": "compact", "hooks": [{"type":
+    "command", "command": "'<sr>' worker-hook session-start || true", "timeout": 30}]}`.
+    `hook::stop_command()` became `hook::sr_path()` (the quoted path, same resolution rules)
+    and `hook::settings(sr)` builds both events. A Stop-only file sr wrote earlier is still
+    sr's (its hash matches) and is rewritten with both hooks on the next dispatch.
+  - **Tying the session.** The same lookup as the Stop hook (`session_attempt`): the newest
+    attempt on `ORCA_TERMINAL_HANDLE`, in a worktree equal to the git toplevel of stdin `cwd`
+    or the path in `ORCA_WORKTREE_ID`, still running. A `hook_event_name` other than
+    `SessionStart` or a `source` other than `compact` injects nothing (defence in depth: the
+    matcher already filters). There is no `ingest`: everything the hook reads is written by
+    sr commands directly, so a refresh would only add an Orca round trip and a failure path.
+    A reused terminal gets the role of its newest attempt.
+  - **What is injected.** In the fixed part, in order: the task id and title; the role (with
+    `fix round for review|validation findings` or `re-review round`); dispatch, Orca task and
+    terminal; worktree and branch; the original spec file; the plan line; for reviewers and
+    validators the pinned base and the review range or validated HEAD; the constraints that
+    still hold (commit only through `/commit`, no push and edits only in the worktree for
+    builders, planners and doc writers; no edits and no commits for reviewers and validators;
+    ask only through `orca orchestration ask`; never `sr plan approve` or `request-changes`);
+    and the role's hand-back command, built by the code the Stop hook uses. The plan line is
+    the attempt's approved plan (`sr plan show` prints it) for builders in a build round,
+    reviewers and validators, and the attempt's own latest revision and the user's decision
+    for planners, doc writers and builders still in their plan phase.
+  - **The untrusted block.** Text a worker wrote or the user relayed goes only in a
+    `<<<SR-STATE-<nonce>` … `SR-STATE-<nonce>>>>` block after the fixed part, with a nonce from
+    `spec::nonces` that the text does not contain: for a builder fix round the failed
+    verdict's `findings_text`; for a re-reviewer `prior_findings_text`; for a planner, doc
+    writer or plan-phase builder whose revision had changes requested, the user's note. The
+    fix round's verdict is derived, not stored: the newest verdict before the builder attempt
+    on its plan or a revision it amends; a passed one means the attempt is a build, and a
+    verdict on a revision the builder's plan does not amend is stale.
+  - **Size.** At most 8,000 characters, under Claude Code's limit of about 10,000 above which
+    it spills hook output to a file. Fixed values are bounded (title 200, ids 128, paths 512).
+    The block body gets what is left; an over-long one is cut at the last newline in the final
+    half of its budget, else at the budget, never inside a character, the closing marker is
+    kept, and a line after it says `The block above was cut at <k> of <n> characters` and names
+    `sr worker-hook context --dispatch <id>`. That command prints the same text with no cap; it
+    is read-only, needs no `ORCA_TERMINAL_HANDLE`, and writes no event.
+  - **Fail open.** Any error prints one `sr worker-hook: <err>; no context injected` line on
+    stderr, nothing on stdout, and exits 0; a panic is caught the same way. A session that is
+    not tied to a running attempt gets nothing and no stderr line, and the hook never creates a
+    database. A best-effort `context_reinjected` task event records the character count and
+    whether the block was cut, never the text.
+- **Why:** Builders stay open across plan, build and fix rounds, so they are the sessions that
+  compact, and a compacted worker lost the approved plan revision and the findings it was
+  fixing. The context points at the original spec file and `sr plan show` for everything it
+  does not restate.
+- **Trade-offs accepted:** Claude Code snapshots hooks at session start, so a session placed
+  in a reused terminal is covered only if it started with the file (the D-25 start line says
+  so). Without an ingest, a session whose terminal sr has not yet learned from Orca's worker
+  list gets nothing: any sr command that ingests binds it. A re-reviewer's prior findings are
+  recomputed when the hook runs, so they reflect the verdicts recorded by then.
+- **Threat model:** The text lands in a slot the model weighs. Reviewer findings and validator
+  evidence came from reading untrusted code, and the user's notes are relayed, so they sit only
+  inside the nonced block, after the fixed constraints and before the pointer. Values in the
+  fixed part come from the database or environment and pass a check (id characters, hex
+  object ids, absolute paths without control characters or backticks, a capped one-line
+  title) or become a placeholder. This exposes nothing new: the same findings were in the
+  worker's spec, and the output goes only to the session tied to the attempt by terminal and
+  worktree. Stdin is data: size-capped, parsed as JSON, and `cwd` only finds a git toplevel;
+  nothing from stdin or the database reaches a shell. As in D-25 the hook is a convenience, not
+  a boundary: a worker can edit its settings file, which the next dispatch reports as
+  `hooks skipped`. It cannot wedge a session: exit 0 on every path, a 30 s timeout, `|| true`.
+- **Out of scope, deliberately:** What specs contain at start, and every other hook; a wake-up
+  after compaction and a PreCompact handover; re-injecting the brief, the full plan body, the
+  decisions log, the validator's step list or doc-review findings; non-claude agents and
+  sessions already running; a column recording which verdict a fix round was sent; ingesting
+  Orca's inbox before injecting.
