@@ -15071,3 +15071,899 @@ fn tasks_outside_stacks_still_ask_about_push() {
     detect(&env);
     assert_eq!(events_of(&env, "T-1", "done").len(), 1);
 }
+
+// ---- stack assembly (T-157) ---------------------------------------------------------------
+
+/// Stack `s` of `n` misc tasks T-1..T-n (stack task T-(n+1)), each started after the one below,
+/// holding one commit `f<k>.txt`, with its worker settled as succeeded.
+fn misc_stack(env: &Env, n: u32) {
+    env.init();
+    give_identity(env);
+    for i in 1..=n {
+        env.sr(&["task", "add", &format!("Layer {i}"), "--kind", "misc"]);
+    }
+    let ids: Vec<String> = (1..=n).map(|i| format!("T-{i}")).collect();
+    let mut args = vec!["stack", "add", "s"];
+    args.extend(ids.iter().map(String::as_str));
+    env.sr(&args);
+    for i in 1..=n {
+        env.sr(&["task", "start", &format!("T-{i}")]);
+        commit_in(&wt_of(env, i), &format!("f{i}.txt"));
+    }
+    settle_workers(env, n);
+}
+
+/// The user's git identity, which signs nothing but is the committer of every layer.
+fn give_identity(env: &Env) {
+    git(&env.repo, &["config", "user.name", "Sr User"]);
+    git(
+        &env.repo,
+        &["config", "user.email", "sr.user@example.invalid"],
+    );
+}
+
+/// Marks the workers of the first `n` dispatches as succeeded and exited.
+fn settle_workers(env: &Env, n: u32) {
+    let workers: Vec<Value> = (1..=n)
+        .map(|i| {
+            json!({"dispatchId": format!("ctx_fake{i}"), "taskId": format!("task_fake{i}"),
+                   "state": "succeeded", "liveness": "exited"})
+        })
+        .collect();
+    env.set_workers(Value::Array(workers));
+}
+
+fn layer_branch(stack: i64, name: &str, k: u32, task: u32) -> String {
+    format!("sr/stack/s{stack}-{name}/{k}-t-{task}")
+}
+
+fn rev(env: &Env, r: &str) -> String {
+    git(&env.repo, &["rev-parse", r])
+}
+
+fn assemble_err(env: &Env, extra: &[&str]) -> String {
+    let mut args = vec!["stack", "assemble", "s"];
+    args.extend_from_slice(extra);
+    refused(&env.sr_in(&env.repo, &args, &[]))
+}
+
+/// What an assembly writes: layer rows, assembly rows, layer refs, the stack task's worktree.
+fn assembly_footprint(env: &Env, carrier: u32) -> (i64, i64, String, bool) {
+    let conn = db(env);
+    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    (
+        count("SELECT count(*) FROM stack_assembly"),
+        count("SELECT count(*) FROM stack_layer"),
+        git(
+            &env.repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/heads/sr/stack",
+            ],
+        ),
+        wt_of(env, carrier).exists(),
+    )
+}
+
+#[test]
+fn stack_assemble_builds_squashed_layers_on_the_trunk() {
+    let env = setup(true);
+    misc_stack(&env, 3);
+    let out = env.sr(&["stack", "assemble", "s"]);
+    assert!(out.contains("assembled stack s: assembly 1"), "{out}");
+    assert!(out.contains("nothing was pushed"), "{out}");
+
+    let trunk = rev(&env, "refs/remotes/origin/main");
+    let refs: Vec<String> = (1..=3)
+        .map(|k| format!("refs/heads/{}", layer_branch(1, "s", k, k)))
+        .collect();
+    let shas: Vec<String> = refs.iter().map(|r| rev(&env, r)).collect();
+    assert_eq!(rev(&env, &format!("{}^", shas[0])), trunk);
+    assert_eq!(rev(&env, &format!("{}^", shas[1])), shas[0]);
+    assert_eq!(rev(&env, &format!("{}^", shas[2])), shas[1]);
+    for k in 1..=3usize {
+        let before = if k == 1 {
+            trunk.clone()
+        } else {
+            shas[k - 2].clone()
+        };
+        assert_eq!(
+            git(&env.repo, &["diff", "--name-only", &before, &shas[k - 1]]),
+            format!("f{k}.txt"),
+            "layer {k} carries only its own file"
+        );
+        let msg = git(&env.repo, &["log", "-1", "--format=%B", &shas[k - 1]]);
+        assert_eq!(msg, format!("f{k}.txt\n\nsr-task: T-{k}"), "layer {k}");
+    }
+
+    let conn = db(&env);
+    let rows: Vec<(i64, i64, String, String, String)> = conn
+        .prepare(
+            "SELECT position, task_id, branch, sha, tree FROM stack_layer WHERE assembly = 1
+             ORDER BY position",
+        )
+        .unwrap()
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rows.len(), 3);
+    for (i, (position, task, branch, sha, tree)) in rows.iter().enumerate() {
+        let k = i as u32 + 1;
+        assert_eq!((*position, *task), (i as i64 + 1, i as i64 + 1));
+        assert_eq!(branch, &layer_branch(1, "s", k, k));
+        assert_eq!(sha, &shas[i]);
+        assert_eq!(tree, &rev(&env, &format!("{sha}^{{tree}}")));
+    }
+    let state: String = conn
+        .query_row("SELECT state FROM stack_assembly WHERE n = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(state, "complete");
+    assert_eq!(
+        events_of(&env, "T-4", "stack_assembled"),
+        [format!(
+            "assembly 1, trunk {trunk}, 3 layers, top {}",
+            shas[2]
+        )]
+    );
+
+    // The stack task's worktree is detached at the top and attached in Orca under the workspace.
+    let wt = wt_of(&env, 4);
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), shas[2]);
+    assert!(
+        !Command::new("git")
+            .arg("-C")
+            .arg(&wt)
+            .args(["symbolic-ref", "-q", "HEAD"])
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "HEAD is detached"
+    );
+    let (worktree, branch, base, start): (String, Option<String>, Option<String>, Option<String>) =
+        conn.query_row(
+            "SELECT worktree, branch, base, start_sha FROM task WHERE id = 4",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(worktree, wt.display().to_string());
+    assert_eq!((branch, base, start), (None, None, None));
+    let created = events_of(&env, "T-4", "worktree_created");
+    assert!(
+        created.len() == 1
+            && created[0].contains(&format!("detached at {}", shas[2]))
+            && created[0].contains("assembly 1"),
+        "{created:?}"
+    );
+    assert_eq!(events_of(&env, "T-4", "trusted").len(), 1);
+    let log = env.log();
+    assert!(
+        log.contains(&format!(
+            "worktree set --worktree path:{} --parent-worktree path:{} --display-name T-4: Stack s --json",
+            wt.display(),
+            env.repo.display()
+        )),
+        "{log}"
+    );
+
+    // Nothing was pushed, and the members are still open.
+    assert!(!env.origin_has("sr/stack/s1-s/1-t-1"));
+    for t in ["T-1", "T-2", "T-3"] {
+        assert_ne!(env.task(t)["task"]["status"], "done", "{t}");
+        assert!(events_of(&env, t, "done").is_empty());
+    }
+    let text = env.sr(&["stack", "show", "s"]);
+    assert!(
+        text.contains(&format!(
+            "assembled: yes (assembly 1, top {})",
+            &shas[2][..7]
+        )),
+        "{text}"
+    );
+}
+
+#[test]
+fn stack_assemble_refuses_unready_dirty_or_running_members_and_writes_nothing() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    stacked_ready(&env, &mut p); // T-1 build at awaiting_assembly; stack task T-2
+    env.sr(&["task", "add", "Loose", "--kind", "misc"]); // T-3
+    env.sr(&["stack", "add", "s", "T-3"]);
+    env.sr(&["task", "start", "T-3"]); // ctx_fake4, running
+    let wt3 = wt_of(&env, 3);
+    commit_in(&wt3, "loose.txt");
+    let before = assembly_footprint(&env, 2);
+    let events = |env: &Env| {
+        db(env)
+            .query_row(
+                "SELECT count(*) FROM task_event WHERE kind <> 'head_moved'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    let refuse = |want: &[&str]| {
+        // The first run after a worker changes state ingests it; the second must write nothing.
+        let _ = assemble_err(&env, &[]);
+        let before_events = events(&env);
+        let err = assemble_err(&env, &[]);
+        for w in want {
+            assert!(err.contains(w), "wanted {w:?}: {err}");
+        }
+        assert!(err.contains("nothing was written"), "{err}");
+        assert_eq!(assembly_footprint(&env, 2), before, "{err}");
+        assert_eq!(events(&env), before_events, "{err}");
+    };
+
+    // A running worker.
+    refuse(&["T-3 (position 2 of 2) has a worker running", "wait for it"]);
+
+    // Its worker is done, but the worktree is dirty.
+    p.workers.insert(
+        "ctx_fake4".into(),
+        json!({"dispatchId": "ctx_fake4", "taskId": "task_fake4", "state": "succeeded",
+               "liveness": "exited"}),
+    );
+    p.flush();
+    fs::write(wt3.join("scratch.txt"), "x\n").unwrap();
+    refuse(&["T-3 (position 2 of 2) has uncommitted work", "1 untracked"]);
+    fs::remove_file(wt3.join("scratch.txt")).unwrap();
+    fs::write(wt3.join("loose.txt"), "edited\n").unwrap();
+    refuse(&["1 tracked"]);
+    git(&wt3, &["checkout", "--", "loose.txt"]);
+
+    // A build member whose HEAD moved after validation is no longer ready; only head_moved is
+    // written.
+    p.commit("late.rs");
+    let err = assemble_err(&env, &[]);
+    assert!(
+        err.contains("T-1 (position 1 of 2)") && err.contains("no longer ready"),
+        "{err}"
+    );
+    assert!(err.contains("sr task advance T-1"), "{err}");
+    assert_eq!(assembly_footprint(&env, 2), before);
+    assert_eq!(db_events(&env, "head_moved").len(), 1);
+    // It is back in review, which the next refusal names.
+    let err = assemble_err(&env, &[]);
+    assert!(err.contains("not awaiting_assembly"), "{err}");
+    assert_eq!(assembly_footprint(&env, 2), before);
+}
+
+/// Builds task `task` (already in a stack) through plan, build, review and validation, with
+/// dispatches `first` to `first + 2`; it commits `file` with `text`.
+fn drive_build(
+    env: &Env,
+    p: &mut Pipe,
+    task: u32,
+    first: u32,
+    start: &[&str],
+    file: &str,
+    text: &str,
+) {
+    let t = format!("T-{task}");
+    p.wt = wt_of(env, task);
+    let mut args = vec!["task", "start", t.as_str()];
+    args.extend_from_slice(start);
+    env.sr(&args);
+    let d = |i: u32| format!("ctx_fake{}", first + i);
+    p.live(&d(0), &format!("term_b{task}"));
+    let plan = env.root.join(format!("plan{task}.md"));
+    fs::write(&plan, PLAN_MD).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    let sha = out.split("sha256 ").nth(1).unwrap()[..64].to_owned();
+    p.ask(&d(0), "Plan ready");
+    env.sr(&["plan", "approve", &t, "--rev", "1", "--sha", &sha[..12]]);
+    fs::write(p.wt.join(file), text).unwrap();
+    git(&p.wt, &["add", file]);
+    git(
+        &p.wt,
+        &["commit", "-q", "-m", &format!("feat: Add {file} for {t}")],
+    );
+    p.done(&d(0), "succeeded", true);
+    env.sr(&["task", "advance", &t]);
+    p.live(&d(1), &format!("term_r{task}"));
+    ok(&p.submit("review", &d(1), CLEAN));
+    p.done(&d(1), "succeeded", false);
+    env.sr(&["task", "advance", &t]);
+    p.live(&d(2), &format!("term_v{task}"));
+    ok(&p.submit("validate", &d(2), PASS));
+    p.done(&d(2), "succeeded", false);
+    let stage = env.task(&t)["pipeline"]["stage"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(stage, "awaiting_assembly", "{t}");
+}
+
+/// Two build members T-1 and T-2 of stack `s` (stack task T-3) at awaiting_assembly; T-2 started
+/// with `start_two`.
+fn build_stack(env: &Env, p: &mut Pipe, start_two: &[&str], files: [(&str, &str); 2]) {
+    env.init();
+    give_identity(env);
+    for title in ["One", "Two"] {
+        env.sr(&[
+            "task",
+            "add",
+            title,
+            "--kind",
+            "build",
+            "--brief",
+            "Build it.",
+        ]);
+    }
+    env.sr(&["stack", "add", "s", "T-1", "T-2"]);
+    drive_build(env, p, 1, 1, &[], files[0].0, files[0].1);
+    drive_build(env, p, 2, 4, start_two, files[1].0, files[1].1);
+}
+
+#[test]
+fn stack_assemble_conflict_report_names_member_paths_and_send_back() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    // T-2 starts from the trunk, not from T-1, and both add `same.txt` differently.
+    build_stack(
+        &env,
+        &mut p,
+        &["--base", "main"],
+        [("same.txt", "from one\n"), ("same.txt", "from two\n")],
+    );
+    let err = assemble_err(&env, &[]);
+    assert!(
+        err.contains("assembly of stack s stopped at T-2 (position 2 of 2)"),
+        "{err}"
+    );
+    assert!(err.contains("same.txt"), "{err}");
+    assert!(err.contains("layer 1 vs T-2 since"), "{err}");
+    assert!(
+        err.contains("sr stack send-back s T-2 --file note.md"),
+        "{err}"
+    );
+    assert!(err.contains("`sr/t-1`"), "{err}");
+    assert_eq!(assembly_footprint(&env, 3), (0, 0, String::new(), false));
+    let stops = events_of(&env, "T-3", "stack_assembly_stopped");
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert!(stops[0].contains("same.txt"), "{stops:?}");
+
+    // The report rides along with the send-back, as data for the builder.
+    let note = write_note(
+        &env,
+        "conflict-note.md",
+        b"Merge sr/t-1 and resolve same.txt.",
+    );
+    let out = env.sr(&["stack", "send-back", "s", "T-2", "--file", &note]);
+    assert!(out.contains("T-2 sent back"), "{out}");
+    let report: Option<String> = db(&env)
+        .query_row(
+            "SELECT report FROM stack_send_back WHERE task_id = 2",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(report.as_deref(), Some(stops[0].as_str()));
+    let spec = fs::read_to_string(env.root.join("spec7.md")).unwrap();
+    assert!(
+        spec.contains("stopped at T-2 (position 2 of 2)") && spec.contains("Merge sr/t-1"),
+        "{spec}"
+    );
+    let open = spec.find("<<<SR-REPORT-").unwrap();
+    let close = spec
+        .find("SR-REPORT-")
+        .map(|_| spec.rfind("SR-REPORT-").unwrap())
+        .unwrap();
+    let report_at = spec.find("stopped at T-2 (position 2 of 2)").unwrap();
+    assert!(
+        open < report_at && report_at < close,
+        "the report is inside its fence"
+    );
+    assert!(spec.find("## Fixed constraints").unwrap() < open);
+}
+
+#[test]
+fn stack_assemble_canceled_middle_member_is_left_out() {
+    let env = setup(true);
+    env.init();
+    give_identity(&env);
+    for i in 1..=3 {
+        env.sr(&["task", "add", &format!("Layer {i}"), "--kind", "misc"]);
+    }
+    env.sr(&["stack", "add", "s", "T-1", "T-2", "T-3"]); // T-4
+    env.sr(&["task", "start", "T-1"]);
+    commit_in(&wt_of(&env, 1), "f1.txt");
+    env.sr(&["task", "start", "T-2"]);
+    commit_in(&wt_of(&env, 2), "f2.txt");
+    // T-3 starts from the trunk, so nothing is built on T-2.
+    env.sr(&["task", "start", "T-3", "--base", "main"]);
+    commit_in(&wt_of(&env, 3), "f3.txt");
+    settle_workers(&env, 3);
+    env.sr(&["task", "cancel", "T-2", "--keep-worktree", "--worker-ended"]);
+    assert_eq!(stack_order(&env, "s"), ["T-1", "T-3"]);
+
+    env.sr(&["stack", "assemble", "s"]);
+    let top = rev(&env, &format!("refs/heads/{}", layer_branch(1, "s", 2, 3)));
+    let files = git(&env.repo, &["ls-tree", "-r", "--name-only", &top]);
+    assert!(
+        files.contains("f1.txt") && files.contains("f3.txt"),
+        "{files}"
+    );
+    assert!(
+        !files.contains("f2.txt"),
+        "the canceled member's work is left out: {files}"
+    );
+    assert_eq!(
+        db(&env)
+            .query_row("SELECT count(*) FROM stack_layer", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+
+    // A member whose range carries the canceled task's commit is refused by the backstop.
+    env.sr(&["task", "add", "Late", "--kind", "misc"]); // T-5
+    env.sr(&["stack", "add", "s", "T-5"]);
+    env.sr(&["task", "start", "T-5", "--base-local", "sr/t-2"]);
+    commit_in(&wt_of(&env, 5), "f5.txt");
+    settle_workers(&env, 4);
+    let before = assembly_footprint(&env, 4);
+    let err = assemble_err(&env, &[]);
+    assert!(
+        err.contains("stopped at T-5 (position 3 of 3)")
+            && err.contains("T-2, which is canceled")
+            && err.contains("f2.txt"),
+        "{err}"
+    );
+    assert_eq!(
+        assembly_footprint(&env, 4),
+        before,
+        "no new assembly or ref"
+    );
+}
+
+#[test]
+fn stack_reassemble_after_send_back_moves_the_stack_worktree() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    build_stack(
+        &env,
+        &mut p,
+        &[],
+        [("one.txt", "one\n"), ("two.txt", "two\n")],
+    );
+    env.sr(&["stack", "assemble", "s"]);
+    let first_top = rev(&env, &format!("refs/heads/{}", layer_branch(1, "s", 2, 2)));
+    let wt = wt_of(&env, 3);
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), first_top);
+    let first_l1 = rev(&env, &format!("refs/heads/{}", layer_branch(1, "s", 1, 1)));
+
+    // T-1 gets a fix through a send-back; T-2 (built on T-1) merges it.
+    let note = write_note(&env, "note.md", b"Also add fix.txt.");
+    env.sr(&["stack", "send-back", "s", "T-1", "--file", &note]);
+    p.wt = wt_of(&env, 1);
+    p.live("ctx_fake7", "term_b1");
+    fs::write(p.wt.join("fix.txt"), "fix\n").unwrap();
+    git(&p.wt, &["add", "fix.txt"]);
+    git(&p.wt, &["commit", "-q", "-m", "fix: Add fix.txt"]);
+    p.done("ctx_fake7", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake8", "term_r1b");
+    ok(&p.submit("review", "ctx_fake8", CLEAN));
+    p.done("ctx_fake8", "succeeded", false);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake9", "term_v1b");
+    ok(&p.submit("validate", "ctx_fake9", PASS));
+    p.done("ctx_fake9", "succeeded", false);
+
+    let out = env.sr(&["stack", "assemble", "s"]);
+    assert!(out.contains("assembly 2"), "{out}");
+    let l1 = rev(&env, &format!("refs/heads/{}", layer_branch(1, "s", 1, 1)));
+    let top = rev(&env, &format!("refs/heads/{}", layer_branch(1, "s", 2, 2)));
+    assert_ne!(l1, first_l1);
+    assert_ne!(top, first_top);
+    assert_eq!(rev(&env, &format!("{top}^")), l1);
+    assert!(git(&env.repo, &["ls-tree", "-r", "--name-only", &top]).contains("fix.txt"));
+    // The same branch names moved by compare-and-swap; no stale refs remain.
+    assert_eq!(
+        git(
+            &env.repo,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/sr/stack"]
+        )
+        .lines()
+        .count(),
+        2
+    );
+    assert_eq!(
+        git(&wt, &["rev-parse", "HEAD"]),
+        top,
+        "the stack worktree followed the top"
+    );
+    let moved = events_of(&env, "T-3", "worktree_moved");
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert!(
+        moved[0].contains(&first_top) && moved[0].contains(&top),
+        "{moved:?}"
+    );
+    assert_eq!(
+        events_of(&env, "T-3", "worktree_created").len(),
+        1,
+        "no second worktree"
+    );
+    let rows: i64 = db(&env)
+        .query_row("SELECT count(*) FROM stack_layer", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 4, "two assemblies, two layers each");
+    assert_eq!(events_of(&env, "T-3", "stack_assembled").len(), 2);
+}
+
+#[test]
+fn stack_worktree_is_left_alone_when_dirty_on_a_branch_or_missing() {
+    let env = setup(false);
+    misc_stack(&env, 2);
+    env.sr(&["stack", "assemble", "s"]);
+    let wt = wt_of(&env, 3);
+    let first_top = git(&wt, &["rev-parse", "HEAD"]);
+    let move_member = |file: &str| {
+        let wt2 = wt_of(&env, 2);
+        commit_in(&wt2, file);
+    };
+    let assemble_warns = |want: &str| -> String {
+        let out = env.sr_in(&env.repo, &["stack", "assemble", "s"], &[]);
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{all}");
+        assert!(all.contains(want), "wanted {want:?}: {all}");
+        all
+    };
+    // Dirty: left at the old top.
+    move_member("g1.txt");
+    fs::write(wt.join("note.txt"), "mine\n").unwrap();
+    assemble_warns("it has uncommitted changes");
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), first_top);
+    assert!(events_of(&env, "T-3", "worktree_moved").is_empty());
+    // Clean again: it follows.
+    fs::remove_file(wt.join("note.txt")).unwrap();
+    move_member("g2.txt");
+    env.sr(&["stack", "assemble", "s"]);
+    let second_top = rev(&env, &format!("refs/heads/{}", layer_branch(1, "s", 2, 2)));
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), second_top);
+    // On a branch: left alone.
+    git(&wt, &["checkout", "-q", "-b", "mine"]);
+    move_member("g3.txt");
+    assemble_warns("it is on a branch");
+    assert_eq!(git(&wt, &["symbolic-ref", "--short", "HEAD"]), "mine");
+    // Detached at a commit that is no stack top: left alone.
+    git(&wt, &["checkout", "-q", "--detach", "main"]);
+    move_member("g4.txt");
+    assemble_warns("not the top of an assembly");
+    // Missing on disk: not recreated.
+    git(
+        &env.repo,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
+    move_member("g5.txt");
+    assemble_warns("is missing; sr will not recreate it");
+    assert!(!wt.exists());
+}
+
+#[test]
+fn stack_assemble_is_a_no_op_when_nothing_changed() {
+    let env = setup(true);
+    misc_stack(&env, 2);
+    env.sr(&["stack", "assemble", "s"]);
+    let first = assembly_footprint(&env, 3);
+    let top = rev(&env, &format!("refs/heads/{}", layer_branch(1, "s", 2, 2)));
+    let out = env.sr(&["stack", "assemble", "s"]);
+    assert!(
+        out.contains("already assembled at assembly 1") && out.contains(&top[..7]),
+        "{out}"
+    );
+    assert_eq!(assembly_footprint(&env, 3), first, "no new row, ref or sha");
+    assert_eq!(events_of(&env, "T-3", "stack_assembled").len(), 1);
+
+    // A lead message is a change: it assembles again.
+    let lead = write_note(&env, "lead.md", b"feat(two): The user's own words\n");
+    let out = env.sr(&[
+        "stack",
+        "assemble",
+        "s",
+        "--lead-message",
+        &format!("T-2={lead}"),
+    ]);
+    assert!(out.contains("assembly 2"), "{out}");
+    let l2 = rev(&env, &format!("refs/heads/{}", layer_branch(1, "s", 2, 2)));
+    assert_ne!(l2, top);
+    let msg = git(&env.repo, &["log", "-1", "--format=%an|%B", &l2]);
+    assert!(
+        msg.starts_with("Sr User|feat(two): The user's own words") && msg.ends_with("sr-task: T-2"),
+        "{msg}"
+    );
+
+    // A ref someone moved after assembly stops the no-op instead of misreporting it.
+    let elsewhere = rev(&env, "main");
+    git(
+        &env.repo,
+        &[
+            "update-ref",
+            &format!("refs/heads/{}", layer_branch(1, "s", 1, 1)),
+            &elsewhere,
+        ],
+    );
+    commit_in(&wt_of(&env, 1), "late.txt");
+    settle_workers(&env, 2);
+    let err = assemble_err(&env, &[]);
+    assert!(err.contains("will not overwrite"), "{err}");
+}
+
+#[test]
+fn stack_assemble_refused_from_a_worker_and_after_push() {
+    let env = setup(true);
+    misc_stack(&env, 1);
+    let before = assembly_footprint(&env, 2);
+    let out = env.sr_in(
+        &env.repo,
+        &["stack", "assemble", "s"],
+        &[("SR_TASK", "T-1")],
+    );
+    let err = refused(&out);
+    assert!(err.contains("refusing `sr stack assemble`"), "{err}");
+    assert_eq!(assembly_footprint(&env, 2), before);
+
+    for (args, want) in [
+        (vec!["stack", "assemble", "nope"], "no stack nope"),
+        (
+            vec!["stack", "assemble", "s", "--lead-message", "T-9=x"],
+            "T-9 is not a layer member",
+        ),
+        (
+            vec!["stack", "assemble", "s", "--lead-message", "x"],
+            "want T-n=PATH",
+        ),
+    ] {
+        let err = refused(&env.sr_in(&env.repo, &args, &[]));
+        assert!(err.contains(want), "{args:?}: {err}");
+    }
+    let good = write_note(&env, "m.md", b"feat: Words\n");
+    let dup = refused(&env.sr_in(
+        &env.repo,
+        &[
+            "stack",
+            "assemble",
+            "s",
+            "--lead-message",
+            &format!("T-1={good}"),
+            "--lead-message",
+            &format!("T-1={good}"),
+        ],
+        &[],
+    ));
+    assert!(dup.contains("T-1 twice"), "{dup}");
+    for (name, bytes, want) in [
+        ("blank.md", b" \n".to_vec(), "is empty"),
+        ("bin.md", vec![0xff, 0xfe, 0x00], "not valid UTF-8"),
+        ("big.md", vec![b'a'; 64 * 1024 + 1], "the limit is 65536"),
+    ] {
+        let f = write_note(&env, name, &bytes);
+        let err = refused(&env.sr_in(
+            &env.repo,
+            &[
+                "stack",
+                "assemble",
+                "s",
+                "--lead-message",
+                &format!("T-1={f}"),
+            ],
+            &[],
+        ));
+        assert!(err.contains(want), "{name}: {err}");
+    }
+    assert_eq!(assembly_footprint(&env, 2), before);
+
+    // After the push the stack's layers are fixed.
+    env.sr(&["stack", "assemble", "s"]);
+    db(&env)
+        .execute_batch(
+            "INSERT INTO stack_push(stack_id, assembly, plan_sha256, approved_by, branches_pushed_at)
+               VALUES (1, 1, 'plan', 'user', '2026-12-10T00:00:00Z');",
+        )
+        .unwrap();
+    let after = assembly_footprint(&env, 2);
+    let err = assemble_err(&env, &[]);
+    assert!(
+        err.contains("stack s is pushed")
+            && err.contains("re-assembly after a push is a later change"),
+        "{err}"
+    );
+    assert_eq!(assembly_footprint(&env, 2), after);
+}
+
+#[test]
+fn stack_assemble_fails_closed_when_the_trunk_fetch_fails() {
+    let env = setup(true);
+    misc_stack(&env, 2);
+    let origin = env.root.join("origin.git");
+    let gone = env.root.join("origin.gone");
+    fs::rename(&origin, &gone).unwrap();
+    let before = assembly_footprint(&env, 3);
+    let err = assemble_err(&env, &[]);
+    assert!(
+        err.contains("could not fetch origin/main") && err.contains("never uses a stale trunk"),
+        "{err}"
+    );
+    assert_eq!(assembly_footprint(&env, 3), before, "nothing written");
+    fs::rename(&gone, &origin).unwrap();
+    env.sr(&["stack", "assemble", "s"]);
+    assert_eq!(assembly_footprint(&env, 3).0, 1);
+
+    // Without an origin the local trunk is used.
+    let env = setup(false);
+    misc_stack(&env, 1);
+    env.sr(&["stack", "assemble", "s"]);
+    let l1 = rev(&env, &format!("refs/heads/{}", layer_branch(1, "s", 1, 1)));
+    assert_eq!(rev(&env, &format!("{l1}^")), rev(&env, "main"));
+}
+
+#[test]
+fn stack_show_reports_the_assembly_and_resolves_a_pending_one() {
+    let env = setup(false);
+    misc_stack(&env, 2);
+    let none = env.sr(&["stack", "show", "s"]);
+    assert!(none.contains("assembled: no"), "{none}");
+    assert_eq!(stack_json(&env, "s")["assembly"], Value::Null);
+    env.sr(&["stack", "assemble", "s"]);
+    let b1 = layer_branch(1, "s", 1, 1);
+    let b2 = layer_branch(1, "s", 2, 2);
+    let (l1, l2) = (
+        rev(&env, &format!("refs/heads/{b1}")),
+        rev(&env, &format!("refs/heads/{b2}")),
+    );
+    let j = stack_json(&env, "s");
+    assert_eq!(j["assembled"], true);
+    assert_eq!(j["assembly"]["n"], 1);
+    assert_eq!(j["assembly"]["state"], "complete");
+    assert_eq!(j["assembly"]["layers"][1]["sha"], l2.as_str());
+    assert_eq!(j["assembly"]["layers"][1]["task"], "T-2");
+    assert_eq!(j["assembly"]["layers"][1]["branch"], b2.as_str());
+    assert_eq!(
+        j["assembly"]["layers"][0]["source_tip"],
+        rev(&env, "sr/t-1").as_str()
+    );
+    assert_eq!(
+        j["assembly"]["layers"][1]["merge_base"],
+        rev(&env, "sr/t-1").as_str()
+    );
+    assert_eq!(j["members"][0]["layer_branch"], b1.as_str());
+
+    // A crash after the intent step: assembly 2 is pending with new commits, refs untouched.
+    let trunk = rev(&env, "main");
+    let tree1 = rev(&env, &format!("{l1}^{{tree}}"));
+    let tree2 = rev(&env, &format!("{l2}^{{tree}}"));
+    let n1 = git(
+        &env.repo,
+        &["commit-tree", &tree1, "-p", &trunk, "-m", "pending one"],
+    );
+    let n2 = git(
+        &env.repo,
+        &["commit-tree", &tree2, "-p", &n1, "-m", "pending two"],
+    );
+    let pend = |n: i64, shas: [&str; 2]| {
+        let conn = db(&env);
+        conn.execute(
+            "INSERT INTO stack_assembly(stack_id, n, state, trunk_sha) VALUES (1, ?1, 'pending', ?2)",
+            rusqlite::params![n, trunk],
+        )
+        .unwrap();
+        for (i, sha) in shas.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO stack_layer(stack_id, assembly, position, task_id, branch, sha, tree,
+                                         source_tip, merge_base)
+                 SELECT stack_id, ?1, position, task_id, branch, ?2, tree, source_tip, merge_base
+                 FROM stack_layer WHERE assembly = 1 AND position = ?3",
+                rusqlite::params![n, sha, i as i64 + 1],
+            )
+            .unwrap();
+        }
+    };
+    pend(2, [&n1, &n2]);
+    let out = env.sr_in(&env.repo, &["stack", "show", "s"], &[]);
+    let (text, err) = (ok(&out), String::from_utf8_lossy(&out.stderr).into_owned());
+    assert!(
+        err.contains("assembly 2 of stack s was interrupted"),
+        "{err}"
+    );
+    assert!(
+        text.contains(&format!("assembled: yes (assembly 2, top {})", &n2[..7])),
+        "{text}"
+    );
+    assert_eq!(rev(&env, &format!("refs/heads/{b1}")), n1);
+    assert_eq!(rev(&env, &format!("refs/heads/{b2}")), n2);
+    let adopted = events_of(&env, "T-3", "stack_assembled");
+    assert!(
+        adopted
+            .last()
+            .unwrap()
+            .contains("adopted after an interrupted assembly"),
+        "{adopted:?}"
+    );
+
+    // Another pending assembly with a ref someone else moved: abandoned, shown with a warning.
+    let m1 = git(
+        &env.repo,
+        &["commit-tree", &tree1, "-p", &trunk, "-m", "pending three"],
+    );
+    let m2 = git(
+        &env.repo,
+        &["commit-tree", &tree2, "-p", &m1, "-m", "pending four"],
+    );
+    pend(3, [&m1, &m2]);
+    git(
+        &env.repo,
+        &["update-ref", &format!("refs/heads/{b2}"), &trunk],
+    );
+    let out = env.sr_in(&env.repo, &["stack", "show", "s"], &[]);
+    let (text, err) = (ok(&out), String::from_utf8_lossy(&out.stderr).into_owned());
+    assert!(
+        err.contains("assembly 3 of stack s was abandoned") && err.contains(&b2),
+        "{err}"
+    );
+    assert!(
+        text.contains("assembly 2"),
+        "the stack is still shown: {text}"
+    );
+    let state: String = db(&env)
+        .query_row("SELECT state FROM stack_assembly WHERE n = 3", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(state, "abandoned");
+    assert_eq!(
+        rev(&env, &format!("refs/heads/{b2}")),
+        trunk,
+        "no ref was changed"
+    );
+    assert_eq!(events_of(&env, "T-3", "stack_assembly_abandoned").len(), 1);
+}
+
+#[test]
+fn stack_task_cleanup_after_cancel_leaves_layer_refs() {
+    let env = setup(false);
+    misc_stack(&env, 2);
+    env.sr(&["stack", "assemble", "s"]);
+    let wt = wt_of(&env, 3);
+    assert!(wt.exists());
+    let refs = assembly_footprint(&env, 3).2;
+    assert_eq!(refs.lines().count(), 2);
+
+    let out = env.sr_in(&env.repo, &["task", "cancel", "T-3"], &[]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{text}");
+    assert_eq!(env.task("T-3")["task"]["status"], "canceled");
+    assert_eq!(
+        assembly_footprint(&env, 3).2,
+        refs,
+        "layer refs are not the stack task's to delete"
+    );
+    assert!(
+        text.contains("branch    skipped: the task has no branch"),
+        "{text}"
+    );
+    // The layers are not on the trunk yet, so the detached worktree is kept, with its reason.
+    assert!(
+        text.contains("worktree  skipped: kept") && wt.exists(),
+        "{text}"
+    );
+    assert!(git(&env.repo, &["worktree", "list", "--porcelain"]).contains(wt.to_str().unwrap()));
+    // Members are free of the closed stack and keep their own branches.
+    assert!(branch_exists(&env, "sr/t-1") && branch_exists(&env, "sr/t-2"));
+}

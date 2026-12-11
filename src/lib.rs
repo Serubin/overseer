@@ -5,6 +5,7 @@ pub mod out;
 
 pub mod adjudicate;
 pub mod app;
+pub mod assemble;
 pub mod bind;
 pub mod cleanup;
 pub mod config;

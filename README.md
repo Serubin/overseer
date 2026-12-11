@@ -479,9 +479,9 @@ confusion and prompt injection, not a worker set on forging an approval.
 
 Tasks that build on one another go in a stack: an ordered, named group in one workspace. A
 stack has its own task (kind `stack`, title `Stack <name>`), which closes with `sr task
-cancel`. Assembling a stack into one PR per task and pushing it are not available yet; `add`,
-`move`, `remove`, `list` and `show` keep the order and read local git only (no fetch, no
-network).
+cancel`. `sr stack assemble` builds one squashed branch per member (below); pushing the stack
+is not available yet. `add`, `move`, `remove`, `list` and `show` keep the order and read local
+git only (no fetch, no network).
 
 ```sh
 sr stack add pr-groups T-127 T-128 T-129     # creates the stack if new, appends in this order
@@ -492,6 +492,7 @@ sr stack remove pr-groups T-131
 sr stack list [--all] [--json]
 sr stack show pr-groups [--json]             # one row per member, bottom to top
 sr stack send-back pr-groups T-128 --file note.md   # a member back to its builder
+sr stack assemble pr-groups [--lead-message T-128=msg.md]...   # layer branches, nothing pushed
 ```
 
 - A name is 1 to 40 characters of `a-z`, `0-9` and `-`, not starting with `-`, and is unique per
@@ -531,6 +532,59 @@ task is neither done nor canceled):
   the next review sees the note, and validation runs again. The note is untrusted data in the
   spec, and the builder's constraints (no push, no posting, plan scope) apply. It is recorded
   in `stack_send_back` and as `stack_send_back` events on the member and the stack task.
+
+#### Assembling a stack
+
+`sr stack assemble <name>` turns the members into one **layer branch** each, chained on the
+trunk: `sr/stack/s<id>-<name>/<k>-t-<n>` (stack id, position, task). Layer k is one squashed
+commit whose parent is layer k-1 (layer 1's parent is the trunk commit), so a PR per layer shows
+only that task's change. Nothing is pushed and nothing is written to origin; the only network
+call is a 60 s fetch of `origin/<trunk>` (a failed fetch fails the command, never a stale ref;
+without an origin the local trunk is used).
+
+- It runs only for an open, unpushed stack with at least one layer member, from the
+  coordinator. Every member must be ready and unchanged: a build or debug member at
+  `awaiting_assembly` whose branch tip is its validated commit, a misc member whose latest
+  attempt succeeded; each worktree clean and no worker running. A refusal names the member, its
+  position and what to do (`sr task advance T-n`, or wait for its worker), and writes nothing
+  (a moved HEAD is recorded as `head_moved`, as elsewhere).
+- Each layer applies exactly the member's own changes: a three-way merge from the merge base of
+  the member and the member below it, so a member that merged its predecessor, or whose
+  predecessor got review fixes after it branched, still contributes only its own work. A
+  conflict, an empty layer, a history with no or several merge bases, a lead message that
+  cannot be chosen, or a member whose range carries commits of another canceled or open task
+  not in the stack stops assembly before any ref is written. The report names the member and
+  position (paths in a conflict are shown escaped), is recorded as a `stack_assembly_stopped`
+  event on the stack task, and `sr stack send-back <name> T-n` hands the latest one that names
+  T-n to that builder as data.
+- A layer's message is the first commit of the member's own range, oldest first on the first
+  parent, whose subject does not start with `fixup!`, `squash!`, `fixup:`, `review-response:`
+  or `Merge `; its author and date are kept and the committer is you (from `git var
+  GIT_COMMITTER_IDENT`). `--lead-message T-n=PATH` (a UTF-8 file, 1 byte to 64 KiB, once per
+  task) replaces it, with you as author, and is how a member made only of fixups gets one.
+  Every layer ends with an `sr-task: T-n` trailer written by sr; a forged `sr-task` line in a
+  worker's message is replaced or, outside the trailer block, stops assembly. With
+  `commit.gpgsign` on, layers are signed in the repo with your own signing setup.
+- Merges and unsigned commits run in a scratch repo that ignores the repository's config,
+  attributes, merge drivers, replace refs and grafts, and writes its objects into the real
+  object store; layer refs are moved only by compare-and-swap with hooks off. A crash is
+  recovered by the next `sr stack assemble` (or `sr stack show`): a pending assembly is adopted
+  with the shas it recorded unless a layer ref was moved by someone else, in which case it is
+  marked `abandoned`, no ref is changed, and the ref and the three shas are reported. Layer
+  refs an earlier assembly made that the new one no longer names are deleted by
+  compare-and-swap; one that moved is kept and reported as `stack_layer_kept`.
+- Assembling again after nothing changed (same trunk commit, tips and merge bases, no
+  `--lead-message`) recomputes nothing and says so. A changed member or a newer trunk makes a
+  new assembly, with new commits.
+- The stack task gets a worktree at `<repo>/.claude/worktrees/t-<n>`, **detached** at the top
+  layer (so no layer branch is ever checked out), trusted and attached in Orca as `T-<n>: Stack
+  <name>`. A later assembly moves it to the new top when it is detached, clean and at an
+  earlier top; otherwise it is left alone with a warning. If Orca or trust fails, the assembly
+  stays complete and the next `sr stack assemble` retries.
+- `sr stack show` prints `assembled: yes (assembly n, top <sha>)` and its JSON carries
+  `assembly` (`n`, `state`, `trunk_sha` and each layer's `position`, `task`, `branch`, `sha`,
+  `source_tip`, `merge_base`; `null` before the first). Assembly needs git 2.40 or later.
+- After a push, `sr stack assemble` is refused; re-assembly after a push is a later change.
 
 `sr task list` shows `stack:<name>#<k>/<n>` (`stack:<name>:fix-of-T-<k>` for a fix, `stack:<name>`
 on the stack task) and `sr task list --json` and `sr task show --json` carry a `stack` object,
