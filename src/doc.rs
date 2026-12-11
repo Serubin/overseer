@@ -1284,6 +1284,8 @@ fn start_reviewer(
         setting.effort,
         started.dispatch_id
     );
+    outln!("lean      {}", started.lean);
+    outln!("hooks     {}", started.hooks);
     Ok(())
 }
 
@@ -1360,6 +1362,8 @@ fn send_findings(ctx: &mut Ctx, t: &TaskRow, agent: &str, ov: &Overrides) -> Res
         t.task_ref,
         started.dispatch_id
     );
+    outln!("lean      {}", started.lean);
+    outln!("hooks     {}", started.hooks);
     Ok(())
 }
 

@@ -8,8 +8,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 
 use super::{
-    Deps, Env, Kind, MAX_STDIN, Row, Tied, attempt_row, hand_back, ident, ident_with, parse_input,
-    session_attempt, session_worktrees, tie,
+    Deps, Env, Kind, LINEAGE, MAX_STDIN, Missing, Row, Tied, attempt_row, hand_back, ident,
+    ident_with, parse_input, session_attempt, session_worktrees, tie, verdict_rejected,
 };
 use crate::{config, db, flow, git, spec, store};
 
@@ -125,7 +125,8 @@ pub fn context_main(conn: &Connection, dispatch: &str) -> Result<()> {
     Ok(())
 }
 
-/// The user's decision state on an attempt's own latest plan or doc revision.
+/// The user's decision state on the latest plan or doc revision the attempt, or an attempt it
+/// retries, submitted.
 enum Own {
     None,
     Pending { rev: i64, sha: String },
@@ -142,9 +143,9 @@ fn own_state(conn: &Connection, a: &Row, doc: bool) -> Result<Own> {
     let row: Option<(i64, String, Option<String>, Option<String>)> = conn
         .query_row(
             &format!(
-                "SELECT p.revision, p.sha256, d.decision, d.note
+                "{LINEAGE} SELECT p.revision, p.sha256, d.decision, d.note
                  FROM {table} p LEFT JOIN {decisions} d ON d.{fk} = p.id
-                 WHERE p.task_id = ?2 AND p.attempt_id = ?1
+                 WHERE p.task_id = ?2 AND p.attempt_id IN (SELECT id FROM lineage)
                    AND p.revision = (SELECT MAX(revision) FROM {table} WHERE task_id = ?2)"
             ),
             params![a.id, a.task_id],
@@ -200,10 +201,14 @@ fn object_id(v: &str) -> &str {
     if ok { v } else { "<sha>" }
 }
 
-/// A path for the fixed part: absolute, short, and free of control characters and backticks.
+/// A path for the fixed part: absolute, short, no `..` component, and only characters that stay
+/// inert in a shell word.
 fn path(v: &str) -> &str {
-    let ok =
-        v.starts_with('/') && v.len() <= PATH_MAX && !v.chars().any(|c| c.is_control() || c == '`');
+    let ok = v.starts_with('/')
+        && v.len() <= PATH_MAX
+        && v.chars()
+            .all(|c| c.is_alphanumeric() || "/._-+@:,=~ ".contains(c))
+        && !v.split('/').any(|part| part == "..");
     if ok { v } else { "<path>" }
 }
 
@@ -365,10 +370,23 @@ fn build(conn: &Connection, t: &Tied, cap: Option<usize>) -> Result<Context> {
         }
     }
 
-    let (submit_missing, finish) = match &own {
-        Some(Own::None | Own::Changes { .. }) => (true, "Finish with"),
-        Some(Own::Pending { .. }) => (false, "Once the user approves it, finish with"),
-        _ => (false, "Finish with"),
+    let (missing, finish) = match (&own, t.kind) {
+        (Some(Own::None | Own::Changes { .. }), _) => (Missing::Submit, "Finish with"),
+        (Some(Own::Pending { .. }), _) => (
+            Missing::WorkerDone,
+            "Once the user approves it, finish with",
+        ),
+        (None, Kind::Reviewer | Kind::DocReviewer | Kind::Validator) => {
+            if verdict_rejected(conn, a.id)? {
+                (
+                    Missing::Rejected,
+                    "Your verdict was rejected; this attempt is over. Finish with",
+                )
+            } else {
+                (Missing::Submit, "Finish with")
+            }
+        }
+        _ => (Missing::WorkerDone, "Finish with"),
     };
     lines.push(String::new());
     lines.push("Constraints that still hold:".to_owned());
@@ -391,7 +409,7 @@ fn build(conn: &Connection, t: &Tied, cap: Option<usize>) -> Result<Context> {
     );
     lines.push(format!(
         "- {finish}: {}",
-        hand_back(a, raw_handle, t.kind, submit_missing)
+        hand_back(a, raw_handle, t.kind, missing)
     ));
     let head = lines.join("\n");
 
@@ -876,6 +894,92 @@ mod tests {
     }
 
     #[test]
+    fn compact_rejected_verdict_names_worker_done() {
+        let (conn, dir) = seed("build");
+        let p1 = new_plan(&conn, 1, None, None);
+        decide_plan(&conn, p1, "approved", None);
+        for (dispatch, role, submit) in [
+            ("ctx_validator", "validator", "sr validate submit"),
+            ("ctx_reviewer", "reviewer", "sr review submit"),
+        ] {
+            let a = start(&conn, dispatch, Some(role), role, Some(p1));
+            let t = ctx_of(&conn, &dir);
+            assert!(t.contains(submit), "{t}");
+            store::add_event(&conn, 1, Some(a), "verdict_rejected", "sr", None, None).unwrap();
+            let t = ctx_of(&conn, &dir);
+            assert!(
+                t.contains(
+                    "- Your verdict was rejected; this attempt is over. Finish with: orca \
+                     orchestration send"
+                ),
+                "{t}"
+            );
+            assert!(
+                t.contains("--type worker_done") && t.contains("--outcome failed"),
+                "{t}"
+            );
+            assert!(!t.contains(submit), "{role}\n{t}");
+        }
+    }
+
+    #[test]
+    fn compact_retried_attempt_sees_its_earlier_revision() {
+        let retried = |id: i64, config_role: &str, retry_of: i64| {
+            let sql = format!(
+                "INSERT INTO attempt(id, task_id, orca_dispatch_id, orca_task_id, retry_of,
+                                     config_role, terminal)
+                 VALUES ({id}, 1, 'ctx_retry{id}', 'task_r', {retry_of}, '{config_role}', '{HANDLE}')"
+            );
+            move |conn: &Connection| {
+                conn.execute("UPDATE attempt SET outcome = 'failed' WHERE id < ?1", [id])
+                    .unwrap();
+                conn.execute(&sql, []).unwrap();
+            }
+        };
+        let pending = format!("r1 (sha256 {}) awaiting the user's decision.", h64('1'));
+        for config_role in ["planner", "builder"] {
+            let (conn, dir) = seed("build");
+            let a = attempt(&conn, None, config_role, None);
+            new_plan(&conn, 1, Some(a), None);
+            retried(2, config_role, a)(&conn);
+            let t = ctx_of(&conn, &dir);
+            assert!(
+                t.contains(&format!("Plan: {pending}")) && !t.contains("none submitted yet"),
+                "{config_role}\n{t}"
+            );
+            // A retry of a retry sees it too.
+            retried(3, config_role, 2)(&conn);
+            let t = ctx_of(&conn, &dir);
+            assert!(t.contains(&format!("Plan: {pending}")), "{t}");
+        }
+        let (conn, dir) = seed("doc");
+        let a = attempt(&conn, None, "builder", None);
+        new_doc(&conn, 1, a);
+        retried(2, "builder", a)(&conn);
+        let t = ctx_of(&conn, &dir);
+        assert!(
+            t.contains(&format!(
+                "Doc: r1 (sha256 {}) awaiting the user's decision.",
+                h64('d')
+            )),
+            "{t}"
+        );
+        // A fresh attempt is not credited with the earlier one's revision.
+        let (conn, dir) = seed("build");
+        let a = attempt(&conn, None, "planner", None);
+        new_plan(&conn, 1, Some(a), None);
+        conn.execute("UPDATE attempt SET outcome = 'failed'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id, orca_task_id, config_role, terminal)
+             VALUES (1, 'ctx_fresh', 'task_f', 'planner', ?1)",
+            params![HANDLE],
+        )
+        .unwrap();
+        assert!(ctx_of(&conn, &dir).contains("Plan: none submitted yet."));
+    }
+
+    #[test]
     fn compact_doc_roles() {
         let (conn, dir) = seed("doc");
         let a = attempt(&conn, None, "builder", None);
@@ -1065,6 +1169,60 @@ mod tests {
         assert!(task_line.contains('…'), "{task_line}");
         assert_eq!(title("a\nb\u{7}c"), "a b c");
         assert_eq!(t.matches("Original spec: <path>").count(), 1, "{t}");
+
+        // Shell syntax in a path becomes a placeholder; ordinary paths stay verbatim.
+        // The spec path is append-only, so each value gets its own attempt.
+        let path_attempt = |conn: &Connection, p: &str| {
+            conn.execute("UPDATE task SET worktree = ?1", [p]).unwrap();
+            conn.execute(
+                "INSERT INTO attempt(task_id, orca_dispatch_id, orca_task_id, role, config_role,
+                                     spec_path)
+                 VALUES (1, 'ctx_path' || (SELECT COUNT(*) FROM attempt), 'task_p', 'reviewer',
+                         'reviewer', ?1)",
+                [p],
+            )
+            .unwrap();
+            let id = conn.last_insert_rowid().to_string();
+            attempt_row(conn, "id = ?1", &id).unwrap().unwrap()
+        };
+        let hostile = [
+            "/tmp/$(id)/x",
+            "/tmp/`id`/x",
+            "/tmp/a;b",
+            "/tmp/a|b",
+            "/tmp/a&&b",
+            "/tmp/it's",
+            "/tmp/\"q\"",
+            "/tmp/a\\b",
+            "/tmp/a/../b",
+            "/tmp/..",
+            "/tmp/a*b",
+            "/tmp/a>b",
+            "/tmp/${HOME}",
+            "/tmp/a\nb",
+            "relative/path",
+        ];
+        for bad in hostile {
+            let a = path_attempt(&conn, bad);
+            let t = build(&conn, &tie(&conn, a).unwrap(), Some(CAP))
+                .unwrap()
+                .text;
+            assert!(!t.contains(bad), "{bad:?}\n{t}");
+            assert!(t.contains("Worktree: <path> on"), "{bad:?}\n{t}");
+            assert!(t.contains("Original spec: <path>"), "{bad:?}\n{t}");
+        }
+        for ok in [
+            "/home/u/wt",
+            "/Users/a b/Application Support/x",
+            "/home/josé/wt",
+        ] {
+            let a = path_attempt(&conn, ok);
+            let t = build(&conn, &tie(&conn, a).unwrap(), Some(CAP))
+                .unwrap()
+                .text;
+            assert!(t.contains(&format!("Worktree: {ok} on")), "{ok}\n{t}");
+            assert!(t.contains(&format!("Original spec: {ok} (")), "{ok}\n{t}");
+        }
     }
 
     struct Fx {

@@ -2803,6 +2803,47 @@ fn path_arg(p: &[u8]) -> String {
     }
 }
 
+/// The most bytes of quoted paths on one printed restore command, far below any `ARG_MAX`.
+const RESTORE_LINE_BYTES: usize = 16 * 1024;
+/// The most paths on one printed restore command.
+const RESTORE_LINE_PATHS: usize = 200;
+
+/// Shell lines that run `prefix` on every path in `paths`, each line within the size and count
+/// limits. A name that is not UTF-8 and ends in a newline cannot sit in a `$(...)`, which strips
+/// it, so it gets its own line that builds the name with a sentinel and strips that instead.
+fn restore_lines(prefix: &str, paths: &[Vec<u8>]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut sentinel = Vec::new();
+    let (mut batch, mut bytes) = (String::new(), 0);
+    let mut count = 0;
+    for p in paths {
+        if std::str::from_utf8(p).is_err() && p.ends_with(b"\n") {
+            let octal: String = p.iter().map(|b| format!("\\{b:03o}")).collect();
+            sentinel.push(format!(
+                "sr_p=\"$(printf '{octal}x')\"; {prefix} \"${{sr_p%x}}\""
+            ));
+            continue;
+        }
+        let arg = path_arg(p);
+        if count > 0 && (count >= RESTORE_LINE_PATHS || bytes + arg.len() + 1 > RESTORE_LINE_BYTES)
+        {
+            lines.push(format!("{prefix} {batch}"));
+            (batch, bytes, count) = (String::new(), 0, 0);
+        }
+        if count > 0 {
+            batch.push(' ');
+        }
+        batch.push_str(&arg);
+        bytes += arg.len() + 1;
+        count += 1;
+    }
+    if count > 0 {
+        lines.push(format!("{prefix} {batch}"));
+    }
+    lines.extend(sentinel);
+    lines
+}
+
 /// Names up to `SHOWN` of `items`, then how many more there are.
 fn shown_list(items: &[String]) -> String {
     const SHOWN: usize = 20;
@@ -2817,13 +2858,6 @@ fn shown_list(items: &[String]) -> String {
 fn refusal_message(c: &TrackedChanges, worktree: &str, head_sha: &str, role: Role) -> String {
     let what = role_what(role);
     let wt = shell_quote(worktree);
-    let quoted = |paths: &[Vec<u8>]| {
-        paths
-            .iter()
-            .map(|p| path_arg(p))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
     let mut out = format!(
         "verdict refused: tracked files changed with HEAD unchanged at {}:\n",
         short(head_sha)
@@ -2838,17 +2872,14 @@ fn refusal_message(c: &TrackedChanges, worktree: &str, head_sha: &str, role: Rol
         "Nothing was recorded and this {what} attempt is still open. Restore exactly these \
          files, then submit again:\n"
     ));
-    if !c.in_head.is_empty() {
-        out.push_str(&format!(
-            "  git -C {wt} --literal-pathspecs restore --source=HEAD --staged --worktree -- {}\n",
-            quoted(&c.in_head)
-        ));
-    }
-    if !c.new.is_empty() {
-        out.push_str(&format!(
-            "  git -C {wt} --literal-pathspecs rm --cached --quiet -- {}\n",
-            quoted(&c.new)
-        ));
+    let restore =
+        format!("git -C {wt} --literal-pathspecs restore --source=HEAD --staged --worktree --");
+    let unstage = format!("git -C {wt} --literal-pathspecs rm --cached --quiet --");
+    for line in restore_lines(&restore, &c.in_head)
+        .into_iter()
+        .chain(restore_lines(&unstage, &c.new))
+    {
+        out.push_str(&format!("  {line}\n"));
     }
     out.push_str(if role == Role::Validator {
         "Steps run after the change saw the changed tree: re-run them after the restore and \
@@ -4276,7 +4307,7 @@ mod tests {
         let cmds: Vec<&str> = msg
             .lines()
             .map(str::trim)
-            .filter(|l| l.starts_with("git -C"))
+            .filter(|l| l.starts_with("git -C") || l.starts_with("sr_p="))
             .collect();
         assert!(!cmds.is_empty(), "{msg}");
         for c in cmds {
@@ -4387,6 +4418,90 @@ mod tests {
         );
         run_printed_commands(&err);
         assert_eq!(std::fs::read_to_string(wt.join(name)).unwrap(), "one");
+        submit(&mut conn, wt, &head).unwrap();
+        assert_eq!(verdicts(&conn), 1);
+    }
+
+    #[test]
+    fn restore_commands_split_many_paths() {
+        let pad = "p".repeat(90);
+        let paths: Vec<Vec<u8>> = (0..1000)
+            .map(|i| format!("dir/{pad}{i:04}").into_bytes())
+            .collect();
+        let c = TrackedChanges {
+            in_head: paths[..600].to_vec(),
+            new: paths[600..].to_vec(),
+        };
+        let msg = refusal_message(&c, "/wt", &"a".repeat(40), Role::Validator);
+        let lines: Vec<&str> = msg.lines().filter(|l| l.contains("git -C")).collect();
+        let restore: Vec<&&str> = lines.iter().filter(|l| l.contains(" restore ")).collect();
+        let unstage: Vec<&&str> = lines
+            .iter()
+            .filter(|l| l.contains(" rm --cached "))
+            .collect();
+        assert!(restore.len() >= 3 && unstage.len() >= 2, "{}", lines.len());
+        for l in &lines {
+            assert!(l.len() <= RESTORE_LINE_BYTES + 200, "{}", l.len());
+            assert!(l.matches("'dir/").count() <= RESTORE_LINE_PATHS);
+        }
+        for p in &paths {
+            let quoted = format!("'{}'", String::from_utf8_lossy(p));
+            assert_eq!(
+                lines
+                    .iter()
+                    .map(|l| l.matches(&quoted).count())
+                    .sum::<usize>(),
+                1,
+                "{quoted}"
+            );
+        }
+        // A single path longer than the byte limit still gets a line of its own.
+        let long = vec![b'x'; RESTORE_LINE_BYTES + 10];
+        let lines = restore_lines("git", &[b"a".to_vec(), long.clone(), b"b".to_vec()]);
+        assert_eq!(lines.len(), 3, "{}", lines.len());
+        assert!(restore_lines("git", &[]).is_empty());
+    }
+
+    #[test]
+    fn many_changed_files_are_restored_by_the_split_commands() {
+        let files: Vec<(String, &str)> = (0..600).map(|i| (format!("f{i:04}.rs"), "one")).collect();
+        let (mut conn, dir, head) = validating_with(&[], &files);
+        let wt = dir.path();
+        for (name, _) in &files {
+            std::fs::write(wt.join(name), "two").unwrap();
+        }
+        let err = refusal(&mut conn, wt, &head);
+        assert!(
+            err.lines().filter(|l| l.contains(" restore ")).count() >= 3,
+            "{err}"
+        );
+        run_printed_commands(&err);
+        assert_eq!(porcelain(wt), "");
+        submit(&mut conn, wt, &head).unwrap();
+        assert_eq!(verdicts(&conn), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_non_utf8_name_ending_in_newline_is_restored() {
+        let name = OsStr::from_bytes(b"bad\xff\n");
+        let other = OsStr::from_bytes(b"plain\xfe.rs");
+        let (mut conn, dir, head) = validating_with(&[], &[(name, "one"), (other, "one")]);
+        let wt = dir.path();
+        std::fs::write(wt.join(name), "two").unwrap();
+        std::fs::write(wt.join(other), "two").unwrap();
+        let new = OsStr::from_bytes(b"new\xfe\n");
+        std::fs::write(wt.join(new), "fresh").unwrap();
+        git_in(wt, &["--literal-pathspecs", "add", "-A"]);
+        let err = refusal(&mut conn, wt, &head);
+        assert!(err.contains("sr_p=\"$(printf '"), "{err}");
+        assert!(err.contains("\"${sr_p%x}\""), "{err}");
+        run_printed_commands(&err);
+        assert_eq!(porcelain(wt), "");
+        assert_eq!(std::fs::read_to_string(wt.join(name)).unwrap(), "one");
+        assert_eq!(std::fs::read_to_string(wt.join(other)).unwrap(), "one");
+        // The staged new file is unstaged, not deleted.
+        assert_eq!(std::fs::read_to_string(wt.join(new)).unwrap(), "fresh");
         submit(&mut conn, wt, &head).unwrap();
         assert_eq!(verdicts(&conn), 1);
     }

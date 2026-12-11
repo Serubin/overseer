@@ -1516,18 +1516,28 @@ except to add a `Superseded by` line.
     equal to the git toplevel of `cwd` or the path in `ORCA_WORKTREE_ID`. It runs `ingest`
     first (no reclaim, done detection or usage recording) so a `worker_done` or question sent
     a moment ago counts. An attempt that has ended (`outcome` set, or Orca state or liveness
-    terminal) is allowed.
+    terminal) is allowed, and so is one that has sent `worker_done` without a `succeeded` or
+    `failed` outcome: ingest records the message as a `worker_done` event but leaves `outcome`
+    unset, and the hook counts the event as handing back.
   - **Role table.** Any role is allowed by an unanswered `question` or `escalation` of its
     attempt. Otherwise:
 
     | Role | Allowed by | Missing command named in the block |
     |---|---|---|
-    | reviewer | a `verdict` for the attempt | `sr review submit --dispatch <id> --file <report.json>` |
-    | validator | a `verdict` for the attempt | `sr validate submit --dispatch <id> --file <report.json>` |
-    | doc reviewer | its `doc_verdict` | `sr review submit --dispatch <id> --file <report.json>` |
-    | planner | the task's latest `plan` is this attempt's and has no `plan_decision` | `sr plan submit --file <path>`, then `orca orchestration ask` |
-    | doc writer | the task's latest `doc` is this attempt's and has no decision | `sr doc submit <file>` |
+    | reviewer | a `verdict` for the attempt | `sr review submit --dispatch <id> --file <report.json>`; after a rejected verdict, `worker_done --outcome failed` |
+    | validator | a `verdict` for the attempt | `sr validate submit --dispatch <id> --file <report.json>`; after a rejected verdict, `worker_done --outcome failed` |
+    | doc reviewer | its `doc_verdict` | `sr review submit --dispatch <id> --file <report.json>`; after a rejected verdict, `worker_done --outcome failed` |
+    | planner | the task's latest `plan` is this attempt's, or an attempt it retries, and has no `plan_decision` | `sr plan submit --file <path>`, then `orca orchestration ask` |
+    | doc writer | the task's latest `doc` is this attempt's, or an attempt it retries, and has no decision | `sr doc submit <file>` |
     | builder | the same plan rule as the planner; otherwise `worker_done` | `orca orchestration send … --type worker_done …` |
+
+    A rejected verdict (`verdict_rejected`: `HEAD` moved, so the attempt cannot submit again,
+    D-32) is blocked, not allowed, and told `worker_done --outcome failed`. That repeats what
+    sr's own rejection error says, and `worker_done` is how the coordinator learns the attempt
+    is over; a silent stop would bring back the stall this gate exists to prevent. Revisions
+    count from the attempt and, transitively, the attempts it retries (`retry_of`): a retried
+    planner whose failed predecessor submitted r1 is not told to submit again while r1 awaits
+    the user. A fresh attempt that does not retry another owns only its own revisions.
 
     The command follows the worker's own latest revision: once the user has approved it, a
     planner, doc writer or builder is only missing `worker_done`; after changes were requested
@@ -1547,7 +1557,8 @@ except to add a `Superseded by` line.
     false` the file holds only `hooks` (and `env`). A tracked file, a file that is not sr's or
     was edited, and a `.claude` symlink skip the hooks the way they skip lean; the start prints
     `hooks     skipped: <why>` and `sr: worker hooks skipped for T-n: <why>` on stderr. Every
-    start prints a `hooks` line next to `lean`: `on`, `off`, or `skipped: <why>`, with `on;
+    start, doc review rounds and the fresh doc writer after a failed review included, prints a
+    `hooks` line next to `lean`: `on`, `off`, or `skipped: <why>`, with `on;
     <agent> does not read .claude/settings.local.json` for a non-claude agent and `on; applies
     only if that session started with it` for a reused terminal.
   - **Switch.** `sr config set hooks.enabled false` leaves `hooks` out of the file on the next
@@ -1599,8 +1610,10 @@ except to add a `Superseded by` line.
     ask only through `orca orchestration ask`; never `sr plan approve` or `request-changes`);
     and the role's hand-back command, built by the code the Stop hook uses. The plan line is
     the attempt's approved plan (`sr plan show` prints it) for builders in a build round,
-    reviewers and validators, and the attempt's own latest revision and the user's decision
-    for planners, doc writers and builders still in their plan phase.
+    reviewers and validators, and the latest revision of the attempt or of an attempt it
+    retries, with the user's decision, for planners, doc writers and builders still in their
+    plan phase. A reviewer or validator whose verdict was rejected is told `Your verdict was
+    rejected; this attempt is over` and given `worker_done --outcome failed`, not the submit.
   - **The untrusted block.** Text a worker wrote or the user relayed goes only in a
     `<<<SR-STATE-<nonce>` … `SR-STATE-<nonce>>>>` block after the fixed part, with a nonce from
     `spec::nonces` that the text does not contain: for a builder fix round the failed
@@ -1634,8 +1647,9 @@ except to add a `Superseded by` line.
   evidence came from reading untrusted code, and the user's notes are relayed, so they sit only
   inside the nonced block, after the fixed constraints and before the pointer. Values in the
   fixed part come from the database or environment and pass a check (id characters, hex
-  object ids, absolute paths without control characters or backticks, a capped one-line
-  title) or become a placeholder. This exposes nothing new: the same findings were in the
+  object ids, absolute paths of letters, digits and `/ . _ - + @ : , = ~` or a space with no
+  `..` component, a capped one-line title) or become a placeholder. A path with `$`, a
+  backtick, `;`, a quote or any other shell syntax renders as `<path>`. This exposes nothing new: the same findings were in the
   worker's spec, and the output goes only to the session tied to the attempt by terminal and
   worktree. Stdin is data: size-capped, parsed as JSON, and `cwd` only finds a git toplevel;
   nothing from stdin or the database reaches a shell. As in D-30 the hook is a convenience, not
@@ -1668,7 +1682,11 @@ except to add a `Superseded by` line.
   again. Staged or intent-to-add paths HEAD lacks (added files, rename targets) get
   `git --literal-pathspecs rm --cached --quiet --`: the file stays on disk as an untracked
   file. `--literal-pathspecs` keeps a path such as `src/*.rs` from matching other files.
-  Paths are `shell_quote`d.
+  Paths are `shell_quote`d. With many changed paths the commands are split over several
+  lines, each holding at most 200 paths and 16 KiB of quoted paths, so none nears the shell's
+  argument limit. A name that is not UTF-8 is rebuilt by `printf` from octal escapes; one that
+  also ends in a newline gets its own line, `sr_p="$(printf '<octal>x')"; git … "${sr_p%x}"`,
+  because command substitution strips a trailing newline and the sentinel keeps it.
 - **In `sr`, not a PreToolUse hook.** The authoritative check has to sit inside the
   transaction, because the tree can change between a hook and the insert, so a hook could only
   duplicate it. The worker hooks (D-30, D-31) are read by Claude Code alone: a Codex worker, a
