@@ -61,6 +61,7 @@ SQLite, WAL, `busy_timeout`, global at `~/.local/share/overseer/sr.db`.
 | `stack` | id, workspace, name (unique per workspace, `[a-z0-9][a-z0-9-]{0,39}`), trunk, `carrier_task_id` (the kind-`stack` task), created; never updated or deleted |
 | `stack_member` | stack, task (in at most one stack), `position` (1..n, no gaps) for a layer member, or `fixes_task_id` and `seq` for a fix of a layer; rows change as members are added, moved and removed, each change also a `stack_*` event |
 | `stack_assembly`, `stack_layer`, `stack_push` | assembly attempts (`pending`, `complete`, `abandoned`), the layer branches an assembly wrote, and approved push plans with their write-once results; empty until assembly and push exist |
+| `stack_send_back` | a coordinator's note (and optional gate or assembly report) that sent a stack member back to its builder, with the builder attempt it started; append-only |
 | `task_chat`, `decision_mining`, `mined_decision`, `decision_edit`, `decision_snapshot` | the user's decisions mined from the coordinator chat for reviewers: chats seen per task, mining runs and their verified quotes, the user's drops and additions, and the log each review attempt was given (D-24) |
 
 Event tables are append-only, enforced by triggers. Status is derived: `done`/`canceled` from

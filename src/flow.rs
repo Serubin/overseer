@@ -919,7 +919,7 @@ fn amend_refusal(t: &TaskRow, stage: Option<Stage>, plan: Option<&PlanRow>) -> O
              validation_failed or step_invalid"
                 .to_owned()
         }
-        Some(Stage::Ready) => "a passed gate is not reopened".to_owned(),
+        Some(Stage::Ready | Stage::AwaitingAssembly) => "a passed gate is not reopened".to_owned(),
         Some(Stage::PlanApproval) => match plan {
             Some(p) if p.amends.is_some() => format!(
                 "amendment r{} is waiting for the user's decision; decide it first with \
@@ -1367,13 +1367,15 @@ pub fn plan_decide(
     if approve && planner && relayed {
         let facts = pipeline::load(&ctx.conn, id)?;
         let agent = handoff.agent.as_deref().unwrap_or("claude");
-        start_builder(ctx, &t, &facts, agent, None, &handoff.overrides).with_context(|| {
-            format!(
-                "plan r{rev} is approved, but the builder did not start; start it with \
+        start_builder(ctx, &t, &facts, agent, None, &handoff.overrides)
+            .map(drop)
+            .with_context(|| {
+                format!(
+                    "plan r{rev} is approved, but the builder did not start; start it with \
                  `sr task advance {}`",
-                t.task_ref
-            )
-        })?;
+                    t.task_ref
+                )
+            })?;
     }
     Ok(())
 }
@@ -1604,7 +1606,7 @@ pub(crate) fn advance(
         );
     }
     match stage {
-        Stage::AwaitingBuild => start_builder(ctx, t, &facts, agent, None, ov),
+        Stage::AwaitingBuild => start_builder(ctx, t, &facts, agent, None, ov).map(drop),
         Stage::AwaitingReview | Stage::ReviewIncomplete => {
             start_reviewer(ctx, t, &facts, agent, ov)
         }
@@ -1632,8 +1634,12 @@ pub(crate) fn advance(
         Stage::AwaitingAdjudication | Stage::AdjudicationIncomplete => {
             crate::adjudicate::start(ctx, t, &facts, agent, ov)
         }
-        Stage::ReviewFailed => start_builder(ctx, t, &facts, agent, Some(false), ov),
-        Stage::ValidationFailed => start_builder(ctx, t, &facts, agent, Some(true), ov),
+        Stage::ReviewFailed => {
+            start_builder(ctx, t, &facts, agent, Some(&FollowUp::Review), ov).map(drop)
+        }
+        Stage::ValidationFailed => {
+            start_builder(ctx, t, &facts, agent, Some(&FollowUp::Validation), ov).map(drop)
+        }
         Stage::Ready => {
             match check_ready_head(&ctx.conn, t.id)? {
                 Some(moved) => outln!(
@@ -1645,6 +1651,31 @@ pub(crate) fn advance(
                     outln!(
                         "{} is ready: review and validation passed at its current HEAD. Ask the user about push and PR.",
                         t.task_ref
+                    );
+                    for l in crate::adjudicate::ready_lines(&ctx.conn, t.id) {
+                        outln!("{l}");
+                    }
+                }
+            }
+            Ok(())
+        }
+        Stage::AwaitingAssembly => {
+            match check_ready_head(&ctx.conn, t.id)? {
+                Some(moved) => outln!(
+                    "{}: {moved}; run `sr task advance {}` again to review it",
+                    t.task_ref,
+                    t.task_ref
+                ),
+                None => {
+                    let m = crate::stack::open_membership(&ctx.conn, t.id)?
+                        .context("the task is at awaiting_assembly but is in no open stack")?;
+                    outln!(
+                        "{} is awaiting assembly in stack {} ({}): review and validation passed. \
+                         Do not ask about push; it is pushed with the stack. See sr stack show {}",
+                        t.task_ref,
+                        m.stack.name,
+                        m.place(),
+                        m.stack.name
                     );
                     for l in crate::adjudicate::ready_lines(&ctx.conn, t.id) {
                         outln!("{l}");
@@ -1683,16 +1714,38 @@ fn rounds(facts: &PipelineFacts, role: Role) -> usize {
     facts.verdicts_in_force(role).len()
 }
 
-/// Starts the builder on the approved plan: the build itself (`findings` None), or a fix for
-/// the latest review (`Some(false)`) or validation (`Some(true)`) verdict.
-fn start_builder(
+/// What a builder fix round answers.
+pub(crate) enum FollowUp<'a> {
+    /// The latest failed review.
+    Review,
+    /// The latest failed validation.
+    Validation,
+    /// A coordinator's note from `sr stack send-back`, and any gate or assembly report with it.
+    SendBack {
+        stack: &'a str,
+        position: Option<i64>,
+        note: &'a str,
+        report: Option<&'a str>,
+    },
+}
+
+/// A started builder attempt.
+pub(crate) struct BuilderStart {
+    pub attempt_id: i64,
+    pub dispatch_id: String,
+    pub how: String,
+}
+
+/// Starts the builder on the approved plan, or a fix round for `follow_up`. Review and validation
+/// rounds record `findings_sent`; a send-back is recorded by its caller.
+pub(crate) fn start_builder(
     ctx: &mut Ctx,
     t: &TaskRow,
     facts: &PipelineFacts,
     agent: &str,
-    findings: Option<bool>,
+    follow_up: Option<&FollowUp<'_>>,
     ov: &Overrides,
-) -> Result<()> {
+) -> Result<BuilderStart> {
     let worktree = t.worktree()?.to_owned();
     let run_id = t.run_id()?.to_owned();
     let plan = approved_plan(&ctx.conn, t.id)?;
@@ -1700,9 +1753,25 @@ fn start_builder(
     let setting = ov.apply(cfg.role(ConfigRole::Builder))?;
     let rules = lean::rules(&cfg.lean)?;
     let info = t.info(&worktree, rules.as_deref());
-    let spec_text = match findings {
+    let spec_text = match follow_up {
         None => spec::render_builder_build(&info, &plan.info())?,
-        Some(validation) => {
+        Some(FollowUp::SendBack {
+            stack,
+            position,
+            note,
+            report,
+        }) => spec::render_builder_followup(
+            &info,
+            &plan.info(),
+            &spec::FollowUpSource::SendBack {
+                stack,
+                position: *position,
+                report: *report,
+            },
+            note,
+        )?,
+        Some(f) => {
+            let validation = matches!(f, FollowUp::Validation);
             let want = if validation {
                 Role::Validator
             } else {
@@ -1715,14 +1784,20 @@ fn start_builder(
                 .find(|a| a.role == want && a.verdict.is_some())
                 .context("no verdict to send")?;
             let text = findings_text(&ctx.conn, last.id, false)?;
-            spec::render_builder_followup(&info, &plan.info(), validation, &text)?
+            let source = if validation {
+                spec::FollowUpSource::Validation
+            } else {
+                spec::FollowUpSource::Review
+            };
+            spec::render_builder_followup(&info, &plan.info(), &source, &text)?
         }
     };
     let path = spec_path(ctx, t, &spec_text)?;
-    let title = match findings {
+    let title = match follow_up {
         None => format!("{}: build r{}", t.task_ref, plan.revision),
-        Some(false) => format!("{}: fix review findings", t.task_ref),
-        Some(true) => format!("{}: fix validation failures", t.task_ref),
+        Some(FollowUp::Review) => format!("{}: fix review findings", t.task_ref),
+        Some(FollowUp::Validation) => format!("{}: fix validation failures", t.task_ref),
+        Some(FollowUp::SendBack { .. }) => format!("{}: fix stack send-back", t.task_ref),
     };
     let last: Option<(String, Option<String>, Option<String>)> = ctx
         .conn
@@ -1741,7 +1816,7 @@ fn start_builder(
             && e.as_deref() == Some(setting.effort.as_str())
     };
     // Fix rounds stay in the builder's session; a build reuses it only on the same setting.
-    let reuse = last.filter(|(_, m, e)| match (findings, m) {
+    let reuse = last.filter(|(_, m, e)| match (follow_up, m) {
         _ if !ov.is_empty() => same(m, e),
         (Some(_), _) | (None, None) => true,
         (None, Some(_)) => same(m, e),
@@ -1808,7 +1883,7 @@ fn start_builder(
         }
         None => app::dispatch_worker(ctx, &d)?,
     };
-    if let Some(validation) = findings {
+    if let Some(f @ (FollowUp::Review | FollowUp::Validation)) = follow_up {
         store::add_event(
             &ctx.conn,
             t.id,
@@ -1817,7 +1892,11 @@ fn start_builder(
             "sr",
             Some(&format!(
                 "{} findings sent to {} via {how}",
-                if validation { "validation" } else { "review" },
+                if matches!(f, FollowUp::Validation) {
+                    "validation"
+                } else {
+                    "review"
+                },
                 started.dispatch_id
             )),
             None,
@@ -1826,16 +1905,22 @@ fn start_builder(
     outln!(
         "{} {} ({how}): {}",
         t.task_ref,
-        match findings {
+        match follow_up {
             None => format!("build of plan r{} started", plan.revision),
-            Some(false) => "review findings sent to the builder".to_owned(),
-            Some(true) => "validation results sent to the builder".to_owned(),
+            Some(FollowUp::Review) => "review findings sent to the builder".to_owned(),
+            Some(FollowUp::Validation) => "validation results sent to the builder".to_owned(),
+            Some(FollowUp::SendBack { stack, .. }) =>
+                format!("sent back to the builder from stack {stack}"),
         },
         started.dispatch_id
     );
     outln!("lean      {}", started.lean);
     outln!("build     {}", started.build);
-    Ok(())
+    Ok(BuilderStart {
+        attempt_id: started.attempt_id,
+        dispatch_id: started.dispatch_id,
+        how,
+    })
 }
 
 /// Any review after the first on the approved plan: a reviewer verdict, passed or failed,
@@ -1899,6 +1984,31 @@ fn prior_findings_text(
             out.push_str(&findings_text(conn, attempt, true)?);
             out.push('\n');
         }
+    }
+    // A stack send-back after the last review is part of what the fix must close.
+    let mut stmt = conn.prepare(&format!(
+        "SELECT s.name, b.note, b.report FROM stack_send_back b JOIN stack s ON s.id = b.stack_id
+         WHERE b.task_id = ?1
+           AND b.attempt_id > coalesce(
+             (SELECT max(attempt_id) FROM verdict
+              WHERE task_id = ?1 AND plan_id IN ({chain}) AND role = 'reviewer'), 0)
+         ORDER BY b.id"
+    ))?;
+    let sent = stmt
+        .query_map(params![task_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (stack, note, report) in sent {
+        out.push_str(&format!("Sent back from stack {stack}.\n"));
+        if let Some(r) = report {
+            out.push_str(&format!("Report:\n{}\n", r.trim_end()));
+        }
+        out.push_str(&format!("Note:\n{}\n\n", note.trim_end()));
     }
     if out.is_empty() {
         out.push_str("No blocking findings were recorded.\n");
@@ -2233,7 +2343,7 @@ pub(crate) fn ser<T: Serialize>(v: &T) -> String {
         .unwrap_or_default()
 }
 
-/// At `ready`, records `head_moved` when the worktree's HEAD is no longer the validated commit.
+/// At `ready` or `awaiting_assembly`, records `head_moved` when the worktree's HEAD is no longer the validated commit.
 pub(crate) fn check_ready_head(conn: &Connection, id: i64) -> Result<Option<String>> {
     let Some(validated) = validated_head(conn, id)? else {
         return Ok(None);
@@ -2245,10 +2355,11 @@ pub(crate) fn check_ready_head(conn: &Connection, id: i64) -> Result<Option<Stri
     record_head_moved(conn, id, &validated, &head(worktree)?, "HEAD")
 }
 
-/// The commit the passing validation ran against, while the task is at stage `ready`.
+/// The commit the passing validation ran against, while the task is at stage `ready` or
+/// `awaiting_assembly`.
 pub(crate) fn validated_head(conn: &Connection, id: i64) -> Result<Option<String>> {
     let facts = pipeline::load(conn, id)?;
-    if pipeline::derive_stage(&facts) != Some(Stage::Ready) {
+    if !pipeline::derive_stage(&facts).is_some_and(Stage::passed_gate) {
         return Ok(None);
     }
     // The gate verdict, which an adjudicator's attempt may follow.
@@ -3430,6 +3541,14 @@ fn next_action(
                         .join(", ")
                 )
             }
+        }
+        Stage::AwaitingAssembly => {
+            let name = crate::stack::open_membership(conn, t.id)?
+                .map_or_else(|| "?".to_owned(), |m| m.stack.name);
+            format!(
+                "waits for stack {name} to be assembled; do not push it or open a PR for it. \
+                 `sr stack send-back {name} {r} --file <note>` sends it back to its builder"
+            )
         }
         Stage::StuckNoPlan => format!(
             "the builder finished without a plan; `sr task start {r}` restarts it to write one"

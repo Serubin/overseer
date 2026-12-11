@@ -43,6 +43,88 @@ pub struct TaskRow {
     /// offline hint (D-27); `None` when it holds neither or has not been checked.
     pub cleanup_eligible: Option<bool>,
     pub cleanup_hint: Option<String>,
+    /// The stack the task belongs to, or that it carries; `None` for a task outside every stack.
+    pub stack: Option<StackRef>,
+}
+
+/// A task's place in a stack, for `sr task list|show` and the UI.
+#[derive(Debug, Clone, Serialize)]
+pub struct StackRef {
+    pub name: String,
+    pub id: i64,
+    pub stack_task: String,
+    /// The layer position; `None` for a fix member and for the stack task.
+    pub position: Option<i64>,
+    pub layers: i64,
+    /// The layer member a fix member fixes, as `T-k`.
+    pub fixes: Option<String>,
+    /// This is the stack task itself.
+    pub carrier: bool,
+    /// The stack task is neither done nor canceled.
+    pub open: bool,
+}
+
+impl StackRef {
+    /// `name#k/n`, `name:fix-of-T-k` or `name`, for the list suffix.
+    pub fn short(&self) -> String {
+        match (self.position, &self.fixes) {
+            (Some(k), _) => format!("{}#{k}/{}", self.name, self.layers),
+            (None, Some(t)) => format!("{}:fix-of-{t}", self.name),
+            (None, None) => self.name.clone(),
+        }
+    }
+
+    /// The UI chip text.
+    pub fn chip(&self) -> String {
+        match (self.position, &self.fixes) {
+            (Some(k), _) => format!("stack {} · {k}/{}", self.name, self.layers),
+            (None, Some(t)) => format!("stack {} · fix of {t}", self.name),
+            (None, None) => format!("stack {}", self.name),
+        }
+    }
+}
+
+fn stack_ref(conn: &Connection, task: i64) -> Result<Option<StackRef>> {
+    if let Some(m) = crate::stack::membership(conn, task)? {
+        return Ok(Some(StackRef {
+            open: !crate::stack::is_closed(conn, &m.stack)?,
+            name: m.stack.name,
+            id: m.stack.id,
+            stack_task: format!("T-{}", m.stack.carrier),
+            position: m.position,
+            layers: m.layers,
+            fixes: m.fixes.map(|t| format!("T-{t}")),
+            carrier: false,
+        }));
+    }
+    let carried: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT id, name FROM stack WHERE carrier_task_id = ?1",
+            params![task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((id, name)) = carried else {
+        return Ok(None);
+    };
+    let layers = conn.query_row(
+        "SELECT count(*) FROM stack_member WHERE stack_id = ?1 AND position IS NOT NULL",
+        params![id],
+        |r| r.get(0),
+    )?;
+    Ok(Some(StackRef {
+        name,
+        id,
+        stack_task: format!("T-{task}"),
+        position: None,
+        layers,
+        fixes: None,
+        carrier: true,
+        open: !matches!(
+            status::task_status(conn, task)?,
+            Status::Done | Status::Canceled
+        ),
+    }))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -108,7 +190,9 @@ pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow
                     needs_you: open_user_input
                         + plan_approval
                         + facts.open_escalations
-                        + usize::from(status == Status::Ready),
+                        + usize::from(
+                            status == Status::Ready && facts.stage != Some(Stage::AwaitingAssembly),
+                        ),
                     stage: facts.stage,
                     stage_label: facts.stage.map(|s| s.label().to_owned()),
                     suspect_steps: crate::flow::suspect_steps(conn, id)?,
@@ -119,6 +203,7 @@ pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow
                     closed_event_id,
                     cleanup_eligible: None,
                     cleanup_hint: None,
+                    stack: stack_ref(conn, id)?,
                 })
             },
         )

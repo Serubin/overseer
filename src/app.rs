@@ -762,6 +762,10 @@ pub fn task_list(
             let steps: Vec<String> = r.waived_steps.iter().map(usize::to_string).collect();
             format!("{waits}  waived:{}", steps.join(","))
         };
+        let waits = match &r.stack {
+            Some(st) => format!("{waits}  stack:{}", st.short()),
+            None => waits,
+        };
         let waits = match &r.run {
             Some(run) => format!("{waits}  @{run}"),
             None => waits,
@@ -856,6 +860,21 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     }
     if let Some(w) = &row.worktree {
         outln!("worktree   {w} ({})", row.branch.as_deref().unwrap_or("-"));
+    }
+    if let Some(st) = &row.stack {
+        let what = match (st.carrier, st.position, &st.fixes) {
+            (true, _, _) => format!("the stack task, {} layer(s)", st.layers),
+            (_, Some(k), _) => format!("position {k} of {}", st.layers),
+            (_, None, Some(t)) => format!("fix of {t}"),
+            _ => "member".to_owned(),
+        };
+        outln!(
+            "stack      {} (s{}, {}) {what}{}",
+            st.name,
+            st.id,
+            st.stack_task,
+            if st.open { "" } else { ", closed" }
+        );
     }
     if let Some(b) = &base {
         let after = base_task
@@ -991,6 +1010,11 @@ pub fn task_finish(
              closes the stack"
         );
     }
+    let cancel_plan = match crate::stack::open_membership(&ctx.conn, id)? {
+        Some(m) if kind == "done" => bail!("{}", crate::stack::done_refusal(&ctx.conn, id, &m)?),
+        Some(_) => crate::stack::plan_cancel(&ctx.conn, id)?,
+        None => None,
+    };
     let rerun_workspace = rerun_workspace(&ctx.conn, id, &cross)?;
     record_cross(&ctx.conn, id, "coordinator", cross)?;
     let waived = if kind == "done" {
@@ -1003,15 +1027,20 @@ pub fn task_finish(
         (None, Some(w)) => Some(w.clone()),
         (r, None) => r.map(str::to_owned),
     };
-    store::add_event(
-        &ctx.conn,
-        id,
-        None,
-        kind,
-        "coordinator",
-        detail.as_deref(),
-        None,
-    )?;
+    match &cancel_plan {
+        Some(plan) => crate::stack::cancel_member(&mut ctx.conn, plan, id, detail.as_deref())?,
+        None => {
+            store::add_event(
+                &ctx.conn,
+                id,
+                None,
+                kind,
+                "coordinator",
+                detail.as_deref(),
+                None,
+            )?;
+        }
+    }
     outln!("T-{id} {kind}");
     if let Some(w) = &waived {
         outln!("{w}");

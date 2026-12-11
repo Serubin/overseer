@@ -29,6 +29,8 @@ a { color: inherit; }
 .lane-ready { border-top-color: var(--ready); }
 .chip-stage { background: transparent; border: 1px solid var(--line); }
 .chip-stage-ready, .chip-stage-plan_approval, .chip-stage-doc_approval { background: var(--needs-bg); color: var(--needs); border-color: transparent; }
+.chip-stage-awaiting_assembly { background: transparent; border: 1px solid var(--line); color: inherit; }
+.chip-stack { background: transparent; border: 1px solid var(--review); color: var(--review); }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
   margin-bottom: 8px; overflow-wrap: anywhere; }
 .card-head { display: flex; gap: 6px; align-items: center; font-size: 12px; }

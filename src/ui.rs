@@ -481,7 +481,60 @@ mod tests {
             cleanup_hint: None,
             stage: None,
             stage_label: None,
+            stack: None,
         }
+    }
+
+    fn stack_ref(position: Option<i64>, fixes: Option<&str>, carrier: bool) -> view::StackRef {
+        view::StackRef {
+            name: "pr-groups".into(),
+            id: 3,
+            stack_task: "T-1".into(),
+            position,
+            layers: 4,
+            fixes: fixes.map(str::to_owned),
+            carrier,
+            open: true,
+        }
+    }
+
+    #[test]
+    fn stacked_cards_show_stack_and_position() {
+        let mut member = row("T-2", Status::Ready, "<b>layer</b>", 0);
+        member.stack = Some(stack_ref(Some(2), None, false));
+        member.stage = Some(Stage::AwaitingAssembly);
+        member.stage_label = Some(Stage::AwaitingAssembly.label().into());
+        let mut fix = row("T-3", Status::InProgress, "a fix", 0);
+        fix.stack = Some(stack_ref(None, Some("T-2"), false));
+        let mut carrier = row("T-1", Status::Todo, "Stack pr-groups", 0);
+        carrier.kind = "stack".into();
+        carrier.stack = Some(stack_ref(None, None, true));
+        let plain = row("T-9", Status::Todo, "alone", 0);
+        let html = render(
+            vec![member, fix, carrier, plain],
+            GroupBy::Repo,
+            TOK,
+            "now".into(),
+        )
+        .unwrap();
+        assert!(
+            html.contains(r#"<span class="chip chip-stack">stack pr-groups · 2/4</span>"#),
+            "{html}"
+        );
+        assert!(
+            html.contains("stack pr-groups · fix of T-2</span>"),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"chip-stack">stack pr-groups</span>"#),
+            "{html}"
+        );
+        assert_eq!(html.matches("chip-stack").count(), 3, "T-9 has none");
+        assert!(
+            html.contains(r#"chip-stage chip-stage-awaiting_assembly">awaiting assembly</span>"#),
+            "{html}"
+        );
+        assert!(!html.contains("<b>layer</b>"), "titles stay escaped");
     }
 
     #[test]

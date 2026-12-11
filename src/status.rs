@@ -182,7 +182,7 @@ pub fn derive(f: &TaskFacts) -> Status {
         return Status::Review;
     }
     match f.stage {
-        Some(Stage::Ready) => return Status::Ready,
+        Some(Stage::Ready | Stage::AwaitingAssembly) => return Status::Ready,
         Some(Stage::AwaitingBuild | Stage::PlanChanges | Stage::DocChanges) => {
             return Status::Todo;
         }
@@ -439,6 +439,16 @@ mod tests {
         a.liveness = None;
         assert!(a.may_be_live(), "unknown liveness counts as live");
         assert!(running().may_be_live());
+    }
+
+    #[test]
+    fn awaiting_assembly_is_ready() {
+        let f = TaskFacts {
+            stage: Some(Stage::AwaitingAssembly),
+            attempts: vec![ended("succeeded")],
+            ..Default::default()
+        };
+        assert_eq!(derive(&f), Status::Ready);
     }
 
     fn as_role(mut a: AttemptFacts, role: Role) -> AttemptFacts {

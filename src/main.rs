@@ -295,6 +295,21 @@ enum StackCmd {
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
+    /// Coordinator: send a member at awaiting_assembly back to its builder with a note, through
+    /// the builder fix round (review and validation run again). The note is untrusted data in
+    /// the builder's spec. Refused from a worker, and for a task at any other stage.
+    SendBack {
+        name: String,
+        task: String,
+        /// The note: what the builder must fix. A UTF-8 file, 1 byte to 64 KiB.
+        #[arg(long, value_name = "PATH")]
+        file: PathBuf,
+        /// Agent to start if the builder's terminal is gone.
+        #[arg(long, default_value = "claude")]
+        agent: String,
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
+    },
     /// List the workspace's stacks.
     List {
         /// Stacks of every workspace.
@@ -1099,6 +1114,20 @@ fn run(cli: Cli) -> Result<()> {
                 task,
                 workspace,
             } => sr::stack::remove(&mut ctx, &name, &task, workspace.as_deref()),
+            StackCmd::SendBack {
+                name,
+                task,
+                file,
+                agent,
+                workspace,
+            } => sr::stack::send_back_cmd(
+                &mut ctx,
+                &name,
+                &task,
+                &file,
+                &agent,
+                workspace.as_deref(),
+            ),
             StackCmd::List {
                 all,
                 json,
