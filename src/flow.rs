@@ -268,6 +268,13 @@ pub(crate) fn require_pipeline(t: &TaskRow) -> Result<()> {
             t.task_ref
         );
     }
+    if t.kind == "stack" {
+        bail!(
+            "{} is a stack task; it has no plan, review and validation pipeline until the stack \
+             is assembled and gated",
+            t.task_ref
+        );
+    }
     if !pipeline::is_pipeline_kind(&t.kind) {
         bail!(
             "{} is a {} task; only build and debug tasks have the plan, review and validation pipeline",

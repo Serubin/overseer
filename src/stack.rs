@@ -1,0 +1,1261 @@
+//! Stacks: ordered, named groups of tasks in one workspace (T-149, section 5). Every command here
+//! is local: the database and git, no fetch and no network.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::Serialize;
+
+use crate::app::{self, Ctx};
+use crate::status::{self, Status};
+use crate::{decisions, flow, store};
+
+const MAX_NAME: usize = 40;
+/// Added to positions while they are rewritten, so the unique index never sees a duplicate.
+const SHIFT: i64 = 1_000_000;
+
+/// `[a-z0-9][a-z0-9-]{0,39}`: the name reaches ref names and argv.
+pub fn validate_name(name: &str) -> Result<()> {
+    let ok = (1..=MAX_NAME).contains(&name.len())
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !ok {
+        bail!(
+            "{name:?} is not a stack name: use 1 to 40 characters from a-z, 0-9 and '-', not \
+             starting with '-'"
+        );
+    }
+    Ok(())
+}
+
+/// The branch a layer gets at assembly: `sr/stack/s<id>-<name>/<position>-t-<task>`. The stack's
+/// id is in the path because workspaces on one repo can reuse a name.
+pub fn layer_branch(stack_id: i64, name: &str, position: i64, task_id: i64) -> String {
+    format!("sr/stack/s{stack_id}-{name}/{position}-t-{task_id}")
+}
+
+#[derive(Debug, Clone)]
+pub struct Stack {
+    pub id: i64,
+    pub workspace_id: i64,
+    pub name: String,
+    pub trunk: String,
+    /// The stack task.
+    pub carrier: i64,
+}
+
+pub fn find(conn: &Connection, workspace_id: i64, name: &str) -> Result<Option<Stack>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, workspace_id, name, trunk, carrier_task_id FROM stack
+             WHERE workspace_id = ?1 AND name = ?2",
+            params![workspace_id, name],
+            |r| {
+                Ok(Stack {
+                    id: r.get(0)?,
+                    workspace_id: r.get(1)?,
+                    name: r.get(2)?,
+                    trunk: r.get(3)?,
+                    carrier: r.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// The stack `task` is a member of, if any.
+fn stack_of(conn: &Connection, task: i64) -> Result<Option<Stack>> {
+    Ok(conn
+        .query_row(
+            "SELECT s.id, s.workspace_id, s.name, s.trunk, s.carrier_task_id
+             FROM stack_member m JOIN stack s ON s.id = m.stack_id WHERE m.task_id = ?1",
+            params![task],
+            |r| {
+                Ok(Stack {
+                    id: r.get(0)?,
+                    workspace_id: r.get(1)?,
+                    name: r.get(2)?,
+                    trunk: r.get(3)?,
+                    carrier: r.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Whether the stack's branches have been pushed: layer members are fixed from then on.
+pub fn is_pushed(conn: &Connection, stack_id: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM stack_push
+                        WHERE stack_id = ?1 AND branches_pushed_at IS NOT NULL)",
+        params![stack_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether the stack task is done or canceled.
+pub fn is_closed(conn: &Connection, stack: &Stack) -> Result<bool> {
+    Ok(matches!(
+        status::task_status(conn, stack.carrier)?,
+        Status::Done | Status::Canceled
+    ))
+}
+
+fn state_of(conn: &Connection, stack: &Stack) -> Result<&'static str> {
+    Ok(match status::task_status(conn, stack.carrier)? {
+        Status::Done => "done",
+        Status::Canceled => "canceled",
+        _ => "open",
+    })
+}
+
+/// Layer members in position order.
+fn layer_members(conn: &Connection, stack_id: i64) -> Result<Vec<i64>> {
+    Ok(conn
+        .prepare(
+            "SELECT task_id FROM stack_member WHERE stack_id = ?1 AND position IS NOT NULL
+             ORDER BY position",
+        )?
+        .query_map(params![stack_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Errors unless the layer positions of the stack are exactly 1..n.
+fn check_positions(conn: &Connection, stack_id: i64) -> Result<()> {
+    let positions: Vec<i64> = conn
+        .prepare(
+            "SELECT position FROM stack_member WHERE stack_id = ?1 AND position IS NOT NULL
+             ORDER BY position",
+        )?
+        .query_map(params![stack_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if positions.iter().zip(1_i64..).any(|(p, want)| *p != want) {
+        bail!("stack positions are not 1..n ({positions:?}); nothing was changed");
+    }
+    Ok(())
+}
+
+/// Writes `order` as positions 1..n, without tripping the unique index.
+fn write_positions(conn: &Connection, stack_id: i64, order: &[i64]) -> Result<()> {
+    conn.execute(
+        "UPDATE stack_member SET position = position + ?2
+         WHERE stack_id = ?1 AND position IS NOT NULL",
+        params![stack_id, SHIFT * 4],
+    )?;
+    for (task, position) in order.iter().zip(1_i64..) {
+        conn.execute(
+            "UPDATE stack_member SET position = ?2 WHERE stack_id = ?1 AND task_id = ?3",
+            params![stack_id, position, task],
+        )?;
+    }
+    check_positions(conn, stack_id)
+}
+
+// ---- git: is a member built on another -----------------------------------------------------
+
+/// A member's git facts: where it started and where its branch is now.
+#[derive(Debug, Clone)]
+pub struct Tip {
+    pub task: i64,
+    pub branch: Option<String>,
+    pub start_sha: Option<String>,
+    /// The commit of `refs/heads/<branch>`; `None` when the branch is gone.
+    pub tip: Option<String>,
+}
+
+impl Tip {
+    pub fn load(conn: &Connection, repo: &Path, task: i64) -> Result<Tip> {
+        let (branch, start_sha): (Option<String>, Option<String>) = conn.query_row(
+            "SELECT branch, start_sha FROM task WHERE id = ?1",
+            params![task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let tip = match (&start_sha, &branch) {
+            (Some(_), Some(b)) => branch_tip(repo, b)?,
+            _ => None,
+        };
+        Ok(Tip {
+            task,
+            branch,
+            start_sha,
+            tip,
+        })
+    }
+
+    fn started(&self) -> bool {
+        self.start_sha.is_some()
+    }
+
+    fn tip(&self) -> Result<&str> {
+        self.tip.as_deref().with_context(|| {
+            let b = self.branch.as_deref().unwrap_or("(none recorded)");
+            format!(
+                "T-{} started, but its branch {b} no longer exists, so sr cannot tell what is \
+                 built on it; take T-{} out of the stack first, or restore the branch",
+                self.task, self.task
+            )
+        })
+    }
+}
+
+/// Runs git, returning its exit code (0 or 1 for the questions asked here) and stdout; any
+/// other exit is an error.
+fn git_answer(repo: &Path, args: &[&str]) -> Result<(i32, String)> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .with_context(|| format!("running git {}", args.join(" ")))?;
+    match out.status.code() {
+        Some(c @ (0 | 1)) => Ok((c, String::from_utf8_lossy(&out.stdout).trim().to_owned())),
+        _ => bail!(
+            "git {} failed in {}: {}",
+            args.join(" "),
+            repo.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
+fn branch_tip(repo: &Path, branch: &str) -> Result<Option<String>> {
+    let rev = format!("refs/heads/{branch}^{{commit}}");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--verify", "--quiet", "--end-of-options", &rev])
+        .output()
+        .context("running git rev-parse")?;
+    Ok(out
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty()))
+}
+
+fn is_ancestor(repo: &Path, ancestor: &str, of: &str) -> Result<bool> {
+    Ok(git_answer(
+        repo,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            "--end-of-options",
+            ancestor,
+            of,
+        ],
+    )?
+    .0 == 0)
+}
+
+/// The local trunk refs that exist, which never count as a member's own work.
+pub fn trunk_refs(repo: &Path, trunk: &str) -> Vec<String> {
+    [
+        format!("refs/remotes/origin/{trunk}"),
+        format!("refs/heads/{trunk}"),
+    ]
+    .into_iter()
+    .filter(|r| crate::git::ref_exists(repo, r))
+    .collect()
+}
+
+/// Whether `later`'s branch contains a commit of `member`'s own range (`start_sha..tip`, minus
+/// anything on the trunk). A common ancestor of the two tips that is on neither the member's
+/// start nor the trunk is such a commit. A task that has not started has an empty range and
+/// builds on nothing; a started task whose branch is gone is an error, not a guess.
+pub fn built_on(repo: &Path, later: &Tip, member: &Tip, trunk_refs: &[String]) -> Result<bool> {
+    let (Some(start), true) = (&member.start_sha, later.started()) else {
+        return Ok(false);
+    };
+    let (later_tip, member_tip) = (later.tip()?, member.tip()?);
+    let (code, bases) = git_answer(
+        repo,
+        &[
+            "merge-base",
+            "--all",
+            "--end-of-options",
+            later_tip,
+            member_tip,
+        ],
+    )?;
+    if code == 1 {
+        return Ok(false);
+    }
+    for base in bases.lines().filter(|l| !l.is_empty()) {
+        if is_ancestor(repo, base, start)? {
+            continue;
+        }
+        let mut on_trunk = false;
+        for t in trunk_refs {
+            if is_ancestor(repo, base, t)? {
+                on_trunk = true;
+                break;
+            }
+        }
+        if !on_trunk {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Refuses an `order` (bottom to top) in which a task sits below a task it is built on, for the
+/// pairs that involve a task in `involved`.
+fn check_order(
+    repo: &Path,
+    refs: &[String],
+    order: &[Tip],
+    involved: &HashSet<i64>,
+    name: &str,
+) -> Result<()> {
+    for (i, lower) in order.iter().enumerate() {
+        for (j, upper) in order.iter().enumerate().skip(i + 1) {
+            if !(involved.contains(&lower.task) || involved.contains(&upper.task)) {
+                continue;
+            }
+            if built_on(repo, lower, upper, refs)? {
+                bail!(
+                    "T-{lo} would sit at position {pl} below T-{up} at position {pu} in stack \
+                     {name}, but T-{lo}'s branch is built on T-{up}'s work. Add them in \
+                     dependency order (T-{up} first), or move T-{lo} along with it",
+                    lo = lower.task,
+                    up = upper.task,
+                    pl = i + 1,
+                    pu = j + 1,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---- commands ------------------------------------------------------------------------------
+
+struct Where {
+    ws: i64,
+    repo: std::path::PathBuf,
+    default_base: String,
+}
+
+fn locate(ctx: &Ctx, workspace: Option<&str>) -> Result<Where> {
+    let ws = app::resolve_workspace(&ctx.conn, workspace)?;
+    let (repo, default_base): (String, String) = ctx.conn.query_row(
+        "SELECT r.path, r.default_base FROM workspace w JOIN repo r ON r.id = w.repo_id
+         WHERE w.id = ?1",
+        params![ws],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(Where {
+        ws,
+        repo: repo.into(),
+        default_base,
+    })
+}
+
+fn refuse_worker(ctx: &Ctx, what: &str) -> Result<()> {
+    if let Some(why) = flow::worker_context(&ctx.conn)? {
+        bail!(
+            "refusing `{what}`: {why}. Stack membership is the coordinator's; a worker never \
+             reorders or empties a stack"
+        );
+    }
+    Ok(())
+}
+
+fn require_stack(conn: &Connection, ws: i64, name: &str) -> Result<Stack> {
+    find(conn, ws, name)?.with_context(|| {
+        format!("no stack {name} in this workspace; create it with `sr stack add {name} T-n...`")
+    })
+}
+
+/// Refuses a change to the layers of a stack that is closed or pushed.
+fn require_changeable(conn: &Connection, stack: &Stack, closed_ok: bool, what: &str) -> Result<()> {
+    if is_pushed(conn, stack.id)? {
+        bail!(
+            "stack {} is pushed; layer members are fixed after the push, so `{what}` is refused",
+            stack.name
+        );
+    }
+    if !closed_ok && is_closed(conn, stack)? {
+        bail!(
+            "stack {} is {} (its stack task T-{} is closed); `{what}` is refused",
+            stack.name,
+            state_of(conn, stack)?,
+            stack.carrier
+        );
+    }
+    Ok(())
+}
+
+/// Why `task` cannot join `stack`, if it cannot.
+fn ineligible(conn: &Connection, ws: i64, name: &str, task: i64) -> Result<Option<String>> {
+    let row: Option<(String, bool, i64)> = conn
+        .query_row(
+            "SELECT kind, legacy, workspace_id FROM task WHERE id = ?1",
+            params![task],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((kind, legacy, task_ws)) = row else {
+        return Ok(Some(format!("no such task T-{task}")));
+    };
+    if task_ws != ws {
+        return Ok(Some(format!(
+            "T-{task} is in another workspace than stack {name}"
+        )));
+    }
+    if !matches!(kind.as_str(), "build" | "debug" | "misc") {
+        return Ok(Some(format!(
+            "T-{task} is a {kind} task; only build, debug and misc tasks can join a stack"
+        )));
+    }
+    if legacy {
+        return Ok(Some(format!(
+            "T-{task} was created before the pipeline (legacy) and cannot join a stack"
+        )));
+    }
+    let st = status::task_status(conn, task)?;
+    if matches!(st, Status::Done | Status::Canceled) {
+        return Ok(Some(format!("T-{task} is {st}")));
+    }
+    if let Some(other) = stack_of(conn, task)? {
+        return Ok(Some(format!(
+            "T-{task} is already in stack {} (s{}); `sr stack remove {} T-{task}` first",
+            other.name, other.id, other.name
+        )));
+    }
+    Ok(None)
+}
+
+pub struct AddArgs<'a> {
+    pub name: &'a str,
+    pub tasks: &'a [String],
+    pub at: Option<usize>,
+    pub trunk: Option<&'a str>,
+    pub workspace: Option<&'a str>,
+}
+
+/// `sr stack add`: creates the stack if the name is new, then adds the tasks.
+pub fn add(ctx: &mut Ctx, a: AddArgs) -> Result<()> {
+    refuse_worker(ctx, "sr stack add")?;
+    let w = locate(ctx, a.workspace)?;
+    validate_name(a.name)?;
+    let mut tasks = Vec::new();
+    for t in a.tasks {
+        let id = store::parse_task_id(t)?;
+        if tasks.contains(&id) {
+            bail!("T-{id} is listed twice");
+        }
+        tasks.push(id);
+    }
+    if tasks.is_empty() {
+        bail!("name at least one task to add");
+    }
+    let existing = find(&ctx.conn, w.ws, a.name)?;
+    let (members, trunk) = match &existing {
+        Some(s) => {
+            if a.trunk.is_some() {
+                bail!(
+                    "stack {} exists with trunk {}; --trunk applies only when a stack is created",
+                    s.name,
+                    s.trunk
+                );
+            }
+            require_changeable(&ctx.conn, s, false, "sr stack add")?;
+            (layer_members(&ctx.conn, s.id)?, s.trunk.clone())
+        }
+        None => {
+            let trunk = a
+                .trunk
+                .map_or_else(|| w.default_base.clone(), str::to_owned);
+            flow::check_base_name(&w.repo, &trunk)?;
+            (Vec::new(), trunk)
+        }
+    };
+    let at = match a.at {
+        Some(k) if (1..=members.len() + 1).contains(&k) => k,
+        Some(k) => bail!(
+            "--at {k} is out of range: stack {} has {} member(s), so 1 to {} is valid",
+            a.name,
+            members.len(),
+            members.len() + 1
+        ),
+        None => members.len() + 1,
+    };
+    for t in &tasks {
+        if let Some(why) = ineligible(&ctx.conn, w.ws, a.name, *t)? {
+            bail!("{why}; nothing was added");
+        }
+    }
+
+    let mut order = members.clone();
+    order.splice(at - 1..at - 1, tasks.iter().copied());
+    let tips = order
+        .iter()
+        .map(|t| Tip::load(&ctx.conn, &w.repo, *t))
+        .collect::<Result<Vec<_>>>()?;
+    let refs = trunk_refs(&w.repo, &trunk);
+    let involved: HashSet<i64> = tasks.iter().copied().collect();
+    check_order(&w.repo, &refs, &tips, &involved, a.name)?;
+
+    let tx = ctx
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (stack, created) = match (existing, find(&tx, w.ws, a.name)?) {
+        (None, None) => {
+            let title = format!("Stack {}", a.name);
+            tx.execute(
+                "INSERT INTO task(workspace_id, title, kind, brief) VALUES (?1, ?2, 'stack', '')",
+                params![w.ws, title],
+            )?;
+            let carrier = tx.last_insert_rowid();
+            store::add_event(
+                &tx,
+                carrier,
+                None,
+                "created",
+                "coordinator",
+                Some(&title),
+                None,
+            )?;
+            tx.execute(
+                "INSERT INTO stack(workspace_id, name, trunk, carrier_task_id)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![w.ws, a.name, trunk, carrier],
+            )?;
+            let id = tx.last_insert_rowid();
+            store::add_event(
+                &tx,
+                carrier,
+                None,
+                "stack_created",
+                "coordinator",
+                Some(&format!("stack {} (s{id}), trunk {trunk}", a.name)),
+                None,
+            )?;
+            let s = Stack {
+                id,
+                workspace_id: w.ws,
+                name: a.name.to_owned(),
+                trunk: trunk.clone(),
+                carrier,
+            };
+            (s, true)
+        }
+        (Some(before), Some(now)) if before.id == now.id => (now, false),
+        _ => bail!(
+            "stack {} was created or changed while sr was checking; rerun the command",
+            a.name
+        ),
+    };
+    if !created {
+        if layer_members(&tx, stack.id)? != members || is_pushed(&tx, stack.id)? {
+            bail!(
+                "stack {} changed while sr was checking; rerun the command",
+                stack.name
+            );
+        }
+        for t in &tasks {
+            if let Some(why) = ineligible(&tx, w.ws, a.name, *t)? {
+                bail!("{why}; nothing was added");
+            }
+        }
+    }
+    insert_members(&tx, &stack, &order, &tasks, at)?;
+    tx.commit()?;
+
+    if created {
+        decisions::record_chat(&ctx.conn, stack.carrier, "stack add");
+        outln!(
+            "stack {} (s{}), stack task T-{}",
+            stack.name,
+            stack.id,
+            stack.carrier
+        );
+    }
+    for (offset, t) in tasks.iter().enumerate() {
+        outln!(
+            "T-{t}  position {}  stack {} (s{})",
+            at + offset,
+            stack.name,
+            stack.id
+        );
+    }
+    Ok(())
+}
+
+/// Inserts `added` (already in `order`, the final order) and records the events.
+fn insert_members(
+    conn: &Connection,
+    stack: &Stack,
+    order: &[i64],
+    added: &[i64],
+    at: usize,
+) -> Result<()> {
+    for (i, t) in added.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO stack_member(stack_id, task_id, position) VALUES (?1, ?2, ?3)",
+            params![stack.id, t, SHIFT * 2 + i as i64],
+        )?;
+    }
+    write_positions(conn, stack.id, order)?;
+    for (i, t) in added.iter().enumerate() {
+        let position = at + i;
+        store::add_event(
+            conn,
+            stack.carrier,
+            None,
+            "stack_member_added",
+            "coordinator",
+            Some(&format!("T-{t} at position {position}")),
+            None,
+        )?;
+        store::add_event(
+            conn,
+            *t,
+            None,
+            "stack_joined",
+            "coordinator",
+            Some(&format!(
+                "stack {} (s{}), position {position}",
+                stack.name, stack.id
+            )),
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+/// What `sr task add --stack` checks before it writes anything.
+pub fn prepare_task_add(ctx: &Ctx, ws: i64, name: &str, kind: &str) -> Result<Stack> {
+    refuse_worker(ctx, "sr task add --stack")?;
+    if kind == "doc" {
+        bail!("a doc task has no branch and cannot join a stack");
+    }
+    let stack = require_stack(&ctx.conn, ws, name)?;
+    require_changeable(&ctx.conn, &stack, false, "sr task add --stack")?;
+    Ok(stack)
+}
+
+/// Appends the new task `id` as the top member of `stack`, inside `task add`'s transaction;
+/// returns its position.
+pub fn append_new_task(conn: &Connection, stack: &Stack, id: i64) -> Result<usize> {
+    require_changeable(conn, stack, false, "sr task add --stack")?;
+    let mut order = layer_members(conn, stack.id)?;
+    order.push(id);
+    let at = order.len();
+    insert_members(conn, stack, &order, &[id], at)?;
+    Ok(at)
+}
+
+/// `sr stack move`.
+pub fn move_to(
+    ctx: &mut Ctx,
+    name: &str,
+    task: &str,
+    to: usize,
+    workspace: Option<&str>,
+) -> Result<()> {
+    refuse_worker(ctx, "sr stack move")?;
+    let w = locate(ctx, workspace)?;
+    let id = store::parse_task_id(task)?;
+    let stack = require_stack(&ctx.conn, w.ws, name)?;
+    require_changeable(&ctx.conn, &stack, false, "sr stack move")?;
+    let members = layer_members(&ctx.conn, stack.id)?;
+    let Some(from) = members.iter().position(|t| *t == id).map(|p| p + 1) else {
+        bail!("T-{id} is not a member of stack {name}");
+    };
+    if !(1..=members.len()).contains(&to) {
+        bail!(
+            "--to {to} is out of range: stack {name} has {} member(s), so 1 to {} is valid",
+            members.len(),
+            members.len()
+        );
+    }
+    if from == to {
+        bail!("T-{id} is already at position {to}");
+    }
+    let mut order = members.clone();
+    order.remove(from - 1);
+    order.insert(to - 1, id);
+    let tips = order
+        .iter()
+        .map(|t| Tip::load(&ctx.conn, &w.repo, *t))
+        .collect::<Result<Vec<_>>>()?;
+    let refs = trunk_refs(&w.repo, &stack.trunk);
+    check_order(&w.repo, &refs, &tips, &HashSet::from([id]), name)?;
+
+    let tx = ctx
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if layer_members(&tx, stack.id)? != members || is_pushed(&tx, stack.id)? {
+        bail!("stack {name} changed while sr was checking; rerun the command");
+    }
+    write_positions(&tx, stack.id, &order)?;
+    store::add_event(
+        &tx,
+        stack.carrier,
+        None,
+        "stack_member_moved",
+        "coordinator",
+        Some(&format!("T-{id} from position {from} to {to}")),
+        None,
+    )?;
+    tx.commit()?;
+    outln!("T-{id}  position {to}  stack {name} (s{})", stack.id);
+    Ok(())
+}
+
+/// `sr stack remove`.
+pub fn remove(ctx: &mut Ctx, name: &str, task: &str, workspace: Option<&str>) -> Result<()> {
+    refuse_worker(ctx, "sr stack remove")?;
+    let w = locate(ctx, workspace)?;
+    let id = store::parse_task_id(task)?;
+    let stack = require_stack(&ctx.conn, w.ws, name)?;
+    require_changeable(&ctx.conn, &stack, true, "sr stack remove")?;
+    let members = layer_members(&ctx.conn, stack.id)?;
+    let Some(from) = members.iter().position(|t| *t == id).map(|p| p + 1) else {
+        bail!("T-{id} is not a member of stack {name}");
+    };
+    let member = Tip::load(&ctx.conn, &w.repo, id)?;
+    // A closed stack never assembles, so nothing can be built on a member in it. A started
+    // member whose branch is gone cannot be checked, and removing it is the way out.
+    let branchless = member.started() && member.tip.is_none();
+    if !is_closed(&ctx.conn, &stack)? && !branchless {
+        let refs = trunk_refs(&w.repo, &stack.trunk);
+        let mut dependents = Vec::new();
+        for other in members.iter().filter(|t| **t != id) {
+            let later = Tip::load(&ctx.conn, &w.repo, *other)?;
+            if built_on(&w.repo, &later, &member, &refs)? {
+                dependents.push(format!("T-{other}"));
+            }
+        }
+        if !dependents.is_empty() {
+            bail!(
+                "{} built on T-{id}'s work, so T-{id} cannot leave stack {name}. Cancel or \
+                 rebuild them first, or remove them too (the dependents first)",
+                if dependents.len() == 1 {
+                    format!("{} is", dependents[0])
+                } else {
+                    format!("{} are", dependents.join(", "))
+                }
+            );
+        }
+    }
+
+    let tx = ctx
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if layer_members(&tx, stack.id)? != members || is_pushed(&tx, stack.id)? {
+        bail!("stack {name} changed while sr was checking; rerun the command");
+    }
+    tx.execute(
+        "DELETE FROM stack_member WHERE stack_id = ?1 AND task_id = ?2",
+        params![stack.id, id],
+    )?;
+    let order: Vec<i64> = members.iter().copied().filter(|t| *t != id).collect();
+    write_positions(&tx, stack.id, &order)?;
+    store::add_event(
+        &tx,
+        stack.carrier,
+        None,
+        "stack_member_removed",
+        "coordinator",
+        Some(&format!("T-{id} (was position {from})")),
+        None,
+    )?;
+    store::add_event(
+        &tx,
+        id,
+        None,
+        "stack_left",
+        "coordinator",
+        Some(&format!("stack {name} (s{})", stack.id)),
+        None,
+    )?;
+    tx.commit()?;
+    outln!("T-{id} removed from stack {name} (s{})", stack.id);
+    Ok(())
+}
+
+// ---- list and show -------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct ListRow {
+    id: i64,
+    name: String,
+    workspace: String,
+    stack_task: String,
+    trunk: String,
+    members: i64,
+    state: &'static str,
+}
+
+/// `sr stack list`.
+pub fn list(ctx: &mut Ctx, workspace: Option<&str>, all: bool, json: bool) -> Result<()> {
+    let ws = if all {
+        None
+    } else {
+        Some(app::resolve_workspace(&ctx.conn, workspace)?)
+    };
+    let stacks: Vec<(Stack, String, i64)> = ctx
+        .conn
+        .prepare(
+            "SELECT s.id, s.workspace_id, s.name, s.trunk, s.carrier_task_id, w.path,
+                    (SELECT count(*) FROM stack_member m WHERE m.stack_id = s.id)
+             FROM stack s JOIN workspace w ON w.id = s.workspace_id
+             WHERE ?1 IS NULL OR s.workspace_id = ?1 ORDER BY s.id",
+        )?
+        .query_map(params![ws], |r| {
+            Ok((
+                Stack {
+                    id: r.get(0)?,
+                    workspace_id: r.get(1)?,
+                    name: r.get(2)?,
+                    trunk: r.get(3)?,
+                    carrier: r.get(4)?,
+                },
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let rows = stacks
+        .into_iter()
+        .map(|(s, workspace, members)| {
+            Ok(ListRow {
+                state: state_of(&ctx.conn, &s)?,
+                id: s.id,
+                name: s.name,
+                workspace,
+                stack_task: format!("T-{}", s.carrier),
+                trunk: s.trunk,
+                members,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if json {
+        outln!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    if rows.is_empty() {
+        outln!("no stacks");
+        return Ok(());
+    }
+    outln!(
+        "{:<5} {:<24} {:<7} {:<16} {:<8} {:<9}{}",
+        "ID",
+        "NAME",
+        "TASK",
+        "TRUNK",
+        "MEMBERS",
+        "STATE",
+        if all { " WORKSPACE" } else { "" }
+    );
+    for r in rows {
+        outln!(
+            "{:<5} {:<24} {:<7} {:<16} {:<8} {:<9}{}",
+            format!("s{}", r.id),
+            r.name,
+            r.stack_task,
+            r.trunk,
+            r.members,
+            r.state,
+            if all {
+                format!(" {}", r.workspace)
+            } else {
+                String::new()
+            }
+        );
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct FixJson {
+    task: String,
+    seq: i64,
+    title: String,
+    status: Status,
+    stage: Option<&'static str>,
+    branch: Option<String>,
+    tip: Option<String>,
+}
+
+#[derive(Serialize)]
+struct MemberJson {
+    position: i64,
+    task: String,
+    title: String,
+    kind: String,
+    status: Status,
+    stage: Option<&'static str>,
+    branch: Option<String>,
+    base: Option<String>,
+    base_kind: Option<String>,
+    after: Option<String>,
+    /// `None` until the task has started.
+    base_is_predecessor: Option<bool>,
+    tip: Option<String>,
+    layer_branch: String,
+    fixes: Vec<FixJson>,
+}
+
+#[derive(Serialize)]
+struct ShowJson {
+    id: i64,
+    name: String,
+    workspace: String,
+    trunk: String,
+    stack_task: String,
+    state: &'static str,
+    assembled: bool,
+    pushed: bool,
+    members: Vec<MemberJson>,
+}
+
+struct Row {
+    task: i64,
+    title: String,
+    kind: String,
+    branch: Option<String>,
+    start_sha: Option<String>,
+    base: String,
+    base_kind: String,
+    base_task_id: Option<i64>,
+}
+
+fn load_row(conn: &Connection, task: i64) -> Result<Row> {
+    Ok(conn.query_row(
+        "SELECT title, kind, branch, start_sha, coalesce(base, ''), base_kind, base_task_id
+         FROM task WHERE id = ?1",
+        params![task],
+        |r| {
+            Ok(Row {
+                task,
+                title: r.get(0)?,
+                kind: r.get(1)?,
+                branch: r.get(2)?,
+                start_sha: r.get(3)?,
+                base: r.get(4)?,
+                base_kind: r.get(5)?,
+                base_task_id: r.get(6)?,
+            })
+        },
+    )?)
+}
+
+/// `sr stack show`.
+pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> Result<()> {
+    let w = locate(ctx, workspace)?;
+    let stack = require_stack(&ctx.conn, w.ws, name)?;
+    let ws_path: String = ctx.conn.query_row(
+        "SELECT path FROM workspace WHERE id = ?1",
+        params![stack.workspace_id],
+        |r| r.get(0),
+    )?;
+    let state = state_of(&ctx.conn, &stack)?;
+    let assembled: bool = ctx.conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM stack_assembly WHERE stack_id = ?1 AND state = 'complete')",
+        params![stack.id],
+        |r| r.get(0),
+    )?;
+    let pushed = is_pushed(&ctx.conn, stack.id)?;
+    let layers = layer_members(&ctx.conn, stack.id)?;
+    let mut members = Vec::new();
+    for (i, task) in layers.iter().enumerate() {
+        let position = i as i64 + 1;
+        let row = load_row(&ctx.conn, *task)?;
+        let predecessor = i.checked_sub(1).map(|p| layers[p]);
+        let started = row.start_sha.is_some();
+        let base_is_predecessor = started.then(|| match predecessor {
+            Some(p) => row.base_kind == "local" && row.base_task_id == Some(p),
+            None => row.base_kind == "remote" && row.base == stack.trunk,
+        });
+        let facts = status::load_facts(&ctx.conn, *task)?;
+        let tip = row
+            .branch
+            .as_deref()
+            .map(|b| branch_tip(&w.repo, b))
+            .transpose()?
+            .flatten();
+        let mut fixes = Vec::new();
+        let fix_rows: Vec<(i64, i64)> = ctx
+            .conn
+            .prepare("SELECT task_id, seq FROM stack_member WHERE fixes_task_id = ?1 ORDER BY seq")?
+            .query_map(params![task], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (fix, seq) in fix_rows {
+            let fr = load_row(&ctx.conn, fix)?;
+            let ff = status::load_facts(&ctx.conn, fix)?;
+            fixes.push(FixJson {
+                task: format!("T-{fix}"),
+                seq,
+                title: fr.title,
+                status: status::derive(&ff),
+                stage: ff.stage.map(|s| s.as_str()),
+                tip: fr
+                    .branch
+                    .as_deref()
+                    .map(|b| branch_tip(&w.repo, b))
+                    .transpose()?
+                    .flatten(),
+                branch: fr.branch,
+            });
+        }
+        members.push(MemberJson {
+            position,
+            task: format!("T-{}", row.task),
+            title: row.title,
+            kind: row.kind,
+            status: status::derive(&facts),
+            stage: facts.stage.map(|s| s.as_str()),
+            branch: row.branch,
+            base: started.then(|| row.base.clone()),
+            base_kind: started.then(|| row.base_kind.clone()),
+            after: row.base_task_id.map(|t| format!("T-{t}")),
+            base_is_predecessor,
+            tip,
+            layer_branch: layer_branch(stack.id, &stack.name, position, *task),
+            fixes,
+        });
+    }
+    let doc = ShowJson {
+        id: stack.id,
+        name: stack.name.clone(),
+        workspace: ws_path,
+        trunk: stack.trunk.clone(),
+        stack_task: format!("T-{}", stack.carrier),
+        state,
+        assembled,
+        pushed,
+        members,
+    };
+    if json {
+        outln!("{}", serde_json::to_string_pretty(&doc)?);
+        return Ok(());
+    }
+    outln!(
+        "{}  s{}  trunk {}  stack task {}  state {}  assembled: {}",
+        doc.name,
+        doc.id,
+        doc.trunk,
+        doc.stack_task,
+        doc.state,
+        if doc.assembled { "yes" } else { "no" }
+    );
+    if doc.members.is_empty() {
+        outln!(
+            "no members; add tasks with `sr stack add {} T-n...`",
+            doc.name
+        );
+    }
+    for m in &doc.members {
+        let base = match (&m.base, m.base_kind.as_deref(), &m.after) {
+            (_, _, Some(after)) => format!("after {after}"),
+            (Some(b), Some(kind), None) => format!("{b} ({kind})"),
+            _ => "-".to_owned(),
+        };
+        let flag = if m.base_is_predecessor == Some(false) {
+            "  base is not the predecessor"
+        } else {
+            ""
+        };
+        outln!(
+            "{:>2} {:<6} {:<15} {:<20} {:<12} {:<22} {:<9} {}{}",
+            m.position,
+            m.task,
+            m.status.as_str(),
+            m.stage.unwrap_or("-"),
+            m.branch.as_deref().unwrap_or("-"),
+            base,
+            m.tip.as_deref().map_or_else(
+                || "-".to_owned(),
+                |t| format!("tip {}", &t[..t.len().min(7)])
+            ),
+            m.layer_branch,
+            flag
+        );
+        for f in &m.fixes {
+            outln!(
+                "     fix {} (#{})  {}  {}",
+                f.task,
+                f.seq,
+                f.status.as_str(),
+                f.stage.unwrap_or("-")
+            );
+        }
+    }
+    Ok(())
+}
+
+// ---- default base at `sr task start` --------------------------------------------------------
+
+/// What a stack's layer member starts from when no base flag is given.
+pub enum StartDefault {
+    /// Position 1: the stack's trunk.
+    Trunk { stack: String, trunk: String },
+    /// Later positions: after the member below.
+    After { stack: String, pred: i64 },
+}
+
+pub fn start_default(conn: &Connection, task: i64) -> Result<Option<StartDefault>> {
+    let Some(stack) = stack_of(conn, task)? else {
+        return Ok(None);
+    };
+    let layers = layer_members(conn, stack.id)?;
+    Ok(match layers.iter().position(|t| *t == task) {
+        None => None,
+        Some(0) => Some(StartDefault::Trunk {
+            stack: stack.name,
+            trunk: stack.trunk,
+        }),
+        Some(i) => Some(StartDefault::After {
+            stack: stack.name,
+            pred: layers[i - 1],
+        }),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn commit(dir: &Path, file: &str) -> String {
+        std::fs::write(dir.join(file), file).unwrap();
+        git(dir, &["add", file]);
+        git(dir, &["commit", "-q", "-m", file]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn names_are_validated_at_the_boundaries() {
+        for ok in ["a", "0", "a-b", "9-", &"a".repeat(40)] {
+            validate_name(ok).unwrap();
+        }
+        for bad in [
+            "",
+            "-a",
+            "A",
+            "a_b",
+            "a/b",
+            "a.b",
+            "a b",
+            "ä",
+            "a\nb",
+            &"a".repeat(41),
+        ] {
+            let err = validate_name(bad).unwrap_err().to_string();
+            assert!(err.contains("not a stack name"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn layer_branches_are_valid_refs_and_carry_the_stack_id() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        assert_eq!(
+            layer_branch(7, "pr-groups", 3, 128),
+            "sr/stack/s7-pr-groups/3-t-128"
+        );
+        for name in ["a".to_owned(), "a".repeat(40), "9-".to_owned()] {
+            let b = layer_branch(12, &name, 1, 5);
+            git(
+                dir.path(),
+                &["check-ref-format", &format!("refs/heads/{b}")],
+            );
+        }
+        assert_ne!(layer_branch(1, "x", 1, 1), layer_branch(2, "x", 1, 1));
+    }
+
+    #[test]
+    fn built_on_follows_the_member_range_and_ignores_the_trunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        git(d, &["init", "-q", "-b", "main"]);
+        let base = commit(d, "base");
+        let tip = |task, branch: &str, start: Option<&str>| Tip {
+            task,
+            branch: Some(branch.to_owned()),
+            start_sha: start.map(str::to_owned),
+            tip: Some(git(d, &["rev-parse", branch])),
+        };
+        git(d, &["checkout", "-q", "-b", "a", "main"]);
+        commit(d, "a1");
+        git(d, &["checkout", "-q", "-b", "b", "a"]);
+        commit(d, "b1");
+        git(d, &["checkout", "-q", "-b", "c", "main"]);
+        commit(d, "c1");
+        git(d, &["checkout", "-q", "main"]);
+        let refs = trunk_refs(d, "main");
+        assert_eq!(refs, ["refs/heads/main"]);
+
+        let a = tip(1, "a", Some(&base));
+        let b = tip(2, "b", Some(&git(d, &["rev-parse", "a"])));
+        let c = tip(3, "c", Some(&base));
+        assert!(built_on(d, &b, &a, &refs).unwrap(), "b contains a's commit");
+        assert!(!built_on(d, &a, &b, &refs).unwrap(), "a has nothing of b");
+        assert!(
+            !built_on(d, &c, &a, &refs).unwrap(),
+            "siblings share only the trunk"
+        );
+        assert!(!built_on(d, &a, &c, &refs).unwrap());
+
+        // A task that has not started builds on nothing and nothing builds on it.
+        let idle = Tip {
+            task: 4,
+            branch: None,
+            start_sha: None,
+            tip: None,
+        };
+        assert!(!built_on(d, &idle, &a, &refs).unwrap());
+        assert!(!built_on(d, &b, &idle, &refs).unwrap());
+
+        // Both merge a new trunk commit: still not built on each other.
+        commit(d, "trunk2");
+        for br in ["a", "c"] {
+            git(d, &["checkout", "-q", br]);
+            git(d, &["merge", "-q", "--no-edit", "main"]);
+        }
+        git(d, &["checkout", "-q", "main"]);
+        let a = tip(1, "a", Some(&base));
+        let c = tip(3, "c", Some(&base));
+        assert!(!built_on(d, &c, &a, &refs).unwrap());
+        assert!(
+            built_on(d, &c, &a, &[]).unwrap(),
+            "without the trunk it would count"
+        );
+
+        // A started task whose branch is gone fails closed.
+        let gone = Tip {
+            tip: None,
+            ..a.clone()
+        };
+        let err = built_on(d, &c, &gone, &refs).unwrap_err().to_string();
+        assert!(
+            err.contains("T-1 started") && err.contains("no longer exists"),
+            "{err}"
+        );
+    }
+}

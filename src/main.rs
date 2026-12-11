@@ -62,6 +62,10 @@ enum Cmd {
     /// Manage tasks.
     #[command(subcommand)]
     Task(TaskCmd),
+    /// Stacks: ordered, named groups of tasks that build on one another. These commands read
+    /// and write sr's own records and local git only.
+    #[command(subcommand)]
+    Stack(StackCmd),
     /// Plans of build and debug tasks: workers submit them, the coordinator records the
     /// user's decision.
     #[command(subcommand)]
@@ -250,6 +254,65 @@ enum ConfigCmd {
     /// pipeline.max_failed_rounds (1 to 20, default 2); and decisions.enabled, .model, .effort
     /// and .timeout_secs (10 to 1800, default 180).
     Set { key: String, value: String },
+}
+
+#[derive(Subcommand)]
+enum StackCmd {
+    /// Coordinator: create the stack if the name is new (with its stack task), then add tasks in
+    /// the order given, on top or at --at. Refused if a task would sit below a task it is built
+    /// on, or from a worker.
+    Add {
+        name: String,
+        /// Tasks to add, bottom first: build, debug or misc tasks of this workspace, open and
+        /// in no other stack.
+        #[arg(required = true, value_name = "TASK")]
+        tasks: Vec<String>,
+        /// Insert at this position (1 to the member count + 1) instead of on top.
+        #[arg(long, value_name = "K")]
+        at: Option<usize>,
+        /// Trunk branch of a new stack [default: the repo's base]; not for an existing stack.
+        #[arg(long, value_name = "BRANCH")]
+        trunk: Option<String>,
+        /// Workspace path or Orca id [env: SR_WORKSPACE]
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
+    },
+    /// Coordinator: move a member to another position. Refused if it would sit below a task it
+    /// is built on, or above one built on it.
+    Move {
+        name: String,
+        task: String,
+        /// New position, 1 to the member count.
+        #[arg(long, value_name = "K")]
+        to: usize,
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
+    },
+    /// Coordinator: take a member out of the stack. Refused while another member is built on it.
+    Remove {
+        name: String,
+        task: String,
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
+    },
+    /// List the workspace's stacks.
+    List {
+        /// Stacks of every workspace.
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
+    },
+    /// Show a stack's members bottom to top, from the database and local git.
+    Show {
+        name: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -633,6 +696,9 @@ enum TaskCmd {
         /// workers wake only this chat.
         #[arg(long)]
         local_bind: bool,
+        /// Add the task as the top member of this existing stack (see `sr stack add`).
+        #[arg(long, value_name = "NAME")]
+        stack: Option<String>,
         /// Workspace path or Orca id [env: SR_WORKSPACE]
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
@@ -812,6 +878,7 @@ impl Cmd {
                 TaskCmd::Sweep { apply, .. } => *apply,
                 TaskCmd::List { .. } | TaskCmd::Show { .. } => false,
             },
+            Cmd::Stack(s) => !matches!(s, StackCmd::List { .. } | StackCmd::Show { .. }),
             Cmd::Plan(p) => match p {
                 PlanCmd::Submit { .. }
                 | PlanCmd::AmendValidation { .. }
@@ -881,17 +948,21 @@ fn run(cli: Cli) -> Result<()> {
                 brief_file,
                 review,
                 local_bind,
+                stack,
                 workspace,
             } => {
                 let brief = app::read_brief(brief, brief_file)?;
                 app::task_add(
                     &mut ctx,
-                    workspace.as_deref(),
-                    &title,
-                    kind.as_str(),
-                    &brief,
-                    review,
-                    local_bind,
+                    app::TaskAdd {
+                        workspace: workspace.as_deref(),
+                        title: &title,
+                        kind: kind.as_str(),
+                        brief: &brief,
+                        review,
+                        local_bind,
+                        stack: stack.as_deref(),
+                    },
                 )
             }
             TaskCmd::List {
@@ -999,6 +1070,45 @@ fn run(cli: Cli) -> Result<()> {
                 apply,
                 confirm_workspace,
             } => sr::sweep::run(&mut ctx, apply, confirm_workspace.as_deref()),
+        },
+        Cmd::Stack(s) => match s {
+            StackCmd::Add {
+                name,
+                tasks,
+                at,
+                trunk,
+                workspace,
+            } => sr::stack::add(
+                &mut ctx,
+                sr::stack::AddArgs {
+                    name: &name,
+                    tasks: &tasks,
+                    at,
+                    trunk: trunk.as_deref(),
+                    workspace: workspace.as_deref(),
+                },
+            ),
+            StackCmd::Move {
+                name,
+                task,
+                to,
+                workspace,
+            } => sr::stack::move_to(&mut ctx, &name, &task, to, workspace.as_deref()),
+            StackCmd::Remove {
+                name,
+                task,
+                workspace,
+            } => sr::stack::remove(&mut ctx, &name, &task, workspace.as_deref()),
+            StackCmd::List {
+                all,
+                json,
+                workspace,
+            } => sr::stack::list(&mut ctx, workspace.as_deref(), all, json),
+            StackCmd::Show {
+                name,
+                json,
+                workspace,
+            } => sr::stack::show(&mut ctx, &name, workspace.as_deref(), json),
         },
         Cmd::Plan(p) => match p {
             PlanCmd::Submit { file } => flow::plan_submit(&mut ctx, &file),

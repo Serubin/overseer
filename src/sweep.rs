@@ -97,7 +97,8 @@ pub fn run(ctx: &mut Ctx, apply: bool, confirm: Option<&str>) -> Result<()> {
     for row in view::tasks(&ctx.conn, Some(ws))? {
         let (Some(branch), true) = (
             row.branch.clone(),
-            !matches!(row.status, Status::Done | Status::Canceled) && row.kind != "doc",
+            !matches!(row.status, Status::Done | Status::Canceled)
+                && !matches!(row.kind.as_str(), "doc" | "stack"),
         ) else {
             continue;
         };

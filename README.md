@@ -475,6 +475,39 @@ own delimited block below the fixed constraints, and the reviewer reads the diff
 rather than from the spec. `sr` cannot authenticate who runs it, so these checks stop role
 confusion and prompt injection, not a worker set on forging an approval.
 
+### Stacks
+
+Tasks that build on one another go in a stack: an ordered, named group in one workspace. A
+stack has its own task (kind `stack`, title `Stack <name>`), which closes with `sr task
+cancel`. Assembling a stack into one PR per task and pushing it are not available yet; these
+commands keep the order and read local git only (no fetch, no network).
+
+```sh
+sr stack add pr-groups T-127 T-128 T-129     # creates the stack if new, appends in this order
+sr stack add pr-groups T-136 --at 3          # insert at a position
+sr task add "Title" --kind build --stack pr-groups   # a new task straight onto the top
+sr stack move pr-groups T-131 --to 2
+sr stack remove pr-groups T-131
+sr stack list [--all] [--json]
+sr stack show pr-groups [--json]             # one row per member, bottom to top
+```
+
+- A name is 1 to 40 characters of `a-z`, `0-9` and `-`, not starting with `-`, and is unique per
+  workspace. `--trunk <branch>` sets a new stack's trunk (default: the repo's base).
+- Members are build, debug or misc tasks of the stack's workspace that are open and in no
+  other stack. Tasks that already started can join, which is how an existing chain is adopted.
+- A task that is built on another (its branch contains commits of that task's own work) must
+  stay above it. `add`, `move` and `remove` refuse an order that breaks this, naming both tasks;
+  a member that started but lost its branch fails closed. Two tasks that only share the trunk
+  are independent.
+- `sr task start` on a member with no base flag starts the bottom member from the stack's trunk
+  and any other from the branch of the member below (`--after`), refusing while that member has
+  not started. An explicit `--base`, `--base-local` or `--after` is used as given, and `sr
+  stack show` flags it with `base is not the predecessor`.
+- On a canceled or done stack, `add` and `move` are refused and `remove` is allowed. Once a
+  stack's branches are pushed, layers are fixed. `add`, `move`, `remove` and `task add --stack`
+  are refused from a worker.
+
 ### Doc tasks
 
 Spec, plan and design work that is reference material, not code, is a `doc` task (D-18): it is
