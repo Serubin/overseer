@@ -217,6 +217,8 @@ pub fn run(ctx: &mut Ctx, apply: bool, confirm: Option<&str>) -> Result<()> {
                         to_stderr: false,
                         expect_tip: None,
                         scan: Default::default(),
+                        remote_layers: false,
+                        stack_task: false,
                     },
                 );
                 if !report.failed.is_empty() {

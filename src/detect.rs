@@ -56,7 +56,8 @@ struct Repo {
 
 struct Candidate {
     id: i64,
-    branch: String,
+    /// `None` for a stack task, which has no branch; its tip is the top pushed layer.
+    branch: Option<String>,
     tip: String,
     last: Option<(String, String)>,
 }
@@ -99,15 +100,23 @@ fn try_run(
         if Instant::now() >= deadline {
             break;
         }
-        let gate = Gate::new(
-            Path::new(&repo.path),
-            dw,
-            &repo.trunk,
-            repo.has_remote,
-            &c.branch,
-            cleanup::shared_branches(conn, c.id)?,
-            Some(deadline),
-        );
+        let gate = match &c.branch {
+            Some(branch) => Gate::new(
+                Path::new(&repo.path),
+                dw,
+                &repo.trunk,
+                repo.has_remote,
+                branch,
+                cleanup::shared_branches(conn, c.id)?,
+                Some(deadline),
+            ),
+            None => {
+                match crate::push::stack_gate(conn, c.id, Path::new(&repo.path), Some(deadline))? {
+                    Some(crate::push::StackGate::Ready(g)) => *g,
+                    _ => continue,
+                }
+            }
+        };
         let verdict = gate
             .check(&c.tip)
             .unwrap_or_else(|e| Verdict::Unknown(format!("{e:#}")));
@@ -129,6 +138,8 @@ fn try_run(
                     to_stderr: true,
                     expect_tip: validated,
                     scan: Default::default(),
+                    remote_layers: false,
+                    stack_task: false,
                 },
                 Some(gate),
             );
@@ -139,7 +150,7 @@ fn try_run(
 
 type Row = (
     i64,
-    String,
+    Option<String>,
     Option<String>,
     Option<String>,
     Option<f64>,
@@ -147,15 +158,15 @@ type Row = (
     Option<String>,
 );
 
-/// Open tasks with a branch, never-probed and oldest probe first. Closed tasks never get a
-/// probe row, so without the filter every historical task would sort first.
+/// Open tasks with a branch, and open stack tasks, never-probed and oldest probe first. Closed
+/// tasks never get a probe row, so without the filter every historical task would sort first.
 fn open_rows(conn: &Connection, ws_id: i64) -> Result<Vec<Row>> {
     Ok(conn
         .prepare(
             "SELECT t.id, t.branch, t.start_sha, t.base,
                     (julianday('now') - julianday(p.checked_at)) * 86400.0, p.outcome, p.detail
              FROM task t LEFT JOIN done_probe p ON p.task_id = t.id
-             WHERE t.workspace_id = ?1 AND t.branch IS NOT NULL
+             WHERE t.workspace_id = ?1 AND (t.branch IS NOT NULL OR t.kind = 'stack')
                AND NOT EXISTS (SELECT 1 FROM task_event e
                                WHERE e.task_id = t.id AND e.kind IN ('done', 'canceled'))
              ORDER BY p.checked_at IS NOT NULL, p.checked_at, t.id",
@@ -203,17 +214,28 @@ fn candidates(
         if !is_candidate(conn, id)? {
             continue;
         }
-        let Ok(tip) = raw_commit(Path::new(&repo.path), &format!("refs/heads/{branch}")) else {
-            continue;
+        let tip = match &branch {
+            Some(branch) => {
+                let Ok(tip) = raw_commit(Path::new(&repo.path), &format!("refs/heads/{branch}"))
+                else {
+                    continue;
+                };
+                // An untouched branch is an ancestor of the trunk; it must not read as finished
+                // work.
+                let own = match start_sha.as_deref() {
+                    Some(s) => s != tip,
+                    None => has_own_commits(repo, base.as_deref(), &tip).unwrap_or(false),
+                };
+                if !own {
+                    continue;
+                }
+                tip
+            }
+            None => match pushed_top(conn, id)? {
+                Some(top) => top,
+                None => continue,
+            },
         };
-        // An untouched branch is an ancestor of the trunk; it must not read as finished work.
-        let own = match start_sha.as_deref() {
-            Some(s) => s != tip,
-            None => has_own_commits(repo, base.as_deref(), &tip).unwrap_or(false),
-        };
-        if !own {
-            continue;
-        }
         out.push(Candidate {
             id,
             branch,
@@ -224,14 +246,30 @@ fn candidates(
     Ok(out)
 }
 
+/// The top pushed layer of a stack task at stage `pushed`; `None` at any other stage.
+fn pushed_top(conn: &Connection, id: i64) -> Result<Option<String>> {
+    if pipeline::derive_stage(&pipeline::load(conn, id)?) != Some(pipeline::Stage::Pushed) {
+        return Ok(None);
+    }
+    let Some(stack) = crate::stack::of_carrier(conn, id)? else {
+        return Ok(None);
+    };
+    Ok(crate::push::stack_pushed(conn, &stack)?
+        .ok()
+        .map(|p| p.top().to_owned()))
+}
+
 /// A pipeline task only once it is `ready` and in no open stack, past review and the validation gate (D-14); a
-/// legacy or misc task once a worker reported success and nothing waits on the user (`review`).
+/// legacy or misc task once a worker reported success and nothing waits on the user (`review`); a
+/// stack task once it is `pushed` (D-28).
 fn is_candidate(conn: &Connection, id: i64) -> Result<bool> {
     let kind: String = conn.query_row("SELECT kind FROM task WHERE id = ?1", params![id], |r| {
         r.get(0)
     })?;
-    if matches!(kind.as_str(), "doc" | "stack") {
-        return Ok(false);
+    match kind.as_str() {
+        "doc" => return Ok(false),
+        "stack" => return Ok(pushed_top(conn, id)?.is_some()),
+        _ => {}
     }
     // A stacked task closes with its stack's push, never by itself.
     if crate::stack::open_membership(conn, id)?.is_some() {
@@ -319,15 +357,24 @@ fn close(
     if !is_candidate(&tx, id)? {
         return Ok(None);
     }
-    let validated = if uses_pipeline(&tx, id)? {
+    let validated = if c.branch.is_none() {
+        // A stack task closes only at the top it was pushed at.
+        match pushed_top(&tx, id)? {
+            Some(top) if top == c.tip => Some(top),
+            _ => return Ok(None),
+        }
+    } else if uses_pipeline(&tx, id)? {
         let Some(validated) = flow::validated_head(&tx, id)? else {
             return Ok(None);
         };
-        let full = format!("refs/heads/{}", c.branch);
+        let Some(branch) = &c.branch else {
+            return Ok(None);
+        };
+        let full = format!("refs/heads/{branch}");
         let Ok(tip) = raw_commit(Path::new(&repo.path), &full) else {
             return Ok(None);
         };
-        let what = format!("{} tip", c.branch);
+        let what = format!("{branch} tip");
         if let Some(msg) = flow::record_head_moved(&tx, id, &validated, &tip, &what)? {
             tx.commit()?;
             errln!("sr: T-{id} not closed: {msg}");

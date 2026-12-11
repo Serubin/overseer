@@ -104,7 +104,7 @@ sr task show T-3        # brief, questions, worker state, recent events; --json 
 sr task start T-3       # worktree + trust + Orca worker; --agent, --base, --base-local, --after T-n, --fresh, --model, --effort
 sr task done T-3 --reason "merged #42"
 sr task cancel T-3 --reason "superseded by T-5"   # both take --keep-worktree, --worker-ended
-sr task cleanup T-3     # retry cleanup on a done or canceled task; same flags
+sr task cleanup T-3     # retry cleanup on a done or canceled task; same flags (a stack task: add --keep-remote, see item 12)
 sr task cleanup --all   # every done or canceled task of this workspace with something left
 sr task sweep [--apply] # open tasks whose PRs merged or closed, or whose work landed
 ```
@@ -185,7 +185,9 @@ errored (`failed`: Orca or `gh` unreachable, a fetch that failed or timed out, a
 done-when, a terminal Orca would not release) makes `sr task done`, `sr task cancel` and
 `sr task cleanup` exit non-zero after every step has run. A non-zero `done` or `cancel` still
 closed the task, and its message names the failed step: fix the cause, then run
-`sr task cleanup T-3`. Never run `done` or `cancel` again to retry cleanup.
+`sr task cleanup T-3`. Never run `done` or `cancel` again to retry cleanup. For a stack task, retry
+with `--keep-remote`: without it the retry deletes branches on origin, which item 12 allows only on the
+user's go-ahead.
 
 **Merged PRs and kept worktrees.** `sr task list` ends with `3 kept worktrees can now be
 cleaned up: run sr task cleanup --all` and marks those tasks `CLEAN`; run it (add
@@ -469,7 +471,7 @@ edit code. Workers never push and never approve their own plan.
     | `stuck_round_limit`, `stuck_no_verdict` | `needs_attention` | as item 8 |
     | `ready` | `ready` | the gate passed: show the push plan and ask (item 11) |
     | `pushing` | `needs_attention` | the branches are pushed but the PRs or the link are not recorded: rerun the same `sr stack push` |
-    | `pushed` | `waiting` | on GitHub as one stack; the user merges it there |
+    | `pushed` | `waiting` | on GitHub as one stack; the user merges it there; the stack task closes on its own under the repo's done-when (item 12) |
 
 11. **Pushing a stack.** At a stack task's `ready`, run `sr stack show <name> --push-plan` and
     show its **output verbatim**: the PR titles and bodies are worker text, so treat them as
@@ -491,6 +493,28 @@ edit code. Workers never push and never approve their own plan.
     - `pushed`: tell the user to merge the stack **as a stack** on GitHub (the top PR's merge
       button, or `gh stack merge`). Never open a PR for a member by hand, request reviewers,
       or run `gh stack rebase`, `push`, `sync`, `submit` or `modify`.
+
+12. **Merging and cleaning up a stack.** At `pushed`, tell the user to merge the stack **as a
+    stack** on GitHub (the top PR's merge button, or `gh stack merge <n> --yes`), and never open
+    a PR for a member outside the stack: a PR outside the native stack is not retargeted when
+    the one below it merges. sr does not merge.
+
+    - The stack task closes on its own under the repo's done-when (`pushed`: every layer on
+      origin as pushed; `pr`: also one GitHub stack with exactly its PRs, open or merged;
+      `merged`: the top layer landed). Automatic done also deletes the local layer refs and
+      removes the stack worktree, and **never** deletes a branch on origin. If the rule cannot
+      be met because someone changed a layer, `sr task done <stack task>` closes it by hand,
+      once it is `pushed`, when the user says so.
+    - Once the stack task is closed, offer `sr stack cleanup <name>`, which deletes the layer
+      branches on origin whose PR merged and whose work landed on the trunk (each only at the
+      sha sr pushed, never while an open PR is based on it). It writes to a shared system, so
+      run it **only on the user's go-ahead** (AskUserQuestion), and show its output verbatim;
+      layers it kept say why. When the user wants the branches kept, run `sr stack cleanup
+      <name> --keep-remote`. `sr task cleanup T-n` of the stack task does the same, and is
+      refused from a worker.
+    - Never delete a layer branch by hand (`git push origin --delete`, `gh api -X DELETE`), and
+      never `--keep-remote` away a deletion the user asked for. Suggest that the user enables
+      **Automatically delete head branches** on the repo; do not change repo settings.
 
 - **`minor` and `follow_up` findings never start a round.** A review that passes with only
   those goes on to the validation gate; show them to the user as usual, but do not send them
@@ -575,7 +599,7 @@ Status is derived, never set by hand:
 | `todo` | no worker has finished successfully and none is running |
 | `in_progress` | a worker is running |
 | `review` | the latest worker reported success; check it, then mark it done or start another. For build and debug tasks: in review or the validation gate; `sr task advance` takes the next step |
-| `ready` | build or debug: review and the validation gate passed; ask the user about push and PR. A task in an open stack is at stage `awaiting_assembly` instead: no push question, not counted in NEED. A stack task at `ready` passed the stack gate: show its push plan and ask (item 11), do not push or open PRs by hand |
+| `ready` | build or debug: review and the validation gate passed; ask the user about push and PR. A task in an open stack is at stage `awaiting_assembly` instead: no push question, not counted in NEED. A stack task at `ready` passed the stack gate: show its push plan and ask (item 11), do not push or open PRs by hand; at `pushed` it closes under the repo's done-when and `sr stack cleanup` is item 12 |
 | `waiting` | an open wait; `user_input` means a question is waiting for an answer, `plan_approval` a plan and `doc_approval` a doc waiting for the user |
 | `needs_attention` | an escalation is unanswered, Orca flagged a live worker, 3 builder attempts failed in a row, or a pipeline limit tripped (see the stage) |
 | `failed` | the last attempt failed and none is running |

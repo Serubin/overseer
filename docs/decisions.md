@@ -268,6 +268,9 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-27 in part: a worker Orca forgot, or reports `abandoned`, needs
   `--worker-ended` only when sr's process probe cannot prove that none of its processes is
   left; a process the probe finds blocks even with the flag.
+- **Superseded by:** D-28 in part: a task in a stack closes at the stack's push and its
+  cleanup tests its pushed layer, not the trunk; a stack task's cleanup adds the `layers` and
+  `remote` steps, and its worktree is judged by the stack's done-when rule.
 
 ## D-13: Per-repo "done when", automatic done, releasing reported workers
 
@@ -357,6 +360,9 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-27 in part: the `pr` rule is also met when every commit of the task is
   in an open or merged `git spr` PR whose head is exactly that commit, and an unmet verdict
   names the landed reason as well as the remote one.
+- **Superseded by:** D-28 in part: a task in an open stack is never an automatic-done
+  candidate; the stack task is one at its stage `pushed`, tested layer by layer (the `pr` rule
+  by one Stacks API call), and its automatic close never deletes a branch on origin.
 
 ## D-14: Plan, review and validation-gate pipeline for build and debug tasks
 
@@ -714,6 +720,9 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-26 in part: a validator's `step_invalid` no longer goes straight to the
   user. It is adjudicated like any non-passing step, and only an `unsure` ruling or too
   little real signal reaches the user.
+- **Superseded by:** D-28 in part: a task started from a local base (`--base-local`,
+  `--after`) is pinned to that local branch, or its predecessor's current branch, without a
+  fetch; a gone base falls back to the task's recorded start commit.
 
 ## D-20: Tasks can bind to the calling chat's run
 
@@ -1328,3 +1337,91 @@ except to add a `Superseded by` line.
   search; spr setups other than `git spr`; probes other than Linux's; running cleanup on a
   schedule; T-94's `sr answer`; investigation directories in worktrees and Bazel `bazel-*`
   symlinks (their own tasks).
+
+## D-28: Stacked work: local bases, ordered stacks, one push as a native GitHub stack
+
+- **Date:** 2026-12-11
+- **Decision:** Supersedes in part D-12, D-13 and D-19 (see their `Superseded by` lines). T-149
+  designed it, in eight tasks; T-160 is the seventh and closes the stack's life. It records
+  the whole design, including what earlier tasks shipped, under the numbering this log has
+  (the design called it D-25, which D-25 to D-27 took first).
+  - **Local bases.** `sr task start --base-local <branch>` and `--after T-n` start a worktree
+    from an unpushed branch with no fetch. `--base` is unchanged: it fetches `origin/<name>`
+    and remote wins, so a stale local branch never becomes a base by accident. Review and
+    validation pin a local base's branch, or the predecessor's current branch, without a fetch,
+    and fall back to the task's start commit when the base is gone. A branch that is an open
+    task's local base is not deleted by cleanup.
+  - **Stacks and the stack task.** A stack is an ordered, named group of tasks in one
+    workspace with an explicit trunk, made by `sr stack add`, which also makes the **stack
+    task** (kind `stack`, no brief). The task owns assembly, the gate, the push and the stack's
+    done-when, so a stack gets a worktree, a validator, events, cleanup and a UI row without a
+    parallel set of machinery. A member waits at `awaiting_assembly` and is never closed by
+    automatic done, `sr task done` or the sweep while its stack is open. Before the push the
+    order may change, except that a member another is built on cannot move below it or leave;
+    after it the layers are fixed.
+  - **Assembly.** `sr stack assemble` builds one squashed layer branch per member,
+    `sr/stack/s<id>-<name>/<k>-t-<n>`, chained on the trunk: a three-way merge from the
+    predecessor content the member already holds, run in the hardened scratch repo, with the
+    member's lead commit message and an `sr-task:` trailer. A conflict, an empty layer or a
+    foreign commit stops it before any ref is written. Refs are written by compare-and-swap
+    behind a `pending` intent row that a rerun adopts rather than recomputes.
+  - **The gate is a validator worker.** The repo's gate commands (`sr repo set --gate`) are the
+    VALIDATION of a plan sr writes for the stack task, which the user approves because it runs
+    repo code. A validator runs them on the top layer, pinned to the assembly's trunk commit,
+    and the stack task derives its own stages: a moved top is a new gate, never review.
+  - **One push, one approval, one native GitHub stack.** `sr stack push --sha` pushes every
+    layer atomically with an empty lease (create only), opens one PR per layer with the text
+    the user saw, and links them with `gh stack link`; the Stacks API is then read to check the
+    result. sr never runs `gh stack` commands that rewrite branches or keep local state.
+  - **The user's decisions** (T-149, section 14): squash each task to one commit; PRs open
+    ready, not draft; fixes after the push are a cascading rebase pushed with
+    force-with-lease, which needs no separate approval once the fix is agreed (this replaces
+    the design's append-and-merge-upward); sr deletes merged remote layer branches, lease
+    guarded, on explicit cleanup only; the gate runs as a validator worker.
+  - **The stack task's done-when.** Its tip is the top pushed layer, so a worktree that gained
+    a commit is not done. `pushed`: every layer is on origin at the sha sr pushed, or has
+    landed. `pr`: that, and one Stacks API call shows exactly the recorded PRs in order, each
+    from its layer branch and open or merged (a gone, reordered or extended GitHub stack, or a
+    PR closed unmerged, is unmet; a failed call is unknown). `merged`: the top layer landed on
+    a freshly fetched trunk. The top having landed always meets `pushed` and `pr`. Automatic
+    done probes a stack task only at stage `pushed`; `sr task done` by hand is allowed from
+    `pushed` on, for a layer GitHub rewrote.
+  - **Cleanup of a stack task.** Its worktree is judged by that rule. `layers` deletes each
+    local layer ref by compare-and-swap at the assembled sha once its layer meets the rule. A
+    canceled stack that never pushed keeps its refs, and its clean worktree goes once its HEAD
+    is the top layer's commit. `remote` deletes a layer branch on origin only on
+    `sr stack cleanup <name>` or `sr task cleanup <stack task>` (not with `--keep-remote`),
+    only from the coordinator, and only when its PR is merged, its sha has landed, no open PR
+    has it as base, origin still has it at the pushed sha, and it is under the stack's own
+    prefix. The delete is a push with `--force-with-lease` at the pushed sha, one branch at a
+    time, with hooks off and no prompts. Each deletion is a `stack_remote_deleted` event.
+    Suggesting "Automatically delete head branches" on the repo is as far as sr goes toward
+    GitHub's settings.
+- **Why:** In sanic-review a nine-task feature had to stack. `sr task start --base` only took a
+  branch on origin, so the coordinator pushed and opened PRs early; PR #66 was opened outside
+  the native stack, was not retargeted when the PR below merged, and was left pointing at a
+  merged branch. Building the whole stack locally and pushing it once, as one native stack,
+  removes the reason to open a PR early. The same API history shows native stacks already merge
+  cleanly for this user.
+- **Trade-offs accepted:** Squashing loses the per-commit history inside a task from the PR
+  (the member branch keeps it until cleanup). The gate checks the top layer only; GitHub's CI
+  covers each layer. The open-PR check and the remote delete are not atomic: a PR opened on a
+  layer between them is affected (GitHub retargets PRs whose base was a merged PR's deleted
+  head, and sr does not rely on it). A layer that someone pushed to, or that GitHub's "Rebase
+  stack" rewrote, keeps the stack task open under every rule until `sr task done`. The worker
+  check on `sr stack cleanup` stops role confusion and prompt-injected mistakes, not a process
+  set on forging approval (as in D-14).
+- **Threat model:** Remote deletion is a write to a shared system. It runs only from the two
+  explicit commands, never from automatic done, `sr task done`, `sr task cleanup --all` or a
+  list command, and the coordinator skill runs it only on the user's go-ahead. It can only
+  delete branches under the stack's own prefix, at the sha sr pushed (the lease), after the PR
+  merged and the content landed. GitHub's answers (PR numbers, states, refs) are untrusted:
+  parsed as JSON, compared with recorded values, escaped in messages and never given to a
+  shell; the refs passed to git are the recorded layer names. git runs with hooks off and no
+  prompts, `gh` without prompts, and every network call has a deadline.
+- **Out of scope:** Changing a layer after the push (fix members, `assemble --after-push`, the
+  cascading rebase and its push: the design's eighth task), `sr stack show --remote`,
+  merging by sr, changing repo settings, `sr task sweep` for stack tasks, deleting the remote
+  layers of a canceled stack whose PRs did not merge, cleaning the layer refs of a canceled
+  stack that never pushed, and accepting a layer that origin holds at a descendant or rewritten
+  sha as pushed.

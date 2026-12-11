@@ -1102,11 +1102,16 @@ pub fn task_finish(
              `sr task cancel` it"
         );
     }
-    if kind == "done" && flow::load_task(&ctx.conn, id)?.kind == "stack" {
-        bail!(
-            "T-{id} is a stack task; its done-when arrives with the push. `sr task cancel` \
-             closes the stack"
-        );
+    let is_stack = flow::is_stack_task(&ctx.conn, id)?;
+    if kind == "done" && is_stack {
+        let stage = pipeline::derive_stage(&pipeline::load(&ctx.conn, id)?);
+        if stage != Some(pipeline::Stage::Pushed) {
+            bail!(
+                "T-{id} is a stack task at stage {}; it can be marked done once pushed. `sr task \
+                 cancel` closes the stack",
+                stage.map_or("-", pipeline::Stage::as_str)
+            );
+        }
     }
     let cancel_plan = match crate::stack::open_membership(&ctx.conn, id)? {
         Some(m) if kind == "done" => bail!("{}", crate::stack::done_refusal(&ctx.conn, id, &m)?),
@@ -1158,13 +1163,27 @@ pub fn task_finish(
             to_stderr: false,
             expect_tip: None,
             scan: Default::default(),
+            remote_layers: false,
+            stack_task: false,
         },
     );
+    if kind == "done"
+        && is_stack
+        && let Some(st) = crate::stack::of_carrier(&ctx.conn, id)?
+    {
+        outln!(
+            "run `sr stack cleanup {}` to delete merged layer branches on origin",
+            st.name
+        );
+    }
     if !report.failed.is_empty() {
         bail!(
             "T-{id} is {kind}, but cleanup failed at {}; {}",
             report.failed.join(", "),
-            report.next_step(&format!("sr task cleanup T-{id}{confirm}"))
+            report.next_step(&format!(
+                "sr task cleanup T-{id}{}{confirm}",
+                cleanup::keep_remote(is_stack)
+            ))
         );
     }
     Ok(())
@@ -1177,23 +1196,34 @@ pub(crate) fn rerun_flag(rerun_workspace: &Option<String>) -> String {
         .map_or_else(String::new, |w| format!(" --confirm-workspace {w}"))
 }
 
-/// Reruns cleanup for a closed task, e.g. after a skip; same steps and events as close.
-pub fn task_cleanup(
-    ctx: &mut Ctx,
-    task: &str,
-    keep_worktree: bool,
-    worker_ended: bool,
-    confirm: Option<&str>,
-) -> Result<()> {
+/// What `sr task cleanup T-n` and `sr stack cleanup` pass to [`task_cleanup`].
+pub struct CleanupArgs<'a> {
+    pub keep_worktree: bool,
+    pub worker_ended: bool,
+    /// Keep a stack task's layer branches on origin; refused for any other task.
+    pub keep_remote: bool,
+    pub confirm: Option<&'a str>,
+}
+
+/// Reruns cleanup for a closed task, e.g. after a skip; same steps and events as close. For a
+/// stack task it also deletes the merged layer branches on origin, unless `keep_remote`.
+pub fn task_cleanup(ctx: &mut Ctx, task: &str, args: CleanupArgs) -> Result<()> {
     let id = store::parse_task_id(task)?;
     let fresh = ctx.sync(Some(id));
     require_task(&ctx.conn, id)?;
+    let is_stack = flow::is_stack_task(&ctx.conn, id)?;
+    if args.keep_remote && !is_stack {
+        bail!("--keep-remote applies only to the cleanup of a stack task; T-{id} is not one");
+    }
+    if is_stack {
+        crate::stack_cleanup::refuse_worker(ctx, "sr task cleanup")?;
+    }
     let cross = check_workspace(
         &ctx.conn,
         id,
         &CrossWorkspace {
             action: "task cleanup",
-            confirm,
+            confirm: args.confirm,
             implicit: false,
         },
     )?;
@@ -1209,21 +1239,26 @@ pub fn task_cleanup(
         &ctx.orca,
         id,
         &cleanup::Options {
-            keep_worktree,
+            keep_worktree: args.keep_worktree,
             orca_state_fresh: fresh,
-            worker_ended,
+            worker_ended: args.worker_ended,
             rerun_workspace,
             deadline: None,
             to_stderr: false,
             expect_tip: None,
             scan: Default::default(),
+            remote_layers: is_stack && !args.keep_remote,
+            stack_task: false,
         },
     );
     if !report.failed.is_empty() {
         bail!(
             "cleanup of T-{id} failed at {}; {}",
             report.failed.join(", "),
-            report.next_step(&format!("sr task cleanup T-{id}{confirm}"))
+            report.next_step(&format!(
+                "sr task cleanup T-{id}{}{confirm}",
+                cleanup::keep_remote(is_stack && args.keep_remote)
+            ))
         );
     }
     Ok(())
@@ -1255,7 +1290,8 @@ pub fn task_cleanup_all(ctx: &mut Ctx, confirm: Option<&str>) -> Result<()> {
             kept.push((
                 id,
                 format!(
-                    "kept on request (--keep-worktree); run `sr task cleanup T-{id}` to remove it"
+                    "kept on request (--keep-worktree); run `sr task cleanup T-{id}{}` to remove it",
+                    cleanup::keep_remote(flow::is_stack_task(&ctx.conn, id)?)
                 ),
             ));
             continue;
@@ -1285,6 +1321,8 @@ pub fn task_cleanup_all(ctx: &mut Ctx, confirm: Option<&str>) -> Result<()> {
                 to_stderr: false,
                 expect_tip: None,
                 scan: scan.clone(),
+                remote_layers: false,
+                stack_task: false,
             },
         );
         if !report.failed.is_empty() {
@@ -1356,12 +1394,17 @@ fn why_kept(report: &cleanup::Report, id: i64) -> String {
         .iter()
         .find(|s| s.step == "terminals" && s.outcome != "taken" && report.terminals_held)
         .or_else(|| {
-            report.steps.iter().find(|s| {
-                matches!(s.step.as_str(), "worktree" | "branch" | "trust")
-                    && s.outcome != "taken"
-                    && !consequence(&s.detail)
-                    && !s.detail.ends_with("is already gone")
-            })
+            // The stack task's layer refs and origin branches come after what the worktree kept.
+            ["worktree|branch|trust", "layers", "remote"]
+                .iter()
+                .find_map(|group| {
+                    report.steps.iter().find(|s| {
+                        group.split('|').any(|g| g == s.step)
+                            && s.outcome != "taken"
+                            && !consequence(&s.detail)
+                            && !s.detail.ends_with("is already gone")
+                    })
+                })
         });
     let Some(step) = step else {
         return format!("see the step lines above or `sr task show T-{id}`");

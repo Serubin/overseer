@@ -106,8 +106,9 @@ pub fn refresh(conn: &Connection, workspace: Option<i64>) -> Result<HashSet<i64>
             (
                 false,
                 format!(
-                    "kept on request (--keep-worktree); run `sr task cleanup T-{}` to remove it",
-                    h.id
+                    "kept on request (--keep-worktree); run `sr task cleanup T-{}{}` to remove it",
+                    h.id,
+                    cleanup::keep_remote(crate::flow::is_stack_task(conn, h.id).unwrap_or(false))
                 ),
             )
         } else {
