@@ -109,6 +109,9 @@ enum Cmd {
         #[arg(long, conflicts_with = "statuses")]
         parked: bool,
     },
+    /// Watches: wait for a condition on a task, then run one fixed action, checked by a
+    /// deterministic evaluator with no LLM. `--once` is the evaluator, for a timer.
+    Watch(WatchArgs),
     /// Answer a worker's question (or escalation) and reply through Orca.
     Answer {
         /// Question id, Q-n.
@@ -199,6 +202,92 @@ impl From<DoneWhenArg> for DoneWhen {
     }
 }
 
+#[derive(clap::Args)]
+#[command(args_conflicts_with_subcommands = true)]
+struct WatchArgs {
+    /// Evaluate every pending watch once, then run base sync for repos that have it on; the
+    /// timer's command (see the README). Exits 1 if a watch needs attention. Refused from a
+    /// worker.
+    #[arg(long)]
+    once: bool,
+    /// With --once: only this workspace's watches [env: SR_WORKSPACE]
+    #[arg(long, env = "SR_WORKSPACE")]
+    workspace: Option<String>,
+    #[command(subcommand)]
+    cmd: Option<WatchCmd>,
+}
+
+#[derive(Subcommand)]
+enum WatchCmd {
+    /// Coordinator: add a watch. Pairs: `--when pr-ready T-n --then merge|notify`, `--when done
+    /// T-n --then start T-m|notify`, `--when merged T-n --then rebase T-m|notify`. An acting
+    /// watch (merge, start, rebase) first prints the exact action and a pin digest and stores
+    /// nothing; rerun with `--confirm <digest>` to approve exactly that. Refused from a worker.
+    Add {
+        /// `<pr-ready|done|merged> <T-n>`
+        #[arg(long, num_args = 2, value_names = ["CONDITION", "TASK"], required = true)]
+        when: Vec<String>,
+        /// `<merge|notify>`, `start <T-m>`, `rebase <T-m>` or `notify`
+        #[arg(long, num_args = 1..=2, value_names = ["ACTION", "TASK"], required = true)]
+        then: Vec<String>,
+        /// With pr-ready: only the bottom K PRs of the task's spr stack.
+        #[arg(long, value_name = "K")]
+        count: Option<usize>,
+        /// With `--then start`: the agent [default: claude]
+        #[arg(long)]
+        agent: Option<String>,
+        /// With `--then start`: the model
+        #[arg(long)]
+        model: Option<String>,
+        /// With `--then start`: the effort
+        #[arg(long)]
+        effort: Option<String>,
+        /// At least 12 hex characters of the pin digest the preview printed.
+        #[arg(long, value_name = "DIGEST")]
+        confirm: Option<String>,
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
+    },
+    /// List the workspace's pending, firing and needs_attention watches.
+    List {
+        /// Also fired and canceled watches.
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
+    },
+    /// Show a watch: the approved pin, its state and reason, and every event.
+    Show {
+        watch: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Coordinator: cancel a pending or needs_attention watch. Refused from a worker.
+    Cancel {
+        watch: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Coordinator: return a needs_attention watch to pending after the user re-approves it.
+    /// Prints the current pin, its digest and its difference from the approved pin; an acting
+    /// watch needs `--confirm <digest>`. Refused from a worker.
+    ReArm {
+        watch: String,
+        #[arg(long, value_name = "DIGEST")]
+        confirm: Option<String>,
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum OnOff {
+    On,
+    Off,
+}
+
 #[derive(Subcommand)]
 enum RepoCmd {
     /// Change a repo setting without rerunning `sr init`.
@@ -206,7 +295,7 @@ enum RepoCmd {
         clap::ArgGroup::new("setting")
             .required(true)
             .multiple(true)
-            .args(["done_when", "gate", "clear_gate"])
+            .args(["done_when", "gate", "clear_gate", "sync_base"])
     ))]
     Set {
         /// When a task's work is done; pushed and pr need an origin remote.
@@ -219,11 +308,16 @@ enum RepoCmd {
         /// Unset the repo gate.
         #[arg(long, conflicts_with = "gate")]
         clear_gate: bool,
+        /// Fast-forward the local base branch when origin's moves, from `sr watch --once`. Off
+        /// by default; never rebases, resets or merges, and skips a base with commits of its
+        /// own, a diverged base, or a checked-out base with changes. Refused from a worker.
+        #[arg(long, value_enum, value_name = "on|off")]
+        sync_base: Option<OnOff>,
         /// Workspace path or Orca id [env: SR_WORKSPACE]
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
-    /// Show the repo's path, origin, base, done-when and gate settings.
+    /// Show the repo's path, origin, base, done-when, gate and base sync settings.
     Show {
         #[arg(long)]
         json: bool,
@@ -976,6 +1070,7 @@ impl Cmd {
             Cmd::Config(ConfigCmd::Show { .. }) => false,
             Cmd::Stats { backfill, .. } => *backfill,
             Cmd::Gc { dry_run, .. } => !dry_run,
+            Cmd::Watch(w) => !matches!(&w.cmd, Some(WatchCmd::List { .. } | WatchCmd::Show { .. })),
             Cmd::Questions { .. } | Cmd::Ui { .. } => false,
         }
     }
@@ -1014,6 +1109,7 @@ fn run(cli: Cli) -> Result<()> {
                 done_when,
                 gate,
                 clear_gate,
+                sync_base,
                 workspace,
             } => app::repo_set(
                 &mut ctx,
@@ -1022,6 +1118,7 @@ fn run(cli: Cli) -> Result<()> {
                     done_when: done_when.map(Into::into),
                     gate,
                     clear_gate,
+                    sync_base: sync_base.map(|s| matches!(s, OnOff::On)),
                 },
             ),
             RepoCmd::Show { json, workspace } => {
@@ -1522,6 +1619,46 @@ fn run(cli: Cli) -> Result<()> {
                 parked,
             },
         ),
+        Cmd::Watch(w) => match w.cmd {
+            None if w.once => sr::watch::once(&mut ctx, w.workspace.as_deref()),
+            None => anyhow::bail!("give --once, or a subcommand: add, list, show, cancel, re-arm"),
+            Some(WatchCmd::Add {
+                when,
+                then,
+                count,
+                agent,
+                model,
+                effort,
+                confirm,
+                workspace,
+            }) => sr::watch::add(
+                &mut ctx,
+                sr::watch::AddArgs {
+                    when: &when,
+                    then: &then,
+                    count,
+                    agent,
+                    model,
+                    effort,
+                    confirm: confirm.as_deref(),
+                    workspace: workspace.as_deref(),
+                },
+            ),
+            Some(WatchCmd::List {
+                all,
+                json,
+                workspace,
+            }) => sr::watch::list(&mut ctx, workspace.as_deref(), all, json),
+            Some(WatchCmd::Show { watch, json }) => sr::watch::show(&mut ctx, &watch, json),
+            Some(WatchCmd::Cancel { watch, reason }) => {
+                sr::watch::cancel(&mut ctx, &watch, reason.as_deref())
+            }
+            Some(WatchCmd::ReArm {
+                watch,
+                confirm,
+                workspace,
+            }) => sr::watch::rearm(&mut ctx, &watch, confirm.as_deref(), workspace.as_deref()),
+        },
         Cmd::Config(_) => unreachable!("handled before the database opens"),
         Cmd::Ui { port } => sr::ui::serve(&mut ctx, port),
     }

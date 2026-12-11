@@ -340,6 +340,160 @@ impl TaskPrs {
     }
 }
 
+/// What a sweep found out about one open task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    /// The branch's PR, or every spr PR, merged. `head` is the merged branch PR's head commit;
+    /// spr PRs pin each commit already.
+    Merged {
+        url: String,
+        head: Option<String>,
+        spr: usize,
+    },
+    /// The work is on the trunk, whatever GitHub says.
+    Landed {
+        trunk: String,
+    },
+    /// Some spr PRs merged.
+    Partly {
+        merged: usize,
+        of: usize,
+    },
+    Closed {
+        url: String,
+    },
+    Open {
+        url: String,
+    },
+    NoPr,
+    Failed(String),
+    /// A member of an open stack: it closes when the stack is pushed, so it is not looked up.
+    Stacked {
+        name: String,
+    },
+}
+
+impl Found {
+    pub fn describe(&self) -> String {
+        match self {
+            Found::Merged { url, head, spr: 0 } => format!(
+                "merged       PR {url}{}",
+                head.as_deref()
+                    .map_or_else(String::new, |h| format!(" (head {})", short(h)))
+            ),
+            Found::Merged { url, spr, .. } => {
+                format!("merged       {spr} spr PR(s), the first {url}")
+            }
+            Found::Landed { trunk } => format!("landed       its work is on {trunk}"),
+            Found::Partly { merged, of } => {
+                format!("partly merged ({merged} of {of} spr PRs)")
+            }
+            Found::Closed { url } => format!("closed (not merged)  {url}"),
+            Found::Open { url } => format!("open         {url}"),
+            Found::NoPr => "no PR".to_owned(),
+            Found::Failed(why) => format!("lookup failed: {why}"),
+            Found::Stacked { name } => format!("stacked      closes with stack {name}"),
+        }
+    }
+}
+
+pub fn short(sha: &str) -> &str {
+    &sha[..sha.len().min(7)]
+}
+
+/// Classifies one task from its PRs and whether its work is on the trunk.
+pub fn classify(gate: &Gate, tip: &str, trunk: &str, lookup: bool) -> Found {
+    let prs = if lookup {
+        gate.task_prs(tip)
+    } else {
+        Ok(TaskPrs {
+            branch: Vec::new(),
+            commits: Vec::new(),
+        })
+    };
+    let landed = |gate: &Gate| match gate.landed(tip) {
+        Ok(Verdict::Met(_)) => Some(Found::Landed {
+            trunk: format!("origin/{trunk}"),
+        }),
+        _ => None,
+    };
+    let prs = match prs {
+        Ok(p) => p,
+        Err(e) => {
+            // A failed per-commit lookup must not hide the branch's own merged PR.
+            let branch = TaskPrs {
+                branch: gate.branch_pr_list().unwrap_or_default(),
+                commits: Vec::new(),
+            };
+            return merged(&branch)
+                .or_else(|| landed(gate))
+                .unwrap_or(Found::Failed(e.why));
+        }
+    };
+    if let Some(m) = merged(&prs) {
+        return m;
+    }
+    if let Some(l) = landed(gate) {
+        return l;
+    }
+    if prs.has_spr() {
+        let total = prs.commits.len();
+        let merged = prs
+            .commits
+            .iter()
+            .filter(|c| c.covering().is_some_and(|p| p.merged()))
+            .count();
+        if merged > 0 {
+            return Found::Partly { merged, of: total };
+        }
+        if let Some(p) = prs.commits.iter().find_map(|c| c.covering()) {
+            return Found::Open { url: p.url.clone() };
+        }
+        if prs.commits.iter().any(|c| c.closed()) && prs.branch.iter().all(|p| !p.live()) {
+            let url = prs
+                .commits
+                .iter()
+                .flat_map(|c| &c.prs)
+                .find(|p| p.state == "CLOSED")
+                .map(|p| p.url.clone())
+                .unwrap_or_default();
+            return Found::Closed { url };
+        }
+    }
+    if let Some(p) = prs.branch.iter().find(|p| p.live()) {
+        return Found::Open { url: p.url.clone() };
+    }
+    match prs.branch.iter().find(|p| p.state == "CLOSED") {
+        Some(p) => Found::Closed { url: p.url.clone() },
+        None => Found::NoPr,
+    }
+}
+
+/// `Merged` when the branch's PR merged, or every commit of an spr stack is in a merged PR.
+pub fn merged(prs: &TaskPrs) -> Option<Found> {
+    if let Some(p) = prs.branch.iter().find(|p| p.merged()) {
+        return Some(Found::Merged {
+            url: p.url.clone(),
+            head: p.head_oid.clone(),
+            spr: 0,
+        });
+    }
+    if !prs.has_spr()
+        || !prs
+            .commits
+            .iter()
+            .all(|c| c.covering().is_some_and(|p| p.merged()))
+    {
+        return None;
+    }
+    let first = prs.commits.iter().find_map(|c| c.covering())?;
+    Some(Found::Merged {
+        url: first.url.clone(),
+        head: None,
+        spr: prs.commits.len(),
+    })
+}
+
 /// Commits spr matching looks at per task; a longer stack is not judged.
 const SPR_MAX_COMMITS: usize = 20;
 
@@ -1137,6 +1291,153 @@ fn list_prs(repo: &Path, gh_repo: &str, head: &str, deadline: Option<Instant>) -
         .collect())
 }
 
+/// What the required checks of a PR say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Checks {
+    /// gh reports no required check, so nothing proves the PR is green.
+    NoneRequired,
+    /// At least one required check is still running; the count of those pending.
+    Pending(usize),
+    /// Names of required checks that failed or were canceled.
+    Failing(Vec<String>),
+    /// Every required check passed or was skipped; how many were reported.
+    Green(usize),
+}
+
+/// A PR's state, head and review decision, without its checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrView {
+    pub number: i64,
+    /// `OPEN`, `MERGED` or `CLOSED`.
+    pub state: String,
+    pub url: String,
+    pub head_oid: String,
+    /// `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED`; `None` when the repo requires no review.
+    pub review_decision: Option<String>,
+}
+
+fn gh_pr(
+    repo: &Path,
+    gh_repo: &str,
+    sub: &str,
+    number: i64,
+    rest: &[&str],
+    deadline: Option<Instant>,
+) -> Result<std::process::Output> {
+    let mut cmd = Command::new(gh_bin());
+    cmd.current_dir(repo)
+        .env("GH_PROMPT_DISABLED", "1")
+        .args(["pr", sub, &number.to_string(), &format!("--repo={gh_repo}")])
+        .args(rest);
+    git::output_by(&mut cmd, deadline).with_context(|| format!("running gh pr {sub}"))
+}
+
+/// `gh pr view` of PR `number` under `deadline`. A PR from a fork is refused.
+pub fn pr_view(
+    repo: &Path,
+    gh_repo: &str,
+    number: i64,
+    deadline: Option<Instant>,
+) -> Result<PrView> {
+    let out = gh_pr(
+        repo,
+        gh_repo,
+        "view",
+        number,
+        &[
+            "--json",
+            "state,reviewDecision,headRefOid,isCrossRepository,url",
+        ],
+        deadline,
+    )?;
+    if !out.status.success() {
+        bail!(
+            "gh pr view {number} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).context("parsing gh pr view output")?;
+    if v.get("isCrossRepository").and_then(Value::as_bool) != Some(false) {
+        bail!(
+            "PR #{number} is from a fork or its origin is unknown; sr acts only on same-repo PRs"
+        );
+    }
+    let text = |k: &str| v.get(k).and_then(Value::as_str);
+    Ok(PrView {
+        number,
+        state: text("state")
+            .context("gh pr view printed no state")?
+            .to_owned(),
+        url: text("url").context("gh pr view printed no url")?.to_owned(),
+        head_oid: text("headRefOid")
+            .context("gh pr view printed no headRefOid")?
+            .to_ascii_lowercase(),
+        review_decision: text("reviewDecision")
+            .filter(|d| !d.is_empty())
+            .map(str::to_owned),
+    })
+}
+
+/// A PR with the verdict of its required checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrReview {
+    pub view: PrView,
+    pub checks: Checks,
+}
+
+/// `pr_view` plus `gh pr checks --required`, whose exit status 8 (pending) is a result and
+/// whose "no required checks reported" reads as none.
+pub fn pr_review(
+    repo: &Path,
+    gh_repo: &str,
+    number: i64,
+    deadline: Option<Instant>,
+) -> Result<PrReview> {
+    let view = pr_view(repo, gh_repo, number, deadline)?;
+    let out = gh_pr(
+        repo,
+        gh_repo,
+        "checks",
+        number,
+        &["--required", "--json", "name,state,bucket"],
+        deadline,
+    )?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let checks = match serde_json::from_slice::<Value>(&out.stdout) {
+        Ok(Value::Array(rows)) => checks_of(&rows),
+        _ if stderr.contains("no required checks reported") => Checks::NoneRequired,
+        _ => bail!(
+            "gh pr checks {number} failed ({}): {}",
+            out.status,
+            stderr.trim()
+        ),
+    };
+    Ok(PrReview { view, checks })
+}
+
+pub(crate) fn checks_of(rows: &[Value]) -> Checks {
+    if rows.is_empty() {
+        return Checks::NoneRequired;
+    }
+    let (mut pending, mut failing) = (0, Vec::new());
+    for r in rows {
+        let name = r.get("name").and_then(Value::as_str).unwrap_or("?");
+        match r.get("bucket").and_then(Value::as_str) {
+            Some("pass" | "skipping") => {}
+            Some("fail" | "cancel") => failing.push(name.to_owned()),
+            // An unknown bucket is not proof of green.
+            _ => pending += 1,
+        }
+    }
+    if !failing.is_empty() {
+        Checks::Failing(failing)
+    } else if pending > 0 {
+        Checks::Pending(pending)
+    } else {
+        Checks::Green(rows.len())
+    }
+}
+
 /// `GET repos/{o}/{r}/stacks/{n}` through `gh api`: a 404 means the stack is gone.
 fn read_stack_api(
     dir: &Path,
@@ -1212,7 +1513,7 @@ fn commit_id_of(trailers: &str) -> Option<String> {
 }
 
 /// The branch spr pushes under: `githubBranch` of `<repo>/.spr.yml`, else the trunk.
-fn spr_branch(repo: &Path, trunk: &str) -> String {
+pub(crate) fn spr_branch(repo: &Path, trunk: &str) -> String {
     let named = || -> Option<String> {
         let mut text = String::new();
         std::fs::File::open(repo.join(".spr.yml"))

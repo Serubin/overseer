@@ -166,10 +166,11 @@ can only use `merged`. To change the rule later without rerunning init:
 sr repo set --done-when merged
 sr repo set --gate "mise run check" --gate "cargo test --locked"   # the stack gate, in order
 sr repo set --clear-gate
-sr repo show                 # path, origin, base, done-when, gate; --json
+sr repo show                 # path, origin, base, done-when, gate, sync base; --json
+sr repo set --sync-base on   # fast-forward the local base from origin; off by default
 ```
 
-At least one of `--done-when`, `--gate` and `--clear-gate` is required. `--gate` and
+At least one of `--done-when`, `--gate`, `--clear-gate` and `--sync-base` is required. `--gate` and
 `--clear-gate` are refused from a worker: the gate runs repo commands with your permissions (see
 [The gate](#the-gate)).
 
@@ -460,7 +461,8 @@ the flags) or runs `sr task advance T-1 --despite-suspect`, which records `suspe
 
 `sr task advance T-1` always does the one next step, or says what the task waits for;
 `sr task show T-1` prints the stage, the next action, the plan, the failed-round count, the
-pinned base and the latest findings and step results. `sr` never starts a worker on its own.
+pinned base and the latest findings and step results. `sr` never starts a worker on its own,
+except for a `start` watch the user approved (see [Watches](#watches)).
 
 A verdict is rejected when the worktree's `HEAD` or a tracked file changed under the
 reviewer or validator, including a step's own side effect such as a rewritten `Cargo.lock`;
@@ -1463,6 +1465,134 @@ worktree is not recognized.
 The landed test trusts the repo's object store. Someone who can write the repo's `.git` (a
 worker can) can forge "landed"; that is out of scope (D-12).
 
+### Watches
+
+A watch is an sr record that waits for a condition on a task and then runs one fixed action,
+checked by a deterministic evaluator with no LLM (D-29). The coordinator creates it; a worker
+cannot create, re-arm, cancel or run one (refused like `sr plan approve`).
+
+| `--when` | Met when | Checked by | `--then` |
+|---|---|---|---|
+| `pr-ready T-n` | every PR of the task (the bottom K with `--count K`) is open, approved, and every required check is `pass` or `skipping`; at least one required check must be reported | `sr watch --once` | `merge` (`git spr merge` in the task's worktree) or `notify` |
+| `done T-n` | sr records T-n done | the command that records it; `--once` as a fallback | `start T-m` (`sr task start T-m`) or `notify` |
+| `merged T-n` | every PR of the task is merged, or its work is on the trunk (what `sr task sweep` counts) | `sr watch --once` | `rebase T-m` or `notify` |
+
+```sh
+sr watch add --when pr-ready T-5 --then merge [--count K]            # preview, stores nothing
+sr watch add --when pr-ready T-5 --then merge --confirm 3f2a9c0b71d4 # stores W-1
+sr watch add --when done T-5 --then start T-7 [--agent A --model M --effort E] --confirm <digest>
+sr watch add --when merged T-5 --then rebase T-6 --confirm <digest>
+sr watch add --when merged T-5 --then notify                         # acts on nothing: no --confirm
+sr watch list [--all] [--json]       # pending, firing and needs_attention; --all adds the rest
+sr watch show W-1 [--json]           # the approved pin, state, reason and every event
+sr watch cancel W-1 [--reason ...]
+sr watch re-arm W-1 [--confirm <digest>]   # a needs_attention watch, after you re-approve it
+sr watch --once [--workspace W]      # the evaluator, for a timer
+```
+
+**Creating an acting watch is your approval of exactly that action.** `add` without
+`--confirm` prints the command, the directory, every PR with its number, URL and head sha, the
+branch tips and the start options, then a 12-hex digest of that pin, and stores nothing.
+`--confirm <digest>` re-resolves all of it and stores the watch only if the digest matches, so
+anything that moved in between is refused with the new preview. Before acting, sr checks the pin
+again: `merge` needs every PR head and the local tip to be the approved ones, `rebase` needs the
+merged PRs at the approved parent tip and the child at the approved tip, `start` needs the task
+still `todo` or `failed`. A mismatch puts the watch at `needs_attention` and nothing runs;
+`sr watch re-arm` previews the new pin and its difference and needs `--confirm <digest>` again.
+`start` is the one case where sr starts a worker on its own: you approved it on the watch.
+
+`merge` needs a `.spr.yml`, commits with `commit-id` trailers and an open spr PR for each of
+the first K; it refuses a task with no worktree (use `notify`). `rebase` runs
+`git rebase --onto origin/<trunk> <approved parent tip>` in the child's worktree, so only the
+child's own commits are replayed, then `git spr update --no-rebase`; a conflict is aborted and
+checked, and the child's pipeline sees `head_moved` and goes back to review by the usual rule.
+`merge` and `rebase` run only in a clean, idle worktree: sr's recorded one, on its branch, no
+changes (untracked files count), no git operation in progress, no live worker (Orca's list read
+in that run) and no process whose working directory is inside it. Anything else is
+`needs_attention`.
+
+Tasks in an sr stack are refused for `merge`, `rebase`, `pr-ready` and `merged`: sr pushes and
+closes a stack itself (D-28). Use `--when done <task> --then notify` or `--then start T-m`; a
+member is marked done when its stack's push closes it.
+
+Every evaluation outcome that changes, and every claim, action and transition, is a `watch_event`
+(`sr watch show`); acting watches also add a `watch_fired` or `watch_needs_attention` task event.
+A watch is claimed (`pending -> firing`) in one transaction before it acts, so a timer run and
+`sr task done` never both start the same task, and it never goes back to `pending` by itself.
+A failed action or evaluation (a conflict, a failed merge, an unreachable `gh`), a call or action
+killed at its limit, a pin mismatch, a dirty or busy tree and an impossible condition (the
+source was canceled) are all `needs_attention` with the reason; nothing is retried. A watch left
+in `firing` for longer than the action limit plus a minute is `needs_attention` too.
+
+On every transition to `fired` or `needs_attention`, and as the action of a `notify` watch, sr
+sends an Orca `status` message (payload `{"sr_watch":"W-n"}`) to the run of the source task (its
+`--local-bind` run, else the workspace's). A `done` watch fires in the command that records the
+task done, as the coordinator only; a failed action there prints a warning and the command still
+succeeds. `sr task list` marks tasks with `watch:W-1(merge,pending)`, prints a line per watch
+needing you, and `--json` rows carry a `watches` array; `sr ui` has a Watches section and a chip
+on each card.
+
+#### The timer
+
+`pr-ready` and `merged` watches, and base sync, are checked only by `sr watch --once`; ordinary
+`sr` commands never evaluate them. It refuses a worker, ingests Orca first and changes nothing
+(exit 1) if Orca cannot be read, evaluates every pending watch in every workspace
+(`--workspace` narrows), runs base sync, records a heartbeat, and exits 1 if any watch needs
+attention. `sr watch list` and `sr ui` show "watcher last ran 3m ago (ok)", and `sr task list`
+warns when a watch or base sync needs the timer and it last ran over 10 minutes ago. sr never
+installs it. A user systemd timer mirrors the `sr gc` one (see
+[Scheduled fallback](#scheduled-fallback) for `orca.bin`):
+
+```ini
+# ~/.config/systemd/user/sr-watch.service
+[Unit]
+Description=Evaluate sr watches and sync repo bases
+
+[Service]
+Type=oneshot
+ExecStart=/home/you/.cargo/bin/sr watch --once
+```
+
+```ini
+# ~/.config/systemd/user/sr-watch.timer
+[Unit]
+Description=Run sr watch every two minutes
+
+[Timer]
+OnCalendar=*:0/2
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```sh
+systemctl --user daemon-reload && systemctl --user enable --now sr-watch.timer
+```
+
+Or the cron line:
+
+```
+*/2 * * * * /home/you/.cargo/bin/sr watch --once >> $HOME/.local/state/sr-watch.log 2>&1
+```
+
+Each network or Orca call is killed after `SR_WATCH_CALL_MS` (default 30000; SIGTERM, then
+SIGKILL), each action after `SR_WATCH_ACTION_MS` (default 300000). `git spr` is `$SR_GIT_SPR`,
+else `git spr`. An in-process `start` is not bounded by the action limit.
+
+#### Base sync
+
+```sh
+sr repo set --sync-base on     # off by default; shown by `sr repo show`
+```
+
+With it on, each `sr watch --once` run fetches `origin <base>` and fast-forwards the local
+`<base>` when it is strictly behind. It never rebases, resets or makes a merge commit: a local
+base with commits of its own, a diverged one, one being rebased or bisected, or one checked
+out in a worktree with changes is left alone and the reason is recorded (`sr repo show`). A base
+no worktree has checked out moves with a compare-and-swap `git update-ref`; a clean checked-out
+one with `git merge --ff-only`. Useful for small repos; leave it off for large ones.
+
 ### Tasks in other workspaces
 
 Task and question ids are global: every workspace shares one `T-n` and `Q-n` sequence. So a
@@ -1500,6 +1630,10 @@ origin, so it lasts across reloads and restarts as long as `sr ui` keeps the sam
 warns that this state will not carry over; pass `--port <n>` to pick another fixed port. An
 explicit `--port` fails if that port is taken.
 
+A Watches section lists pending, firing and needs_attention watches, and those fired in the last
+24 hours, with the reason and when the watcher last ran; each task's card carries a chip per
+watch (D-29). All watch text is escaped.
+
 ## Environment
 
 | Variable | Effect |
@@ -1517,4 +1651,7 @@ explicit `--port` fails if that port is taken.
 | `SR_DETECT_BUDGET_MS` | network and Orca time for those checks and their automatic cleanups, per command, in ms (default 4000) |
 | `SR_DETECT_TTL_SECS` | how long a check result is reused, in seconds (default 120, 300 after a failure) |
 | `SR_HINT_BUDGET_MS` | time `sr task list` spends re-checking which closed tasks cleanup would now remove, in ms (default 1000) |
+| `SR_WATCH_CALL_MS` | how long each network or Orca call of `sr watch` may take, in ms (default 30000) |
+| `SR_WATCH_ACTION_MS` | how long a watch's action (`git spr merge`, a rebase) may take, in ms (default 300000) |
+| `SR_GIT_SPR` | the `git-spr` binary a watch runs; else `git spr` |
 | `SR_PANIC_LOG` | debugging: file each panic message is appended to (never truncated) as well as stderr, for when stderr is closed; the tests use it |

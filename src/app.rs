@@ -26,6 +26,8 @@ pub struct Ctx {
     /// Whether a successful ingest reclaims the build output of parked tasks. `sr ui` and
     /// `sr gc` turn it off.
     pub auto_reclaim: bool,
+    /// Whether an ingest in this process read Orca's worker list.
+    pub ingested: bool,
 }
 
 impl Ctx {
@@ -36,6 +38,7 @@ impl Ctx {
             orca: Orca::from_env(),
             db_path,
             auto_reclaim: true,
+            ingested: false,
         })
     }
 
@@ -49,6 +52,7 @@ impl Ctx {
     pub fn try_ingest(&mut self) -> bool {
         match ingest::ingest(&mut self.conn, &self.orca) {
             Ok(_) => {
+                self.ingested = true;
                 if let Err(e) = usage::record_settled(&self.conn) {
                     errln!("sr: warning: recording token usage failed: {e:#}");
                 }
@@ -83,7 +87,10 @@ impl Ctx {
         let fresh = self.try_ingest();
         if fresh {
             match detection_workspace(&self.conn) {
-                Ok(Some(ws)) => detect::run(&mut self.conn, &self.orca, ws, exclude),
+                Ok(Some(ws)) => {
+                    let closed = detect::run(&mut self.conn, &self.orca, ws, exclude);
+                    crate::watch::on_done(self, &closed);
+                }
                 Ok(None) => {}
                 Err(e) => errln!("sr: warning: automatic done detection skipped: {e:#}"),
             }
@@ -332,6 +339,7 @@ struct RepoRow {
     done_when: Option<String>,
     /// The gate commands, one per line.
     gate: Option<String>,
+    sync_base: bool,
 }
 
 /// What `sr repo set` changes; at least one field is set.
@@ -340,6 +348,8 @@ pub struct RepoSet {
     /// The gate commands, one per `--gate`.
     pub gate: Vec<String>,
     pub clear_gate: bool,
+    /// `--sync-base on|off`.
+    pub sync_base: Option<bool>,
 }
 
 fn commands_word(n: usize) -> String {
@@ -366,7 +376,7 @@ fn print_gate(gate: Option<&str>, repo_path: &str) {
 
 fn repo_of_workspace(conn: &Connection, ws: i64) -> Result<RepoRow> {
     Ok(conn.query_row(
-        "SELECT r.id, r.path, r.remote, r.default_base, r.done_when, r.gate
+        "SELECT r.id, r.path, r.remote, r.default_base, r.done_when, r.gate, r.sync_base
          FROM workspace w JOIN repo r ON r.id = w.repo_id WHERE w.id = ?1",
         params![ws],
         |r| {
@@ -377,6 +387,7 @@ fn repo_of_workspace(conn: &Connection, ws: i64) -> Result<RepoRow> {
                 base: r.get(3)?,
                 done_when: r.get(4)?,
                 gate: r.get(5)?,
+                sync_base: r.get(6)?,
             })
         },
     )?)
@@ -394,8 +405,21 @@ pub fn repo_set(ctx: &mut Ctx, workspace: Option<&str>, set: RepoSet) -> Result<
              permissions; setting it is the coordinator's, and a worker never changes it"
         );
     }
+    if set.sync_base.is_some()
+        && let Some(why) = crate::flow::worker_context(&ctx.conn)?
+    {
+        bail!(
+            "refusing `sr repo set --sync-base`: {why}. Base sync moves a branch of the user's              checkout; setting it is the coordinator's"
+        );
+    }
     if let Some(d) = set.done_when {
         done::check_remote(d, &r.path, r.remote.as_deref())?;
+    }
+    if set.sync_base == Some(true) && r.remote.is_none() {
+        bail!(
+            "{} has no origin remote, so there is nothing to sync the base from",
+            r.path
+        );
     }
     let new_gate: Option<Vec<String>> = if set.gate.is_empty() {
         None
@@ -425,7 +449,25 @@ pub fn repo_set(ctx: &mut Ctx, workspace: Option<&str>, set: RepoSet) -> Result<
     } else if set.clear_gate {
         tx.execute("UPDATE repo SET gate = NULL WHERE id = ?1", params![r.id])?;
     }
+    if let Some(on) = set.sync_base {
+        tx.execute(
+            "UPDATE repo SET sync_base = ?2 WHERE id = ?1",
+            params![r.id, on],
+        )?;
+    }
     tx.commit()?;
+    if let Some(on) = set.sync_base {
+        let word = |b: bool| if b { "on" } else { "off" };
+        outln!(
+            "{}: sync base {} -> {}",
+            r.path,
+            word(r.sync_base),
+            word(on)
+        );
+        if on {
+            outln!("it runs from `sr watch --once` only; see the README, \"Watches\"");
+        }
+    }
     if let Some(d) = set.done_when {
         outln!(
             "{}: done when {} -> {}",
@@ -457,9 +499,10 @@ pub fn repo_show(ctx: &mut Ctx, workspace: Option<&str>, json: bool) -> Result<(
     let r = repo_of_workspace(&ctx.conn, ws)?;
     if json {
         let gate: Option<Vec<&str>> = r.gate.as_deref().map(|g| g.lines().collect());
+        let last = sync_base_last(&ctx.conn, r.id)?;
         let v = serde_json::json!({
             "path": r.path, "origin": r.remote, "base": r.base, "done_when": r.done_when,
-            "gate": gate,
+            "gate": gate, "sync_base": r.sync_base, "sync_base_last": last,
         });
         outln!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
@@ -472,7 +515,34 @@ pub fn repo_show(ctx: &mut Ctx, workspace: Option<&str>, json: bool) -> Result<(
         None => outln!("done when  unset; {}", done::SET_HINT),
     }
     print_gate(r.gate.as_deref(), &r.path);
+    match (r.sync_base, sync_base_last(&ctx.conn, r.id)?) {
+        (false, _) => outln!("sync base  off"),
+        (true, None) => outln!("sync base  on; not run yet"),
+        (true, Some(l)) => outln!(
+            "sync base  on; last {}: {} ({})",
+            l["outcome"].as_str().unwrap_or(""),
+            l["detail"].as_str().unwrap_or(""),
+            l["checked_at"].as_str().unwrap_or("")
+        ),
+    }
     Ok(())
+}
+
+/// The last base-sync outcome of the repo, if it ever ran.
+fn sync_base_last(conn: &Connection, repo: i64) -> Result<Option<Value>> {
+    Ok(conn
+        .query_row(
+            "SELECT checked_at, outcome, detail FROM repo_sync WHERE repo_id = ?1",
+            params![repo],
+            |r| {
+                Ok(serde_json::json!({
+                    "checked_at": r.get::<_, String>(0)?,
+                    "outcome": r.get::<_, String>(1)?,
+                    "detail": r.get::<_, String>(2)?,
+                }))
+            },
+        )
+        .optional()?)
 }
 
 // ---- workspace / task resolution ---------------------------------------------------------
@@ -819,6 +889,9 @@ pub fn task_list(
     }
     if rows.is_empty() {
         outln!("no tasks");
+        if let Some(line) = crate::watch::stale_timer_line(&ctx.conn, ws)? {
+            outln!("{line}");
+        }
         return Ok(());
     }
     outln!(
@@ -873,6 +946,10 @@ pub fn task_list(
         } else {
             waits
         };
+        let waits = r
+            .watches
+            .iter()
+            .fold(waits, |acc, w| format!("{acc}  {}", w.short()));
         outln!(
             "{:<6} {:<16} {:<6} {:<20} {:<5} {}{}",
             r.id,
@@ -886,6 +963,12 @@ pub fn task_list(
     }
     for f in footers {
         outln!("{f}");
+    }
+    for f in crate::watch::attention_footers(&ctx.conn, ws)? {
+        outln!("{f}");
+    }
+    if let Some(line) = crate::watch::stale_timer_line(&ctx.conn, ws)? {
+        outln!("{line}");
     }
     Ok(())
 }
@@ -1167,6 +1250,9 @@ pub fn task_finish(
             stack_task: false,
         },
     );
+    if kind == "done" {
+        crate::watch::on_done(ctx, &[id]);
+    }
     if kind == "done"
         && is_stack
         && let Some(st) = crate::stack::of_carrier(&ctx.conn, id)?
@@ -1647,9 +1733,31 @@ fn resolve_after(
 }
 
 pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
-    ctx.sync(None);
+    start_task(ctx, task, args, None)
+}
+
+/// `sr task start` as a watch runs it: the approved options, the watch's workspace named
+/// instead of read from the current directory, and no sync (the watcher read Orca already).
+pub(crate) fn task_start_for_watch(
+    ctx: &mut Ctx,
+    id: i64,
+    args: StartArgs,
+    workspace_id: i64,
+) -> Result<()> {
+    start_task(ctx, &format!("T-{id}"), args, Some(workspace_id))
+}
+
+fn start_task(ctx: &mut Ctx, task: &str, args: StartArgs, acting: Option<i64>) -> Result<()> {
+    if acting.is_none() {
+        ctx.sync(None);
+    }
     let id = store::parse_task_id(task)?;
     require_task(&ctx.conn, id)?;
+    if let Some(ws) = acting
+        && workspace_and_repo(&ctx.conn, id)?.0 != ws
+    {
+        bail!("T-{id} is not in the watch's workspace");
+    }
     // `--confirm-workspace` can only name one workspace: with a predecessor elsewhere it names
     // the predecessor's, so the task itself must already be in the current workspace.
     let mut own_confirm = args.confirm_workspace.as_deref();
@@ -1669,15 +1777,19 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
             own_confirm = None;
         }
     }
-    let cross = check_workspace(
-        &ctx.conn,
-        id,
-        &CrossWorkspace {
-            action: "task start",
-            confirm: own_confirm,
-            implicit: false,
-        },
-    )?;
+    let cross = if acting.is_some() {
+        None
+    } else {
+        check_workspace(
+            &ctx.conn,
+            id,
+            &CrossWorkspace {
+                action: "task start",
+                confirm: own_confirm,
+                implicit: false,
+            },
+        )?
+    };
     let st = status::task_status(&ctx.conn, id)?;
     if matches!(st, Status::Done | Status::Canceled) {
         bail!("T-{id} is {st}");

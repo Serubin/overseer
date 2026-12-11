@@ -112,6 +112,8 @@ struct Page<'a> {
     generated_at: String,
     needs_you: usize,
     groups: Vec<Group>,
+    heartbeat: String,
+    watches: Vec<crate::watch::PanelRow>,
 }
 
 fn label(s: Status) -> &'static str {
@@ -129,6 +131,17 @@ fn label(s: Status) -> &'static str {
 }
 
 pub fn render(rows: Vec<TaskRow>, group_by: GroupBy, token: &str, now: String) -> Result<String> {
+    render_with(rows, group_by, token, now, (String::new(), Vec::new()))
+}
+
+/// `render`, with the Watches section: the heartbeat line and the watch rows.
+pub fn render_with(
+    rows: Vec<TaskRow>,
+    group_by: GroupBy,
+    token: &str,
+    now: String,
+    watches: (String, Vec<crate::watch::PanelRow>),
+) -> Result<String> {
     let needs_you = rows.iter().map(|r| r.needs_you).sum();
     let mut by: BTreeMap<String, Vec<TaskRow>> = BTreeMap::new();
     for r in rows {
@@ -180,6 +193,8 @@ pub fn render(rows: Vec<TaskRow>, group_by: GroupBy, token: &str, now: String) -
         generated_at: now,
         needs_you,
         groups,
+        heartbeat: watches.0,
+        watches: watches.1,
     }
     .render()?)
 }
@@ -283,8 +298,10 @@ pub fn serve(ctx: &mut Ctx, port: Option<u16>) -> Result<()> {
                         crate::hint::annotate(&ctx.conn, &mut rows, None)?;
                         Ok(rows)
                     })
-                    .and_then(|rows| render(rows, group, &token, now))
-                {
+                    .and_then(|rows| {
+                        let panel = crate::watch::panel(&ctx.conn)?;
+                        render_with(rows, group, &token, now, panel)
+                    }) {
                     Ok(html) => respond(html.into_bytes(), 200, "text/html; charset=utf-8"),
                     Err(e) => {
                         errln!("sr ui: {e:#}");
@@ -482,6 +499,7 @@ mod tests {
             stage: None,
             stage_label: None,
             stack: None,
+            watches: Vec::new(),
         }
     }
 
