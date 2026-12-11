@@ -502,8 +502,8 @@ enum ReviewCmd {
     /// Reviewer: record the verdict. JSON: {"result":"pass|fail","findings":[{"severity":
     /// "blocker|should_fix|minor|follow_up","area":"code|plan|brief","location":"path:line",
     /// "summary":"...","detail":"..."}]}. A review fails if and only if it has a blocker or
-    /// should_fix finding: a `fail` without one, or a `pass` with one, is rejected. Rejected if
-    /// HEAD or a tracked file changed.
+    /// should_fix finding: a `fail` without one, or a `pass` with one, is rejected.
+    /// Rejected if HEAD moved; refused, with restore commands, if only tracked files changed.
     Submit {
         /// Your dispatch id, from the Orca preamble.
         #[arg(long)]
@@ -521,7 +521,8 @@ enum ValidateCmd {
     /// step of the approved plan; the gate passes only if all pass. `step_invalid` is for a step
     /// that is itself wrong, never for one the code fails; it needs evidence and may carry
     /// `observed` (what the step showed when run correctly), and it goes to the user, not the
-    /// builder. Rejected if HEAD or a tracked file changed.
+    /// builder. Rejected if HEAD moved; refused, with restore commands, if only tracked files
+    /// changed.
     Submit {
         /// Your dispatch id, from the Orca preamble.
         #[arg(long)]
