@@ -310,6 +310,19 @@ enum StackCmd {
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
+    /// Coordinator: build one squashed layer branch per member on the trunk, `sr/stack/s<id>-<name>/<k>-t-<n>`,
+    /// and give the stack task a detached worktree at the top. Nothing is pushed. Refused from a
+    /// worker, for an unready, dirty or running member, and after a push; a conflict or an empty
+    /// layer stops it with a report that `sr stack send-back` can pass to the member's builder.
+    Assemble {
+        name: String,
+        /// The message for one layer, instead of its first non-fixup commit's: `T-n=PATH`, a UTF-8
+        /// file of 1 byte to 64 KiB. Repeatable, once per task.
+        #[arg(long = "lead-message", value_name = "T-n=PATH")]
+        lead_message: Vec<String>,
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
+    },
     /// List the workspace's stacks.
     List {
         /// Stacks of every workspace.
@@ -1128,6 +1141,11 @@ fn run(cli: Cli) -> Result<()> {
                 &agent,
                 workspace.as_deref(),
             ),
+            StackCmd::Assemble {
+                name,
+                lead_message,
+                workspace,
+            } => sr::assemble::assemble_cmd(&mut ctx, &name, &lead_message, workspace.as_deref()),
             StackCmd::List {
                 all,
                 json,

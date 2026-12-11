@@ -1697,43 +1697,19 @@ fn start_steps(
         }
     };
 
-    *stage = "trust";
-    trust_everywhere(ctx, id, t.ws_id, &t.repo_path, &worktree)?;
-
-    *stage = "orca_discover_worktree";
-    let selector = format!("path:{worktree}");
-    let budget = orca::wait_budget();
-    orca::retry_until(budget, orca::is_selector_not_found, || {
-        ctx.orca
-            .json(["worktree", "show", "--worktree", selector.as_str(), "--json"])
-    })
-    .map_err(|e| {
-        if orca::is_selector_not_found(&e) {
-            e.context(format!(
-                "Orca did not pick up the worktree {worktree} within {}s; rerun `sr task start {task_ref}`",
-                budget.as_secs()
-            ))
-        } else {
-            e.context(format!("looking up {worktree} in Orca"))
-        }
-    })?;
-
-    *stage = "orca_worktree_set";
-    let display = format!("{task_ref}: {}", t.title);
-    let parent = format!("path:{}", t.ws_path);
-    orca::retry_until(budget, orca::is_selector_not_found, || {
-        ctx.orca.run([
-            "worktree",
-            "set",
-            "--worktree",
-            selector.as_str(),
-            "--parent-worktree",
-            parent.as_str(),
-            "--display-name",
-            display.as_str(),
-            "--json",
-        ])
-    })?;
+    attach_worktree(
+        ctx,
+        &Attach {
+            id,
+            ws_id: t.ws_id,
+            repo_root: &t.repo_path,
+            worktree: &worktree,
+            ws_path: &t.ws_path,
+            display: &format!("{task_ref}: {}", t.title),
+            rerun: &format!("sr task start {task_ref}"),
+        },
+        stage,
+    )?;
 
     type Prev = (
         i64,
@@ -2362,6 +2338,68 @@ fn create_worktree(
     )?;
     tx.commit()?;
     Ok((wt, branch))
+}
+
+/// What `attach_worktree` needs to know about a task's worktree.
+pub(crate) struct Attach<'a> {
+    pub id: i64,
+    pub ws_id: i64,
+    pub repo_root: &'a str,
+    pub worktree: &'a str,
+    pub ws_path: &'a str,
+    /// Orca's display name for the worktree.
+    pub display: &'a str,
+    /// The command that retries this, for the error when Orca never finds the worktree.
+    pub rerun: &'a str,
+}
+
+/// Trusts the worktree in every configured Claude account, waits for Orca to discover it and
+/// parents it under the workspace; `stage` names the step in progress for a failure event.
+pub(crate) fn attach_worktree(ctx: &Ctx, a: &Attach, stage: &mut &'static str) -> Result<()> {
+    *stage = "trust";
+    trust_everywhere(ctx, a.id, a.ws_id, a.repo_root, a.worktree)?;
+
+    *stage = "orca_discover_worktree";
+    let worktree = a.worktree;
+    let selector = format!("path:{worktree}");
+    let budget = orca::wait_budget();
+    orca::retry_until(budget, orca::is_selector_not_found, || {
+        ctx.orca.json([
+            "worktree",
+            "show",
+            "--worktree",
+            selector.as_str(),
+            "--json",
+        ])
+    })
+    .map_err(|e| {
+        if orca::is_selector_not_found(&e) {
+            e.context(format!(
+                "Orca did not pick up the worktree {worktree} within {}s; rerun `{}`",
+                budget.as_secs(),
+                a.rerun
+            ))
+        } else {
+            e.context(format!("looking up {worktree} in Orca"))
+        }
+    })?;
+
+    *stage = "orca_worktree_set";
+    let parent = format!("path:{}", a.ws_path);
+    orca::retry_until(budget, orca::is_selector_not_found, || {
+        ctx.orca.run([
+            "worktree",
+            "set",
+            "--worktree",
+            selector.as_str(),
+            "--parent-worktree",
+            parent.as_str(),
+            "--display-name",
+            a.display,
+            "--json",
+        ])
+    })?;
+    Ok(())
 }
 
 fn trust_everywhere(ctx: &Ctx, id: i64, ws_id: i64, repo_root: &str, worktree: &str) -> Result<()> {

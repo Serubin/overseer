@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::app::{self, Ctx};
 use crate::status::{self, Status};
-use crate::{decisions, flow, store};
+use crate::{assemble, decisions, flow, store};
 
 const MAX_NAME: usize = 40;
 /// Added to positions while they are rewritten, so the unique index never sees a duplicate.
@@ -170,7 +170,7 @@ fn state_of(conn: &Connection, stack: &Stack) -> Result<&'static str> {
 }
 
 /// Layer members in position order.
-fn layer_members(conn: &Connection, stack_id: i64) -> Result<Vec<i64>> {
+pub(crate) fn layer_members(conn: &Connection, stack_id: i64) -> Result<Vec<i64>> {
     Ok(conn
         .prepare(
             "SELECT task_id FROM stack_member WHERE stack_id = ?1 AND position IS NOT NULL
@@ -278,7 +278,7 @@ fn git_answer(repo: &Path, args: &[&str]) -> Result<(i32, String)> {
     }
 }
 
-fn branch_tip(repo: &Path, branch: &str) -> Result<Option<String>> {
+pub(crate) fn branch_tip(repo: &Path, branch: &str) -> Result<Option<String>> {
     let rev = format!("refs/heads/{branch}^{{commit}}");
     let out = Command::new("git")
         .arg("-C")
@@ -390,13 +390,13 @@ fn check_order(
 
 // ---- commands ------------------------------------------------------------------------------
 
-struct Where {
-    ws: i64,
-    repo: std::path::PathBuf,
-    default_base: String,
+pub(crate) struct Where {
+    pub ws: i64,
+    pub repo: std::path::PathBuf,
+    pub default_base: String,
 }
 
-fn locate(ctx: &Ctx, workspace: Option<&str>) -> Result<Where> {
+pub(crate) fn locate(ctx: &Ctx, workspace: Option<&str>) -> Result<Where> {
     let ws = app::resolve_workspace(&ctx.conn, workspace)?;
     let (repo, default_base): (String, String) = ctx.conn.query_row(
         "SELECT r.path, r.default_base FROM workspace w JOIN repo r ON r.id = w.repo_id
@@ -411,7 +411,7 @@ fn locate(ctx: &Ctx, workspace: Option<&str>) -> Result<Where> {
     })
 }
 
-fn refuse_worker(ctx: &Ctx, what: &str) -> Result<()> {
+pub(crate) fn refuse_worker(ctx: &Ctx, what: &str) -> Result<()> {
     if let Some(why) = flow::worker_context(&ctx.conn)? {
         bail!(
             "refusing `{what}`: {why}. Stack membership is the coordinator's; a worker never \
@@ -421,7 +421,7 @@ fn refuse_worker(ctx: &Ctx, what: &str) -> Result<()> {
     Ok(())
 }
 
-fn require_stack(conn: &Connection, ws: i64, name: &str) -> Result<Stack> {
+pub(crate) fn require_stack(conn: &Connection, ws: i64, name: &str) -> Result<Stack> {
     find(conn, ws, name)?.with_context(|| {
         format!("no stack {name} in this workspace; create it with `sr stack add {name} T-n...`")
     })
@@ -981,7 +981,7 @@ pub fn cancel_member(
 const MAX_NOTE_BYTES: usize = crate::pipeline::MAX_REPORT_BYTES;
 
 /// A send-back's note or report: non-blank and at most 64 KiB.
-fn check_text(text: &str, what: &str) -> Result<()> {
+pub(crate) fn check_text(text: &str, what: &str) -> Result<()> {
     if text.trim().is_empty() {
         bail!("the {what} is empty");
     }
@@ -995,21 +995,26 @@ fn check_text(text: &str, what: &str) -> Result<()> {
 }
 
 fn read_note(path: &Path) -> Result<String> {
+    read_text(path, "note")
+}
+
+/// A UTF-8 regular file of 1 byte to 64 KiB, non-blank; `what` names it in errors.
+pub(crate) fn read_text(path: &Path, what: &str) -> Result<String> {
     let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
     if !meta.is_file() {
         bail!("{} is not a regular file", path.display());
     }
     if meta.len() > MAX_NOTE_BYTES as u64 {
         bail!(
-            "the note is {} bytes; the limit is {MAX_NOTE_BYTES}",
+            "the {what} is {} bytes; the limit is {MAX_NOTE_BYTES}",
             meta.len()
         );
     }
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let note = String::from_utf8(bytes)
-        .map_err(|_| anyhow::anyhow!("the note {} is not valid UTF-8", path.display()))?;
-    check_text(&note, "note")?;
-    Ok(note)
+    let text = String::from_utf8(bytes)
+        .map_err(|_| anyhow::anyhow!("the {what} {} is not valid UTF-8", path.display()))?;
+    check_text(&text, what)?;
+    Ok(text)
 }
 
 /// `sr stack send-back`.
@@ -1027,7 +1032,8 @@ pub fn send_back_cmd(
     let stack = require_stack(&ctx.conn, w.ws, name)?;
     require_changeable(&ctx.conn, &stack, false, "sr stack send-back")?;
     let note = read_note(file)?;
-    send_back(ctx, &stack, id, &note, None, agent)
+    let report = assemble::stop_report_for(&ctx.conn, &stack, id)?;
+    send_back(ctx, &stack, id, &note, report.as_deref(), agent)
 }
 
 /// Sends `task`, a build or debug member of `stack` at `awaiting_assembly`, back to its builder
@@ -1282,6 +1288,8 @@ struct ShowJson {
     stack_task: String,
     state: &'static str,
     assembled: bool,
+    /// The latest complete assembly; `None` until one completes.
+    assembly: Option<assemble::AssemblyJson>,
     pushed: bool,
     members: Vec<MemberJson>,
 }
@@ -1326,12 +1334,19 @@ pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> R
         params![stack.workspace_id],
         |r| r.get(0),
     )?;
+    match assemble::resolve_pending(&mut ctx.conn, &w.repo, &stack) {
+        Ok(assemble::Pending::Nothing) => {}
+        Ok(assemble::Pending::Adopted(n)) => errln!(
+            "sr: assembly {n} of stack {name} was interrupted; sr finished it with the shas it              had recorded"
+        ),
+        Ok(assemble::Pending::Abandoned(text)) => errln!("sr: warning: {text}"),
+        Err(e) => {
+            errln!("sr: warning: a pending assembly of stack {name} could not be resolved: {e:#}")
+        }
+    }
     let state = state_of(&ctx.conn, &stack)?;
-    let assembled: bool = ctx.conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM stack_assembly WHERE stack_id = ?1 AND state = 'complete')",
-        params![stack.id],
-        |r| r.get(0),
-    )?;
+    let complete = assemble::latest_complete(&ctx.conn, stack.id)?;
+    let assembled = complete.is_some();
     let pushed = is_pushed(&ctx.conn, stack.id)?;
     let layers = layer_members(&ctx.conn, stack.id)?;
     let mut members = Vec::new();
@@ -1400,6 +1415,7 @@ pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> R
         stack_task: format!("T-{}", stack.carrier),
         state,
         assembled,
+        assembly: complete.as_ref().map(assemble::AssemblyJson::from),
         pushed,
         members,
     };
@@ -1407,14 +1423,17 @@ pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> R
         outln!("{}", serde_json::to_string_pretty(&doc)?);
         return Ok(());
     }
+    let assembled = match &complete {
+        Some(c) => format!("yes (assembly {}, top {})", c.n, assemble::short(c.top())),
+        None => "no".to_owned(),
+    };
     outln!(
-        "{}  s{}  trunk {}  stack task {}  state {}  assembled: {}",
+        "{}  s{}  trunk {}  stack task {}  state {}  assembled: {assembled}",
         doc.name,
         doc.id,
         doc.trunk,
         doc.stack_task,
         doc.state,
-        if doc.assembled { "yes" } else { "no" }
     );
     if doc.members.is_empty() {
         outln!(

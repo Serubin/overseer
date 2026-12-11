@@ -1737,7 +1737,7 @@ pub fn unlanded(repo: &Path, base: &str, tip: &str) -> Result<Option<String>> {
              repo's merge drivers"
         )));
     }
-    let merged = scratch.merge_tree(&base_sha, &tip_sha)?;
+    let merged = scratch.merge_tree(&base_sha, &tip_sha, None)?;
     let (_, base_tree) = scratch.git(&["rev-parse", &format!("{base_sha}^{{tree}}")], &[0])?;
     if merged.as_deref() == Some(base_tree.as_str()) {
         return Ok(None);
@@ -1765,7 +1765,7 @@ pub(crate) fn raw_commit(repo: &Path, rev: &str) -> Result<String> {
 }
 
 /// Whether `git --version` output is at least 2.40, the first with `--attr-source`.
-fn supports_isolated_merge(version: &str) -> bool {
+pub(crate) fn supports_isolated_merge(version: &str) -> bool {
     let mut nums = version
         .trim_start_matches("git version ")
         .split(['.', ' '])
@@ -1776,16 +1776,47 @@ fn supports_isolated_merge(version: &str) -> bool {
     }
 }
 
-/// A fresh bare repo borrowing `repo`'s objects through alternates: no refs, replace refs,
-/// grafts, shallow file, commit-graph, config, merge driver or attribute (`.gitattributes`,
-/// `info/attributes`, global or system) of `repo` applies, but its objects are trusted as stored.
+/// A fresh bare repo: no refs, replace refs, grafts, shallow file, commit-graph, config, merge
+/// driver or attribute (`.gitattributes`, `info/attributes`, global or system) of `repo`
+/// applies, but its objects are trusted as stored. `new` borrows them through alternates and
+/// writes into a tempdir that goes with it; `writing` stores new objects in `repo` itself.
 pub(crate) struct Scratch {
     dir: tempfile::TempDir,
+    /// `repo`'s object directory when this scratch writes into it.
+    objects: Option<String>,
+}
+
+/// What `merge-tree --write-tree` made of two commits.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Merged {
+    Clean(String),
+    /// The paths git reports as conflicted, exactly as git printed them.
+    Conflict(Vec<String>),
 }
 
 impl Scratch {
     pub(crate) fn new(repo: &Path) -> Result<Self> {
-        let objects = git::run(
+        let objects = Self::common_objects(repo)?;
+        let scratch = Self::init(repo)?;
+        std::fs::write(
+            scratch.dir.path().join("objects/info/alternates"),
+            format!("{objects}\n"),
+        )
+        .context("writing the scratch repo's alternates")?;
+        Ok(scratch)
+    }
+
+    /// Like `new`, but objects git writes (trees, commits) land in `repo`'s own object
+    /// directory, where refs can point at them.
+    pub(crate) fn writing(repo: &Path) -> Result<Self> {
+        let objects = Self::common_objects(repo)?;
+        let mut scratch = Self::init(repo)?;
+        scratch.objects = Some(objects);
+        Ok(scratch)
+    }
+
+    fn common_objects(repo: &Path) -> Result<String> {
+        git::run(
             repo,
             &[
                 "rev-parse",
@@ -1793,10 +1824,14 @@ impl Scratch {
                 "--git-path",
                 "objects",
             ],
-        )?;
+        )
+    }
+
+    fn init(repo: &Path) -> Result<Self> {
         let format = git::run(repo, &["rev-parse", "--show-object-format"])?;
         let scratch = Scratch {
             dir: tempfile::tempdir().context("creating a scratch repo")?,
+            objects: None,
         };
         scratch.git(
             &[
@@ -1807,29 +1842,65 @@ impl Scratch {
             ],
             &[0],
         )?;
-        std::fs::write(
-            scratch.dir.path().join("objects/info/alternates"),
-            format!("{objects}\n"),
-        )
-        .context("writing the scratch repo's alternates")?;
         Ok(scratch)
+    }
+
+    fn command(&self) -> std::process::Command {
+        let mut cmd = clean_git_env(std::process::Command::new("git"));
+        cmd.arg("-C").arg(self.dir.path()).args([
+            "--no-replace-objects",
+            "-c",
+            "core.attributesFile=/dev/null",
+            "-c",
+            "core.commitGraph=false",
+        ]);
+        if let Some(objects) = &self.objects {
+            cmd.env("GIT_OBJECT_DIRECTORY", objects);
+        }
+        cmd
     }
 
     /// Runs git in the scratch repo; an exit code outside `ok` is an error.
     pub(crate) fn git(&self, args: &[&str], ok: &[i32]) -> Result<(i32, String)> {
-        let out = clean_git_env(std::process::Command::new("git"))
-            .arg("-C")
-            .arg(self.dir.path())
-            .args([
-                "--no-replace-objects",
-                "-c",
-                "core.attributesFile=/dev/null",
-                "-c",
-                "core.commitGraph=false",
-            ])
-            .args(args)
-            .output()
+        let (code, out) = self.git_raw(args, &[], None, ok)?;
+        Ok((code, out.trim().to_owned()))
+    }
+
+    /// Like `git`, with extra environment and stdin, returning stdout untrimmed.
+    pub(crate) fn git_raw(
+        &self,
+        args: &[&str],
+        env: &[(&str, &str)],
+        stdin: Option<&[u8]>,
+        ok: &[i32],
+    ) -> Result<(i32, String)> {
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let mut cmd = self.command();
+        cmd.args(args).envs(env.iter().copied());
+        cmd.stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
             .with_context(|| format!("running git {}", args.join(" ")))?;
+        let writer = stdin.map(|bytes| {
+            let mut pipe = child.stdin.take().expect("piped stdin");
+            let bytes = bytes.to_vec();
+            std::thread::spawn(move || {
+                let _ = pipe.write_all(&bytes);
+            })
+        });
+        let out = child
+            .wait_with_output()
+            .with_context(|| format!("running git {}", args.join(" ")))?;
+        if let Some(w) = writer {
+            let _ = w.join();
+        }
         let code = out.status.code().unwrap_or(-1);
         if !ok.contains(&code) {
             bail!(
@@ -1838,24 +1909,63 @@ impl Scratch {
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        Ok((code, String::from_utf8_lossy(&out.stdout).trim().to_owned()))
+        Ok((code, String::from_utf8_lossy(&out.stdout).into_owned()))
     }
 
-    /// The tree of a clean merge of `tip` into `base`, or `None` on conflict.
-    fn merge_tree(&self, base: &str, tip: &str) -> Result<Option<String>> {
-        let (_, empty) = self.git(&["hash-object", "-w", "-t", "tree", "/dev/null"], &[0])?;
-        let (code, out) = self.git(
-            &[
-                &format!("--attr-source={empty}"),
-                "merge-tree",
-                "--write-tree",
-                "--no-messages",
-                base,
-                tip,
-            ],
-            &[0, 1],
-        )?;
+    fn empty_tree(&self) -> Result<String> {
+        Ok(self
+            .git(&["hash-object", "-w", "-t", "tree", "/dev/null"], &[0])?
+            .1)
+    }
+
+    /// The tree of a clean merge of `theirs` into `ours` (three-way from `merge_base`, else
+    /// git's own choice), or `None` on conflict.
+    pub(crate) fn merge_tree(
+        &self,
+        ours: &str,
+        theirs: &str,
+        merge_base: Option<&str>,
+    ) -> Result<Option<String>> {
+        let empty = self.empty_tree()?;
+        let attr = format!("--attr-source={empty}");
+        let mut args = vec![attr.as_str(), "merge-tree", "--write-tree", "--no-messages"];
+        let base = merge_base.map(|b| format!("--merge-base={b}"));
+        args.extend(base.as_deref());
+        args.extend(["--end-of-options", ours, theirs]);
+        let (code, out) = self.git(&args, &[0, 1])?;
         Ok((code == 0).then(|| out.lines().next().unwrap_or_default().to_owned()))
+    }
+
+    /// `merge_tree`, naming the conflicted paths: `-z --name-only` is NUL-separated, so a path
+    /// holding a newline cannot pass for two.
+    pub(crate) fn merge_tree_report(
+        &self,
+        ours: &str,
+        theirs: &str,
+        merge_base: Option<&str>,
+    ) -> Result<Merged> {
+        let empty = self.empty_tree()?;
+        let attr = format!("--attr-source={empty}");
+        let mut args = vec![
+            attr.as_str(),
+            "merge-tree",
+            "--write-tree",
+            "-z",
+            "--name-only",
+            "--no-messages",
+        ];
+        let base = merge_base.map(|b| format!("--merge-base={b}"));
+        args.extend(base.as_deref());
+        args.extend(["--end-of-options", ours, theirs]);
+        let (code, out) = self.git_raw(&args, &[], None, &[0, 1])?;
+        let mut parts = out.split('\0');
+        let tree = parts.next().unwrap_or_default().to_owned();
+        if code == 0 {
+            return Ok(Merged::Clean(tree));
+        }
+        Ok(Merged::Conflict(
+            parts.filter(|p| !p.is_empty()).map(str::to_owned).collect(),
+        ))
     }
 }
 
@@ -2404,6 +2514,109 @@ mod tests {
             unlanded(dir.path(), "refs/heads/main", "sr/t-1").unwrap(),
             None
         );
+    }
+
+    /// `main` has `f`; `low` changes `f` (a review fix) and `up` branched from `main`, so a
+    /// merge of `up` into `low` with `main` as the base applies only `up`'s own change.
+    fn layered_repo() -> (tempfile::TempDir, String, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_in(repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("f"), "a\n").unwrap();
+        git_in(repo, &["add", "f"]);
+        git_in(repo, &["commit", "-q", "-m", "one"]);
+        git_in(repo, &["checkout", "-q", "-b", "low"]);
+        std::fs::write(repo.join("f"), "low\n").unwrap();
+        git_in(repo, &["commit", "-q", "-am", "low"]);
+        git_in(repo, &["checkout", "-q", "-b", "up", "main"]);
+        std::fs::write(repo.join("g"), "up\n").unwrap();
+        git_in(repo, &["add", "g"]);
+        git_in(repo, &["commit", "-q", "-m", "up"]);
+        let rev = |r: &str| git_in(repo, &["rev-parse", r]);
+        let (main, low, up) = (rev("main"), rev("low"), rev("up"));
+        (dir, main, low, up)
+    }
+
+    #[test]
+    fn merge_tree_with_merge_base_applies_only_the_tip_range() {
+        let (dir, main, low, up) = layered_repo();
+        let repo = dir.path();
+        let s = Scratch::new(repo).unwrap();
+        let tree = s.merge_tree(&low, &up, Some(&main)).unwrap().unwrap();
+        let listing = s.git(&["ls-tree", "--name-only", &tree], &[0]).unwrap().1;
+        assert_eq!(listing, "f\ng");
+        let f = s.git(&["show", &format!("{tree}:f")], &[0]).unwrap().1;
+        assert_eq!(f, "low", "the lower layer's change to f is kept");
+        // Without the base git picks the merge base itself: here the same commit, same tree.
+        assert_eq!(s.merge_tree(&low, &up, None).unwrap(), Some(tree.clone()));
+        // `other` and `low` both changed `f` since `main`, so the explicit base shows a conflict.
+        git_in(repo, &["checkout", "-q", "-b", "other", "main"]);
+        std::fs::write(repo.join("f"), "other\n").unwrap();
+        git_in(repo, &["commit", "-q", "-am", "other"]);
+        let other = git_in(repo, &["rev-parse", "other"]);
+        assert_eq!(s.merge_tree(&low, &other, Some(&main)).unwrap(), None);
+        assert!(s.merge_tree(&low, &up, Some("not-a-commit")).is_err());
+    }
+
+    #[test]
+    fn writing_scratch_puts_objects_in_the_real_repo() {
+        let (dir, main, low, up) = layered_repo();
+        let repo = dir.path();
+        let tree = {
+            let s = Scratch::writing(repo).unwrap();
+            s.merge_tree(&low, &up, Some(&main)).unwrap().unwrap()
+        };
+        // The scratch repo is gone; the tree it wrote is in the real repo.
+        assert_eq!(git_in(repo, &["cat-file", "-t", &tree]), "tree");
+        // A read-only scratch leaves nothing behind.
+        let before = git_in(repo, &["count-objects", "-v"]);
+        let s = Scratch::new(repo).unwrap();
+        let again = s.merge_tree(&up, &low, Some(&main)).unwrap().unwrap();
+        drop(s);
+        assert_eq!(git_in(repo, &["count-objects", "-v"]), before);
+        assert_eq!(git_in(repo, &["cat-file", "-t", &again]), "tree");
+        // The repo's config and attributes still do not apply in a writing scratch.
+        git_in(repo, &["config", "merge.evil.driver", "touch pwned; false"]);
+        std::fs::write(repo.join(".git/info/attributes"), "* merge=evil\n").unwrap();
+        let s = Scratch::writing(repo).unwrap();
+        assert!(s.merge_tree(&low, &up, Some(&main)).unwrap().is_some());
+        assert!(!repo.join("pwned").exists());
+    }
+
+    #[test]
+    fn merge_tree_report_lists_conflicted_paths_nul_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_in(repo, &["init", "-q", "-b", "main"]);
+        let tricky = "g\nh";
+        for f in ["f", tricky] {
+            std::fs::write(repo.join(f), "a\n").unwrap();
+        }
+        git_in(repo, &["add", "."]);
+        git_in(repo, &["commit", "-q", "-m", "base"]);
+        let base = git_in(repo, &["rev-parse", "HEAD"]);
+        for (branch, text) in [("l", "left\n"), ("r", "right\n")] {
+            git_in(repo, &["checkout", "-q", "-b", branch, &base]);
+            for f in ["f", tricky] {
+                std::fs::write(repo.join(f), text).unwrap();
+            }
+            git_in(repo, &["commit", "-q", "-am", branch]);
+        }
+        let (l, r) = (
+            git_in(repo, &["rev-parse", "l"]),
+            git_in(repo, &["rev-parse", "r"]),
+        );
+        let s = Scratch::new(repo).unwrap();
+        let got = s.merge_tree_report(&l, &r, Some(&base)).unwrap();
+        let Merged::Conflict(paths) = got else {
+            panic!("{got:?}");
+        };
+        assert_eq!(paths, ["f", "g\nh"], "one entry per path, newline kept");
+        // Clean merges report the tree.
+        let Merged::Clean(tree) = s.merge_tree_report(&l, &l, Some(&base)).unwrap() else {
+            panic!("expected a clean merge");
+        };
+        assert_eq!(tree, git_in(repo, &["rev-parse", "l^{tree}"]));
     }
 
     /// `main` gains `h` and `sr/t-1` adds `g`, so the branch has not landed.
