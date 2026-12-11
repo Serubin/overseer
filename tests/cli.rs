@@ -18843,3 +18843,45 @@ fn tasks_outside_stacks_done_and_cleanup_unchanged() {
         "{err}"
     );
 }
+
+#[test]
+fn stack_cleanup_failure_hints_keep_the_users_keep_remote_choice() {
+    let env = setup(true);
+    let _p = pushed_stack(&env, "merged");
+    let out = env.sr_in(&env.repo, &["task", "done", "T-3"], &[]);
+    assert_eq!(status_of(&env, "T-3"), "done", "{out:?}");
+    // Origin becomes unreachable, so the layers step fails and says how to retry.
+    fs::rename(env.root.join("origin.git"), env.root.join("origin.gone")).unwrap();
+    let err = refused(&gh_sr(&env, &["task", "cleanup", "T-3", "--keep-remote"]));
+    assert!(err.contains("`sr task cleanup T-3 --keep-remote`"), "{err}");
+    let err = refused(&gh_sr(&env, &["stack", "cleanup", "s", "--keep-remote"]));
+    assert!(err.contains("`sr task cleanup T-3 --keep-remote`"), "{err}");
+    // Without the flag the user asked for the remote step, and the hint says no more than that.
+    let err = refused(&gh_sr(&env, &["task", "cleanup", "T-3"]));
+    assert!(!err.contains("--keep-remote"), "{err}");
+}
+
+#[test]
+fn stack_task_cleanup_hints_never_name_a_bare_retry() {
+    let env = setup(false);
+    misc_stack(&env, 2);
+    env.sr(&["stack", "assemble", "s"]);
+    // The stack worktree and another one vanish by hand, so git lists both as prunable.
+    fs::remove_dir_all(wt_of(&env, 3)).unwrap();
+    git(
+        &env.repo,
+        &["worktree", "add", "-q", "--detach", "stray", "HEAD"],
+    );
+    fs::remove_dir_all(env.repo.join("stray")).unwrap();
+    let out = env.sr_in(&env.repo, &["task", "cancel", "T-3"], &[]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains("then `sr task cleanup --keep-remote`"),
+        "{text}"
+    );
+    assert!(!text.contains("`sr task cleanup`"), "{text}");
+}

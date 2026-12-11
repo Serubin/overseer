@@ -1255,7 +1255,10 @@ pub fn task_cleanup(ctx: &mut Ctx, task: &str, args: CleanupArgs) -> Result<()> 
         bail!(
             "cleanup of T-{id} failed at {}; {}",
             report.failed.join(", "),
-            report.next_step(&format!("sr task cleanup T-{id}{confirm}"))
+            report.next_step(&format!(
+                "sr task cleanup T-{id}{}{confirm}",
+                cleanup::keep_remote(is_stack && args.keep_remote)
+            ))
         );
     }
     Ok(())

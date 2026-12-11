@@ -461,7 +461,7 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
     } else if let Err(e) = Path::new(&worktree).try_exists() {
         (Outcome::Failed, unknown(&e))
     } else if !Path::new(&worktree).exists() {
-        gone_worktree(repo, &worktree)
+        gone_worktree(repo, &worktree, keep_remote(opts.stack_task))
     } else {
         match &gate {
             Err(h) => {
@@ -749,7 +749,7 @@ pub fn kept_on_request(conn: &Connection, id: i64) -> Result<bool> {
 
 /// A worktree whose directory is gone: drops git's stale registration of it when it is the only
 /// one stale, so its branch no longer looks checked out there.
-fn gone_worktree(repo: &Path, worktree: &str) -> (Outcome, String) {
+fn gone_worktree(repo: &Path, worktree: &str, retry_flags: &str) -> (Outcome, String) {
     let gone = format!("{worktree} is already gone");
     let Ok(list) = git::run(repo, &["worktree", "list", "--porcelain"]) else {
         return (Outcome::Skipped, gone);
@@ -784,7 +784,7 @@ fn gone_worktree(repo: &Path, worktree: &str) -> (Outcome, String) {
             format!(
                 "{gone}, but git still lists it as prunable; not pruned because `git worktree \
                  prune` would also drop {}; run it yourself to clear them, then \
-                 `sr task cleanup`",
+                 `sr task cleanup{retry_flags}`",
                 others.join(", ")
             ),
         );
@@ -805,7 +805,7 @@ fn gone_worktree(repo: &Path, worktree: &str) -> (Outcome, String) {
                 Outcome::Skipped,
                 format!(
                     "{gone}, but `git worktree prune` would drop {n} registrations, not just \
-                     this one; run it yourself, then `sr task cleanup`"
+                     this one; run it yourself, then `sr task cleanup{retry_flags}`"
                 ),
             );
         }
@@ -1330,7 +1330,8 @@ fn release_reported(
     let held = |what: String| {
         format!(
             "worker {dispatch} reported {outcome} but {what}; close its terminal or wait for \
-             Orca's auto-release, then rerun `sr task cleanup T-{id}`"
+             Orca's auto-release, then rerun `sr task cleanup T-{id}{}`",
+            keep_remote(opts.stack_task)
         )
     };
     let res = orca.json_by(
