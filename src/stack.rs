@@ -935,6 +935,8 @@ pub fn plan_cancel(conn: &Connection, task: i64) -> Result<Option<CancelPlan>> {
         params![task],
         |r| r.get(0),
     )?;
+    // Read before the git checks, so a member added meanwhile fails the transaction's re-check.
+    let layers = layer_members(conn, m.stack.id)?;
     let deps = if m.position.is_some() {
         dependents(conn, Path::new(&repo), &m.stack, task)?
     } else {
@@ -954,7 +956,7 @@ pub fn plan_cancel(conn: &Connection, task: i64) -> Result<Option<CancelPlan>> {
         );
     }
     Ok(Some(CancelPlan {
-        layers: layer_members(conn, m.stack.id)?,
+        layers,
         stack: m.stack,
     }))
 }
