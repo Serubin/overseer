@@ -27,6 +27,7 @@ const IN_PROGRESS: [&str; 6] = [
     "BISECT_LOG",
 ];
 
+#[derive(Clone)]
 pub struct Options {
     pub keep_worktree: bool,
     /// False when Orca could not be read, so running workers cannot be ruled out.
@@ -47,6 +48,9 @@ pub struct Options {
     /// Delete a stack task's merged layer branches on origin (D-28); set only by an explicit
     /// `sr stack cleanup` or `sr task cleanup` of the stack task, never with `--keep-remote`.
     pub remote_layers: bool,
+    /// Set by `run_with` for a stack task, so retry hints keep its origin branches (callers
+    /// pass false).
+    pub stack_task: bool,
 }
 
 /// One lazily-made `/proc` scan, shared by clones.
@@ -325,6 +329,9 @@ pub fn run_with(
     opts: &Options,
     gate: Option<Gate>,
 ) -> Report {
+    let mut stacked = opts.clone();
+    stacked.stack_task = crate::flow::is_stack_task(conn, id).unwrap_or(false);
+    let opts = &stacked;
     let step = Step {
         conn,
         task_id: id,
@@ -1180,7 +1187,15 @@ fn rerun_plain(id: i64, opts: &Options) -> String {
         .rerun_workspace
         .as_deref()
         .map_or_else(String::new, |w| format!(" --confirm-workspace {w}"));
-    format!("sr task cleanup T-{id}{confirm}")
+    format!(
+        "sr task cleanup T-{id}{}{confirm}",
+        keep_remote(opts.stack_task)
+    )
+}
+
+/// A retry of a stack task's cleanup must not delete branches on origin unasked.
+pub(crate) fn keep_remote(stack_task: bool) -> &'static str {
+    if stack_task { " --keep-remote" } else { "" }
 }
 
 /// `sr task cleanup T-<id> --worker-ended[ --confirm-workspace <w>]`, for a hint.
@@ -1189,7 +1204,10 @@ fn rerun_worker_ended(id: i64, opts: &Options) -> String {
         .rerun_workspace
         .as_deref()
         .map_or_else(String::new, |w| format!(" --confirm-workspace {w}"));
-    format!("sr task cleanup T-{id} --worker-ended{confirm}")
+    format!(
+        "sr task cleanup T-{id} --worker-ended{}{confirm}",
+        keep_remote(opts.stack_task)
+    )
 }
 
 /// What the terminal's state and the process probe say about whether a worker ended.
@@ -2450,6 +2468,31 @@ mod tests {
 
     fn state_of(json: &str) -> TerminalState {
         terminal_state_of(&serde_json::from_str::<serde_json::Value>(json).unwrap())
+    }
+
+    #[test]
+    fn a_stack_tasks_retry_hints_keep_its_branches_on_origin() {
+        let opts = |stack_task| Options {
+            keep_worktree: false,
+            orca_state_fresh: true,
+            worker_ended: false,
+            rerun_workspace: None,
+            deadline: None,
+            to_stderr: false,
+            expect_tip: None,
+            scan: Default::default(),
+            remote_layers: false,
+            stack_task,
+        };
+        assert_eq!(
+            rerun_plain(3, &opts(true)),
+            "sr task cleanup T-3 --keep-remote"
+        );
+        assert_eq!(rerun_plain(3, &opts(false)), "sr task cleanup T-3");
+        assert_eq!(
+            rerun_worker_ended(3, &opts(true)),
+            "sr task cleanup T-3 --worker-ended --keep-remote"
+        );
     }
 
     #[test]

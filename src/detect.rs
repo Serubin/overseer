@@ -139,6 +139,7 @@ fn try_run(
                     expect_tip: validated,
                     scan: Default::default(),
                     remote_layers: false,
+                    stack_task: false,
                 },
                 Some(gate),
             );

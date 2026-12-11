@@ -1078,6 +1078,7 @@ fn close_out(
             expect_tip: None,
             scan: Default::default(),
             remote_layers: false,
+            stack_task: false,
         },
     );
     if !report.failed.is_empty() {

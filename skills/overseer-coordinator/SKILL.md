@@ -104,7 +104,7 @@ sr task show T-3        # brief, questions, worker state, recent events; --json 
 sr task start T-3       # worktree + trust + Orca worker; --agent, --base, --base-local, --after T-n, --fresh, --model, --effort
 sr task done T-3 --reason "merged #42"
 sr task cancel T-3 --reason "superseded by T-5"   # both take --keep-worktree, --worker-ended
-sr task cleanup T-3     # retry cleanup on a done or canceled task; same flags
+sr task cleanup T-3     # retry cleanup on a done or canceled task; same flags (a stack task: add --keep-remote, see item 12)
 sr task cleanup --all   # every done or canceled task of this workspace with something left
 sr task sweep [--apply] # open tasks whose PRs merged or closed, or whose work landed
 ```
@@ -185,7 +185,9 @@ errored (`failed`: Orca or `gh` unreachable, a fetch that failed or timed out, a
 done-when, a terminal Orca would not release) makes `sr task done`, `sr task cancel` and
 `sr task cleanup` exit non-zero after every step has run. A non-zero `done` or `cancel` still
 closed the task, and its message names the failed step: fix the cause, then run
-`sr task cleanup T-3`. Never run `done` or `cancel` again to retry cleanup.
+`sr task cleanup T-3`. Never run `done` or `cancel` again to retry cleanup. For a stack task, retry
+with `--keep-remote`: without it the retry deletes branches on origin, which item 12 allows only on the
+user's go-ahead.
 
 **Merged PRs and kept worktrees.** `sr task list` ends with `3 kept worktrees can now be
 cleaned up: run sr task cleanup --all` and marks those tasks `CLEAN`; run it (add

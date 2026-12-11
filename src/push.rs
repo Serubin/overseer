@@ -1638,6 +1638,7 @@ fn close_and_clean(ctx: &mut Ctx, closed: &[i64]) {
                 expect_tip: None,
                 scan: scan.clone(),
                 remote_layers: false,
+                stack_task: false,
             },
         );
         if !report.failed.is_empty() {

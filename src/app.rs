@@ -1164,6 +1164,7 @@ pub fn task_finish(
             expect_tip: None,
             scan: Default::default(),
             remote_layers: false,
+            stack_task: false,
         },
     );
     if kind == "done"
@@ -1179,7 +1180,10 @@ pub fn task_finish(
         bail!(
             "T-{id} is {kind}, but cleanup failed at {}; {}",
             report.failed.join(", "),
-            report.next_step(&format!("sr task cleanup T-{id}{confirm}"))
+            report.next_step(&format!(
+                "sr task cleanup T-{id}{}{confirm}",
+                cleanup::keep_remote(is_stack)
+            ))
         );
     }
     Ok(())
@@ -1244,6 +1248,7 @@ pub fn task_cleanup(ctx: &mut Ctx, task: &str, args: CleanupArgs) -> Result<()> 
             expect_tip: None,
             scan: Default::default(),
             remote_layers: is_stack && !args.keep_remote,
+            stack_task: false,
         },
     );
     if !report.failed.is_empty() {
@@ -1282,7 +1287,8 @@ pub fn task_cleanup_all(ctx: &mut Ctx, confirm: Option<&str>) -> Result<()> {
             kept.push((
                 id,
                 format!(
-                    "kept on request (--keep-worktree); run `sr task cleanup T-{id}` to remove it"
+                    "kept on request (--keep-worktree); run `sr task cleanup T-{id}{}` to remove it",
+                    cleanup::keep_remote(flow::is_stack_task(&ctx.conn, id)?)
                 ),
             ));
             continue;
@@ -1313,6 +1319,7 @@ pub fn task_cleanup_all(ctx: &mut Ctx, confirm: Option<&str>) -> Result<()> {
                 expect_tip: None,
                 scan: scan.clone(),
                 remote_layers: false,
+                stack_task: false,
             },
         );
         if !report.failed.is_empty() {
