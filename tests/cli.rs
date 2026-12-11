@@ -14386,6 +14386,11 @@ fn stack_a_deleted_member_branch_fails_closed() {
     assert!(err.contains("sr/t-1 no longer exists"), "{err}");
     assert!(err.contains("take T-1 out of the stack first"), "{err}");
     assert_eq!(stack_order(&env, "s"), ["T-1", "T-2"]);
+    // The way out the error names works: the branchless member can leave, then the rest.
+    env.sr(&["stack", "remove", "s", "T-1"]);
+    assert_eq!(stack_order(&env, "s"), ["T-2"]);
+    env.sr(&["stack", "remove", "s", "T-2"]);
+    assert!(stack_order(&env, "s").is_empty());
 }
 
 #[test]
@@ -14497,4 +14502,53 @@ fn stack_layers_are_fixed_once_pushed() {
     assert_eq!(env.task("T-4")["task"]["status"], "todo");
     assert_eq!(stack_json(&env, "s")["pushed"], true);
     assert_eq!(stack_json(&env, "s")["assembled"], true);
+}
+
+#[test]
+fn stack_list_and_show_stay_local() {
+    let env = setup(true);
+    env.init();
+    add_tasks(&env, 2);
+    env.sr(&["stack", "add", "s", "T-1", "T-2"]);
+    env.sr(&["task", "start", "T-1"]);
+    let marks = env.root.join("network-marks");
+    let probe = |name: &str| {
+        let bin = env.root.join(name);
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\necho \"{name} $*\" >> '{}'\nexit 1\n",
+                marks.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        bin.display().to_string()
+    };
+    let (gh, ssh) = (probe("probe-gh"), probe("probe-ssh"));
+    let before = env.log();
+    for args in [
+        vec!["stack", "list"],
+        vec!["stack", "list", "--all", "--json"],
+        vec!["stack", "show", "s"],
+        vec!["stack", "show", "s", "--json"],
+    ] {
+        let out = env.sr_in(
+            &env.repo,
+            &args,
+            &[
+                ("SR_GH", &gh),
+                ("SR_SSH", &ssh),
+                ("GIT_SSH_COMMAND", &ssh),
+                ("SR_DETECT_MAX", "2"),
+            ],
+        );
+        ok(&out);
+    }
+    assert!(
+        !marks.exists(),
+        "{}",
+        fs::read_to_string(&marks).unwrap_or_default()
+    );
+    assert_eq!(env.log(), before, "no Orca call either");
 }

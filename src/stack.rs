@@ -721,10 +721,12 @@ pub fn remove(ctx: &mut Ctx, name: &str, task: &str, workspace: Option<&str>) ->
     let Some(from) = members.iter().position(|t| *t == id).map(|p| p + 1) else {
         bail!("T-{id} is not a member of stack {name}");
     };
-    // A closed stack never assembles, so nothing can be built on a member in it.
-    if !is_closed(&ctx.conn, &stack)? {
+    let member = Tip::load(&ctx.conn, &w.repo, id)?;
+    // A closed stack never assembles, so nothing can be built on a member in it. A started
+    // member whose branch is gone cannot be checked, and removing it is the way out.
+    let branchless = member.started() && member.tip.is_none();
+    if !is_closed(&ctx.conn, &stack)? && !branchless {
         let refs = trunk_refs(&w.repo, &stack.trunk);
-        let member = Tip::load(&ctx.conn, &w.repo, id)?;
         let mut dependents = Vec::new();
         for other in members.iter().filter(|t| **t != id) {
             let later = Tip::load(&ctx.conn, &w.repo, *other)?;
@@ -795,7 +797,6 @@ struct ListRow {
 
 /// `sr stack list`.
 pub fn list(ctx: &mut Ctx, workspace: Option<&str>, all: bool, json: bool) -> Result<()> {
-    ctx.sync(None);
     let ws = if all {
         None
     } else {
@@ -950,7 +951,6 @@ fn load_row(conn: &Connection, task: i64) -> Result<Row> {
 
 /// `sr stack show`.
 pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> Result<()> {
-    ctx.sync(None);
     let w = locate(ctx, workspace)?;
     let stack = require_stack(&ctx.conn, w.ws, name)?;
     let ws_path: String = ctx.conn.query_row(
