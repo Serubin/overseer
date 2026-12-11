@@ -45,7 +45,7 @@ SQLite, WAL, `busy_timeout`, global at `~/.local/share/overseer/sr.db`.
 
 | Table | Contents |
 |---|---|
-| `repo` | id, path, remote, default base, `done_when` (D-13) |
+| `repo` | id, path, remote, default base, `done_when` (D-13), `gate` (the stack gate's commands, one per line; null when unset) |
 | `workspace` | Orca id (`<repo-id>::<path>`), repo, path, branch, Orca run id |
 | `task` | `T-n`, workspace, `parent_id` (cross-repo, unused), title, kind (`build`, `debug`, `misc`, `doc`, `stack`), brief, worktree, branch, `start_sha`, PR url |
 | `done_probe` | latest automatic done check per task; a throttle cache (D-13) |
@@ -61,6 +61,7 @@ SQLite, WAL, `busy_timeout`, global at `~/.local/share/overseer/sr.db`.
 | `stack` | id, workspace, name (unique per workspace, `[a-z0-9][a-z0-9-]{0,39}`), trunk, `carrier_task_id` (the kind-`stack` task), created; never updated or deleted |
 | `stack_member` | stack, task (in at most one stack), `position` (1..n, no gaps) for a layer member, or `fixes_task_id` and `seq` for a fix of a layer; rows change as members are added, moved and removed, each change also a `stack_*` event |
 | `stack_assembly`, `stack_layer`, `stack_push` | assembly attempts (`pending`, `complete`, `abandoned`), the layer branches an assembly wrote, and approved push plans with their write-once results. `sr stack assemble` writes `stack_assembly` (an intent row `pending`, then `complete`, or `abandoned`) and one `stack_layer` row per layer (branch, sha, tree, the member tip it came from, the merge base it applied from); `stack_push` stays empty until push exists |
+| `stack_gate` | where each synthetic gate plan's commands came from: stack, the stack task's `plan` row (unique), `source` (`repo` or `file`) and the commands; append-only, and a trigger refuses a plan that is not the stack task's |
 | `stack_send_back` | a coordinator's note (and optional gate or assembly report) that sent a stack member back to its builder, with the builder attempt it started; append-only |
 | `task_chat`, `decision_mining`, `mined_decision`, `decision_edit`, `decision_snapshot` | the user's decisions mined from the coordinator chat for reviewers: chats seen per task, mining runs and their verified quotes, the user's drops and additions, and the log each review attempt was given (D-24) |
 

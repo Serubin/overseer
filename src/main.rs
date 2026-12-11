@@ -202,15 +202,28 @@ impl From<DoneWhenArg> for DoneWhen {
 #[derive(Subcommand)]
 enum RepoCmd {
     /// Change a repo setting without rerunning `sr init`.
+    #[command(group(
+        clap::ArgGroup::new("setting")
+            .required(true)
+            .multiple(true)
+            .args(["done_when", "gate", "clear_gate"])
+    ))]
     Set {
         /// When a task's work is done; pushed and pr need an origin remote.
         #[arg(long, value_enum)]
-        done_when: DoneWhenArg,
+        done_when: Option<DoneWhenArg>,
+        /// A command of the repo gate, run in order on an assembled stack's top layer once the
+        /// user approves it. Repeatable; refused from a worker.
+        #[arg(long = "gate", value_name = "COMMAND")]
+        gate: Vec<String>,
+        /// Unset the repo gate.
+        #[arg(long, conflicts_with = "gate")]
+        clear_gate: bool,
         /// Workspace path or Orca id [env: SR_WORKSPACE]
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
-    /// Show the repo's path, origin, base and done-when setting.
+    /// Show the repo's path, origin, base, done-when and gate settings.
     Show {
         #[arg(long)]
         json: bool,
@@ -320,6 +333,10 @@ enum StackCmd {
         /// file of 1 byte to 64 KiB. Repeatable, once per task.
         #[arg(long = "lead-message", value_name = "T-n=PATH")]
         lead_message: Vec<String>,
+        /// The gate for this stack: commands one per line, a UTF-8 file of 1 byte to 16 KiB.
+        /// Replaces the repo's gate for this stack from now on, and needs its own approval.
+        #[arg(long = "gate-file", value_name = "PATH")]
+        gate_file: Option<PathBuf>,
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
@@ -962,8 +979,18 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Repo(r) => match r {
             RepoCmd::Set {
                 done_when,
+                gate,
+                clear_gate,
                 workspace,
-            } => app::repo_set(&mut ctx, workspace.as_deref(), done_when.into()),
+            } => app::repo_set(
+                &mut ctx,
+                workspace.as_deref(),
+                app::RepoSet {
+                    done_when: done_when.map(Into::into),
+                    gate,
+                    clear_gate,
+                },
+            ),
             RepoCmd::Show { json, workspace } => {
                 app::repo_show(&mut ctx, workspace.as_deref(), json)
             }
@@ -1144,8 +1171,15 @@ fn run(cli: Cli) -> Result<()> {
             StackCmd::Assemble {
                 name,
                 lead_message,
+                gate_file,
                 workspace,
-            } => sr::assemble::assemble_cmd(&mut ctx, &name, &lead_message, workspace.as_deref()),
+            } => sr::assemble::assemble_cmd(
+                &mut ctx,
+                &name,
+                &lead_message,
+                gate_file.as_deref(),
+                workspace.as_deref(),
+            ),
             StackCmd::List {
                 all,
                 json,

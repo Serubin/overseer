@@ -27,6 +27,12 @@ pub fn uses_pipeline(kind: &str, legacy: bool) -> bool {
     is_pipeline_kind(kind) && !legacy
 }
 
+/// Whether the task has a derived stage: the pipeline tasks, and a stack task, whose stages
+/// come from its gate rather than from a builder.
+pub fn has_stage(kind: &str, legacy: bool) -> bool {
+    uses_pipeline(kind, legacy) || kind == "stack"
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -89,6 +95,19 @@ pub enum Stage {
     StuckNoPlan,
     StuckRoundLimit,
     StuckNoVerdict,
+    /// Stack task: no complete assembly, a member is not ready at its assembled commit, or the
+    /// gate plan is not written yet.
+    Assembling,
+    /// Stack task: the gate plan's latest revision waits for the user.
+    GateApproval,
+    /// Stack task: the top layer has no gate yet.
+    AwaitingGate,
+    /// Stack task: a validator is running the gate.
+    Gating,
+    /// Stack task: the gate failed at the current top.
+    GateFailed,
+    /// Stack task: the last gate validator ended without a verdict.
+    GateIncomplete,
     /// Doc tasks (D-18): the writer is writing or revising the doc.
     Writing,
     DocApproval,
@@ -121,6 +140,12 @@ impl Stage {
             Stage::StuckNoPlan => "stuck_no_plan",
             Stage::StuckRoundLimit => "stuck_round_limit",
             Stage::StuckNoVerdict => "stuck_no_verdict",
+            Stage::Assembling => "assembling",
+            Stage::GateApproval => "gate_approval",
+            Stage::AwaitingGate => "awaiting_gate",
+            Stage::Gating => "gating",
+            Stage::GateFailed => "gate_failed",
+            Stage::GateIncomplete => "gate_incomplete",
             Stage::Writing => "writing",
             Stage::DocApproval => "doc_approval",
             Stage::DocChanges => "doc_changes",
@@ -153,6 +178,12 @@ impl Stage {
             Stage::StuckNoPlan => "no plan",
             Stage::StuckRoundLimit => "round limit",
             Stage::StuckNoVerdict => "no verdicts",
+            Stage::Assembling => "assembling",
+            Stage::GateApproval => "gate approval",
+            Stage::AwaitingGate => "awaiting gate",
+            Stage::Gating => "gating",
+            Stage::GateFailed => "gate failed",
+            Stage::GateIncomplete => "gate incomplete",
             Stage::Writing => "writing",
             Stage::DocApproval => "doc approval",
             Stage::DocChanges => "doc changes",
@@ -185,6 +216,8 @@ impl Stage {
                 | Stage::ValidationIncomplete
                 | Stage::AwaitingAdjudication
                 | Stage::AdjudicationIncomplete
+                | Stage::AwaitingGate
+                | Stage::GateIncomplete
         )
     }
 }
@@ -253,13 +286,17 @@ pub struct AdjudicationFacts {
     pub fixed: usize,
     pub signal_ok: bool,
     pub event_id: i64,
+    /// A stack task's gate: a proposed fix is never applied, so it goes to the user.
+    pub stack: bool,
 }
 
 impl AdjudicationFacts {
-    /// Whether the outcome goes to the user: a step is `unsure`, or only waivers are left and
-    /// they leave too little real signal.
+    /// Whether the outcome goes to the user: a step is `unsure`, only waivers are left and
+    /// they leave too little real signal, or a stack gate's step has a proposed fix.
     pub fn needs_user(&self) -> bool {
-        self.unsure > 0 || (self.real == 0 && self.fixed == 0 && !self.signal_ok)
+        self.unsure > 0
+            || (self.real == 0 && self.fixed == 0 && !self.signal_ok)
+            || (self.stack && self.fixed > 0)
     }
 }
 
@@ -348,6 +385,8 @@ pub struct RoleAttempt {
     pub plan_only: bool,
     /// The approved revision the attempt started on; `None` for builders from before the pipeline.
     pub plan_id: Option<i64>,
+    /// The commit a reviewer, validator or adjudicator judged.
+    pub head_sha: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -362,6 +401,25 @@ pub struct PipelineFacts {
     pub max_failed_rounds: usize,
     /// A member of a stack whose stack task is still open: a pass waits for assembly.
     pub stacked: bool,
+    /// Set for a stack task only: what its gate stages derive from.
+    pub stack: Option<StackGateFacts>,
+}
+
+/// The latest complete assembly of a stack.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssemblyFacts {
+    pub n: i64,
+    pub top: String,
+    pub trunk: String,
+    pub created_at: String,
+}
+
+/// What a stack task's stage derives from, besides its attempts and plans (no git).
+#[derive(Debug, Clone, Default)]
+pub struct StackGateFacts {
+    pub assembly: Option<AssemblyFacts>,
+    /// Members that make the assembly not current: `(task id, why)`.
+    pub waiting_on: Vec<(i64, String)>,
 }
 
 impl Default for PipelineFacts {
@@ -373,6 +431,7 @@ impl Default for PipelineFacts {
             head_moved: Vec::new(),
             max_failed_rounds: crate::config::DEFAULT_FAILED_ROUND_CAP,
             stacked: false,
+            stack: None,
         }
     }
 }
@@ -545,10 +604,106 @@ impl PipelineFacts {
 }
 
 pub fn derive_stage(p: &PipelineFacts) -> Option<Stage> {
+    if let Some(s) = &p.stack {
+        return derive_stack_stage(p, s);
+    }
     match derive_unstacked_stage(p) {
         Some(Stage::Ready) if p.stacked => Some(Stage::AwaitingAssembly),
         other => other,
     }
+}
+
+/// The stage of a stack task: the gate on the top layer of its latest assembly. It never yields
+/// a builder or review stage, and ignores `head_moved`: a moved top means a new gate.
+fn derive_stack_stage(p: &PipelineFacts, s: &StackGateFacts) -> Option<Stage> {
+    let gate_running = |role| {
+        p.attempts
+            .iter()
+            .any(|a| a.role == role && a.facts.is_running())
+    };
+    if gate_running(Role::Validator) {
+        return Some(Stage::Gating);
+    }
+    if gate_running(Role::Adjudicator) {
+        return Some(Stage::Adjudicating);
+    }
+    let (Some(assembly), Some(plan)) = (&s.assembly, p.plans.last()) else {
+        return Some(Stage::Assembling);
+    };
+    if !s.waiting_on.is_empty() {
+        return Some(Stage::Assembling);
+    }
+    match plan.decision {
+        None => return Some(Stage::GateApproval),
+        Some((false, _)) => return Some(Stage::PlanChanges),
+        Some((true, _)) => {}
+    }
+    if p.attempts
+        .iter()
+        .filter_map(|a| a.verdict.as_ref())
+        .any(|v| v.plan_id == plan.id && v.decision == Some(StepInvalidDecision::Revise))
+    {
+        return Some(Stage::PlanChanges);
+    }
+    // The gate and adjudicator attempts on the revision in force; older revisions are history.
+    let cur: Vec<&RoleAttempt> = p
+        .attempts
+        .iter()
+        .filter(|a| matches!(a.role, Role::Validator | Role::Adjudicator))
+        .filter(|a| a.plan_id == Some(plan.id))
+        .collect();
+    let at_top: Vec<&RoleAttempt> = cur
+        .iter()
+        .copied()
+        .filter(|a| a.head_sha.as_deref() == Some(assembly.top.as_str()))
+        .collect();
+    let gate = at_top.iter().rev().find(|a| a.role != Role::Adjudicator);
+    let trailing = gate.and_then(|g| {
+        (g.role == Role::Validator && !g.facts.is_running())
+            .then(|| g.verdict.as_ref().map(|v| (*g, v)))
+            .flatten()
+    });
+    if let (Some((g, v)), Some(last)) = (trailing, at_top.last()) {
+        let at_gate = last.id == g.id;
+        if at_gate && v.awaiting_ruling() {
+            return Some(Stage::AwaitingAdjudication);
+        }
+        if at_gate && v.adjudication.is_none() && v.invalid_steps > 0 && v.decision.is_none() {
+            return Some(Stage::StepInvalid);
+        }
+        if v.decision.is_none() && v.adjudication.as_ref().is_some_and(|a| a.needs_user()) {
+            return Some(Stage::StepInvalid);
+        }
+    }
+    if p.failed_rounds() >= p.max_failed_rounds {
+        return Some(Stage::StuckRoundLimit);
+    }
+    let since = p.last_override.unwrap_or(0);
+    let no_verdict = cur
+        .iter()
+        .rev()
+        .take_while(|a| a.start_event > since && !a.facts.is_running() && !a.concluded())
+        .count();
+    if no_verdict >= MAX_NO_VERDICT {
+        return Some(Stage::StuckNoVerdict);
+    }
+    if !cur
+        .iter()
+        .any(|a| a.role == Role::Validator && a.head_sha.as_deref() == Some(assembly.top.as_str()))
+    {
+        return Some(Stage::AwaitingGate);
+    }
+    if let Some(last) = at_top.last()
+        && last.role == Role::Adjudicator
+        && last.adjudication.is_none()
+    {
+        return Some(Stage::AdjudicationIncomplete);
+    }
+    Some(match trailing {
+        Some((_, v)) if v.settles_ready() => Stage::Ready,
+        Some(_) => Stage::GateFailed,
+        None => Stage::GateIncomplete,
+    })
 }
 
 fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
@@ -671,6 +826,11 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let settings = crate::config::pipeline_settings()?;
+    let is_stack: bool = conn.query_row(
+        "SELECT kind = 'stack' FROM task WHERE id = ?1",
+        params![task_id],
+        |r| r.get(0),
+    )?;
     let mut stmt = conn.prepare_cached(
         "SELECT a.id, a.role, a.outcome, a.orca_state, a.liveness, a.attention,
                 (SELECT min(e.id) FROM task_event e WHERE e.attempt_id = a.id),
@@ -681,7 +841,7 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 j.id, j.real_count, j.unsure_count, j.waived_count, j.fixed_count, j.signal_ok,
                 j.event_id,
                 k.id, k.real_count, k.unsure_count, k.waived_count, k.fixed_count, k.signal_ok,
-                k.event_id
+                k.event_id, a.head_sha
          FROM attempt a LEFT JOIN verdict v ON v.attempt_id = a.id
               LEFT JOIN verdict_decision d ON d.verdict_id = v.id
               LEFT JOIN adjudication j ON j.verdict_id = v.id
@@ -701,6 +861,7 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 fixed: r.get::<_, i64>(at + 4)? as usize,
                 signal_ok: r.get::<_, i64>(at + 5)? != 0,
                 event_id: r.get(at + 6)?,
+                stack: is_stack,
             }))
         };
     let mut attempts = stmt
@@ -758,6 +919,7 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 adjudication: adjudication_at(r, 26)?,
                 plan_only,
                 plan_id: r.get(16)?,
+                head_sha: r.get(33)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -782,6 +944,11 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
         params![task_id],
         |r| r.get(0),
     )?;
+    let stack = if is_stack {
+        Some(crate::gate::load_facts(conn, task_id)?)
+    } else {
+        None
+    };
     Ok(PipelineFacts {
         plans,
         attempts,
@@ -789,6 +956,7 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
         head_moved,
         max_failed_rounds: settings.max_failed_rounds,
         stacked,
+        stack,
     })
 }
 
@@ -2132,6 +2300,7 @@ mod tests {
             adjudication: None,
             plan_only: false,
             plan_id: None,
+            head_sha: None,
         }
     }
 
@@ -2151,6 +2320,7 @@ mod tests {
             adjudication: None,
             plan_only: false,
             plan_id: None,
+            head_sha: None,
         }
     }
 
@@ -3260,6 +3430,7 @@ mod tests {
             fixed,
             signal_ok,
             event_id: 17,
+            stack: false,
         }
     }
 
@@ -3728,5 +3899,401 @@ mod tests {
             replace_steps(plan, &[(1, "x".to_owned()), (1, "y".to_owned())]).is_err(),
             "twice"
         );
+    }
+
+    // ---- the stack task's gate stages ----
+
+    fn stack_facts(top: &str) -> PipelineFacts {
+        PipelineFacts {
+            plans: vec![plan(1, 2, Some((true, 3)))],
+            stack: Some(StackGateFacts {
+                assembly: Some(AssemblyFacts {
+                    n: 1,
+                    top: top.into(),
+                    trunk: "trunk".into(),
+                    created_at: "2026-12-10T00:00:00.000Z".into(),
+                }),
+                waiting_on: Vec::new(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// A gate validator at `top` that ended; `outcome` is `(pass, verdict event)`.
+    fn gate_at(start: i64, top: &str, outcome: Option<(bool, i64)>) -> RoleAttempt {
+        let mut a = ended(Role::Validator, "succeeded", start, start + 2);
+        a.plan_id = Some(1);
+        a.head_sha = Some(top.into());
+        a.verdict = outcome.map(|(pass, event_id)| VerdictFacts {
+            pass,
+            plan_id: 1,
+            event_id,
+            failed_steps: Some(usize::from(!pass)),
+            refused_steps: Some(0),
+            ..Default::default()
+        });
+        a
+    }
+
+    fn running_at(role: Role, start: i64, top: &str) -> RoleAttempt {
+        let mut a = running(role, start);
+        a.plan_id = Some(1);
+        a.head_sha = Some(top.into());
+        a
+    }
+
+    fn stack_stage(p: &PipelineFacts) -> Stage {
+        derive_stage(p).expect("a stack task always has a stage")
+    }
+
+    #[test]
+    fn stack_stage_assembling_until_assembled_current_and_planned() {
+        let mut p = stack_facts("A");
+        p.stack.as_mut().unwrap().assembly = None;
+        assert_eq!(stack_stage(&p), Stage::Assembling, "no complete assembly");
+        p = stack_facts("A");
+        p.stack.as_mut().unwrap().waiting_on = vec![(3, "is at stage building".into())];
+        assert_eq!(stack_stage(&p), Stage::Assembling, "a member is not ready");
+        p = stack_facts("A");
+        p.plans.clear();
+        assert_eq!(stack_stage(&p), Stage::Assembling, "no gate plan yet");
+        assert_eq!(stack_stage(&stack_facts("A")), Stage::AwaitingGate);
+        let empty = PipelineFacts {
+            stack: Some(StackGateFacts::default()),
+            ..Default::default()
+        };
+        assert_eq!(stack_stage(&empty), Stage::Assembling);
+    }
+
+    #[test]
+    fn stack_stage_gate_plan_decisions() {
+        let mut p = stack_facts("A");
+        p.plans[0].decision = None;
+        assert_eq!(stack_stage(&p), Stage::GateApproval);
+        p.plans[0].decision = Some((false, 3));
+        assert_eq!(stack_stage(&p), Stage::PlanChanges, "declined");
+        p.plans[0].decision = Some((true, 3));
+        assert_eq!(stack_stage(&p), Stage::AwaitingGate);
+        p.plans.push(plan(2, 4, None));
+        p.plans[1].revision = 2;
+        assert_eq!(
+            stack_stage(&p),
+            Stage::GateApproval,
+            "a new revision voids the approval"
+        );
+        // A `revise` decision on a verdict of the revision in force reopens the plan.
+        let mut p = stack_facts("A");
+        let mut g = gate_at(10, "A", Some((false, 11)));
+        g.verdict.as_mut().unwrap().invalid_steps = 1;
+        g.verdict.as_mut().unwrap().failed_steps = Some(0);
+        g.verdict.as_mut().unwrap().decision = Some(StepInvalidDecision::Revise);
+        p.attempts.push(g);
+        assert_eq!(stack_stage(&p), Stage::PlanChanges);
+    }
+
+    #[test]
+    fn stack_stage_gating_ready_failed_and_incomplete() {
+        let mut p = stack_facts("A");
+        p.attempts.push(running_at(Role::Validator, 10, "A"));
+        assert_eq!(stack_stage(&p), Stage::Gating);
+        p.attempts = vec![running_at(Role::Adjudicator, 10, "A")];
+        assert_eq!(stack_stage(&p), Stage::Adjudicating);
+        p.attempts = vec![gate_at(10, "A", Some((true, 11)))];
+        assert_eq!(stack_stage(&p), Stage::Ready);
+        p.attempts = vec![gate_at(10, "A", Some((false, 11)))];
+        assert_eq!(stack_stage(&p), Stage::GateFailed);
+        p.attempts = vec![gate_at(10, "A", None)];
+        assert_eq!(stack_stage(&p), Stage::GateIncomplete);
+        // A running gate wins over a stale assembly: it is the user's to wait for.
+        p.stack.as_mut().unwrap().waiting_on = vec![(3, "moved".into())];
+        p.attempts = vec![running_at(Role::Validator, 20, "A")];
+        assert_eq!(stack_stage(&p), Stage::Gating);
+    }
+
+    #[test]
+    fn stack_stage_a_reassembly_turns_a_passed_gate_into_awaiting_gate() {
+        let mut p = stack_facts("A");
+        p.attempts = vec![gate_at(10, "A", Some((true, 11)))];
+        assert_eq!(stack_stage(&p), Stage::Ready);
+        p.stack.as_mut().unwrap().assembly.as_mut().unwrap().top = "B".into();
+        p.stack.as_mut().unwrap().assembly.as_mut().unwrap().n = 2;
+        assert_eq!(stack_stage(&p), Stage::AwaitingGate);
+        p.attempts.push(gate_at(20, "B", Some((true, 21))));
+        assert_eq!(stack_stage(&p), Stage::Ready);
+    }
+
+    #[test]
+    fn stack_stage_a_verdict_at_an_older_top_neither_blocks_nor_counts_as_ready() {
+        // An unanswered step_invalid at the old top does not hold the new top.
+        let mut p = stack_facts("B");
+        let mut old = gate_at(10, "A", Some((false, 11)));
+        let v = old.verdict.as_mut().unwrap();
+        v.failed_steps = Some(0);
+        v.invalid_steps = 1;
+        p.attempts = vec![old];
+        assert_eq!(stack_stage(&p), Stage::AwaitingGate);
+        // A pass at the old top is not ready at the new one.
+        p.attempts = vec![gate_at(10, "A", Some((true, 11)))];
+        assert_eq!(stack_stage(&p), Stage::AwaitingGate);
+        // A fail at the old top does not make the new top failed.
+        p.attempts = vec![gate_at(10, "A", Some((false, 11)))];
+        assert_eq!(stack_stage(&p), Stage::AwaitingGate);
+        // A verdict on an older revision is history too.
+        p.plans.push(plan(2, 20, Some((true, 21))));
+        p.plans[1].revision = 2;
+        p.attempts = vec![gate_at(10, "B", Some((true, 11)))];
+        assert_eq!(stack_stage(&p), Stage::AwaitingGate);
+    }
+
+    #[test]
+    fn stack_stage_failed_rounds_count_across_assemblies() {
+        let mut p = stack_facts("B");
+        p.max_failed_rounds = 2;
+        p.attempts = vec![gate_at(10, "A", Some((false, 11)))];
+        assert_eq!(
+            stack_stage(&p),
+            Stage::AwaitingGate,
+            "one failed round is under the limit"
+        );
+        p.attempts.push(gate_at(20, "B", Some((false, 21))));
+        assert_eq!(stack_stage(&p), Stage::StuckRoundLimit);
+        // The user's override starts the count again.
+        p.last_override = Some(25);
+        assert_eq!(stack_stage(&p), Stage::GateFailed);
+        // A failure on an older revision does not count against the new one.
+        let mut q = stack_facts("B");
+        q.max_failed_rounds = 2;
+        q.plans.push(plan(2, 30, Some((true, 31))));
+        q.plans[1].revision = 2;
+        q.attempts = vec![
+            gate_at(10, "A", Some((false, 11))),
+            gate_at(20, "B", Some((false, 21))),
+        ];
+        assert_eq!(stack_stage(&q), Stage::AwaitingGate);
+    }
+
+    #[test]
+    fn stack_stage_attempts_without_a_verdict_count_across_assemblies() {
+        let mut p = stack_facts("C");
+        p.attempts = vec![
+            gate_at(10, "A", None),
+            gate_at(20, "B", None),
+            gate_at(30, "C", None),
+        ];
+        assert_eq!(stack_stage(&p), Stage::StuckNoVerdict);
+        p.last_override = Some(35);
+        assert_eq!(stack_stage(&p), Stage::GateIncomplete);
+        // A verdict ends the run.
+        let mut q = stack_facts("C");
+        q.attempts = vec![
+            gate_at(10, "A", None),
+            gate_at(20, "B", Some((true, 21))),
+            gate_at(30, "C", None),
+        ];
+        assert_eq!(stack_stage(&q), Stage::GateIncomplete);
+    }
+
+    #[test]
+    fn stack_stage_ignores_head_moved() {
+        let mut p = stack_facts("A");
+        p.attempts = vec![gate_at(10, "A", Some((true, 11)))];
+        p.head_moved = vec![50];
+        assert_eq!(
+            stack_stage(&p),
+            Stage::Ready,
+            "a moved top is a new gate, never review"
+        );
+        p.attempts = vec![];
+        assert_eq!(stack_stage(&p), Stage::AwaitingGate);
+    }
+
+    fn stack_adj(
+        real: usize,
+        unsure: usize,
+        waived: usize,
+        fixed: usize,
+        ok: bool,
+    ) -> AdjudicationFacts {
+        AdjudicationFacts {
+            id: 1,
+            real,
+            unsure,
+            waived,
+            fixed,
+            signal_ok: ok,
+            event_id: 17,
+            stack: true,
+        }
+    }
+
+    fn adjudicated_gate(adj: Option<AdjudicationFacts>) -> PipelineFacts {
+        let mut p = stack_facts("A");
+        let mut g = gate_at(10, "A", Some((false, 15)));
+        let v = g.verdict.as_mut().unwrap();
+        v.failed_steps = Some(2);
+        v.refused_steps = Some(1);
+        v.adjudicate_on = true;
+        v.adjudication = adj.clone();
+        p.attempts.push(g);
+        if let Some(a) = adj {
+            let mut r = ended(Role::Adjudicator, "succeeded", 17, 19);
+            r.plan_id = Some(1);
+            r.head_sha = Some("A".into());
+            r.adjudication = Some(a);
+            p.attempts.push(r);
+        }
+        p
+    }
+
+    #[test]
+    fn stack_stage_a_failed_gate_waits_for_its_ruling() {
+        let p = adjudicated_gate(None);
+        assert_eq!(stack_stage(&p), Stage::AwaitingAdjudication);
+        // Adjudication off is D-19: straight to gate_failed.
+        let mut off = adjudicated_gate(None);
+        off.attempts[0].verdict.as_mut().unwrap().adjudicate_on = false;
+        assert_eq!(stack_stage(&off), Stage::GateFailed);
+        // An adjudicator that ended without a ruling.
+        let mut inc = adjudicated_gate(None);
+        let mut r = ended(Role::Adjudicator, "succeeded", 17, 19);
+        r.plan_id = Some(1);
+        r.head_sha = Some("A".into());
+        inc.attempts.push(r);
+        assert_eq!(stack_stage(&inc), Stage::AdjudicationIncomplete);
+    }
+
+    #[test]
+    fn stack_stage_a_real_step_is_gate_failed_and_counts() {
+        let p = adjudicated_gate(Some(stack_adj(1, 0, 0, 0, true)));
+        assert_eq!(stack_stage(&p), Stage::GateFailed);
+        assert_eq!(p.failed_rounds(), 1);
+        let mut q = adjudicated_gate(Some(stack_adj(1, 0, 0, 0, true)));
+        q.max_failed_rounds = 1;
+        assert_eq!(stack_stage(&q), Stage::StuckRoundLimit);
+    }
+
+    #[test]
+    fn stack_stage_waivers_with_enough_signal_are_ready_and_too_few_go_to_the_user() {
+        let ready = adjudicated_gate(Some(stack_adj(0, 0, 1, 0, true)));
+        assert_eq!(stack_stage(&ready), Stage::Ready);
+        assert_eq!(ready.failed_rounds(), 0, "a waiver never counts");
+        let thin = adjudicated_gate(Some(stack_adj(0, 0, 2, 0, false)));
+        assert_eq!(stack_stage(&thin), Stage::StepInvalid);
+        let unsure = adjudicated_gate(Some(stack_adj(0, 1, 0, 0, true)));
+        assert_eq!(stack_stage(&unsure), Stage::StepInvalid);
+        // The user's accept settles it.
+        let mut accepted = adjudicated_gate(Some(stack_adj(0, 1, 0, 0, true)));
+        accepted.attempts[0].verdict.as_mut().unwrap().decision =
+            Some(StepInvalidDecision::Accepted);
+        assert_eq!(stack_stage(&accepted), Stage::Ready);
+        // ...unless the user names a step real.
+        accepted.attempts[0].verdict.as_mut().unwrap().user_real = 1;
+        assert_eq!(stack_stage(&accepted), Stage::GateFailed);
+    }
+
+    #[test]
+    fn stack_stage_a_proposed_fix_goes_to_the_user_but_a_build_task_amends() {
+        let fix = stack_adj(0, 0, 0, 1, true);
+        let p = adjudicated_gate(Some(fix.clone()));
+        assert_eq!(
+            stack_stage(&p),
+            Stage::StepInvalid,
+            "never applied on a stack gate"
+        );
+        assert!(fix.needs_user());
+        // The same ruling on a build task does not need the user: its fix is amended.
+        let build = AdjudicationFacts {
+            stack: false,
+            ..fix
+        };
+        assert!(!build.needs_user());
+        assert_ne!(
+            derive_stage(&gate_with(Some(build), 0)),
+            Some(Stage::StepInvalid),
+            "a build task keeps D-26's amendment path"
+        );
+        // Accepting it makes the fixed step count as waived.
+        let mut accepted = adjudicated_gate(Some(stack_adj(0, 0, 0, 1, true)));
+        accepted.attempts[0].verdict.as_mut().unwrap().decision =
+            Some(StepInvalidDecision::Accepted);
+        assert_eq!(stack_stage(&accepted), Stage::Ready);
+    }
+
+    #[test]
+    fn stack_stage_step_invalid_waits_for_a_decision() {
+        let mut p = stack_facts("A");
+        let mut g = gate_at(10, "A", Some((false, 11)));
+        let v = g.verdict.as_mut().unwrap();
+        v.failed_steps = Some(0);
+        v.invalid_steps = 1;
+        p.attempts = vec![g];
+        assert_eq!(stack_stage(&p), Stage::StepInvalid);
+        p.attempts[0].verdict.as_mut().unwrap().decision = Some(StepInvalidDecision::Accepted);
+        assert_eq!(
+            stack_stage(&p),
+            Stage::Ready,
+            "accepted with nothing really failed"
+        );
+        p.attempts[0].verdict.as_mut().unwrap().failed_steps = Some(1);
+        assert_eq!(
+            stack_stage(&p),
+            Stage::GateFailed,
+            "accepted with a real failure left"
+        );
+    }
+
+    #[test]
+    fn stack_stage_never_yields_a_builder_or_review_stage() {
+        let banned = [
+            Stage::Planning,
+            Stage::PlanApproval,
+            Stage::AwaitingBuild,
+            Stage::Building,
+            Stage::AwaitingReview,
+            Stage::Reviewing,
+            Stage::ReviewFailed,
+            Stage::ReviewIncomplete,
+            Stage::AwaitingValidation,
+            Stage::Validating,
+            Stage::ValidationFailed,
+            Stage::ValidationIncomplete,
+            Stage::AwaitingAssembly,
+            Stage::StuckNoPlan,
+        ];
+        let candidates = [
+            gate_at(10, "A", Some((true, 11))),
+            gate_at(20, "A", Some((false, 21))),
+            gate_at(30, "B", None),
+            running_at(Role::Validator, 40, "B"),
+            running_at(Role::Adjudicator, 50, "B"),
+            ended(Role::Builder, "succeeded", 60, 61),
+            ended(Role::Reviewer, "succeeded", 70, 71),
+        ];
+        for mask in 0u32..(1 << candidates.len()) {
+            for decision in [None, Some((false, 3)), Some((true, 3))] {
+                for assembled in [false, true] {
+                    for waiting in [false, true] {
+                        let mut p = stack_facts("B");
+                        p.plans[0].decision = decision;
+                        p.head_moved = vec![100];
+                        let st = p.stack.as_mut().unwrap();
+                        if !assembled {
+                            st.assembly = None;
+                        }
+                        if waiting {
+                            st.waiting_on = vec![(1, "x".into())];
+                        }
+                        p.attempts = candidates
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| mask & (1 << i) != 0)
+                            .map(|(_, a)| a.clone())
+                            .collect();
+                        let stage = derive_stage(&p).unwrap();
+                        assert!(!banned.contains(&stage), "{mask:b} {decision:?} {stage}");
+                    }
+                }
+            }
+        }
     }
 }

@@ -68,6 +68,26 @@ pub fn find(conn: &Connection, workspace_id: i64, name: &str) -> Result<Option<S
         .optional()?)
 }
 
+/// The stack whose stack task is `task`, if any.
+pub fn of_carrier(conn: &Connection, task: i64) -> Result<Option<Stack>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, workspace_id, name, trunk, carrier_task_id FROM stack
+             WHERE carrier_task_id = ?1",
+            params![task],
+            |r| {
+                Ok(Stack {
+                    id: r.get(0)?,
+                    workspace_id: r.get(1)?,
+                    name: r.get(2)?,
+                    trunk: r.get(3)?,
+                    carrier: r.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
 /// The stack `task` is a member of, if any.
 fn stack_of(conn: &Connection, task: i64) -> Result<Option<Stack>> {
     Ok(conn
@@ -1032,8 +1052,20 @@ pub fn send_back_cmd(
     let stack = require_stack(&ctx.conn, w.ws, name)?;
     require_changeable(&ctx.conn, &stack, false, "sr stack send-back")?;
     let note = read_note(file)?;
-    let report = assemble::stop_report_for(&ctx.conn, &stack, id)?;
+    let report = match assemble::stop_report_for(&ctx.conn, &stack, id)? {
+        Some(stop) => Some(stop),
+        None => gate_report(&ctx.conn, &stack)?,
+    };
     send_back(ctx, &stack, id, &note, report.as_deref(), agent)
+}
+
+/// The gate report, while the stack task is at `gate_failed`.
+fn gate_report(conn: &Connection, stack: &Stack) -> Result<Option<String>> {
+    let facts = crate::pipeline::load(conn, stack.carrier)?;
+    if crate::pipeline::derive_stage(&facts) != Some(crate::pipeline::Stage::GateFailed) {
+        return Ok(None);
+    }
+    crate::gate::failure_report(conn, stack)
 }
 
 /// Sends `task`, a build or debug member of `stack` at `awaiting_assembly`, back to its builder

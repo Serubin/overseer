@@ -71,7 +71,15 @@ entry also carries a `reason`, an `action` and `evidence`:
   the plan block that is not part of the step's own text, or a rerun pair.
 - `action` `waive`: the step stops blocking the gate. Use it when nothing in this repo could
   make the step correct: an action the gate may not take, a post-merge step, an external change.
-- `action` `fix`: you write a corrected step, and Overseer amends the plan's VALIDATION section
+{% if stack_gate %}- `action` `fix`: you write a corrected step as a proposal. A fix is not applied on a stack gate:
+  the gate's steps are the commands the user approved, generated from the repo's gate text,
+  so a fix goes to the user, who may change the gate. Add `new_step` (the whole corrected step
+  as the steps block shows it, at most 4 KiB), `assertion_old` and `assertion_new` (the exact
+  text of the pass condition in the old step and in the new one; the new condition must be the
+  old one, or a correction of its value that the plan supports), and `fix_check`: the id of
+  your rerun of the corrected command at head. A replacement that drops the assertion is a
+  `waive`, with `why` saying what is no longer checked.
+{% else %}- `action` `fix`: you write a corrected step, and Overseer amends the plan's VALIDATION section
   with it without waiting for the user, then reruns the gate on it. Use it when a corrected
   step would still check what the plan meant, such as a bazel target path, a wrong expected
   count, or a diff against the wrong commit. Add `new_step` (the whole corrected step as the
@@ -81,7 +89,7 @@ entry also carries a `reason`, an `action` and `evidence`:
   of the corrected command at head. A replacement that drops the assertion is a `waive`, with
   `why` saying what is no longer checked. You may fix at most {{ amendments_left }} more
   time(s) on this plan; with none left, waive the step or rule it `unsure`.
-
+{% endif %}
 A rerun pair whose exit statuses differ cannot waive a step alone: it passes at the base and
 fails at HEAD, so the change caused it.
 

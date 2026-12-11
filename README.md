@@ -118,8 +118,8 @@ shorter-lived chat coordinate chosen tasks instead.
 sr init --done-when pr       # or pushed, or merged
 ```
 
-It prints the workspace, repo, base branch, done-when rule, Orca run and one `trust` line per
-Claude config.
+It prints the workspace, repo, base branch, done-when rule, the repo gate (or a proposal for
+one, below), Orca run and one `trust` line per Claude config.
 The workspace comes from `orca worktree show --worktree path:<git toplevel of the current
 directory>`. While Orca reports no worktree at that path, `sr init` retries for up to
 `SR_ORCA_WAIT_MS`, so a just-created worktree has time to appear; any other Orca error fails at
@@ -164,8 +164,14 @@ can only use `merged`. To change the rule later without rerunning init:
 
 ```sh
 sr repo set --done-when merged
-sr repo show                 # path, origin, base, done-when; --json
+sr repo set --gate "mise run check" --gate "cargo test --locked"   # the stack gate, in order
+sr repo set --clear-gate
+sr repo show                 # path, origin, base, done-when, gate; --json
 ```
+
+At least one of `--done-when`, `--gate` and `--clear-gate` is required. `--gate` and
+`--clear-gate` are refused from a worker: the gate runs repo commands with your permissions (see
+[The gate](#the-gate)).
 
 ### Add a task
 
@@ -479,9 +485,10 @@ confusion and prompt injection, not a worker set on forging an approval.
 
 Tasks that build on one another go in a stack: an ordered, named group in one workspace. A
 stack has its own task (kind `stack`, title `Stack <name>`), which closes with `sr task
-cancel`. `sr stack assemble` builds one squashed branch per member (below); pushing the stack
-is not available yet. `add`, `move`, `remove`, `list` and `show` keep the order and read local
-git only (no fetch, no network).
+cancel`. `sr stack assemble` builds one squashed branch per member (below) and the repo gate
+checks the result ([The gate](#the-gate)); pushing the stack is not available yet. `add`,
+`move`, `remove`, `list` and `show` keep the order and read local git only (no fetch, no
+network).
 
 ```sh
 sr stack add pr-groups T-127 T-128 T-129     # creates the stack if new, appends in this order
@@ -585,6 +592,72 @@ without an origin the local trunk is used).
   `assembly` (`n`, `state`, `trunk_sha` and each layer's `position`, `task`, `branch`, `sha`,
   `source_tip`, `merge_base`; `null` before the first). Assembly needs git 2.40 or later.
 - After a push, `sr stack assemble` is refused; re-assembly after a push is a later change.
+- It stops before writing anything when the stack has no gate, and while a gate validator or
+  adjudicator of the stack task is running (it would move the worktree under it).
+
+#### The gate
+
+The gate is a list of commands (typically `mise run check`) that a validator runs on the **top
+layer** of an assembled stack, from the stack task's worktree. It is the stack task's
+validation, so it reuses the validator, its verdicts, `step_invalid` and the side-effect checks
+of any task's gate.
+
+- **The setting.** `sr repo set --gate <command>` (repeatable, one command each, run in order;
+  `--clear-gate` unsets it). A command is one plain line of at most 1024 bytes: no control or
+  bidirectional-format character, no backtick (use `$(...)`), at most 50 commands and 16 KiB.
+  A refused value names the line and writes nothing. `sr repo show` prints it, and `--json`
+  has `gate` (a list, or `null`).
+- **`sr init` proposes, never sets.** When the repo has no gate and its root mise config defines
+  a `check` task (`mise.toml` and the other config locations, or a `check` file in a mise tasks
+  directory), `init` and `repo show` print `gate       unset; this repo's mise config defines
+  a check task: sr repo set --gate "mise run check"`. It reads the config statically and never
+  runs `mise`; a symlinked or malformed config is no proposal.
+- **No gate, no assembly.** `sr stack assemble` stops with `stack <name> has no gate` unless the
+  repo has one or `--gate-file PATH` (UTF-8, 1 byte to 16 KiB, same rules) gives this stack
+  one. A file-given gate sticks to the stack; a later `--gate-file` replaces it, and a later
+  `sr repo set --gate` does not.
+- **The gate plan.** After an assembly, sr writes a plan for the stack task whose VALIDATION is
+  one step per command (`sr plan show T-<stack task>`), by sr, not a worker, from the stack
+  name and the commands alone, so the same text always has the same sha256. It needs your
+  approval, because the commands run with your permissions: show it verbatim, then `sr plan
+  approve T-<c> --rev <n> --sha <12>`. Re-assembling writes a new revision only when the text
+  changed, or the last one was declined or sent back for revision; a changed text needs its own
+  approval. No worker writes or amends it: `plan submit` and `plan amend-validation` are
+  refused on a stack task, and so are `--agent`, `--model` and `--effort` on its approval.
+- **Stages.** The stack task's stage is `assembling` (no complete assembly, a member not ready at
+  its assembled commit, or no gate plan), `gate_approval`, `plan_changes`, `awaiting_gate`,
+  `gating`, `gate_failed`, `gate_incomplete`, `awaiting_adjudication`, `adjudicating`,
+  `adjudication_incomplete`, `step_invalid`, `stuck_round_limit`, `stuck_no_verdict` and
+  `ready` ("ready to push"). It never has a builder or review stage: a re-assembly that moves
+  the top means a new gate (`awaiting_gate`), never review, and failed gates count toward
+  `pipeline.max_failed_rounds` across assemblies.
+- **`sr task advance <stack task>`.** At `awaiting_gate` and `gate_incomplete` it starts a
+  validator on the top layer; at `awaiting_adjudication` it starts the adjudicator; at
+  `assembling`, `gate_approval`, `plan_changes`, `gating`, `adjudicating` and `gate_failed` it
+  refuses and says what is missing (the members it waits on, the approval, the running
+  dispatch, the failed steps). At `ready` it prints `ready to push` and any waived steps; do
+  not push layer branches or open PRs by hand, pushing arrives with a later change.
+  Before it starts the gate, every member must still be ready at its assembled commit, the
+  stack worktree must be clean and at the top, and no `sr validate suspect` flag may be open.
+- **The pin.** The validator compares against the trunk commit the assembly was built on, not a
+  fresh `origin/<trunk>`: nothing is fetched, so a trunk that moved since cannot change the
+  gate. The attempt records it as `base_pin_sha`.
+- **A failed gate.** With adjudication on (`adjudicate.enabled`), a failed gate is ruled on as
+  for any task (D-26); a step ruled `real` makes the stack task `gate_failed` and counts as a
+  failed round, and waivers with enough real signal make it `ready`. There is no builder to
+  send a real failure to, so the gate is fixed in a member: `sr stack send-back <name> T-n
+  --file note.md` sends that member back and attaches the **gate report** (the stack,
+  assembly, top, gate dispatch and plan revision, and each step that went wrong with its
+  evidence, escaped and capped at 64 KiB) as data, unless an assembly stop report names that
+  member. When the member is ready again, `sr stack assemble` makes a new assembly and the
+  gate runs on the new top.
+- **A `fix` ruling never amends a stack gate.** The gate plan is generated from the gate text,
+  and its steps are commands you approved, so an adjudicator's corrected step is only a
+  proposal: the stack task goes to `step_invalid` (`fix proposed for step(s) N`). `sr validate
+  accept` counts those steps as waived by you (or real with `--real`) and prints the proposed
+  step; to adopt it, change the gate (`sr repo set --gate` or `--gate-file`) and rerun `sr
+  stack assemble`, and approve the new text. `sr validate revise` reopens the gate the same
+  way. Build and debug tasks keep D-26's automatic amendments.
 
 `sr task list` shows `stack:<name>#<k>/<n>` (`stack:<name>:fix-of-T-<k>` for a fix, `stack:<name>`
 on the stack task) and `sr task list --json` and `sr task show --json` carry a `stack` object,

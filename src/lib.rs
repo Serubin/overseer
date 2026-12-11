@@ -16,6 +16,7 @@ pub mod doc;
 pub mod done;
 pub mod durable;
 pub mod flow;
+pub mod gate;
 pub mod gc;
 pub mod git;
 pub mod hint;

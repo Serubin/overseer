@@ -17,6 +17,7 @@ use crate::config::{self, ConfigRole, Overrides};
 use crate::pipeline::{
     self, MAX_PLAN_BYTES, PipelineFacts, ReviewReport, Role, Stage, StepOutcome, ValidationReport,
 };
+use crate::stack;
 use crate::status::{self, Status};
 use crate::{git, lean, sha256, spec, store, worker};
 
@@ -94,10 +95,6 @@ impl TaskRow {
             .filter(|r| Some(*r) != self.ws_run.as_deref())
     }
 
-    pub(crate) fn uses_pipeline(&self) -> bool {
-        pipeline::uses_pipeline(&self.kind, self.legacy)
-    }
-
     pub(crate) fn worktree(&self) -> Result<&str> {
         self.worktree
             .as_deref()
@@ -171,7 +168,7 @@ impl PlanRow {
             .is_some_and(|d| d.decision == "approved")
     }
 
-    fn info(&self) -> spec::PlanInfo<'_> {
+    pub(crate) fn info(&self) -> spec::PlanInfo<'_> {
         spec::PlanInfo {
             rev: self.revision,
             sha: &self.sha256,
@@ -270,8 +267,8 @@ pub(crate) fn require_pipeline(t: &TaskRow) -> Result<()> {
     }
     if t.kind == "stack" {
         bail!(
-            "{} is a stack task; it has no plan, review and validation pipeline until the stack \
-             is assembled and gated",
+            "{} is a stack task; sr writes its gate plan when the stack is assembled, and it has \
+             no builder or reviewer, so this command is not for it",
             t.task_ref
         );
     }
@@ -283,6 +280,23 @@ pub(crate) fn require_pipeline(t: &TaskRow) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Whether `id` is a stack task.
+pub(crate) fn is_stack_task(conn: &Connection, id: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT kind = 'stack' FROM task WHERE id = ?1",
+        params![id],
+        |r| r.get(0),
+    )?)
+}
+
+/// As [`require_pipeline`], and a stack task too: it has a gate plan and a gate verdict.
+pub(crate) fn require_gated(t: &TaskRow) -> Result<()> {
+    if t.kind == "stack" {
+        return Ok(());
+    }
+    require_pipeline(t)
 }
 
 pub(crate) fn require_open(conn: &Connection, t: &TaskRow) -> Result<()> {
@@ -408,7 +422,7 @@ pub(crate) fn loose_snapshot(conn: &Connection, task_id: i64, worktree: &str) ->
     )?)?)
 }
 
-fn require_clean(t: &TaskRow, worktree: &str, before: &str) -> Result<()> {
+pub(crate) fn require_clean(t: &TaskRow, worktree: &str, before: &str) -> Result<()> {
     let (tracked, untracked) = changes(worktree)?;
     if !tracked.is_empty() || !untracked.is_empty() {
         let all: Vec<_> = tracked.into_iter().chain(untracked).collect();
@@ -657,6 +671,59 @@ pub(crate) fn pin_base(
 
 // ---- plan commands ------------------------------------------------------------------------
 
+/// Writes the next plan revision of `task_id` with its event and a fresh `plan_approval` wait;
+/// `describe` words the event. Returns the revision, the sha256 and the plan id.
+pub(crate) fn insert_plan(
+    tx: &Connection,
+    task_id: i64,
+    body: &str,
+    steps: &[String],
+    attempt: Option<i64>,
+    actor: &str,
+    describe: impl FnOnce(i64, &str) -> String,
+) -> Result<(i64, String, i64)> {
+    let sha = sha256::hex(body.as_bytes());
+    let rev: i64 = tx.query_row(
+        "SELECT coalesce(max(revision), 0) + 1 FROM plan WHERE task_id = ?1",
+        params![task_id],
+        |r| r.get(0),
+    )?;
+    let ev = store::add_event(
+        tx,
+        task_id,
+        attempt,
+        "plan_submitted",
+        actor,
+        Some(&describe(rev, &sha)),
+        None,
+    )?;
+    tx.execute(
+        "INSERT INTO plan(task_id, revision, body, sha256, steps, attempt_id, event_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            task_id,
+            rev,
+            body,
+            sha,
+            serde_json::to_string(steps)?,
+            attempt,
+            ev
+        ],
+    )?;
+    let plan_id = tx.last_insert_rowid();
+    close_approval_waits(tx, task_id, &format!("superseded by r{rev}"))?;
+    store::open_wait(
+        tx,
+        task_id,
+        "plan_approval",
+        &format!("plan r{rev}"),
+        attempt,
+        None,
+        "sr",
+    )?;
+    Ok((rev, sha, plan_id))
+}
+
 pub fn plan_submit(ctx: &mut Ctx, file: &Path) -> Result<()> {
     ctx.ingest();
     let (id, implicit) = resolve_task(&ctx.conn, None)?;
@@ -688,55 +755,13 @@ pub fn plan_submit(ctx: &mut Ctx, file: &Path) -> Result<()> {
     };
     let tx = ctx.conn.transaction()?;
     record_cross(&tx, id, "worker", cross)?;
-    let rev: i64 = tx.query_row(
-        "SELECT coalesce(max(revision), 0) + 1 FROM plan WHERE task_id = ?1",
-        params![id],
-        |r| r.get(0),
-    )?;
-    let ev = store::add_event(
-        &tx,
-        id,
-        builder,
-        "plan_submitted",
-        "worker",
-        Some(&format!(
+    let (rev, _, _) = insert_plan(&tx, id, &body, &steps, builder, "worker", |rev, sha| {
+        format!(
             "r{rev} sha256 {}: {} validation steps",
             &sha[..SHA_PREFIX_MIN],
             steps.len()
-        )),
-        None,
-    )?;
-    tx.execute(
-        "INSERT INTO plan(task_id, revision, body, sha256, steps, attempt_id, event_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            id,
-            rev,
-            body,
-            sha,
-            serde_json::to_string(&steps)?,
-            builder,
-            ev
-        ],
-    )?;
-    let open: Vec<i64> = tx
-        .prepare(
-            "SELECT id FROM wait WHERE task_id = ?1 AND kind = 'plan_approval' AND closed_at IS NULL",
-        )?
-        .query_map(params![id], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for w in open {
-        store::close_wait(&tx, w, &format!("superseded by r{rev}"), "sr")?;
-    }
-    store::open_wait(
-        &tx,
-        id,
-        "plan_approval",
-        &format!("plan r{rev}"),
-        builder,
-        None,
-        "sr",
-    )?;
+        )
+    })?;
     tx.commit()?;
     outln!("{} plan r{rev} sha256 {sha}", t.task_ref);
     outln!("{} validation steps", steps.len());
@@ -775,6 +800,13 @@ pub fn plan_amend_validation(
         },
     )?;
     let t = load_task(&ctx.conn, id)?;
+    if t.kind == "stack" {
+        bail!(
+            "{} is a stack task; its VALIDATION is generated from the gate: change the gate with \
+             sr repo set --gate or sr stack assemble --gate-file",
+            t.task_ref
+        );
+    }
     require_pipeline(&t)?;
     require_open(&ctx.conn, &t)?;
     let section = read_input(file, MAX_PLAN_BYTES, "VALIDATION section")?;
@@ -940,6 +972,14 @@ fn amend_refusal(t: &TaskRow, stage: Option<Stage>, plan: Option<&PlanRow>) -> O
         Some(Stage::Writing | Stage::DocApproval | Stage::DocChanges | Stage::StuckNoDoc) => {
             "doc stages have no VALIDATION steps".to_owned()
         }
+        Some(
+            Stage::Assembling
+            | Stage::GateApproval
+            | Stage::AwaitingGate
+            | Stage::Gating
+            | Stage::GateFailed
+            | Stage::GateIncomplete,
+        ) => "a stack gate's VALIDATION is generated from the gate text".to_owned(),
         None => format!("it has no pipeline step to take; `sr task show {r}` says why"),
     };
     Some(format!(
@@ -1040,7 +1080,7 @@ pub fn plan_status(ctx: &mut Ctx, task: Option<&str>) -> Result<()> {
     let (id, _) = resolve_task(&ctx.conn, task)?;
     require_task(&ctx.conn, id)?;
     let t = load_task(&ctx.conn, id)?;
-    require_pipeline(&t)?;
+    require_gated(&t)?;
     match plan_in_force(&ctx.conn, id)? {
         None => outln!("{}: no plan submitted yet", t.task_ref),
         Some(p) => {
@@ -1083,7 +1123,7 @@ pub fn plan_show(
     let (id, _) = resolve_task(&ctx.conn, task)?;
     require_task(&ctx.conn, id)?;
     let t = load_task(&ctx.conn, id)?;
-    require_pipeline(&t)?;
+    require_gated(&t)?;
     let p = plan_row(&ctx.conn, id, rev)?.with_context(|| match rev {
         Some(r) => format!("{} has no plan r{r}", t.task_ref),
         None => format!("{} has no plan yet", t.task_ref),
@@ -1191,8 +1231,15 @@ pub fn plan_decide(
         },
     )?;
     let t = load_task(&ctx.conn, id)?;
-    require_pipeline(&t)?;
+    require_gated(&t)?;
     require_open(&ctx.conn, &t)?;
+    if t.kind == "stack" && !handoff.is_empty() {
+        bail!(
+            "--agent, --model and --effort set up a builder; {} is a stack task, whose gate plan \
+             is followed by no builder",
+            t.task_ref
+        );
+    }
     let p = plan_row(&ctx.conn, id, None)?
         .with_context(|| format!("{} has no plan to decide", t.task_ref))?;
     if rev != p.revision {
@@ -1355,6 +1402,16 @@ pub fn plan_decide(
             }
         }
         None if approve && planner => {}
+        None if t.kind == "stack" && approve => {
+            outln!("`sr task advance {}` starts the gate", t.task_ref)
+        }
+        None if t.kind == "stack" => {
+            let name = stack::of_carrier(&ctx.conn, id)?.map_or_else(|| "?".to_owned(), |s| s.name);
+            outln!(
+                "change the gate (`sr repo set --gate` or `sr stack assemble {name} --gate-file \
+                 PATH`) and rerun `sr stack assemble {name}`, which writes the next revision"
+            )
+        }
         None if approve => outln!(
             "No builder is waiting on this plan; `sr task advance {}` starts the build.",
             t.task_ref
@@ -1527,7 +1584,7 @@ pub fn task_advance(ctx: &mut Ctx, task: &str, args: AdvanceArgs<'_>) -> Result<
     )?;
     let t = load_task(&ctx.conn, id)?;
     if t.kind != "doc" {
-        require_pipeline(&t)?;
+        require_gated(&t)?;
     }
     require_open(&ctx.conn, &t)?;
     args.overrides.validate()?;
@@ -1598,7 +1655,12 @@ pub(crate) fn advance(
         );
     };
     let st = status::task_status(&ctx.conn, t.id)?;
-    if st == Status::Waiting && stage != Stage::PlanApproval {
+    if st == Status::Waiting
+        && !matches!(
+            stage,
+            Stage::PlanApproval | Stage::Assembling | Stage::GateApproval
+        )
+    {
         bail!(
             "{} is waiting ({}); answer that first",
             t.task_ref,
@@ -1634,12 +1696,24 @@ pub(crate) fn advance(
         Stage::AwaitingAdjudication | Stage::AdjudicationIncomplete => {
             crate::adjudicate::start(ctx, t, &facts, agent, ov)
         }
+        Stage::Assembling
+        | Stage::GateApproval
+        | Stage::AwaitingGate
+        | Stage::Gating
+        | Stage::GateFailed
+        | Stage::GateIncomplete => {
+            crate::gate::advance(ctx, t, &facts, stage, agent, despite_suspect, ov)
+        }
+        Stage::Adjudicating if t.kind == "stack" => {
+            crate::gate::advance(ctx, t, &facts, stage, agent, despite_suspect, ov)
+        }
         Stage::ReviewFailed => {
             start_builder(ctx, t, &facts, agent, Some(&FollowUp::Review), ov).map(drop)
         }
         Stage::ValidationFailed => {
             start_builder(ctx, t, &facts, agent, Some(&FollowUp::Validation), ov).map(drop)
         }
+        Stage::Ready if t.kind == "stack" => crate::gate::print_ready(ctx, t),
         Stage::Ready => {
             match check_ready_head(&ctx.conn, t.id)? {
                 Some(moved) => outln!(
@@ -1706,11 +1780,11 @@ fn open_wait_kinds(conn: &Connection, id: i64) -> Result<Vec<String>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn spec_path(ctx: &Ctx, t: &TaskRow, spec: &str) -> Result<PathBuf> {
+pub(crate) fn spec_path(ctx: &Ctx, t: &TaskRow, spec: &str) -> Result<PathBuf> {
     app::write_spec(&ctx.data_dir(), &t.task_ref, spec)
 }
 
-fn rounds(facts: &PipelineFacts, role: Role) -> usize {
+pub(crate) fn rounds(facts: &PipelineFacts, role: Role) -> usize {
     facts.verdicts_in_force(role).len()
 }
 
@@ -2359,7 +2433,7 @@ pub(crate) fn check_ready_head(conn: &Connection, id: i64) -> Result<Option<Stri
 /// `awaiting_assembly`.
 pub(crate) fn validated_head(conn: &Connection, id: i64) -> Result<Option<String>> {
     let facts = pipeline::load(conn, id)?;
-    if !pipeline::derive_stage(&facts).is_some_and(Stage::passed_gate) {
+    if facts.stack.is_some() || !pipeline::derive_stage(&facts).is_some_and(Stage::passed_gate) {
         return Ok(None);
     }
     // The gate verdict, which an adjudicator's attempt may follow.
@@ -2773,7 +2847,7 @@ pub(crate) fn suspect_steps(conn: &Connection, task_id: i64) -> Result<Vec<usize
     Ok(steps)
 }
 
-fn flag_list(flags: &[SuspectView]) -> String {
+pub(crate) fn flag_list(flags: &[SuspectView]) -> String {
     let mut steps: Vec<usize> = flags.iter().map(|f| f.step).collect();
     steps.dedup();
     steps
@@ -2800,7 +2874,7 @@ fn flag_lines(flags: &[SuspectView]) -> String {
 }
 
 /// Why `sr task advance` will not start the gate while a step is flagged, and the two ways on.
-fn suspect_hold(t: &TaskRow, flags: &[SuspectView]) -> String {
+pub(crate) fn suspect_hold(t: &TaskRow, flags: &[SuspectView]) -> String {
     let r = &t.task_ref;
     format!(
         "{r} has suspect VALIDATION step(s) {}; the gate has not started:\n{}\nEither fix the step: \
@@ -3026,7 +3100,7 @@ pub fn validate_decide(ctx: &mut Ctx, d: ValidateDecide<'_>) -> Result<()> {
         },
     )?;
     let t = load_task(&ctx.conn, id)?;
-    require_pipeline(&t)?;
+    require_gated(&t)?;
     require_open(&ctx.conn, &t)?;
     let facts = pipeline::load(&ctx.conn, id)?;
     let stage = pipeline::derive_stage(&facts);
@@ -3178,6 +3252,26 @@ pub fn validate_decide(ctx: &mut Ctx, d: ValidateDecide<'_>) -> Result<()> {
                 "the proposed fix(es) are applied as VALIDATION amendment r{rev} (approved by the user)"
             );
         }
+        if t.kind == "stack" && d.accept {
+            let proposed = crate::adjudicate::proposed_fixes(&ctx.conn, v.verdict_id, &real)?;
+            let name = stack::of_carrier(&ctx.conn, id)?.map_or_else(|| "?".to_owned(), |s| s.name);
+            for (step, text) in &proposed {
+                outln!(
+                    "proposed step {step} (adjudicator text, untrusted; not applied):\n  {}",
+                    text.lines()
+                        .map(crate::assemble::escape)
+                        .collect::<Vec<_>>()
+                        .join("\n  ")
+                );
+            }
+            if !proposed.is_empty() {
+                outln!(
+                    "to adopt it, change the gate (`sr repo set --gate` or `sr stack assemble \
+                     {name} --gate-file PATH`) and rerun `sr stack assemble {name}`; the new gate \
+                     text needs its own approval"
+                );
+            }
+        }
         match kept {
             Some(ReviewKept::HeadMoved(msg)) => outln!("{msg}"),
             Some(ReviewKept::Unchecked(why)) => errln!(
@@ -3200,6 +3294,12 @@ pub fn validate_decide(ctx: &mut Ctx, d: ValidateDecide<'_>) -> Result<()> {
             Some(stage) => outln!("{}", next_action(&ctx.conn, &t, &facts, stage)?),
             None => outln!("`sr task show {}` says what comes next", t.task_ref),
         }
+    } else if t.kind == "stack" {
+        let name = stack::of_carrier(&ctx.conn, id)?.map_or_else(|| "?".to_owned(), |s| s.name);
+        outln!(
+            "change the gate (`sr repo set --gate` or `--gate-file`) and rerun `sr stack assemble \
+             {name}`, which writes the next revision"
+        );
     } else {
         let next = plan_row(&ctx.conn, id, None)?.map_or(1, |p| p.revision + 1);
         outln!(
@@ -3410,12 +3510,15 @@ fn latest_verdict(conn: &Connection, task_id: i64, role: &str) -> Result<Option<
         .optional()?)
 }
 
-fn next_action(
+pub(crate) fn next_action(
     conn: &Connection,
     t: &TaskRow,
     facts: &PipelineFacts,
     stage: Stage,
 ) -> Result<String> {
+    if t.kind == "stack" {
+        return stack_next_action(conn, t, facts, stage);
+    }
     let r = &t.task_ref;
     let plan = plan_row(conn, t.id, None)?;
     let builder_running = facts
@@ -3560,6 +3663,37 @@ fn next_action(
         Stage::Writing | Stage::DocApproval | Stage::DocChanges | Stage::StuckNoDoc => {
             crate::doc::next_action(conn, t, stage)?
         }
+        Stage::Assembling
+        | Stage::GateApproval
+        | Stage::AwaitingGate
+        | Stage::Gating
+        | Stage::GateFailed
+        | Stage::GateIncomplete => crate::gate::next_action(conn, t, facts, stage)?,
+    })
+}
+
+/// `next_action` for a stack task. Stages it shares with other tasks keep their text.
+fn stack_next_action(
+    conn: &Connection,
+    t: &TaskRow,
+    facts: &PipelineFacts,
+    stage: Stage,
+) -> Result<String> {
+    let r = &t.task_ref;
+    Ok(match stage {
+        Stage::AwaitingAdjudication => format!(
+            "`sr task advance {r}` starts an adjudicator for the failed gate steps (or records \
+             waivers carried forward from an earlier adjudication)"
+        ),
+        Stage::Adjudicating => "the adjudicator is ruling on the failed steps".to_owned(),
+        Stage::AdjudicationIncomplete => format!(
+            "the last adjudicator ended without rulings; `sr task advance {r}` starts a fresh one"
+        ),
+        Stage::StuckRoundLimit | Stage::StuckNoVerdict => format!(
+            "show the user the gate history and ask; `sr task advance {r} --allow-another-round` \
+             if they want another round, else cancel"
+        ),
+        other => crate::gate::next_action(conn, t, facts, other)?,
     })
 }
 
@@ -3567,7 +3701,7 @@ fn next_action(
 /// `head_moved` first.
 pub fn pipeline_view(conn: &Connection, id: i64) -> Result<Option<PipelineView>> {
     let t = load_task(conn, id)?;
-    if !t.uses_pipeline() {
+    if !pipeline::has_stage(&t.kind, t.legacy) {
         return Ok(None);
     }
     let st = status::task_status(conn, id)?;

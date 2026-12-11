@@ -15077,6 +15077,12 @@ fn tasks_outside_stacks_still_ask_about_push() {
 /// Stack `s` of `n` misc tasks T-1..T-n (stack task T-(n+1)), each started after the one below,
 /// holding one commit `f<k>.txt`, with its worker settled as succeeded.
 fn misc_stack(env: &Env, n: u32) {
+    misc_stack_ungated(env, n);
+    give_gate(env);
+}
+
+/// As [`misc_stack`], with no repo gate set.
+fn misc_stack_ungated(env: &Env, n: u32) {
     env.init();
     give_identity(env);
     for i in 1..=n {
@@ -15091,6 +15097,11 @@ fn misc_stack(env: &Env, n: u32) {
         commit_in(&wt_of(env, i), &format!("f{i}.txt"));
     }
     settle_workers(env, n);
+}
+
+/// A repo gate, which assembly needs.
+fn give_gate(env: &Env) {
+    env.sr(&["repo", "set", "--gate", "true"]);
 }
 
 /// The user's git identity, which signs nothing but is the committer of every layer.
@@ -15274,6 +15285,7 @@ fn stack_assemble_refuses_unready_dirty_or_running_members_and_writes_nothing() 
     let env = setup(true);
     let mut p = Pipe::new(&env, "T-1");
     stacked_ready(&env, &mut p); // T-1 build at awaiting_assembly; stack task T-2
+    give_gate(&env);
     env.sr(&["task", "add", "Loose", "--kind", "misc"]); // T-3
     env.sr(&["stack", "add", "s", "T-3"]);
     env.sr(&["task", "start", "T-3"]); // ctx_fake4, running
@@ -15387,6 +15399,7 @@ fn drive_build(
 fn build_stack(env: &Env, p: &mut Pipe, start_two: &[&str], files: [(&str, &str); 2]) {
     env.init();
     give_identity(env);
+    give_gate(env);
     for title in ["One", "Two"] {
         env.sr(&[
             "task",
@@ -15470,6 +15483,7 @@ fn stack_assemble_canceled_middle_member_is_left_out() {
     let env = setup(true);
     env.init();
     give_identity(&env);
+    give_gate(&env);
     for i in 1..=3 {
         env.sr(&["task", "add", &format!("Layer {i}"), "--kind", "misc"]);
     }
@@ -15966,4 +15980,1239 @@ fn stack_task_cleanup_after_cancel_leaves_layer_refs() {
     assert!(git(&env.repo, &["worktree", "list", "--porcelain"]).contains(wt.to_str().unwrap()));
     // Members are free of the closed stack and keep their own branches.
     assert!(branch_exists(&env, "sr/t-1") && branch_exists(&env, "sr/t-2"));
+}
+
+// ---- the stack gate (T-158) ---------------------------------------------------------------
+
+const PASS_ONE: &str = r#"{"steps":[{"step":1,"result":"pass","evidence":"ok"}]}"#;
+const FAIL_ONE: &str = "{\"steps\":[{\"step\":1,\"result\":\"fail\",\"evidence\":\"GATE-BOOM \\u001b[31mred\\u001b[0m\"}]}";
+
+fn stage_of(env: &Env, task: &str) -> String {
+    env.task(task)["pipeline"]["stage"]
+        .as_str()
+        .unwrap_or("-")
+        .to_owned()
+}
+
+fn status_of(env: &Env, task: &str) -> String {
+    env.task(task)["task"]["status"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// `(revision, sha256)` of the task's latest gate plan, from `sr plan status`.
+fn plan_head(env: &Env, task: &str) -> (i64, String) {
+    let out = env.sr(&["plan", "status", task]);
+    let first = out.lines().next().unwrap();
+    let rev = first
+        .split(" plan r")
+        .nth(1)
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap();
+    let sha = first.split("sha256 ").nth(1).unwrap().trim();
+    (rev.parse().unwrap(), sha.to_owned())
+}
+
+fn approve_gate(env: &Env, task: &str) {
+    let (rev, sha) = plan_head(env, task);
+    let out = env.sr(&[
+        "plan",
+        "approve",
+        task,
+        "--rev",
+        &rev.to_string(),
+        "--sha",
+        &sha[..12],
+    ]);
+    assert!(
+        out.contains(&format!("sr task advance {task}` starts the gate")),
+        "{out}"
+    );
+}
+
+fn gate_plan_rows(env: &Env, carrier: i64) -> i64 {
+    db(env)
+        .query_row(
+            "SELECT count(*) FROM plan WHERE task_id = ?1",
+            [carrier],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn set_gate(env: &Env, commands: &[&str]) {
+    let mut args = vec!["repo", "set"];
+    for c in commands {
+        args.push("--gate");
+        args.push(c);
+    }
+    env.sr(&args);
+}
+
+/// A misc stack `s` of `n` tasks (stack task T-(n+1)), assembled with `gate`, and a `Pipe` on the
+/// stack task's worktree that knows the settled misc workers.
+fn gate_stack<'a>(env: &'a Env, n: u32, gate: &[&str]) -> Pipe<'a> {
+    misc_stack_ungated(env, n);
+    set_gate(env, gate);
+    env.sr(&["stack", "assemble", "s"]);
+    let mut p = Pipe::new(env, &format!("T-{}", n + 1));
+    for i in 1..=n {
+        let d = format!("ctx_fake{i}");
+        p.workers.insert(
+            d.clone(),
+            json!({"dispatchId": d, "taskId": format!("task_fake{i}"),
+                   "state": "succeeded", "liveness": "exited"}),
+        );
+    }
+    p.flush();
+    p
+}
+
+fn top_layer(env: &Env, stack: i64, name: &str, k: u32, task: u32) -> String {
+    rev(
+        env,
+        &format!("refs/heads/{}", layer_branch(stack, name, k, task)),
+    )
+}
+
+type AttemptRow = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn attempt_row(env: &Env, dispatch: &str) -> AttemptRow {
+    db(env)
+        .query_row(
+            "SELECT role, head_sha, base_pin_sha, base_pin_ref, base_pin_source
+             FROM attempt WHERE orca_dispatch_id = ?1",
+            [dispatch],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap()
+}
+
+fn gate_db(env: &Env, sql: &str) -> Option<String> {
+    use rusqlite::types::Value as Sql;
+    match db(env).query_row(sql, [], |r| r.get::<_, Sql>(0)).ok()? {
+        Sql::Integer(i) => Some(i.to_string()),
+        Sql::Text(t) => Some(t),
+        _ => None,
+    }
+}
+
+#[test]
+fn stack_gate_repo_set_show_and_clear() {
+    let env = setup(false);
+    env.init();
+    let stored = |env: &Env| gate_db(env, "SELECT gate FROM repo");
+    let shown = env.sr(&["repo", "show"]);
+    assert!(shown.contains("\ngate       unset"), "{shown}");
+    let v: Value = serde_json::from_str(&env.sr(&["repo", "show", "--json"])).unwrap();
+    assert_eq!(v["gate"], Value::Null);
+
+    let out = env.sr(&[
+        "repo",
+        "set",
+        "--gate",
+        "mise run check",
+        "--gate",
+        "  cargo test --locked  ",
+    ]);
+    assert!(
+        out.contains(": gate unset -> 2 commands\n  mise run check\n  cargo test --locked\n"),
+        "{out}"
+    );
+    assert_eq!(
+        stored(&env).as_deref(),
+        Some("mise run check\ncargo test --locked")
+    );
+    let shown = env.sr(&["repo", "show"]);
+    assert!(
+        shown.contains("gate       mise run check\n           cargo test --locked\n"),
+        "{shown}"
+    );
+    let v: Value = serde_json::from_str(&env.sr(&["repo", "show", "--json"])).unwrap();
+    assert_eq!(v["gate"], json!(["mise run check", "cargo test --locked"]));
+
+    // Invalid commands are refused and write nothing.
+    let long = "x".repeat(1025);
+    let fifty_one: Vec<String> = (0..51).map(|i| format!("echo {i}")).collect();
+    let mut many = vec!["repo", "set"];
+    for c in &fifty_one {
+        many.push("--gate");
+        many.push(c);
+    }
+    for (args, want) in [
+        (
+            vec!["repo", "set", "--gate", "a\nb"],
+            "one command per flag",
+        ),
+        (vec!["repo", "set", "--gate", "echo `date`"], "backtick"),
+        (vec!["repo", "set", "--gate", "a\tb"], "control character"),
+        (vec!["repo", "set", "--gate", "a\u{202e}b"], "bidirectional"),
+        (vec!["repo", "set", "--gate", ""], "needs a command"),
+        (vec!["repo", "set", "--gate", long.as_str()], "1025 bytes"),
+        (many.clone(), "51 commands"),
+    ] {
+        let err = env.sr_err(&args);
+        assert!(err.contains(want), "{want}: {err}");
+        assert_eq!(
+            stored(&env).as_deref(),
+            Some("mise run check\ncargo test --locked")
+        );
+    }
+    let err = env.sr_err(&["repo", "set", "--gate", "true", "--clear-gate"]);
+    assert!(err.contains("cannot be used with"), "{err}");
+    let err = env.sr_err(&["repo", "set"]);
+    assert!(err.contains("required"), "{err}");
+
+    // A worker never sets or clears the gate.
+    env.sr(&["task", "add", "Work"]);
+    env.sr(&["task", "start", "T-1"]);
+    let wt = wt_of(&env, 1);
+    for args in [
+        vec!["repo", "set", "--gate", "rm -rf /"],
+        vec!["repo", "set", "--clear-gate"],
+        vec!["repo", "set", "--done-when", "merged", "--gate", "true"],
+    ] {
+        let err = refused(&env.sr_in(&wt, &args, &[]));
+        assert!(err.contains("refusing `sr repo set --gate`"), "{err}");
+        assert_eq!(
+            stored(&env).as_deref(),
+            Some("mise run check\ncargo test --locked")
+        );
+    }
+
+    // --done-when alone is unchanged, output included, and leaves the gate alone.
+    let out = env.sr(&["repo", "set", "--done-when", "merged"]);
+    assert!(
+        out.ends_with(": done when merged -> merged\n") && !out.contains("gate"),
+        "{out}"
+    );
+    assert_eq!(
+        stored(&env).as_deref(),
+        Some("mise run check\ncargo test --locked")
+    );
+    // Both at once.
+    let out = env.sr(&["repo", "set", "--done-when", "merged", "--gate", "true"]);
+    assert!(
+        out.contains("done when merged -> merged") && out.contains("gate 2 commands -> 1 command"),
+        "{out}"
+    );
+
+    let out = env.sr(&["repo", "set", "--clear-gate"]);
+    assert!(out.contains(": gate 1 command -> unset"), "{out}");
+    assert_eq!(stored(&env), None);
+    assert!(env.sr(&["repo", "show"]).contains("\ngate       unset"));
+}
+
+#[test]
+fn stack_gate_init_proposes_mise_check_without_running_mise() {
+    let env = setup(false);
+    let bin = env.root.join("fakebin");
+    fs::create_dir(&bin).unwrap();
+    let marker = env.root.join("mise-ran");
+    fs::write(
+        bin.join("mise"),
+        format!("#!/bin/sh\necho ran >> '{}'\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(bin.join("mise"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        path_without_sccache().to_string_lossy()
+    );
+    let init = |env: &Env| {
+        ok(&env.sr_in(
+            &env.repo,
+            &[
+                "init",
+                "--done-when",
+                "merged",
+                "--claude-config",
+                env.cfg_trusted.to_str().unwrap(),
+            ],
+            &[("PATH", path.as_str())],
+        ))
+    };
+    let stored = |env: &Env| gate_db(env, "SELECT gate FROM repo");
+    let proposal = "gate       unset; this repo's mise config defines a check task: sr repo set --gate \"mise run check\"";
+
+    // No mise config: nothing proposed.
+    let out = init(&env);
+    assert!(out.lines().any(|l| l == "gate       unset"), "{out}");
+    assert!(!out.contains("mise"), "{out}");
+
+    // A [tasks.check] table.
+    fs::write(
+        env.repo.join("mise.toml"),
+        "[tasks.check]\nrun = \"cargo test\"\n",
+    )
+    .unwrap();
+    let out = init(&env);
+    assert!(out.lines().any(|l| l == proposal), "{out}");
+    assert_eq!(stored(&env), None, "init proposes, never sets");
+    assert!(env.sr(&["repo", "show"]).contains(proposal));
+
+    // A file task.
+    fs::remove_file(env.repo.join("mise.toml")).unwrap();
+    fs::create_dir_all(env.repo.join(".mise/tasks")).unwrap();
+    fs::write(env.repo.join(".mise/tasks/check"), "#!/bin/sh\ntrue\n").unwrap();
+    let out = init(&env);
+    assert!(out.lines().any(|l| l == proposal), "{out}");
+    assert_eq!(stored(&env), None);
+
+    // A broken config is no proposal, not an error.
+    fs::remove_file(env.repo.join(".mise/tasks/check")).unwrap();
+    fs::write(env.repo.join("mise.toml"), "[tasks.check\n").unwrap();
+    let out = init(&env);
+    assert!(out.lines().any(|l| l == "gate       unset"), "{out}");
+
+    // A stored gate is shown, with no proposal.
+    fs::write(env.repo.join("mise.toml"), "[tasks.check]\nrun = \"x\"\n").unwrap();
+    env.sr(&["repo", "set", "--gate", "cargo test"]);
+    let out = init(&env);
+    assert!(
+        out.contains("gate       cargo test") && !out.contains("mise"),
+        "{out}"
+    );
+    assert_eq!(stored(&env).as_deref(), Some("cargo test"));
+    assert!(!marker.exists(), "mise was never run");
+}
+
+#[test]
+fn stack_gate_assemble_without_a_gate_writes_nothing() {
+    let env = setup(true);
+    misc_stack_ungated(&env, 2);
+    let before = assembly_footprint(&env, 3);
+    let check = |env: &Env| {
+        assert_eq!(assembly_footprint(env, 3), before);
+        assert_eq!(gate_plan_rows(env, 3), 0);
+        assert_eq!(
+            gate_db(env, "SELECT count(*) FROM stack_gate").as_deref(),
+            Some("0")
+        );
+        assert!(!wt_of(env, 3).exists());
+    };
+    let err = assemble_err(&env, &[]);
+    assert!(
+        err.contains("stack s has no gate: set one with sr repo set --gate \"<command>\" or pass --gate-file PATH"),
+        "{err}"
+    );
+    check(&env);
+
+    // The mise proposal rides along when it applies.
+    fs::write(env.repo.join("mise.toml"), "[tasks.check]\nrun = \"x\"\n").unwrap();
+    let err = assemble_err(&env, &[]);
+    assert!(
+        err.contains("sr repo set --gate \"mise run check\""),
+        "{err}"
+    );
+    check(&env);
+
+    // A bad or missing gate file writes nothing either.
+    let bad = write_note(&env, "bad-gate.txt", b"echo `x`\n");
+    let err = assemble_err(&env, &["--gate-file", &bad]);
+    assert!(err.contains("backtick"), "{err}");
+    let missing = env.root.join("none.txt");
+    let err = assemble_err(&env, &["--gate-file", missing.to_str().unwrap()]);
+    assert!(err.contains("none.txt"), "{err}");
+    let empty = write_note(&env, "empty-gate.txt", b"");
+    assert!(assemble_err(&env, &["--gate-file", &empty]).contains("empty"));
+    check(&env);
+
+    // A gate file is enough for this stack.
+    let good = write_note(&env, "gate.txt", b"true\n");
+    let out = env.sr(&["stack", "assemble", "s", "--gate-file", &good]);
+    assert!(out.contains("gate plan r1"), "{out}");
+}
+
+#[test]
+fn stack_gate_plan_is_written_once_per_gate_text() {
+    let env = setup(true);
+    let p = gate_stack(&env, 2, &["true"]);
+    let _ = &p;
+    let carrier = 3;
+    // r1 by sr, awaiting approval.
+    assert_eq!(gate_plan_rows(&env, carrier), 1);
+    let t = env.task("T-3");
+    assert_eq!(t["pipeline"]["stage"], "gate_approval");
+    assert_eq!(t["task"]["status"], "waiting");
+    let (rev, sha) = plan_head(&env, "T-3");
+    assert_eq!(rev, 1);
+    assert_eq!(
+        events_of(&env, "T-3", "plan_submitted"),
+        [format!(
+            "r1 sha256 {}: gate for stack s from the repo setting: 1 steps",
+            &sha[..12]
+        )]
+    );
+    let shown = env.sr(&["plan", "show", "T-3"]);
+    assert!(
+        shown.contains("run `true`; it exits 0.")
+            && shown.contains("sr wrote this plan; no worker did"),
+        "{shown}"
+    );
+    let source = gate_db(&env, "SELECT source || ':' || commands FROM stack_gate").unwrap();
+    assert_eq!(source, "repo:true");
+    // The first assemble printed the line to show the user.
+    let again = env.sr(&["stack", "assemble", "s"]);
+    assert!(again.contains("already assembled"), "{again}");
+    assert!(
+        again.contains(&format!(
+            "gate plan r1 sha256 {} awaits approval: show the user sr plan show T-3, then sr plan approve T-3 --rev 1 --sha {}",
+            &sha[..12], &sha[..12]
+        )),
+        "{again}"
+    );
+    assert_eq!(
+        gate_plan_rows(&env, carrier),
+        1,
+        "re-assembly writes no revision for the same text"
+    );
+
+    // Approved: the line changes, still no revision.
+    approve_gate(&env, "T-3");
+    let again = env.sr(&["stack", "assemble", "s"]);
+    assert!(
+        again.contains("gate plan r1 approved; sr task advance T-3 starts the gate"),
+        "{again}"
+    );
+    assert_eq!(gate_plan_rows(&env, carrier), 1);
+    assert_eq!(stage_of(&env, "T-3"), "awaiting_gate");
+
+    // A new repo gate writes r2, which needs its own approval.
+    set_gate(&env, &["true", "echo hi"]);
+    let out = env.sr(&["stack", "assemble", "s"]);
+    assert!(
+        out.contains("gate plan r2 sha256") && out.contains("awaits approval"),
+        "{out}"
+    );
+    assert_eq!(gate_plan_rows(&env, carrier), 2);
+    assert_eq!(stage_of(&env, "T-3"), "gate_approval");
+    assert_ne!(plan_head(&env, "T-3").1, sha);
+
+    // --gate-file writes r3 and sticks across a later repo gate change.
+    let file = write_note(&env, "gate.txt", b"\necho from-file\n\n");
+    let out = env.sr(&["stack", "assemble", "s", "--gate-file", &file]);
+    assert!(out.contains("gate plan r3"), "{out}");
+    assert_eq!(gate_plan_rows(&env, carrier), 3);
+    let ev = events_of(&env, "T-3", "plan_submitted");
+    assert!(
+        ev[2].contains("gate for stack s from gate file ") && ev[2].ends_with("gate.txt: 1 steps"),
+        "{ev:?}"
+    );
+    set_gate(&env, &["echo other"]);
+    let out = env.sr(&["stack", "assemble", "s"]);
+    assert_eq!(gate_plan_rows(&env, carrier), 3, "{out}");
+    assert!(shown_body(&env).contains("run `echo from-file`"));
+    let sources = gate_db(&env, "SELECT group_concat(source, ',') FROM stack_gate").unwrap();
+    assert_eq!(sources, "repo,repo,file");
+
+    // A declined revision gets a new revision at the next assemble, with the same text.
+    let (rev, sha) = plan_head(&env, "T-3");
+    env.sr(&[
+        "plan",
+        "request-changes",
+        "T-3",
+        "--rev",
+        &rev.to_string(),
+        "--sha",
+        &sha[..12],
+        "no",
+    ]);
+    assert_eq!(stage_of(&env, "T-3"), "plan_changes");
+    let out = env.sr(&["stack", "assemble", "s"]);
+    assert!(out.contains("gate plan r4"), "{out}");
+    assert_eq!(gate_plan_rows(&env, carrier), 4);
+    assert_eq!(
+        plan_head(&env, "T-3").1,
+        sha,
+        "the same text has the same sha256"
+    );
+    assert_eq!(stage_of(&env, "T-3"), "gate_approval");
+}
+
+fn shown_body(env: &Env) -> String {
+    let v: Value = serde_json::from_str(&env.sr(&["plan", "show", "T-3", "--json"])).unwrap();
+    v["body"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn stack_gate_plan_commands_on_the_stack_task() {
+    let env = setup(false);
+    let p = gate_stack(&env, 2, &["true"]);
+    let (rev, sha) = plan_head(&env, "T-3");
+    let r = rev.to_string();
+    let args = |extra: &[&'static str]| {
+        let mut a = vec!["plan", "approve", "T-3", "--rev", "1", "--sha", &sha[..12]];
+        a.extend_from_slice(extra);
+        a.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+    };
+    let run = |dir: &Path, a: Vec<String>| {
+        let refs: Vec<&str> = a.iter().map(String::as_str).collect();
+        env.sr_in(dir, &refs, &[])
+    };
+    // A worker (a member's worktree) cannot decide it.
+    let err = refused(&run(&wt_of(&env, 1), args(&[])));
+    assert!(err.contains("refusing `plan approve`"), "{err}");
+    // No builder follows an approval.
+    for flag in [
+        ["--agent", "codex"],
+        ["--model", "opus"],
+        ["--effort", "high"],
+    ] {
+        let err = refused(&run(&env.repo, args(&flag)));
+        assert!(
+            err.contains("stack task") && err.contains("no builder"),
+            "{flag:?}: {err}"
+        );
+    }
+    assert_eq!(stage_of(&env, "T-3"), "gate_approval");
+    let out = ok(&run(&env.repo, args(&[])));
+    assert!(
+        out.contains("plan r1 approved") && out.contains("`sr task advance T-3` starts the gate"),
+        "{out}"
+    );
+    assert!(!out.contains("builder"), "{out}");
+    assert_eq!(stage_of(&env, "T-3"), "awaiting_gate");
+    assert!(env.sr(&["plan", "status", "T-3"]).contains("approved"));
+
+    // request-changes works from the coordinator, on the next revision.
+    set_gate(&env, &["true", "false"]);
+    env.sr(&["stack", "assemble", "s"]);
+    let (rev, sha) = plan_head(&env, "T-3");
+    assert_eq!(rev, 2);
+    let out = env.sr(&[
+        "plan",
+        "request-changes",
+        "T-3",
+        "--rev",
+        "2",
+        "--sha",
+        &sha[..12],
+        "too much",
+    ]);
+    assert!(
+        out.contains("changes requested") && out.contains("rerun `sr stack assemble s`"),
+        "{out}"
+    );
+    let err = refused(&env.sr_in(
+        &wt_of(&env, 1),
+        &[
+            "plan",
+            "request-changes",
+            "T-3",
+            "--rev",
+            "2",
+            "--sha",
+            &sha[..12],
+            "x",
+        ],
+        &[],
+    ));
+    assert!(err.contains("refusing"), "{err}");
+
+    // No worker writes a gate plan, and VALIDATION is not amended on a stack.
+    let plan = write_note(&env, "p.md", PLAN_MD.as_bytes());
+    let err = refused(&p.in_wt(&["plan", "submit", "--file", &plan]));
+    assert!(err.contains("stack task"), "{err}");
+    let err = env.sr_err(&["plan", "amend-validation", "T-3", "--file", &plan]);
+    assert!(
+        err.contains("sr repo set --gate") && err.contains("sr stack assemble --gate-file"),
+        "{err}"
+    );
+    let _ = r;
+    assert_eq!(gate_plan_rows(&env, 3), 2);
+}
+
+#[test]
+fn stack_gate_advance_starts_the_validator_on_the_top_pinned_to_the_assembly_trunk() {
+    let env = setup(true);
+    let mut p = gate_stack(&env, 2, &["cargo test", "cargo clippy"]);
+    let top = top_layer(&env, 1, "s", 2, 2);
+    let trunk: String = db(&env)
+        .query_row(
+            "SELECT trunk_sha FROM stack_assembly WHERE n = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    // Not yet approved.
+    let err = env.sr_err(&["task", "advance", "T-3"]);
+    assert!(
+        err.contains("waiting for the user's approval")
+            && err.contains("sr plan approve T-3 --rev 1 --sha"),
+        "{err}"
+    );
+    assert_eq!(starts(&env).len(), 2);
+    approve_gate(&env, "T-3");
+    assert_eq!(status_of(&env, "T-3"), "review");
+    assert_eq!(stage_of(&env, "T-3"), "awaiting_gate");
+
+    // origin/main moves after the assembly.
+    let fresh = advance_origin(&env, "main");
+    assert_ne!(fresh, trunk);
+    let out = env.sr(&["task", "advance", "T-3"]);
+    assert!(
+        out.contains("T-3 gate started at") && out.contains("(2 steps, assembly 1): ctx_fake3"),
+        "{out}"
+    );
+    p.live("ctx_fake3", "term_v");
+
+    let (role, head, pin, pin_ref, source) = attempt_row(&env, "ctx_fake3");
+    assert_eq!(role.as_deref(), Some("validator"));
+    assert_eq!(head.as_deref(), Some(top.as_str()));
+    assert_eq!(
+        pin.as_deref(),
+        Some(trunk.as_str()),
+        "the assembly's trunk, not origin's new tip"
+    );
+    assert_eq!(
+        (pin_ref.as_deref(), source.as_deref()),
+        (Some("origin/main"), Some("origin"))
+    );
+    assert_ne!(pin.as_deref(), Some(fresh.as_str()));
+    let spec = spec_of(&env, 3);
+    assert!(spec.contains(&top) && spec.contains(&trunk), "{spec}");
+    assert!(!spec.contains(&fresh), "{spec}");
+    assert!(
+        spec.contains("run `cargo test`; it exits 0.") && spec.contains("2 numbered steps"),
+        "{spec}"
+    );
+    let start = starts(&env).pop().unwrap();
+    assert!(
+        start.contains(&format!("--worktree path:{}", wt_of(&env, 3).display())),
+        "{start}"
+    );
+    assert!(start.contains("T-3: gate 1 (assembly 1)"), "{start}");
+    assert_eq!(starts(&env).len(), 3, "exactly one validator");
+    let ev = events_of(&env, "T-3", "validation_started");
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert!(
+        ev[0].contains("pinned to assembly 1's trunk") && ev[0].contains(&trunk),
+        "{ev:?}"
+    );
+
+    assert_eq!(stage_of(&env, "T-3"), "gating");
+    assert_eq!(status_of(&env, "T-3"), "review");
+    let err = env.sr_err(&["task", "advance", "T-3"]);
+    assert!(
+        err.contains("the gate is running") && err.contains("ctx_fake3"),
+        "{err}"
+    );
+    assert_eq!(starts(&env).len(), 3);
+}
+
+/// Build stack `s` (T-1, T-2, stack task T-3; dispatches 1-6), assembled and with its gate
+/// approved; the validator is not started.
+fn approved_build_stack<'a>(env: &'a Env, p: &mut Pipe<'a>) {
+    build_stack(env, p, &[], [("one.txt", "one\n"), ("two.txt", "two\n")]);
+    set_gate(env, &["true"]);
+    env.sr(&["stack", "assemble", "s"]);
+    p.wt = wt_of(env, 3);
+    approve_gate(env, "T-3");
+}
+
+#[test]
+fn stack_gate_pass_makes_the_stack_task_ready() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    approved_build_stack(&env, &mut p);
+    env.sr(&["task", "advance", "T-3"]);
+    p.live("ctx_fake7", "term_v");
+    ok(&p.submit("validate", "ctx_fake7", PASS_ONE));
+    p.done("ctx_fake7", "succeeded", false);
+    let top = top_layer(&env, 1, "s", 2, 2);
+
+    assert_eq!(stage_of(&env, "T-3"), "ready");
+    assert_eq!(status_of(&env, "T-3"), "ready");
+    let out = env.sr(&["task", "advance", "T-3"]);
+    assert!(
+        out.contains(&format!(
+            "stack s passed the gate at top {} (assembly 1): ready to push.",
+            &top[..12]
+        )) && out.contains("do not push layer branches or open PRs by hand"),
+        "{out}"
+    );
+    assert_eq!(list_row(&env, "T-3")["needs_you"], 1);
+    // Members stay open at awaiting_assembly, and nothing was pushed.
+    for t in ["T-1", "T-2"] {
+        assert_eq!(stage_of(&env, t), "awaiting_assembly", "{t}");
+        assert!(events_of(&env, t, "done").is_empty());
+    }
+    assert!(
+        git(
+            &env.root.join("origin.git"),
+            &["for-each-ref", "refs/heads/sr/stack"]
+        )
+        .is_empty()
+    );
+    assert!(events_of(&env, "T-3", "head_moved").is_empty());
+    assert!(
+        env.sr(&["task", "advance", "T-3"])
+            .contains("ready to push"),
+        "stable"
+    );
+}
+
+#[test]
+fn stack_gate_failure_send_back_and_reassembly_regate() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    approved_build_stack(&env, &mut p);
+    env.sr(&["task", "advance", "T-3"]);
+    p.live("ctx_fake7", "term_v");
+    ok(&p.submit("validate", "ctx_fake7", FAIL_ONE));
+    p.done("ctx_fake7", "succeeded", false);
+
+    assert_eq!(stage_of(&env, "T-3"), "gate_failed");
+    assert_eq!(status_of(&env, "T-3"), "needs_attention");
+    let err = env.sr_err(&["task", "advance", "T-3"]);
+    assert!(
+        err.contains("failed the gate")
+            && err.contains("step 1 (fail)")
+            && err.contains("GATE-BOOM")
+            && err.contains("\\x1b")
+            && err.contains("sr stack send-back s T-n --file note.md"),
+        "{err}"
+    );
+    assert!(!err.contains('\u{1b}'), "worker text is escaped");
+    assert_eq!(starts(&env).len(), 7);
+
+    // Sending a member back makes the assembly stale.
+    let note = write_note(&env, "note.md", b"Fix the gate.");
+    env.sr(&["stack", "send-back", "s", "T-1", "--file", &note]);
+    assert_eq!(stage_of(&env, "T-3"), "assembling");
+    let err = env.sr_err(&["task", "advance", "T-3"]);
+    assert!(
+        err.contains("T-1") && err.contains("then run `sr stack assemble s`"),
+        "{err}"
+    );
+
+    // The member is ready again; assembly 2 moves the top, and the gate runs on the new top.
+    p.wt = wt_of(&env, 1);
+    p.live("ctx_fake8", "term_b1");
+    fs::write(p.wt.join("fix.txt"), "fix\n").unwrap();
+    git(&p.wt, &["add", "fix.txt"]);
+    git(&p.wt, &["commit", "-q", "-m", "fix: Add fix.txt"]);
+    p.done("ctx_fake8", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake9", "term_r1b");
+    ok(&p.submit("review", "ctx_fake9", CLEAN));
+    p.done("ctx_fake9", "succeeded", false);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake10", "term_v1b");
+    ok(&p.submit("validate", "ctx_fake10", PASS));
+    p.done("ctx_fake10", "succeeded", false);
+    let out = env.sr(&["stack", "assemble", "s"]);
+    assert!(
+        out.contains("assembly 2")
+            && out.contains("gate plan r1 approved; sr task advance T-3 starts the gate"),
+        "{out}"
+    );
+    assert_eq!(
+        gate_plan_rows(&env, 3),
+        1,
+        "the gate text is unchanged: no new revision"
+    );
+    let top2 = top_layer(&env, 1, "s", 2, 2);
+    assert_eq!(git(&wt_of(&env, 3), &["rev-parse", "HEAD"]), top2);
+    assert_eq!(stage_of(&env, "T-3"), "awaiting_gate");
+    assert!(events_of(&env, "T-3", "head_moved").is_empty());
+    assert_eq!(events_of(&env, "T-3", "worktree_moved").len(), 1);
+
+    p.wt = wt_of(&env, 3);
+    env.sr(&["task", "advance", "T-3"]);
+    p.live("ctx_fake11", "term_v2");
+    let (_, head, _, _, _) = attempt_row(&env, "ctx_fake11");
+    assert_eq!(head.as_deref(), Some(top2.as_str()));
+    assert!(start_title(&env, 11).contains("T-3: gate 2 (assembly 2)"));
+    ok(&p.submit("validate", "ctx_fake11", PASS_ONE));
+    p.done("ctx_fake11", "succeeded", false);
+    assert_eq!(stage_of(&env, "T-3"), "ready");
+}
+
+fn start_title(env: &Env, n: usize) -> String {
+    starts(env)[n - 1].clone()
+}
+
+#[test]
+fn stack_gate_step_invalid_accept_and_revise() {
+    const INVALID_FIRST: &str = r#"{"steps":[{"step":1,"result":"step_invalid","evidence":"STEP1-WRONG","observed":"o"},{"step":2,"result":"pass","evidence":"ok"}]}"#;
+    for accept in [true, false] {
+        let env = setup(false);
+        let mut p = gate_stack(&env, 2, &["true", "echo hi"]);
+        approve_gate(&env, "T-3");
+        env.sr(&["task", "advance", "T-3"]);
+        p.live("ctx_fake3", "term_v");
+        ok(&p.submit("validate", "ctx_fake3", INVALID_FIRST));
+        p.done("ctx_fake3", "succeeded", false);
+        assert_eq!(stage_of(&env, "T-3"), "step_invalid");
+        assert_eq!(status_of(&env, "T-3"), "needs_attention");
+        let err = env.sr_err(&["task", "advance", "T-3"]);
+        assert!(
+            err.contains("sr validate accept T-3 --dispatch ctx_fake3"),
+            "{err}"
+        );
+        if accept {
+            let out = env.sr(&["validate", "accept", "T-3", "--dispatch", "ctx_fake3"]);
+            assert!(out.contains("step_invalid on step(s) 1 accepted"), "{out}");
+            assert_eq!(stage_of(&env, "T-3"), "ready");
+            assert_eq!(status_of(&env, "T-3"), "ready");
+        } else {
+            let out = env.sr(&[
+                "validate",
+                "revise",
+                "T-3",
+                "--dispatch",
+                "ctx_fake3",
+                "make step 1 sane",
+            ]);
+            assert!(
+                out.contains("change the gate (`sr repo set --gate` or `--gate-file`) and rerun `sr stack assemble s`")
+                    && !out.contains("planner"),
+                "{out}"
+            );
+            assert_eq!(stage_of(&env, "T-3"), "plan_changes");
+            let err = env.sr_err(&["task", "advance", "T-3"]);
+            assert!(err.contains("rerun `sr stack assemble s`"), "{err}");
+            let out = env.sr(&["stack", "assemble", "s"]);
+            assert!(
+                out.contains("gate plan r2") && out.contains("awaits approval"),
+                "{out}"
+            );
+            assert_eq!(gate_plan_rows(&env, 3), 2);
+            assert_eq!(stage_of(&env, "T-3"), "gate_approval");
+            // A worker cannot decide.
+            let err = refused(&env.sr_in(
+                &wt_of(&env, 1),
+                &["validate", "accept", "T-3", "--dispatch", "ctx_fake3"],
+                &[],
+            ));
+            assert!(err.contains("refusing"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn stack_gate_incomplete_and_limits_across_assemblies() {
+    // A validator that ends without a verdict.
+    let env = setup(false);
+    let mut p = gate_stack(&env, 2, &["true"]);
+    approve_gate(&env, "T-3");
+    for (i, want) in [
+        (3, "gate_incomplete"),
+        (4, "gate_incomplete"),
+        (5, "stuck_no_verdict"),
+    ] {
+        env.sr(&["task", "advance", "T-3"]);
+        let d = format!("ctx_fake{i}");
+        p.live(&d, "term_v");
+        assert_eq!(stage_of(&env, "T-3"), "gating");
+        p.done(&d, "succeeded", false);
+        assert_eq!(stage_of(&env, "T-3"), want, "after {d}");
+    }
+    assert_eq!(status_of(&env, "T-3"), "needs_attention");
+    let err = env.sr_err(&["task", "advance", "T-3"]);
+    assert!(err.contains("--allow-another-round"), "{err}");
+    assert_eq!(starts(&env).len(), 5);
+    let out = env.sr(&["task", "advance", "T-3", "--allow-another-round"]);
+    assert!(out.contains("ctx_fake6"), "{out}");
+    assert_eq!(stage_of(&env, "T-3"), "gating");
+
+    // Failures on two different assemblies reach the round limit.
+    let env = setup(false);
+    env.sr(&["config", "set", "pipeline.max_failed_rounds", "2"]);
+    let mut p = gate_stack(&env, 2, &["true"]);
+    approve_gate(&env, "T-3");
+    env.sr(&["task", "advance", "T-3"]);
+    p.live("ctx_fake3", "term_v");
+    ok(&p.submit("validate", "ctx_fake3", FAIL_ONE));
+    p.done("ctx_fake3", "succeeded", false);
+    assert_eq!(stage_of(&env, "T-3"), "gate_failed");
+    // A member changes; assembly 2 has a new top.
+    commit_in(&wt_of(&env, 2), "again.txt");
+    settle_workers(&env, 2);
+    p.workers.insert(
+        "ctx_fake3".into(),
+        json!({"dispatchId":"ctx_fake3","state":"succeeded","liveness":"exited"}),
+    );
+    p.flush();
+    let out = env.sr(&["stack", "assemble", "s"]);
+    assert!(out.contains("assembly 2"), "{out}");
+    p.workers.insert(
+        "ctx_fake1".into(),
+        json!({"dispatchId":"ctx_fake1","state":"succeeded","liveness":"exited"}),
+    );
+    p.workers.insert(
+        "ctx_fake2".into(),
+        json!({"dispatchId":"ctx_fake2","state":"succeeded","liveness":"exited"}),
+    );
+    p.flush();
+    assert_eq!(stage_of(&env, "T-3"), "awaiting_gate");
+    env.sr(&["task", "advance", "T-3"]);
+    p.live("ctx_fake4", "term_v2");
+    ok(&p.submit("validate", "ctx_fake4", FAIL_ONE));
+    p.done("ctx_fake4", "succeeded", false);
+    assert_eq!(stage_of(&env, "T-3"), "stuck_round_limit");
+    assert_eq!(status_of(&env, "T-3"), "needs_attention");
+    let t = env.task("T-3");
+    assert_eq!(t["pipeline"]["failed_rounds"], 2);
+}
+
+#[test]
+fn stack_gate_advance_refuses_a_stale_assembly() {
+    // A misc member's branch moves after assembly.
+    let env = setup(false);
+    let _p = gate_stack(&env, 2, &["true"]);
+    approve_gate(&env, "T-3");
+    commit_in(&wt_of(&env, 2), "late.txt");
+    settle_workers(&env, 2);
+    let err = env.sr_err(&["task", "advance", "T-3"]);
+    assert!(
+        err.contains("T-2 (position 2 of 2)")
+            && err.contains("not the assembled")
+            && err.contains("rerun `sr stack assemble s`"),
+        "{err}"
+    );
+    assert_eq!(starts(&env).len(), 2, "no worker started");
+
+    // A build member's HEAD moves after assembly.
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    approved_build_stack(&env, &mut p);
+    p.wt = wt_of(&env, 1);
+    p.commit("late.rs");
+    let err = env.sr_err(&["task", "advance", "T-3"]);
+    assert!(
+        err.contains("T-1 (position 1 of 2)") && err.contains("no longer ready"),
+        "{err}"
+    );
+    assert_eq!(starts(&env).len(), 6);
+    // Now T-1 is back in review; the stack task waits on it.
+    assert_eq!(stage_of(&env, "T-3"), "assembling");
+    assert_eq!(status_of(&env, "T-3"), "waiting");
+    let err = env.sr_err(&["task", "advance", "T-3"]);
+    assert!(
+        err.contains("T-1 is at stage awaiting_review")
+            && err.contains("then run `sr stack assemble s`"),
+        "{err}"
+    );
+    assert_eq!(starts(&env).len(), 6);
+}
+
+#[test]
+fn stack_gate_assemble_refused_while_the_gate_runs() {
+    let env = setup(false);
+    let mut p = gate_stack(&env, 2, &["true"]);
+    approve_gate(&env, "T-3");
+    env.sr(&["task", "advance", "T-3"]);
+    p.live("ctx_fake3", "term_v");
+    let before = assembly_footprint(&env, 3);
+    let events = |env: &Env| gate_db(env, "SELECT count(*) FROM task_event").unwrap();
+    // The first run after a worker changes state ingests it; the next must write nothing.
+    let _ = assemble_err(&env, &[]);
+    let marks = events(&env);
+    let err = assemble_err(&env, &[]);
+    assert!(
+        err.contains("gate validator is running")
+            && err.contains("ctx_fake3")
+            && err.contains("nothing was written"),
+        "{err}"
+    );
+    assert_eq!(assembly_footprint(&env, 3), before);
+    assert_eq!(events(&env), marks);
+    // A gate file does not get around it.
+    let f = write_note(&env, "g.txt", b"echo x\n");
+    assert!(assemble_err(&env, &["--gate-file", &f]).contains("is running"));
+    assert_eq!(gate_plan_rows(&env, 3), 1);
+    // Once it ends, assembling works again.
+    ok(&p.submit("validate", "ctx_fake3", PASS_ONE));
+    p.done("ctx_fake3", "succeeded", false);
+    let out = env.sr(&["stack", "assemble", "s"]);
+    assert!(out.contains("already assembled"), "{out}");
+}
+
+const STACK_WAIVE: &str = r#"{"rulings":[{"step":2,"ruling":"not_real","reason":"gate_cannot_run","action":"waive","why":"the gate may not use the network","evidence":[{"kind":"refused"}]}]}"#;
+const STACK_PLAN_FACT: &str = "In scope: each gate command, run once";
+
+/// A two-command gate whose validator (ctx_fake3) reported `report`, with adjudication on; the
+/// stack task is at awaiting_adjudication.
+fn failed_stack_gate<'a>(env: &'a Env, report: &str) -> Pipe<'a> {
+    env.sr(&["config", "set", "adjudicate.enabled", "true"]);
+    let mut p = gate_stack(env, 2, &["true", "false"]);
+    approve_gate(env, "T-3");
+    env.sr(&["task", "advance", "T-3"]);
+    p.live("ctx_fake3", "term_v");
+    ok(&p.submit("validate", "ctx_fake3", report));
+    p.done("ctx_fake3", "succeeded", false);
+    assert_eq!(stage_of(env, "T-3"), "awaiting_adjudication");
+    p
+}
+
+#[test]
+fn stack_gate_adjudication_real_waive_and_fix() {
+    // A step ruled real is a failed gate and a counted round; the adjudicator ran on the stack
+    // worktree at the top, with the assembly's pin.
+    let env = setup(true);
+    let mut p = failed_stack_gate(&env, FAIL_SECOND);
+    let trunk: String = db(&env)
+        .query_row(
+            "SELECT trunk_sha FROM stack_assembly WHERE n = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let top = top_layer(&env, 1, "s", 2, 2);
+    assert_eq!(status_of(&env, "T-3"), "review");
+    advance_origin(&env, "main");
+    let out = env.sr(&["task", "advance", "T-3"]);
+    assert!(
+        out.contains("adjudication started for step(s) 2") && out.contains("ctx_fake4"),
+        "{out}"
+    );
+    p.live("ctx_fake4", "term_a");
+    let start = starts(&env).pop().unwrap();
+    assert!(
+        start.contains(&format!("--worktree path:{}", wt_of(&env, 3).display())),
+        "{start}"
+    );
+    let (role, head, pin, _, _) = attempt_row(&env, "ctx_fake4");
+    assert_eq!(role.as_deref(), Some("adjudicator"));
+    assert_eq!(
+        (head.as_deref(), pin.as_deref()),
+        (Some(top.as_str()), Some(trunk.as_str()))
+    );
+    assert!(spec_of(&env, 4).contains(&trunk));
+    assert_eq!(stage_of(&env, "T-3"), "adjudicating");
+    let err = env.sr_err(&["task", "advance", "T-3"]);
+    assert!(
+        err.contains("adjudicator is running") && err.contains("ctx_fake4"),
+        "{err}"
+    );
+    let base = ok(&p.in_wt(&exec_args("ctx_fake4", "2", "base", &["true"])));
+    assert!(
+        base.contains("exit 0") && base.contains("at base"),
+        "{base}"
+    );
+    let real = r#"{"rulings":[{"step":2,"ruling":"real","why":"fails only with the change"}]}"#;
+    let out = ok(&p.submit("adjudicate", "ctx_fake4", real));
+    assert!(out.contains("stage after you report: gate_failed"), "{out}");
+    p.done("ctx_fake4", "succeeded", false);
+    assert_eq!(stage_of(&env, "T-3"), "gate_failed");
+    assert_eq!(status_of(&env, "T-3"), "needs_attention");
+    assert_eq!(
+        env.task("T-3")["pipeline"]["failed_rounds"],
+        1,
+        "a real step counts"
+    );
+    let err = env.sr_err(&["task", "advance", "T-3"]);
+    assert!(
+        err.contains("step 2")
+            && err.contains("adjudicator: fails only with the change")
+            && err.contains("FAIL-TWO"),
+        "{err}"
+    );
+    assert!(!err.contains("step 1"), "{err}");
+
+    // Waived with enough real signal: ready, and advance says what was waived.
+    let env = setup(false);
+    let mut p = failed_stack_gate(&env, REFUSED_GATE);
+    env.sr(&["task", "advance", "T-3"]);
+    p.live("ctx_fake4", "term_a");
+    let out = ok(&p.submit("adjudicate", "ctx_fake4", STACK_WAIVE));
+    assert!(out.contains("stage after you report: ready"), "{out}");
+    p.done("ctx_fake4", "succeeded", false);
+    assert_eq!(stage_of(&env, "T-3"), "ready");
+    assert_eq!(status_of(&env, "T-3"), "ready");
+    assert_eq!(env.task("T-3")["pipeline"]["failed_rounds"], 0);
+    let out = env.sr(&["task", "advance", "T-3"]);
+    assert!(
+        out.contains("ready to push")
+            && out.contains("ready with 1 waived step(s):")
+            && out.contains("not run by the gate: step 2"),
+        "{out}"
+    );
+
+    // A fix is a proposal: no plan revision, the user decides, and accepting applies nothing.
+    let env = setup(false);
+    let mut p = failed_stack_gate(&env, FAIL_SECOND);
+    env.sr(&["task", "advance", "T-3"]);
+    p.live("ctx_fake4", "term_a");
+    let out = ok(&p.in_wt(&exec_args("ctx_fake4", "2", "head", &["true"])));
+    let check = rerun_id(&out);
+    let fix = json!({"rulings":[{"step":2,"ruling":"not_real","reason":"step_wrong","action":"fix",
+        "why":"the step runs the wrong command","evidence":[{"kind":"plan_fact","quote":STACK_PLAN_FACT}],
+        "new_step":"From the worktree root, run `true`; it exits 0.",
+        "assertion_old":"it exits 0","assertion_new":"it exits 0","fix_check":check}]})
+    .to_string();
+    let out = ok(&p.submit("adjudicate", "ctx_fake4", &fix));
+    assert!(
+        out.contains("not applied on a stack gate")
+            && out.contains("stage after you report: step_invalid"),
+        "{out}"
+    );
+    p.done("ctx_fake4", "succeeded", false);
+    assert_eq!(gate_plan_rows(&env, 3), 1, "no automatic amendment");
+    assert!(db_events(&env, "plan_amended_auto").is_empty());
+    assert_eq!(stage_of(&env, "T-3"), "step_invalid");
+    assert_eq!(status_of(&env, "T-3"), "needs_attention");
+    let err = env.sr_err(&["task", "advance", "T-3"]);
+    assert!(
+        err.contains("fix proposed for step(s) 2: stack gates are not amended automatically"),
+        "{err}"
+    );
+    assert!(
+        err.contains("sr validate accept T-3 --dispatch ctx_fake3"),
+        "{err}"
+    );
+    let out = env.sr(&["validate", "accept", "T-3", "--dispatch", "ctx_fake3"]);
+    assert!(
+        out.contains("proposed step 2")
+            && out.contains("run `true`; it exits 0.")
+            && out.contains("to adopt it, change the gate")
+            && out.contains("needs its own approval")
+            && !out.contains("amendment r"),
+        "{out}"
+    );
+    assert_eq!(gate_plan_rows(&env, 3), 1, "accepting applies no amendment");
+    assert_eq!(stage_of(&env, "T-3"), "ready");
+}
+
+#[test]
+fn stack_gate_adjudication_disabled_keeps_d19() {
+    let env = setup(false);
+    let mut p = gate_stack(&env, 2, &["true", "false"]);
+    approve_gate(&env, "T-3");
+    env.sr(&["task", "advance", "T-3"]);
+    p.live("ctx_fake3", "term_v");
+    ok(&p.submit("validate", "ctx_fake3", FAIL_SECOND));
+    p.done("ctx_fake3", "succeeded", false);
+    assert_eq!(stage_of(&env, "T-3"), "gate_failed");
+    assert_eq!(status_of(&env, "T-3"), "needs_attention");
+    assert_eq!(env.task("T-3")["pipeline"]["failed_rounds"], 1);
+    let err = env.sr_err(&["task", "advance", "T-3"]);
+    assert!(
+        err.contains("step 2 (fail)") && err.contains("FAIL-TWO"),
+        "{err}"
+    );
+    assert_eq!(starts(&env).len(), 3, "no adjudicator");
+    // A repo with no origin pins the local trunk.
+    let trunk: String = db(&env)
+        .query_row(
+            "SELECT trunk_sha FROM stack_assembly WHERE n = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let (_, _, pin, pin_ref, source) = attempt_row(&env, "ctx_fake3");
+    assert_eq!(
+        (pin.as_deref(), pin_ref.as_deref(), source.as_deref()),
+        (Some(trunk.as_str()), Some("main"), Some("no_origin"))
+    );
+}
+
+#[test]
+fn stack_gate_advance_needs_the_stack_worktree_clean_and_at_the_top() {
+    let env = setup(false);
+    let _p = gate_stack(&env, 2, &["true"]);
+    approve_gate(&env, "T-3");
+    let wt = wt_of(&env, 3);
+    let top = git(&wt, &["rev-parse", "HEAD"]);
+
+    fs::write(wt.join("scratch.txt"), "x\n").unwrap();
+    let err = env.sr_err(&["task", "advance", "T-3"]);
+    assert!(err.contains("uncommitted changes"), "{err}");
+    fs::remove_file(wt.join("scratch.txt")).unwrap();
+
+    // At a commit that is no top of an assembly, or on a branch: refused, nothing moves.
+    let member = rev(&env, &format!("refs/heads/{}", layer_branch(1, "s", 1, 1)));
+    git(&wt, &["checkout", "-q", "--detach", &member]);
+    let err = env.sr_err(&["task", "advance", "T-3"]);
+    assert!(
+        err.contains("not the top of an assembly of this stack"),
+        "{err}"
+    );
+    git(&wt, &["checkout", "-q", "-b", "side", &member]);
+    let err = env.sr_err(&["task", "advance", "T-3"]);
+    assert!(err.contains("it is on a branch"), "{err}");
+    assert_eq!(starts(&env).len(), 2, "no worker started");
+
+    // Detached at the top again: the gate starts.
+    git(&wt, &["checkout", "-q", "--detach", &top]);
+    let out = env.sr(&["task", "advance", "T-3"]);
+    assert!(out.contains("gate started"), "{out}");
+}
+
+#[test]
+fn stack_gate_send_back_attaches_the_gate_report() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    approved_build_stack(&env, &mut p);
+    env.sr(&["task", "advance", "T-3"]);
+    p.live("ctx_fake7", "term_v");
+    ok(&p.submit("validate", "ctx_fake7", FAIL_ONE));
+    p.done("ctx_fake7", "succeeded", false);
+    assert_eq!(stage_of(&env, "T-3"), "gate_failed");
+
+    let note = write_note(&env, "note.md", b"NOTE-MARKER please fix");
+    env.sr(&["stack", "send-back", "s", "T-1", "--file", &note]);
+    let report: String = db(&env)
+        .query_row("SELECT report FROM stack_send_back", [], |r| r.get(0))
+        .unwrap();
+    let top = top_layer(&env, 1, "s", 2, 2);
+    assert!(
+        report.contains("Stack s: the repo gate failed. Assembly 1")
+            && report.contains(&top)
+            && report.contains("gate ctx_fake7 on plan r1")
+            && report.contains("step 1 (fail): From the worktree root, run `true`; it exits 0.")
+            && report.contains("evidence: GATE-BOOM \\x1b[31mred\\x1b[0m"),
+        "{report}"
+    );
+    assert!(!report.contains('\u{1b}'), "escaped");
+    let spec = spec_of(&env, 8);
+    let block_of = |tag: &str| {
+        let open = spec.find(&format!("<<<SR-{tag}-")).unwrap();
+        let close = open + spec[open..].find(">>>").unwrap();
+        (open, &spec[open..close])
+    };
+    let (open, report_block) = block_of("REPORT");
+    assert!(
+        report_block.contains("GATE-BOOM") && !report_block.contains("NOTE-MARKER"),
+        "{spec}"
+    );
+    assert!(block_of("FINDINGS").1.contains("NOTE-MARKER"), "{spec}");
+    assert!(spec.find("## Fixed constraints").unwrap() < open);
+
+    // An assembly stop report naming the member, when in force, wins.
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    approved_build_stack(&env, &mut p);
+    env.sr(&["task", "advance", "T-3"]);
+    p.live("ctx_fake7", "term_v");
+    ok(&p.submit("validate", "ctx_fake7", FAIL_ONE));
+    p.done("ctx_fake7", "succeeded", false);
+    db(&env)
+        .execute(
+            "INSERT INTO task_event(task_id, kind, actor, body)
+             VALUES (3, 'stack_assembly_stopped', 'sr', 'stack s stopped at T-1 (position 1): STOP-MARKER')",
+            [],
+        )
+        .unwrap();
+    env.sr(&["stack", "send-back", "s", "T-1", "--file", &note]);
+    let report: String = db(&env)
+        .query_row("SELECT report FROM stack_send_back", [], |r| r.get(0))
+        .unwrap();
+    assert!(
+        report.contains("STOP-MARKER") && !report.contains("GATE-BOOM"),
+        "{report}"
+    );
 }

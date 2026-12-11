@@ -270,6 +270,16 @@ pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
         remote.map(|r| format!(", origin {r}")).unwrap_or_default()
     );
     outln!("done when  {}", done_when.as_str());
+    let gate: Option<String> = ctx
+        .conn
+        .query_row(
+            "SELECT gate FROM repo WHERE id = ?1",
+            params![repo_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    print_gate(gate.as_deref(), &repo_path);
     outln!("orca run   {run_id}");
     if configs.is_empty() {
         outln!(
@@ -320,11 +330,43 @@ struct RepoRow {
     remote: Option<String>,
     base: String,
     done_when: Option<String>,
+    /// The gate commands, one per line.
+    gate: Option<String>,
+}
+
+/// What `sr repo set` changes; at least one field is set.
+pub struct RepoSet {
+    pub done_when: Option<DoneWhen>,
+    /// The gate commands, one per `--gate`.
+    pub gate: Vec<String>,
+    pub clear_gate: bool,
+}
+
+fn commands_word(n: usize) -> String {
+    format!("{n} command{}", if n == 1 { "" } else { "s" })
+}
+
+/// `gate       <first command>` and one indented line per further command, or `unset` and the
+/// mise proposal when it applies.
+fn print_gate(gate: Option<&str>, repo_path: &str) {
+    match gate {
+        Some(text) => {
+            let mut lines = text.lines();
+            outln!("gate       {}", lines.next().unwrap_or(""));
+            for l in lines {
+                outln!("           {l}");
+            }
+        }
+        None if crate::gate::mise_check_task(Path::new(repo_path)) => {
+            outln!("gate       unset; {}", crate::gate::mise_proposal())
+        }
+        None => outln!("gate       unset"),
+    }
 }
 
 fn repo_of_workspace(conn: &Connection, ws: i64) -> Result<RepoRow> {
     Ok(conn.query_row(
-        "SELECT r.id, r.path, r.remote, r.default_base, r.done_when
+        "SELECT r.id, r.path, r.remote, r.default_base, r.done_when, r.gate
          FROM workspace w JOIN repo r ON r.id = w.repo_id WHERE w.id = ?1",
         params![ws],
         |r| {
@@ -334,26 +376,79 @@ fn repo_of_workspace(conn: &Connection, ws: i64) -> Result<RepoRow> {
                 remote: r.get(2)?,
                 base: r.get(3)?,
                 done_when: r.get(4)?,
+                gate: r.get(5)?,
             })
         },
     )?)
 }
 
-/// `sr repo set --done-when`: changes only the setting, with no Orca calls.
-pub fn repo_set(ctx: &mut Ctx, workspace: Option<&str>, done_when: DoneWhen) -> Result<()> {
+/// `sr repo set`: changes only settings, with no Orca calls. Everything is checked before
+/// anything is written.
+pub fn repo_set(ctx: &mut Ctx, workspace: Option<&str>, set: RepoSet) -> Result<()> {
     let ws = resolve_workspace(&ctx.conn, workspace)?;
     let r = repo_of_workspace(&ctx.conn, ws)?;
-    done::check_remote(done_when, &r.path, r.remote.as_deref())?;
-    ctx.conn.execute(
-        "UPDATE repo SET done_when = ?2 WHERE id = ?1",
-        params![r.id, done_when.as_str()],
-    )?;
-    outln!(
-        "{}: done when {} -> {}",
-        r.path,
-        r.done_when.as_deref().unwrap_or("unset"),
-        done_when.as_str()
-    );
+    let touches_gate = !set.gate.is_empty() || set.clear_gate;
+    if touches_gate && let Some(why) = crate::flow::worker_context(&ctx.conn)? {
+        bail!(
+            "refusing `sr repo set --gate`: {why}. The gate runs repo commands with the user's \
+             permissions; setting it is the coordinator's, and a worker never changes it"
+        );
+    }
+    if let Some(d) = set.done_when {
+        done::check_remote(d, &r.path, r.remote.as_deref())?;
+    }
+    let new_gate: Option<Vec<String>> = if set.gate.is_empty() {
+        None
+    } else {
+        for v in &set.gate {
+            if v.contains('\n') {
+                bail!("--gate takes one command per flag; a value holds a newline (repeat --gate)");
+            }
+            if v.trim().is_empty() {
+                bail!("--gate needs a command");
+            }
+        }
+        Some(crate::gate::parse_commands(&set.gate.join("\n"))?)
+    };
+    let tx = ctx.conn.transaction()?;
+    if let Some(d) = set.done_when {
+        tx.execute(
+            "UPDATE repo SET done_when = ?2 WHERE id = ?1",
+            params![r.id, d.as_str()],
+        )?;
+    }
+    if let Some(cmds) = &new_gate {
+        tx.execute(
+            "UPDATE repo SET gate = ?2 WHERE id = ?1",
+            params![r.id, cmds.join("\n")],
+        )?;
+    } else if set.clear_gate {
+        tx.execute("UPDATE repo SET gate = NULL WHERE id = ?1", params![r.id])?;
+    }
+    tx.commit()?;
+    if let Some(d) = set.done_when {
+        outln!(
+            "{}: done when {} -> {}",
+            r.path,
+            r.done_when.as_deref().unwrap_or("unset"),
+            d.as_str()
+        );
+    }
+    if touches_gate {
+        let old = r
+            .gate
+            .as_deref()
+            .map_or_else(|| "unset".to_owned(), |g| commands_word(g.lines().count()));
+        match &new_gate {
+            Some(cmds) => {
+                outln!("{}: gate {old} -> {}", r.path, commands_word(cmds.len()));
+                for c in cmds {
+                    outln!("  {c}");
+                }
+            }
+            None => outln!("{}: gate {old} -> unset", r.path),
+        }
+    }
     Ok(())
 }
 
@@ -361,8 +456,10 @@ pub fn repo_show(ctx: &mut Ctx, workspace: Option<&str>, json: bool) -> Result<(
     let ws = resolve_workspace(&ctx.conn, workspace)?;
     let r = repo_of_workspace(&ctx.conn, ws)?;
     if json {
+        let gate: Option<Vec<&str>> = r.gate.as_deref().map(|g| g.lines().collect());
         let v = serde_json::json!({
             "path": r.path, "origin": r.remote, "base": r.base, "done_when": r.done_when,
+            "gate": gate,
         });
         outln!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
@@ -374,6 +471,7 @@ pub fn repo_show(ctx: &mut Ctx, workspace: Option<&str>, json: bool) -> Result<(
         Some(d) => outln!("done when  {d}"),
         None => outln!("done when  unset; {}", done::SET_HINT),
     }
+    print_gate(r.gate.as_deref(), &r.path);
     Ok(())
 }
 

@@ -511,6 +511,10 @@ pub(crate) fn apply_fixes_for_user(
     let Some(aid) = gate.adjudication else {
         return Ok(None);
     };
+    // A stack gate's steps are generated from the user's gate text: a fix is only a proposal.
+    if flow::is_stack_task(tx, task_id)? {
+        return Ok(None);
+    }
     let fixes: Vec<(usize, String)> = stored_rulings(tx, aid)?
         .into_iter()
         .filter(|r| {
@@ -533,6 +537,34 @@ pub(crate) fn apply_fixes_for_user(
         steps_text(&fixes.iter().map(|(n, _)| *n).collect::<Vec<_>>())
     );
     insert_approved_amendment(tx, task_id, &parent, &body, &steps, "coordinator", &note).map(Some)
+}
+
+/// The proposed replacement steps of an adjudicated verdict that a stack gate never applies:
+/// `(step, new text)` for each `fix` ruling the user did not name `real`.
+pub(crate) fn proposed_fixes(
+    conn: &Connection,
+    verdict_id: i64,
+    real: &[usize],
+) -> Result<Vec<(usize, String)>> {
+    let aid: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM adjudication WHERE verdict_id = ?1",
+            params![verdict_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(aid) = aid else {
+        return Ok(Vec::new());
+    };
+    Ok(stored_rulings(conn, aid)?
+        .into_iter()
+        .filter(|r| {
+            r.ruling == RulingKind::NotReal
+                && r.action == Some(Action::Fix)
+                && !real.contains(&r.step)
+        })
+        .filter_map(|r| r.new_step.map(|n| (r.step, n)))
+        .collect())
 }
 
 // ---- scratch checkouts --------------------------------------------------------------------
@@ -1140,6 +1172,7 @@ pub(crate) fn start(
         exec_limit: MAX_EXECS.min(4 * open.len()),
         timeout_secs: cfg.adjudicate.rerun_timeout_secs,
         amendments_left: left,
+        stack_gate: t.kind == "stack",
     };
     let spec_text = spec::render_adjudicator(&t.info(&worktree, rules.as_deref()), &info, &pin)?;
     let path = crate::app::write_spec(&ctx.data_dir(), &t.task_ref, &spec_text)?;
@@ -1265,7 +1298,8 @@ pub fn submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
     ctx.ingest();
     let att = running_adjudicator(&ctx.conn, dispatch)?;
     let t = flow::load_task(&ctx.conn, att.task_id)?;
-    flow::require_pipeline(&t)?;
+    flow::require_gated(&t)?;
+    let stack_gate = t.kind == "stack";
     let raw = flow::read_input(file, pipeline::MAX_REPORT_BYTES, "adjudication")?;
     let worktree = t.worktree()?.to_owned();
     let tx = ctx
@@ -1328,7 +1362,12 @@ pub fn submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
         .filter(|s| s.is_refused())
         .map(|s| s.step)
         .collect();
-    let left = amendments_left(&tx, &chain)?;
+    // A stack gate applies no amendment, so no budget is spent and a fix is never refused for one.
+    let left = if stack_gate {
+        usize::MAX
+    } else {
+        amendments_left(&tx, &chain)?
+    };
     let report = pipeline::parse_adjudication(
         &raw,
         &AdjudicationInput {
@@ -1381,7 +1420,7 @@ pub fn submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
         .collect();
     let mut amendment_plan_id = None;
     let mut amended_rev = None;
-    if !fixes.is_empty() {
+    if !fixes.is_empty() && !stack_gate {
         let (body, steps, _) = build_amendment(&gate.plan, &fixes).map_err(|e| {
             e.context(format!(
                 "the fix for step(s) {} cannot be applied as written; waive them or rule them `unsure`",
@@ -1441,6 +1480,11 @@ pub fn submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
     if let Some(rev) = amended_rev {
         outln!(
             "automatic VALIDATION amendment r{rev} applied; the gate reruns on the amended steps"
+        );
+    } else if !fixes.is_empty() && stack_gate {
+        outln!(
+            "the proposed fix(es) are not applied on a stack gate; they go to the user, who may \
+             change the gate"
         );
     } else if !fixes.is_empty() {
         outln!("the proposed fix(es) wait for the user, who sees every ruling first");
@@ -1921,8 +1965,19 @@ pub(crate) fn needs_user_reason(conn: &Connection, task_id: i64) -> Result<Strin
         .iter()
         .filter(|s| s.result == StepOutcome::Pass)
         .count();
+    let fixed: Vec<usize> = stored_rulings(conn, aid)?
+        .into_iter()
+        .filter(|r| r.ruling == RulingKind::NotReal && r.action == Some(Action::Fix))
+        .map(|r| r.step)
+        .collect();
+    let stack = flow::is_stack_task(conn, task_id)?;
     Ok(if unsure > 0 {
         format!("{unsure} step(s) ruled unsure")
+    } else if stack && !fixed.is_empty() {
+        format!(
+            "fix proposed for step(s) {}: stack gates are not amended automatically",
+            steps_text(&fixed)
+        )
     } else if !signal_ok {
         format!("too little real signal: {passed_steps} passed, {waived} waived")
     } else {
