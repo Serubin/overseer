@@ -26,6 +26,7 @@ pub mod procs;
 pub mod reclaim;
 pub mod sha256;
 pub mod spec;
+pub mod stack;
 pub mod stats;
 pub mod status;
 pub mod store;

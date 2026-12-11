@@ -25,6 +25,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0014_adjudication.sql"),
     include_str!("migrations/0015_cleanup_hint.sql"),
     include_str!("migrations/0016_local_base.sql"),
+    include_str!("migrations/0017_stacks.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -1245,5 +1246,354 @@ mod tests {
             let err = conn.execute(sql, []).unwrap_err().to_string();
             assert!(err.contains("append-only"), "{sql}: {err}");
         }
+    }
+
+    fn snapshot_tasks(conn: &Connection) -> Vec<Vec<rusqlite::types::Value>> {
+        let mut stmt = conn.prepare("SELECT * FROM task ORDER BY id").unwrap();
+        let n = stmt.column_count();
+        stmt.query_map([], |r| (0..n).map(|i| r.get(i)).collect())
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn stack_migration_keeps_every_task_row_column_and_trigger() {
+        let conn = open_memory_at(16).unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');
+             INSERT INTO task(workspace_id, title, kind, brief, worktree, branch, base, pr_url,
+                              start_sha, orca_run_id, target_dir, target_root, target_dev,
+                              target_ino, base_kind)
+               VALUES (1, 'b', 'build', 'brief', '/w/1', 'sr/t-1', 'main', 'https://pr/1', 'aaa',
+                       'run_1', '/t/1', '/t', 7, 8, 'remote');
+             INSERT INTO task(workspace_id, title, kind, legacy) VALUES (1, 'old', 'debug', 1);
+             INSERT INTO task(workspace_id, title, kind, parent_id) VALUES (1, 'm', 'misc', 1);
+             INSERT INTO task(workspace_id, title, kind, review) VALUES (1, 'd', 'doc', 1);
+             INSERT INTO task(workspace_id, title, kind, branch, base, start_sha, base_kind,
+                              base_task_id)
+               VALUES (1, 'after', 'build', 'sr/t-5', 'sr/t-1', 'bbb', 'local', 1);
+             INSERT INTO task_event(task_id, kind, actor) VALUES (1, 'note', 'test');
+             INSERT INTO attempt(task_id, orca_dispatch_id) VALUES (1, 'ctx_1');",
+        )
+        .unwrap();
+        let before = snapshot_tasks(&conn);
+        assert_eq!(before.len(), 5);
+        migrate_for_test(&conn).unwrap();
+        assert_eq!(
+            snapshot_tasks(&conn),
+            before,
+            "rows and column order survive"
+        );
+
+        let fk: Vec<String> = conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(fk.is_empty(), "{fk:?}");
+        for trigger in [
+            "task_no_delete",
+            "task_legacy_fixed",
+            "task_review_fixed",
+            "task_base_fixed",
+        ] {
+            let on: Option<String> = conn
+                .query_row(
+                    "SELECT tbl_name FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                    [trigger],
+                    |r| r.get(0),
+                )
+                .ok();
+            assert_eq!(on.as_deref(), Some("task"), "{trigger}");
+        }
+        for (sql, want) in [
+            ("DELETE FROM task WHERE id = 3", "never deleted"),
+            ("UPDATE task SET legacy = 0 WHERE id = 2", "legacy is fixed"),
+            ("UPDATE task SET review = 0 WHERE id = 4", "review is fixed"),
+            ("UPDATE task SET base = 'x' WHERE id = 1", "base is fixed"),
+            (
+                "UPDATE task SET base_task_id = 3 WHERE id = 5",
+                "base is fixed",
+            ),
+        ] {
+            let err = conn.execute(sql, []).unwrap_err().to_string();
+            assert!(err.contains(want), "{sql}: {err}");
+        }
+        // The CHECKs on the rebuilt table still hold, and kind 'stack' is new.
+        for bad in [
+            "INSERT INTO task(workspace_id, title, kind) VALUES (1, 'x', 'bogus')",
+            "INSERT INTO task(workspace_id, title, kind, review) VALUES (1, 'x', 'build', 1)",
+            "INSERT INTO task(workspace_id, title, kind, base_task_id) VALUES (1, 'x', 'build', 1)",
+            "INSERT INTO task(workspace_id, title, kind, base_kind) VALUES (1, 'x', 'build', 'both')",
+        ] {
+            assert!(conn.execute(bad, []).is_err(), "{bad}");
+        }
+        conn.execute(
+            "INSERT INTO task(workspace_id, title, kind) VALUES (1, 'Stack s', 'stack')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id) VALUES (6, 'ctx_2')",
+            [],
+        )
+        .unwrap();
+    }
+
+    /// Schema 17 with workspaces 1 and 2, stack task 1 and build tasks 2 to 5 in workspace 1,
+    /// task 6 (build) and 7 (stack) in workspace 2, doc task 8; stack 1 holds tasks 2 and 3.
+    fn stacked() -> Connection {
+        let conn = open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main'), ('/r2', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r'),
+                                                                   ('x::/r2', 2, '/r2');
+             INSERT INTO task(workspace_id, title, kind) VALUES
+               (1, 'Stack s', 'stack'), (1, 'a', 'build'), (1, 'b', 'debug'), (1, 'c', 'misc'),
+               (1, 'd', 'build'), (2, 'e', 'build'), (2, 'Stack t', 'stack'), (1, 'spec', 'doc');
+             INSERT INTO stack(workspace_id, name, trunk, carrier_task_id) VALUES (1, 's', 'main', 1);
+             INSERT INTO stack_member(stack_id, task_id, position) VALUES (1, 2, 1), (1, 3, 2);",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn refuses(conn: &Connection, sql: &str, want: &str) {
+        let err = conn.execute(sql, []).unwrap_err().to_string();
+        assert!(err.contains(want), "{sql}: {err}");
+    }
+
+    #[test]
+    fn stack_names_and_members_are_checked_in_sql() {
+        let conn = stacked();
+        for bad in ["", "Up", "-x", "a/b", "a.b", "a b", &"a".repeat(41)] {
+            let err = conn
+                .execute(
+                    "INSERT INTO stack(workspace_id, name, trunk, carrier_task_id)
+                     VALUES (2, ?1, 'main', 7)",
+                    [bad],
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("CHECK"), "{bad:?}: {err}");
+        }
+        conn.execute(
+            "INSERT INTO stack(workspace_id, name, trunk, carrier_task_id)
+             VALUES (2, ?1, 'main', 7)",
+            [&"a".repeat(40)],
+        )
+        .unwrap();
+        refuses(
+            &conn,
+            "INSERT INTO stack(workspace_id, name, trunk, carrier_task_id) VALUES (1, 's', 'm', 1)",
+            "UNIQUE",
+        );
+        refuses(&conn, "UPDATE stack SET trunk = 'x'", "fixed once created");
+        refuses(&conn, "DELETE FROM stack", "never deleted");
+
+        // The carrier is a stack task of the stack's own workspace.
+        refuses(
+            &conn,
+            "INSERT INTO stack(workspace_id, name, trunk, carrier_task_id) VALUES (1, 'u', 'm', 4)",
+            "needs a stack task",
+        );
+        refuses(
+            &conn,
+            "INSERT INTO stack(workspace_id, name, trunk, carrier_task_id) VALUES (1, 'u', 'm', 7)",
+            "needs a stack task",
+        );
+
+        // Members: not a doc or stack task, same workspace, once.
+        refuses(
+            &conn,
+            "INSERT INTO stack_member(stack_id, task_id, position) VALUES (1, 8, 3)",
+            "cannot be a stack member",
+        );
+        refuses(
+            &conn,
+            "INSERT INTO stack_member(stack_id, task_id, position) VALUES (1, 1, 3)",
+            "cannot be a stack member",
+        );
+        refuses(
+            &conn,
+            "INSERT INTO stack_member(stack_id, task_id, position) VALUES (1, 6, 3)",
+            "stack's workspace",
+        );
+        refuses(
+            &conn,
+            "INSERT INTO stack_member(stack_id, task_id, position) VALUES (1, 4, 2)",
+            "UNIQUE",
+        );
+        refuses(
+            &conn,
+            "INSERT INTO stack_member(stack_id, task_id, position) VALUES (1, 2, 3)",
+            "UNIQUE",
+        );
+        refuses(
+            &conn,
+            "INSERT INTO stack_member(stack_id, task_id, position) VALUES (1, 4, 0)",
+            "CHECK",
+        );
+        refuses(
+            &conn,
+            "UPDATE stack_member SET task_id = 8 WHERE task_id = 3",
+            "cannot be a stack member",
+        );
+    }
+
+    #[test]
+    fn stack_fix_members_need_a_layer_of_the_same_stack() {
+        let conn = stacked();
+        // position and fixes_task_id are both set or both NULL; seq follows fixes_task_id.
+        for sql in [
+            "INSERT INTO stack_member(stack_id, task_id, position, fixes_task_id, seq)
+             VALUES (1, 4, 3, 2, 1)",
+            "INSERT INTO stack_member(stack_id, task_id) VALUES (1, 4)",
+            "INSERT INTO stack_member(stack_id, task_id, position, seq) VALUES (1, 4, 3, 1)",
+            "INSERT INTO stack_member(stack_id, task_id, fixes_task_id) VALUES (1, 4, 2)",
+            "INSERT INTO stack_member(stack_id, task_id, fixes_task_id, seq) VALUES (1, 4, 2, 0)",
+        ] {
+            refuses(&conn, sql, "CHECK");
+        }
+        conn.execute(
+            "INSERT INTO stack_member(stack_id, task_id, fixes_task_id, seq) VALUES (1, 4, 2, 1)",
+            [],
+        )
+        .unwrap();
+        refuses(
+            &conn,
+            "INSERT INTO stack_member(stack_id, task_id, fixes_task_id, seq) VALUES (1, 5, 2, 1)",
+            "UNIQUE",
+        );
+        // A fix of a fix is refused, and so is a fix of a layer in another stack.
+        refuses(
+            &conn,
+            "INSERT INTO stack_member(stack_id, task_id, fixes_task_id, seq) VALUES (1, 5, 4, 1)",
+            "layer member of the same stack",
+        );
+        conn.execute_batch(
+            "INSERT INTO stack(workspace_id, name, trunk, carrier_task_id) VALUES (2, 't', 'm', 7);
+             INSERT INTO task(workspace_id, title, kind) VALUES (2, 'f', 'build');
+             INSERT INTO stack_member(stack_id, task_id, position) VALUES (2, 6, 1);",
+        )
+        .unwrap();
+        refuses(
+            &conn,
+            "INSERT INTO stack_member(stack_id, task_id, fixes_task_id, seq) VALUES (2, 9, 2, 1)",
+            "layer member of the same stack",
+        );
+        // A fix may not outlive its layer: the deferred foreign key stops the delete at commit.
+        refuses(
+            &conn,
+            "DELETE FROM stack_member WHERE task_id = 2",
+            "FOREIGN KEY",
+        );
+        conn.execute("DELETE FROM stack_member WHERE task_id = 3", [])
+            .unwrap();
+    }
+
+    #[test]
+    fn stack_assembly_layer_and_push_rows_only_move_forward() {
+        let conn = stacked();
+        conn.execute_batch(
+            "INSERT INTO stack_assembly(stack_id, n, state, trunk_sha) VALUES (1, 1, 'pending', 't1');
+             INSERT INTO stack_assembly(stack_id, n, state, trunk_sha) VALUES (1, 2, 'pending', 't2');
+             INSERT INTO stack_layer(stack_id, assembly, position, task_id, branch, sha, tree,
+                                     source_tip, merge_base)
+               VALUES (1, 1, 1, 2, 'sr/stack/s1-s/1-t-2', 'a', 'b', 'c', 'd');
+             INSERT INTO stack_push(stack_id, assembly, plan_sha256, approved_by)
+               VALUES (1, 1, 'plan', 'user');",
+        )
+        .unwrap();
+        refuses(
+            &conn,
+            "INSERT INTO stack_assembly(stack_id, n, state, trunk_sha) VALUES (1, 3, 'done', 't')",
+            "CHECK",
+        );
+        refuses(
+            &conn,
+            "INSERT INTO stack_layer(stack_id, assembly, position, task_id, branch, sha, tree,
+                                     source_tip, merge_base)
+             VALUES (1, 9, 1, 2, 'b', 'a', 'b', 'c', 'd')",
+            "FOREIGN KEY",
+        );
+        refuses(&conn, "UPDATE stack_layer SET sha = 'x'", "append-only");
+        refuses(&conn, "DELETE FROM stack_layer", "append-only");
+        refuses(&conn, "DELETE FROM stack_assembly", "append-only");
+        refuses(
+            &conn,
+            "UPDATE stack_assembly SET trunk_sha = 'x' WHERE n = 1",
+            "only changes state",
+        );
+        refuses(
+            &conn,
+            "UPDATE stack_assembly SET state = 'pending' WHERE n = 1",
+            "only changes state",
+        );
+        conn.execute(
+            "UPDATE stack_assembly SET state = 'complete' WHERE n = 1",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE stack_assembly SET state = 'abandoned' WHERE n = 2",
+            [],
+        )
+        .unwrap();
+        for to in ["abandoned", "complete", "pending"] {
+            refuses(
+                &conn,
+                &format!("UPDATE stack_assembly SET state = '{to}' WHERE n = 1"),
+                "only changes state",
+            );
+        }
+
+        refuses(&conn, "DELETE FROM stack_push", "append-only");
+        refuses(
+            &conn,
+            "UPDATE stack_push SET plan_sha256 = 'x'",
+            "written once",
+        );
+        refuses(
+            &conn,
+            "UPDATE stack_push SET approved_by = 'x'",
+            "written once",
+        );
+        refuses(
+            &conn,
+            "UPDATE stack_push SET pushed_shas = '{not json'",
+            "CHECK",
+        );
+        conn.execute(
+            "UPDATE stack_push SET branches_pushed_at = 'now', pushed_shas = '[\"a\"]'",
+            [],
+        )
+        .unwrap();
+        for sql in [
+            "UPDATE stack_push SET branches_pushed_at = 'later'",
+            "UPDATE stack_push SET pushed_shas = '[]'",
+            "UPDATE stack_push SET branches_pushed_at = NULL",
+        ] {
+            refuses(&conn, sql, "written once");
+        }
+        conn.execute(
+            "UPDATE stack_push SET pr_numbers = '[1]', gh_stack_number = 9",
+            [],
+        )
+        .unwrap();
+        refuses(
+            &conn,
+            "UPDATE stack_push SET gh_stack_number = 10",
+            "written once",
+        );
+        refuses(
+            &conn,
+            "UPDATE stack_push SET pr_numbers = '[2]'",
+            "written once",
+        );
     }
 }

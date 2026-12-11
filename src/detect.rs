@@ -230,7 +230,7 @@ fn is_candidate(conn: &Connection, id: i64) -> Result<bool> {
     let kind: String = conn.query_row("SELECT kind FROM task WHERE id = ?1", params![id], |r| {
         r.get(0)
     })?;
-    if kind == "doc" {
+    if matches!(kind.as_str(), "doc" | "stack") {
         return Ok(false);
     }
     let st = status::task_status(conn, id)?;

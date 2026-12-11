@@ -611,15 +611,27 @@ pub fn read_brief(brief: Option<String>, brief_file: Option<PathBuf>) -> Result<
     }
 }
 
-pub fn task_add(
-    ctx: &mut Ctx,
-    workspace: Option<&str>,
-    title: &str,
-    kind: &str,
-    brief: &str,
-    review: bool,
-    local_bind: bool,
-) -> Result<()> {
+pub struct TaskAdd<'a> {
+    pub workspace: Option<&'a str>,
+    pub title: &'a str,
+    pub kind: &'a str,
+    pub brief: &'a str,
+    pub review: bool,
+    pub local_bind: bool,
+    /// Join this existing stack as its top member.
+    pub stack: Option<&'a str>,
+}
+
+pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
+    let TaskAdd {
+        workspace,
+        title,
+        kind,
+        brief,
+        review,
+        local_bind,
+        stack,
+    } = a;
     ctx.sync(None);
     if title.trim().is_empty() {
         bail!("title is empty");
@@ -627,7 +639,13 @@ pub fn task_add(
     if review && kind != "doc" {
         bail!("--review is only for doc tasks (--kind doc)");
     }
+    if kind == "stack" {
+        bail!("a stack task is created by `sr stack add`, not `sr task add`");
+    }
     let ws = resolve_workspace(&ctx.conn, workspace)?;
+    let joining = stack
+        .map(|name| crate::stack::prepare_task_add(ctx, ws, name, kind))
+        .transpose()?;
     // Resolved before the insert, so a failed resolve adds no task.
     let resolved = local_bind
         .then(|| bind::resolve_for_new_task(ctx, title.trim()))
@@ -650,9 +668,16 @@ pub fn task_add(
     let bound = resolved
         .map(|res| bind::apply_bind(&tx, id, res, false))
         .transpose()?;
+    let position = joining
+        .as_ref()
+        .map(|s| crate::stack::append_new_task(&tx, s, id))
+        .transpose()?;
     tx.commit()?;
     decisions::record_chat(&ctx.conn, id, "task add");
     outln!("T-{id}");
+    if let (Some(s), Some(p)) = (&joining, position) {
+        outln!("stack {} (s{}), position {p}", s.name, s.id);
+    }
     if let Some(b) = &bound {
         bind::print_bound(&format!("T-{id}"), b);
     }
@@ -958,6 +983,12 @@ pub fn task_finish(
         bail!(
             "T-{id} is a doc task: approve its final revision with `sr doc approve`, or \
              `sr task cancel` it"
+        );
+    }
+    if kind == "done" && flow::load_task(&ctx.conn, id)?.kind == "stack" {
+        bail!(
+            "T-{id} is a stack task; its done-when arrives with the push. `sr task cancel` \
+             closes the stack"
         );
     }
     let rerun_workspace = rerun_workspace(&ctx.conn, id, &cross)?;
@@ -1338,28 +1369,70 @@ fn workspace_and_repo(conn: &Connection, id: i64) -> Result<(i64, i64)> {
 
 /// Resolves and checks the base `args` ask for, reading only; a refusal changes nothing.
 /// The second value is the `cross_workspace` event body for an `--after` task in another
-/// workspace.
+/// workspace; the third says which stack default applied, for the `worktree_created` event.
 fn resolve_base(
     ctx: &Ctx,
     id: i64,
     args: &StartArgs,
     repo: &Path,
-) -> Result<(BaseChoice, Option<String>)> {
+    default_base: &str,
+) -> Result<(BaseChoice, Option<String>, Option<String>)> {
     if let Some(name) = &args.base {
         flow::check_base_name(repo, name)?;
-        return Ok((BaseChoice::Remote(name.clone()), None));
+        return Ok((BaseChoice::Remote(name.clone()), None, None));
     }
     if let Some(name) = &args.base_local {
         flow::check_base_name(repo, name)?;
         if !git::ref_exists(repo, &format!("refs/heads/{name}")) {
             bail!("no local branch {name}");
         }
-        return Ok((BaseChoice::Local(name.clone()), None));
+        return Ok((BaseChoice::Local(name.clone()), None, None));
     }
-    let Some(after) = &args.after else {
-        return Ok((BaseChoice::Default, None));
-    };
-    let pred = store::parse_task_id(after)?;
+    if let Some(after) = &args.after {
+        let pred = store::parse_task_id(after)?;
+        let (choice, cross) =
+            resolve_after(ctx, id, pred, args.confirm_workspace.as_deref(), repo)?;
+        return Ok((choice, cross, None));
+    }
+    match crate::stack::start_default(&ctx.conn, id)? {
+        None => Ok((BaseChoice::Default, None, None)),
+        Some(crate::stack::StartDefault::Trunk { stack, trunk }) => {
+            flow::check_base_name(repo, &trunk)?;
+            let note = format!("stack {stack}: trunk {trunk}");
+            let choice = if trunk == default_base {
+                BaseChoice::Default
+            } else {
+                BaseChoice::Remote(trunk)
+            };
+            Ok((choice, None, Some(note)))
+        }
+        Some(crate::stack::StartDefault::After { stack, pred }) => {
+            let started: bool = ctx.conn.query_row(
+                "SELECT branch IS NOT NULL FROM task WHERE id = ?1",
+                params![pred],
+                |r| r.get(0),
+            )?;
+            if !started {
+                bail!("T-{id} is after T-{pred} in stack {stack}; start T-{pred} first");
+            }
+            let (choice, cross) = resolve_after(ctx, id, pred, None, repo)?;
+            Ok((
+                choice,
+                cross,
+                Some(format!("stack {stack}: after T-{pred}")),
+            ))
+        }
+    }
+}
+
+/// `--after <pred>`: the predecessor's recorded branch, with the checks that make it a base.
+fn resolve_after(
+    ctx: &Ctx,
+    id: i64,
+    pred: i64,
+    confirm: Option<&str>,
+    repo: &Path,
+) -> Result<(BaseChoice, Option<String>)> {
     require_task(&ctx.conn, pred)?;
     if pred == id {
         bail!("T-{id} cannot start after itself");
@@ -1395,7 +1468,7 @@ fn resolve_base(
             pred,
             &CrossWorkspace {
                 action: &format!("task start --after T-{pred}"),
-                confirm: args.confirm_workspace.as_deref(),
+                confirm,
                 implicit: false,
             },
         )?
@@ -1440,12 +1513,15 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
         bail!("T-{id} is {st}");
     }
     args.overrides.validate()?;
-    let (has_worktree, repo_path): (bool, String) = ctx.conn.query_row(
-        "SELECT t.worktree IS NOT NULL, r.path
+    if flow::load_task(&ctx.conn, id)?.kind == "stack" {
+        bail!("T-{id} is a stack task; it gets a worktree at assembly");
+    }
+    let (has_worktree, repo_path, default_base): (bool, String, String) = ctx.conn.query_row(
+        "SELECT t.worktree IS NOT NULL, r.path, r.default_base
          FROM task t JOIN workspace w ON w.id = t.workspace_id JOIN repo r ON r.id = w.repo_id
          WHERE t.id = ?1",
         params![id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     if has_worktree && (args.base_local.is_some() || args.after.is_some()) {
         bail!(
@@ -1453,10 +1529,10 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
              --base-local and --after cannot change it"
         );
     }
-    let (choice, base_cross) = if has_worktree {
-        (BaseChoice::Default, None)
+    let (choice, base_cross, stack_note) = if has_worktree {
+        (BaseChoice::Default, None, None)
     } else {
-        resolve_base(ctx, id, &args, Path::new(&repo_path))?
+        resolve_base(ctx, id, &args, Path::new(&repo_path), &default_base)?
     };
     let mut args = args;
     if let Some(stage) = status::load_facts(&ctx.conn, id)?.stage {
@@ -1515,7 +1591,7 @@ pub fn task_start(ctx: &mut Ctx, task: &str, args: StartArgs) -> Result<()> {
     }
     crate::decisions::record_chat(&ctx.conn, id, "task start");
     let mut stage = "load";
-    let res = start_steps(ctx, id, &args, &choice, &mut stage);
+    let res = start_steps(ctx, id, &args, &choice, stack_note.as_deref(), &mut stage);
     if let Err(e) = &res {
         let body = format!("{stage}: {e:#}");
         if let Err(log_err) =
@@ -1542,6 +1618,7 @@ fn start_steps(
     id: i64,
     args: &StartArgs,
     choice: &BaseChoice,
+    stack_note: Option<&str>,
     stage: &mut &'static str,
 ) -> Result<()> {
     let t = ctx.conn.query_row(
@@ -1587,7 +1664,7 @@ fn start_steps(
         }
         _ => {
             *stage = "create_worktree";
-            create_worktree(ctx, id, &t, repo, choice)?
+            create_worktree(ctx, id, &t, repo, choice, stack_note)?
         }
     };
 
@@ -2171,6 +2248,7 @@ fn create_worktree(
     t: &StartRow,
     repo: &Path,
     choice: &BaseChoice,
+    stack_note: Option<&str>,
 ) -> Result<(String, String)> {
     let slug = format!("t-{id}");
     let branch = format!("sr/{slug}");
@@ -2233,6 +2311,10 @@ fn create_worktree(
         start_ref
     };
     let after = base_task.map_or_else(String::new, |p| format!(", after T-{p}"));
+    let after = match stack_note {
+        Some(n) => format!("{after}; {n}"),
+        None => after,
+    };
     let tx = ctx.conn.unchecked_transaction()?;
     tx.execute(
         "UPDATE task SET worktree = ?2, branch = ?3, base = ?4, base_kind = ?5,

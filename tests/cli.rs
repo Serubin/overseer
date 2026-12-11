@@ -13918,3 +13918,583 @@ fn builder_spec_for_a_local_base_says_merge_never_rebase() {
     assert!(!plain.contains("git merge"), "{plain}");
     assert!(!plain.contains("Never rebase"), "{plain}");
 }
+
+// ---- stacks (T-155) -----------------------------------------------------------------------
+
+fn stack_json(env: &Env, name: &str) -> Value {
+    serde_json::from_str(&env.sr(&["stack", "show", name, "--json"])).unwrap()
+}
+
+/// The task ids of a stack, bottom to top.
+fn stack_order(env: &Env, name: &str) -> Vec<String> {
+    stack_json(env, name)["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["task"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn task_count(env: &Env) -> usize {
+    let v: Value = serde_json::from_str(&env.sr(&["task", "list", "--json"])).unwrap();
+    v.as_array().unwrap().len()
+}
+
+fn add_tasks(env: &Env, n: usize) {
+    for i in 1..=n {
+        env.sr(&["task", "add", &format!("Task {i}")]);
+    }
+}
+
+fn member_positions(env: &Env, stack: i64) -> Vec<(i64, Option<i64>)> {
+    let conn = db(env);
+    let mut stmt = conn
+        .prepare("SELECT task_id, position FROM stack_member WHERE stack_id = ?1 ORDER BY position")
+        .unwrap();
+    stmt.query_map([stack], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn stack_add_creates_the_stack_task_and_members_in_order() {
+    let env = setup(false);
+    env.init();
+    add_tasks(&env, 3);
+    let out = env.sr(&["stack", "add", "pr-groups", "T-1", "T-2", "T-3"]);
+    assert!(
+        out.starts_with("stack pr-groups (s1), stack task T-4\n"),
+        "{out}"
+    );
+
+    let carrier = env.task("T-4");
+    assert_eq!(carrier["task"]["kind"], "stack");
+    assert_eq!(carrier["task"]["title"], "Stack pr-groups");
+    assert_eq!(carrier["task"]["status"], "todo");
+    assert_eq!(events_of(&env, "T-4", "created"), ["Stack pr-groups"]);
+    assert_eq!(events_of(&env, "T-4", "stack_created").len(), 1);
+    assert_eq!(
+        events_of(&env, "T-4", "stack_member_added"),
+        [
+            "T-1 at position 1",
+            "T-2 at position 2",
+            "T-3 at position 3"
+        ]
+    );
+    assert_eq!(events_of(&env, "T-2", "stack_joined").len(), 1);
+    assert!(events_of(&env, "T-2", "stack_joined")[0].contains("position 2"));
+
+    let shown = stack_json(&env, "pr-groups");
+    assert_eq!(shown["id"], 1);
+    assert_eq!(shown["trunk"], "main");
+    assert_eq!(shown["stack_task"], "T-4");
+    assert_eq!(shown["state"], "open");
+    assert_eq!(shown["assembled"], false);
+    assert_eq!(shown["pushed"], false);
+    assert_eq!(stack_order(&env, "pr-groups"), ["T-1", "T-2", "T-3"]);
+    let m = &shown["members"][1];
+    assert_eq!(m["position"], 2);
+    assert_eq!(m["layer_branch"], "sr/stack/s1-pr-groups/2-t-2");
+    assert_eq!(m["status"], "todo");
+    assert!(m["branch"].is_null() && m["tip"].is_null() && m["base_is_predecessor"].is_null());
+
+    let text = env.sr(&["stack", "show", "pr-groups"]);
+    assert!(
+        text.starts_with("pr-groups  s1  trunk main  stack task T-4  state open  assembled: no\n"),
+        "{text}"
+    );
+    assert!(text.contains("sr/stack/s1-pr-groups/3-t-3"), "{text}");
+
+    let list: Value = serde_json::from_str(&env.sr(&["stack", "list", "--json"])).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["name"], "pr-groups");
+    assert_eq!(list[0]["members"], 3);
+    assert_eq!(list[0]["stack_task"], "T-4");
+    assert_eq!(list[0]["state"], "open");
+    let text = env.sr(&["stack", "list"]);
+    let row = text.lines().find(|l| l.contains("pr-groups")).unwrap();
+    for want in ["s1", "T-4", "main", "3", "open"] {
+        assert!(row.split_whitespace().any(|w| w == want), "{want}: {row}");
+    }
+}
+
+#[test]
+fn stack_at_move_and_remove_keep_positions_one_to_n() {
+    let env = setup(false);
+    env.init();
+    add_tasks(&env, 5);
+    env.sr(&["stack", "add", "s", "T-1", "T-2", "T-3"]);
+    let carrier = 6;
+    assert!(
+        env.sr_err(&["stack", "add", "s", "T-4", "--at", "0"])
+            .contains("out of range")
+    );
+    assert!(
+        env.sr_err(&["stack", "add", "s", "T-4", "--at", "5"])
+            .contains("out of range")
+    );
+    env.sr(&["stack", "add", "s", "T-4", "T-5", "--at", "2"]);
+    assert_eq!(stack_order(&env, "s"), ["T-1", "T-4", "T-5", "T-2", "T-3"]);
+    assert_eq!(
+        member_positions(&env, 1)
+            .iter()
+            .map(|m| m.1)
+            .collect::<Vec<_>>(),
+        (1..=5).map(Some).collect::<Vec<_>>()
+    );
+
+    env.sr(&["stack", "move", "s", "T-3", "--to", "1"]);
+    assert_eq!(stack_order(&env, "s"), ["T-3", "T-1", "T-4", "T-5", "T-2"]);
+    env.sr(&["stack", "move", "s", "T-3", "--to", "5"]);
+    assert_eq!(stack_order(&env, "s"), ["T-1", "T-4", "T-5", "T-2", "T-3"]);
+    for to in ["0", "6"] {
+        assert!(
+            env.sr_err(&["stack", "move", "s", "T-3", "--to", to])
+                .contains("out of range")
+        );
+    }
+    assert!(
+        env.sr_err(&["stack", "move", "s", "T-3", "--to", "5"])
+            .contains("already at")
+    );
+    assert!(
+        env.sr_err(&["stack", "move", "s", "T-99", "--to", "1"])
+            .contains("not a member")
+    );
+    assert_eq!(
+        events_of(&env, &format!("T-{carrier}"), "stack_member_moved").len(),
+        2
+    );
+
+    env.sr(&["stack", "remove", "s", "T-4"]);
+    assert_eq!(stack_order(&env, "s"), ["T-1", "T-5", "T-2", "T-3"]);
+    assert_eq!(
+        member_positions(&env, 1),
+        [(1, Some(1)), (5, Some(2)), (2, Some(3)), (3, Some(4))]
+    );
+    assert_eq!(events_of(&env, "T-4", "stack_left").len(), 1);
+    assert_eq!(
+        events_of(&env, "T-6", "stack_member_removed"),
+        ["T-4 (was position 2)"]
+    );
+
+    for t in ["T-1", "T-5", "T-2", "T-3"] {
+        env.sr(&["stack", "remove", "s", t]);
+    }
+    assert!(env.sr(&["stack", "show", "s"]).contains("no members"));
+    let list: Value = serde_json::from_str(&env.sr(&["stack", "list", "--json"])).unwrap();
+    assert_eq!(list[0]["members"], 0);
+    env.sr(&["stack", "add", "s", "T-4"]);
+    assert_eq!(stack_order(&env, "s"), ["T-4"]);
+}
+
+#[test]
+fn stack_names_are_validated_and_scoped_to_a_workspace() {
+    let (env, other) = two_workspaces();
+    env.sr(&["task", "add", "Home two"]);
+    let ws = [("FAKE_WS", other.to_str().unwrap()), ("FAKE_REPO", "repo2")];
+    assert_eq!(
+        ok(&env.sr_in(&other, &["task", "add", "Other two"], &ws)).trim(),
+        "T-4"
+    );
+    let before = task_count(&env);
+    let long = "a".repeat(41);
+    for bad in ["Bad", "-lead", long.as_str(), "a/b", "a.b", "a b", "ä"] {
+        let err = env.sr_err(&["stack", "add", "--", bad, "T-3"]);
+        assert!(err.contains("not a stack name"), "{bad}: {err}");
+    }
+    assert_eq!(
+        task_count(&env),
+        before,
+        "a refused name creates no stack task"
+    );
+    let longest = "a".repeat(40);
+    env.sr(&["stack", "add", &longest, "T-3"]);
+    assert_eq!(
+        stack_json(&env, &longest)["members"][0]["layer_branch"],
+        format!("sr/stack/s1-{longest}/1-t-3")
+    );
+
+    // An existing name appends instead of creating another stack.
+    env.sr(&["task", "add", "Home three"]);
+    let tasks = task_count(&env);
+    env.sr(&["stack", "add", &longest, "T-6"]);
+    assert_eq!(task_count(&env), tasks);
+    assert_eq!(stack_order(&env, &longest), ["T-3", "T-6"]);
+    let err = env.sr_err(&["stack", "add", &longest, "T-1", "--trunk", "main"]);
+    assert!(
+        err.contains("--trunk applies only when a stack is created"),
+        "{err}"
+    );
+
+    // The same name in the other workspace is a separate stack.
+    env.sr(&["stack", "add", "pr", "T-1"]);
+    let out = ok(&env.sr_in(&other, &["stack", "add", "pr", "T-4"], &ws));
+    assert!(out.contains("(s3)"), "{out}");
+    let home: Value = serde_json::from_str(&env.sr(&["stack", "show", "pr", "--json"])).unwrap();
+    let away: Value = serde_json::from_str(&ok(&env.sr_in(
+        &other,
+        &["stack", "show", "pr", "--json"],
+        &ws,
+    )))
+    .unwrap();
+    assert_ne!(home["id"], away["id"]);
+    assert_eq!(home["members"][0]["layer_branch"], "sr/stack/s2-pr/1-t-1");
+    assert_eq!(away["members"][0]["layer_branch"], "sr/stack/s3-pr/1-t-4");
+    let all: Value = serde_json::from_str(&env.sr(&["stack", "list", "--all", "--json"])).unwrap();
+    assert_eq!(all.as_array().unwrap().len(), 3);
+    let here: Value = serde_json::from_str(&env.sr(&["stack", "list", "--json"])).unwrap();
+    assert_eq!(here.as_array().unwrap().len(), 2);
+
+    // A task of the other workspace cannot join this workspace's stack.
+    let err = env.sr_err(&["stack", "add", "pr", "T-4"]);
+    assert!(err.contains("another workspace"), "{err}");
+    let err = env.sr_err(&["task", "add", "X", "--stack", "nope"]);
+    assert!(err.contains("no stack nope"), "{err}");
+}
+
+#[test]
+fn stack_membership_refuses_ineligible_tasks_and_adds_nothing() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "Fine"]); // T-1
+    env.sr(&["task", "add", "Spec", "--kind", "doc"]); // T-2
+    env.sr(&["task", "add", "Finished"]); // T-3
+    env.sr(&["task", "done", "T-3"]);
+    env.sr(&["task", "add", "Dropped"]); // T-4
+    env.sr(&["task", "cancel", "T-4"]);
+    env.sr(&["task", "add", "Elsewhere"]); // T-5
+    env.sr(&["stack", "add", "first", "T-5"]); // stack task T-6
+    let tasks = task_count(&env);
+
+    for (task, want) in [
+        ("T-2", "is a doc task"),
+        ("T-6", "is a stack task"),
+        ("T-3", "is done"),
+        ("T-4", "is canceled"),
+        ("T-5", "already in stack first"),
+        ("T-99", "no such task"),
+    ] {
+        let err = env.sr_err(&["stack", "add", "mixed", "T-1", task]);
+        assert!(err.contains(want), "{task}: {err}");
+        assert!(err.contains("nothing was added"), "{task}: {err}");
+        assert_eq!(task_count(&env), tasks, "{task}: no stack task was created");
+        assert!(
+            env.sr(&["stack", "list"])
+                .lines()
+                .all(|l| !l.contains("mixed"))
+        );
+        assert_eq!(events_of(&env, "T-1", "stack_joined").len(), 0, "{task}");
+    }
+    let err = env.sr_err(&["stack", "add", "mixed", "T-1", "T-1"]);
+    assert!(err.contains("T-1 is listed twice"), "{err}");
+    assert_eq!(task_count(&env), tasks);
+
+    // The same list on an existing stack changes nothing either.
+    let err = env.sr_err(&["stack", "add", "first", "T-1", "T-2"]);
+    assert!(err.contains("is a doc task"), "{err}");
+    assert_eq!(stack_order(&env, "first"), ["T-5"]);
+    assert_eq!(member_positions(&env, 1), [(5, Some(1))]);
+}
+
+#[test]
+fn stack_task_add_appends_on_top_and_refuses_before_writing() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "One"]); // T-1
+    env.sr(&["stack", "add", "s", "T-1"]); // T-2
+    let out = env.sr(&["task", "add", "Two", "--kind", "build", "--stack", "s"]);
+    assert_eq!(out.lines().next().unwrap(), "T-3");
+    assert!(out.contains("stack s (s1), position 2"), "{out}");
+    assert_eq!(stack_order(&env, "s"), ["T-1", "T-3"]);
+    assert_eq!(events_of(&env, "T-3", "stack_joined").len(), 1);
+    assert_eq!(events_of(&env, "T-2", "stack_member_added").len(), 2);
+
+    let tasks = task_count(&env);
+    let err = env.sr_err(&["task", "add", "Three", "--stack", "typo"]);
+    assert!(
+        err.contains("no stack typo") && err.contains("sr stack add"),
+        "{err}"
+    );
+    let err = env.sr_err(&["task", "add", "Spec", "--kind", "doc", "--stack", "s"]);
+    assert!(err.contains("doc task"), "{err}");
+    assert_eq!(task_count(&env), tasks);
+    assert_eq!(stack_order(&env, "s"), ["T-1", "T-3"]);
+    assert!(
+        env.sr_err(&["task", "add", "x", "--kind", "stack"])
+            .contains("stack")
+    );
+}
+
+#[test]
+fn stack_default_base_follows_the_predecessor() {
+    let env = setup(true);
+    env.init();
+    add_tasks(&env, 2);
+    env.sr(&["stack", "add", "s", "T-1", "T-2"]); // T-3
+
+    let err = env.sr_err(&["task", "start", "T-2"]);
+    assert!(
+        err.contains("T-2 is after T-1 in stack s; start T-1 first"),
+        "{err}"
+    );
+    assert!(task_row(&env, 2).3.is_none() && !wt_of(&env, 2).exists());
+    assert!(events_of(&env, "T-2", "start_failed").is_empty());
+
+    env.sr(&["task", "start", "T-1"]);
+    let origin_main = git(&env.repo, &["rev-parse", "refs/remotes/origin/main"]);
+    let (base, kind, after, start) = task_row(&env, 1);
+    assert_eq!(
+        (base.as_str(), kind.as_str(), after),
+        ("main", "remote", None)
+    );
+    assert_eq!(start.as_deref(), Some(origin_main.as_str()));
+    assert!(events_of(&env, "T-1", "worktree_created")[0].contains("stack s: trunk main"));
+    let tip = commit_in(&wt_of(&env, 1), "one.txt");
+
+    env.sr(&["task", "start", "T-2"]);
+    let (base, kind, after, start) = task_row(&env, 2);
+    assert_eq!(
+        (base.as_str(), kind.as_str(), after),
+        ("sr/t-1", "local", Some(1))
+    );
+    assert_eq!(start.as_deref(), Some(tip.as_str()));
+    let body = &events_of(&env, "T-2", "worktree_created")[0];
+    assert!(body.contains("stack s: after T-1"), "{body}");
+
+    // An explicit base is used and shown as not following the predecessor.
+    env.sr(&["task", "add", "Third", "--stack", "s"]); // T-4
+    env.sr(&["task", "start", "T-4", "--base", "main"]);
+    assert_eq!(task_row(&env, 4).1, "remote");
+    let shown = stack_json(&env, "s");
+    let flags: Vec<_> = shown["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["base_is_predecessor"].as_bool())
+        .collect();
+    assert_eq!(flags, [Some(true), Some(true), Some(false)]);
+    assert_eq!(shown["members"][1]["after"], "T-1");
+    assert_eq!(shown["members"][1]["tip"], tip);
+    let text = env.sr(&["stack", "show", "s"]);
+    let line = |t: &str| text.lines().find(|l| l.contains(t)).unwrap().to_owned();
+    assert!(
+        line("T-4").contains("base is not the predecessor"),
+        "{text}"
+    );
+    assert!(!line("T-2").contains("not the predecessor"), "{text}");
+    assert!(line("T-2").contains("after T-1"), "{text}");
+    assert!(line("T-1").contains("main (remote)"), "{text}");
+}
+
+#[test]
+fn stack_built_on_blocks_removal_and_reordering() {
+    let env = setup(false);
+    env.init();
+    add_tasks(&env, 2);
+    env.sr(&["stack", "add", "s", "T-1", "T-2"]); // T-3
+    env.sr(&["task", "start", "T-1"]);
+    commit_in(&wt_of(&env, 1), "a.txt");
+    env.sr(&["task", "start", "T-2"]);
+    commit_in(&wt_of(&env, 2), "b.txt");
+
+    let err = env.sr_err(&["stack", "remove", "s", "T-1"]);
+    assert!(err.contains("T-2 is built on T-1"), "{err}");
+    assert!(err.contains("remove them too"), "{err}");
+    let err = env.sr_err(&["stack", "move", "s", "T-1", "--to", "2"]);
+    assert!(
+        err.contains("T-2") && err.contains("T-1") && err.contains("built on"),
+        "{err}"
+    );
+    let err = env.sr_err(&["stack", "move", "s", "T-2", "--to", "1"]);
+    assert!(err.contains("T-2") && err.contains("built on T-1"), "{err}");
+    assert_eq!(stack_order(&env, "s"), ["T-1", "T-2"]);
+    // The dependent can leave first, then the task it needed.
+    env.sr(&["stack", "remove", "s", "T-2"]);
+    env.sr(&["stack", "remove", "s", "T-1"]);
+
+    // Adding the dependent below what it is built on is refused, in either call shape.
+    env.sr(&["stack", "add", "u", "T-1"]); // T-4
+    let err = env.sr_err(&["stack", "add", "u", "T-2", "--at", "1"]);
+    assert!(
+        err.contains("T-2") && err.contains("T-1") && err.contains("built on"),
+        "{err}"
+    );
+    assert_eq!(stack_order(&env, "u"), ["T-1"]);
+    env.sr(&["stack", "remove", "u", "T-1"]);
+    let tasks = task_count(&env);
+    let err = env.sr_err(&["stack", "add", "v", "T-2", "T-1"]);
+    assert!(
+        err.contains("T-2 would sit at position 1 below T-1"),
+        "{err}"
+    );
+    assert_eq!(task_count(&env), tasks, "no stack task for a refused add");
+    env.sr(&["stack", "add", "v", "T-1", "T-2"]);
+
+    // Two tasks that both started from the trunk are independent.
+    add_tasks(&env, 2); // T-6, T-7 (T-5 is the stack task of v)
+    env.sr(&["task", "start", "T-6"]);
+    env.sr(&["task", "start", "T-7"]);
+    commit_in(&wt_of(&env, 6), "c.txt");
+    commit_in(&wt_of(&env, 7), "d.txt");
+    env.sr(&["stack", "add", "w", "T-6", "T-7"]);
+    env.sr(&["stack", "move", "w", "T-6", "--to", "2"]);
+    env.sr(&["stack", "move", "w", "T-6", "--to", "1"]);
+    env.sr(&["stack", "remove", "w", "T-6"]);
+    assert_eq!(stack_order(&env, "w"), ["T-7"]);
+}
+
+#[test]
+fn stack_members_that_merged_the_same_trunk_commit_are_not_built_on_each_other() {
+    let env = setup(false);
+    env.init();
+    add_tasks(&env, 2);
+    env.sr(&["task", "start", "T-1"]);
+    env.sr(&["task", "start", "T-2"]);
+    commit_in(&env.repo, "trunk.txt");
+    for n in [1, 2] {
+        let wt = wt_of(&env, n);
+        git(&wt, &["merge", "-q", "--no-edit", "main"]);
+        commit_in(&wt, &format!("own{n}.txt"));
+    }
+    env.sr(&["stack", "add", "s", "T-1", "T-2"]);
+    env.sr(&["stack", "move", "s", "T-2", "--to", "1"]);
+    env.sr(&["stack", "move", "s", "T-2", "--to", "2"]);
+    env.sr(&["stack", "remove", "s", "T-1"]);
+}
+
+#[test]
+fn stack_a_deleted_member_branch_fails_closed() {
+    let env = setup(false);
+    env.init();
+    add_tasks(&env, 2);
+    env.sr(&["stack", "add", "s", "T-1", "T-2"]);
+    env.sr(&["task", "start", "T-1"]);
+    env.sr(&["task", "start", "T-2"]);
+    git(
+        &env.repo,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            wt_of(&env, 1).to_str().unwrap(),
+        ],
+    );
+    git(&env.repo, &["branch", "-D", "sr/t-1"]);
+    let err = env.sr_err(&["stack", "remove", "s", "T-2"]);
+    assert!(err.contains("sr/t-1 no longer exists"), "{err}");
+    assert!(err.contains("take T-1 out of the stack first"), "{err}");
+    assert_eq!(stack_order(&env, "s"), ["T-1", "T-2"]);
+}
+
+#[test]
+fn stack_writes_are_refused_from_a_worker_context() {
+    let env = setup(false);
+    env.init();
+    add_tasks(&env, 3);
+    env.sr(&["stack", "add", "s", "T-1", "T-2"]);
+    let tasks = task_count(&env);
+    for args in [
+        vec!["stack", "add", "s", "T-3"],
+        vec!["stack", "add", "fresh", "T-3"],
+        vec!["stack", "move", "s", "T-2", "--to", "1"],
+        vec!["stack", "remove", "s", "T-2"],
+        vec!["task", "add", "More", "--stack", "s"],
+    ] {
+        let out = env.sr_in(&env.repo, &args, &[("SR_TASK", "T-3")]);
+        let err = refused(&out);
+        assert!(
+            err.contains("refusing") && err.contains("SR_TASK=T-3"),
+            "{args:?}: {err}"
+        );
+    }
+    assert_eq!(task_count(&env), tasks);
+    assert_eq!(stack_order(&env, "s"), ["T-1", "T-2"]);
+    // Reads stay open to a worker.
+    ok(&env.sr_in(&env.repo, &["stack", "show", "s"], &[("SR_TASK", "T-3")]));
+}
+
+#[test]
+fn stack_task_has_no_pipeline_and_cancel_closes_the_stack() {
+    let env = setup(false);
+    env.init();
+    add_tasks(&env, 3);
+    env.sr(&["stack", "add", "s", "T-1", "T-2"]); // T-4
+    let listing = env.sr(&["task", "list"]);
+    let row = listing.lines().find(|l| l.starts_with("T-4")).unwrap();
+    assert!(row.contains("todo") && row.contains("stack"), "{row}");
+
+    assert!(
+        env.sr_err(&["task", "start", "T-4"])
+            .contains("stack task; it gets a worktree at assembly")
+    );
+    assert!(
+        env.sr_err(&["task", "advance", "T-4"])
+            .contains("stack task")
+    );
+    assert!(env.sr_err(&["task", "done", "T-4"]).contains("stack task"));
+    assert_eq!(env.task("T-4")["task"]["status"], "todo");
+
+    env.sr(&["task", "cancel", "T-4"]);
+    assert_eq!(env.task("T-4")["task"]["status"], "canceled");
+    let list: Value = serde_json::from_str(&env.sr(&["stack", "list", "--json"])).unwrap();
+    assert_eq!(list[0]["state"], "canceled");
+    assert!(env.sr(&["stack", "list"]).contains("canceled"));
+    assert!(env.sr(&["stack", "show", "s"]).contains("state canceled"));
+
+    let err = env.sr_err(&["stack", "add", "s", "T-3"]);
+    assert!(err.contains("canceled") && err.contains("refused"), "{err}");
+    let err = env.sr_err(&["stack", "move", "s", "T-2", "--to", "1"]);
+    assert!(err.contains("canceled"), "{err}");
+    let err = env.sr_err(&["task", "add", "More", "--stack", "s"]);
+    assert!(err.contains("canceled"), "{err}");
+    env.sr(&["stack", "remove", "s", "T-2"]);
+    assert_eq!(stack_order(&env, "s"), ["T-1"]);
+    // A task that left a canceled stack can join another.
+    env.sr(&["stack", "add", "other", "T-2"]);
+    assert_eq!(stack_order(&env, "other"), ["T-2"]);
+}
+
+#[test]
+fn stack_tasks_outside_stacks_start_as_before() {
+    let env = setup(true);
+    env.init();
+    add_tasks(&env, 1);
+    env.sr(&["task", "start", "T-1"]);
+    let (base, kind, after, _) = task_row(&env, 1);
+    assert_eq!(
+        (base.as_str(), kind.as_str(), after),
+        ("main", "remote", None)
+    );
+    assert!(!events_of(&env, "T-1", "worktree_created")[0].contains("stack"));
+}
+
+#[test]
+fn stack_layers_are_fixed_once_pushed() {
+    let env = setup(false);
+    env.init();
+    add_tasks(&env, 3);
+    env.sr(&["stack", "add", "s", "T-1", "T-2"]); // T-4
+    db(&env)
+        .execute_batch(
+            "INSERT INTO stack_assembly(stack_id, n, state, trunk_sha) VALUES (1, 1, 'complete', 't');
+             INSERT INTO stack_push(stack_id, assembly, plan_sha256, approved_by,
+                                    branches_pushed_at)
+               VALUES (1, 1, 'plan', 'user', '2026-12-10T00:00:00Z');",
+        )
+        .unwrap();
+    for args in [
+        vec!["stack", "add", "s", "T-3"],
+        vec!["stack", "move", "s", "T-2", "--to", "1"],
+        vec!["stack", "remove", "s", "T-2"],
+        vec!["task", "add", "More", "--stack", "s"],
+    ] {
+        let err = env.sr_err(&args);
+        assert!(err.contains("fixed after the push"), "{args:?}: {err}");
+    }
+    assert_eq!(stack_order(&env, "s"), ["T-1", "T-2"]);
+    assert_eq!(env.task("T-4")["task"]["status"], "todo");
+    assert_eq!(stack_json(&env, "s")["pushed"], true);
+    assert_eq!(stack_json(&env, "s")["assembled"], true);
+}
