@@ -21,6 +21,8 @@ use crate::{flow, git, procs, reclaim, sha256, store, worker};
 
 /// Hex characters of a pin digest that `--confirm` must give at least, and that previews print.
 const DIGEST_MIN: usize = 12;
+/// Starts the reason of a notify watch whose Orca message could not be sent.
+const SEND_FAILED: &str = "could not send the Orca message";
 /// How much of a failed command's stderr goes into an event.
 const STDERR_KEEP: usize = 4096;
 /// A `firing` watch older than the action limit plus this is read as a dead watcher.
@@ -1573,7 +1575,8 @@ fn to_attention(ctx: &mut Ctx, w: &Watch, reason: &str) -> Result<()> {
             &format!("{}: {reason}", w.r()),
         )?;
     }
-    if w.act.acts() {
+    // Resending is pointless when the failure is the send itself.
+    if !reason.starts_with(SEND_FAILED) {
         tell_coordinator(ctx, w, "needs attention", &reason);
     }
     Ok(())
@@ -1754,7 +1757,7 @@ fn act(ctx: &mut Ctx, w: &Watch, pin: &Pin, met: &str, lim: &Limits) -> Result<S
     let r = match pin {
         Pin::Notify { .. } => send_status(ctx, w, "fired", met)
             .map(|()| met.to_owned())
-            .map_err(|e| format!("could not send the Orca message: {e:#}")),
+            .map_err(|e| format!("{SEND_FAILED}: {e:#}")),
         Pin::Start { .. } => act_start(ctx, w, pin),
         Pin::Merge { .. } => act_merge(ctx, w, pin, lim),
         Pin::Rebase { .. } => act_rebase(ctx, w, pin, lim),

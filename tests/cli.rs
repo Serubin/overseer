@@ -19880,9 +19880,15 @@ fn watch_claim_is_exclusive() {
     refused(&once(&env));
     assert_eq!(wstate(&env, "W-1"), "needs_attention");
     assert!(wreason(&env, "W-1").contains("watcher stopped during the action"));
-    assert!(sends(&env).is_empty(), "a stale claim is never re-run");
+    let s = sends(&env);
+    assert_eq!(s.len(), 1, "only the needs-attention message: {s:?}");
+    assert!(
+        s[0].contains("needs attention"),
+        "a stale claim is never re-run: {}",
+        s[0]
+    );
     ok(&once(&env));
-    assert!(sends(&env).is_empty());
+    assert_eq!(sends(&env).len(), 1);
     let back = db(&env).execute("UPDATE watch SET state = 'pending'", []);
     assert!(
         back.is_err(),
@@ -20103,4 +20109,23 @@ fn sync_base_is_never_run_by_task_list() {
         env.sr(&["task", "list"]).contains("sr watch --once"),
         "the timer line"
     );
+}
+
+#[test]
+fn watch_notify_needs_attention_is_sent() {
+    let (env, _wt, _) = merge_fixture();
+    env.sr(&[
+        "watch", "add", "--when", "merged", "T-1", "--then", "notify",
+    ]);
+    env.sr(&["task", "cancel", "T-1"]);
+    refused(&once(&env));
+    assert_eq!(wstate(&env, "W-1"), "needs_attention");
+    let s = sends(&env);
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert!(
+        s[0].contains("sr W-1: merged T-1 -> notify needs attention"),
+        "{}",
+        s[0]
+    );
+    assert!(s[0].contains(r#"--payload {"sr_watch":"W-1"}"#), "{}", s[0]);
 }
