@@ -1,6 +1,8 @@
 //! Build and debug pipeline commands: plans, `sr task advance` and verdicts (D-14).
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -2327,10 +2329,11 @@ pub(crate) enum JudgedState {
 
 /// Tracked paths that differ from HEAD, split by whether HEAD has them.
 pub(crate) struct TrackedChanges {
-    /// Modified, deleted, type-changed, unmerged, or the source of a rename or copy.
-    pub in_head: Vec<String>,
+    /// Modified, deleted, type-changed, unmerged, or the source of a rename or copy. Raw
+    /// bytes: a name need not be UTF-8.
+    pub in_head: Vec<Vec<u8>>,
     /// Staged or intent-to-add, absent from HEAD: added files and rename or copy targets.
-    pub new: Vec<String>,
+    pub new: Vec<Vec<u8>>,
 }
 
 pub(crate) fn judged_state(worktree: &str, head_sha: &str) -> Result<JudgedState> {
@@ -2355,9 +2358,12 @@ pub(crate) fn judged_state(worktree: &str, head_sha: &str) -> Result<JudgedState
         let mut cmd = std::process::Command::new("git");
         cmd.args(["-C", worktree, "--literal-pathspecs", "ls-tree", "-z"])
             .args(["--name-only", "HEAD", "--"])
-            .args(chunk);
-        for name in git_stdout(cmd)?.split('\0').filter(|n| !n.is_empty()) {
-            in_head.insert(name.to_owned());
+            .args(chunk.iter().map(|p| OsStr::from_bytes(p)));
+        for name in git_stdout(cmd)?
+            .split(|b| *b == 0)
+            .filter(|n| !n.is_empty())
+        {
+            in_head.insert(name.to_vec());
         }
     }
     let (in_head, new) = paths.into_iter().partition(|p| in_head.contains(p));
@@ -2365,27 +2371,27 @@ pub(crate) fn judged_state(worktree: &str, head_sha: &str) -> Result<JudgedState
 }
 
 /// Every path in a tracked porcelain entry, rename and copy sources included: sorted, deduplicated.
-fn tracked_paths(worktree: &str) -> Result<Vec<String>> {
+fn tracked_paths(worktree: &str) -> Result<Vec<Vec<u8>>> {
     let mut cmd = std::process::Command::new("git");
     cmd.args(["-C", worktree, "status", "--porcelain=v1", "-z"])
         .arg("--untracked-files=no");
     let out = git_stdout(cmd)?;
-    let mut fields = out.split('\0').filter(|f| !f.is_empty());
+    let mut fields = out.split(|b| *b == 0).filter(|f| !f.is_empty());
     let mut paths = BTreeSet::new();
     while let Some(entry) = fields.next() {
-        let (xy, path) = entry.split_at_checked(3).unwrap_or(("", entry));
-        paths.insert(path.to_owned());
-        if xy.contains(['R', 'C'])
+        let (xy, path) = entry.split_at(entry.len().min(3));
+        paths.insert(path.to_vec());
+        if xy.iter().any(|b| matches!(b, b'R' | b'C'))
             && let Some(from) = fields.next()
         {
-            paths.insert(from.to_owned());
+            paths.insert(from.to_vec());
         }
     }
     Ok(paths.into_iter().collect())
 }
 
 /// Stdout of `cmd` untrimmed and NUL-intact, which `git::run` would not keep.
-fn git_stdout(mut cmd: std::process::Command) -> Result<String> {
+fn git_stdout(mut cmd: std::process::Command) -> Result<Vec<u8>> {
     let out = cmd.output().context("running git")?;
     if !out.status.success() {
         bail!(
@@ -2393,7 +2399,24 @@ fn git_stdout(mut cmd: std::process::Command) -> Result<String> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(out.stdout)
+}
+
+/// A path for display: invalid UTF-8 shows as U+FFFD.
+fn path_text(p: &[u8]) -> String {
+    String::from_utf8_lossy(p).into_owned()
+}
+
+/// `p` as one shell word that yields its exact bytes. A name that is not UTF-8 is rebuilt by
+/// `printf` from octal escapes, since the refusal text can only carry UTF-8.
+fn path_arg(p: &[u8]) -> String {
+    match std::str::from_utf8(p) {
+        Ok(s) => shell_quote(s),
+        Err(_) => {
+            let octal: String = p.iter().map(|b| format!("\\{b:03o}")).collect();
+            format!("\"$(printf '{octal}')\"")
+        }
+    }
 }
 
 /// Names up to `SHOWN` of `items`, then how many more there are.
@@ -2410,10 +2433,10 @@ fn shown_list(items: &[String]) -> String {
 fn refusal_message(c: &TrackedChanges, worktree: &str, head_sha: &str, role: Role) -> String {
     let what = role_what(role);
     let wt = shell_quote(worktree);
-    let quoted = |paths: &[String]| {
+    let quoted = |paths: &[Vec<u8>]| {
         paths
             .iter()
-            .map(|p| shell_quote(p))
+            .map(|p| path_arg(p))
             .collect::<Vec<_>>()
             .join(" ")
     };
@@ -2422,10 +2445,10 @@ fn refusal_message(c: &TrackedChanges, worktree: &str, head_sha: &str, role: Rol
         short(head_sha)
     );
     for p in &c.in_head {
-        out.push_str(&format!("  {p:?}\n"));
+        out.push_str(&format!("  {:?}\n", path_text(p)));
     }
     for p in &c.new {
-        out.push_str(&format!("  {p:?} (staged, not in HEAD)\n"));
+        out.push_str(&format!("  {:?} (staged, not in HEAD)\n", path_text(p)));
     }
     out.push_str(&format!(
         "Nothing was recorded and this {what} attempt is still open. Restore exactly these \
@@ -2468,7 +2491,12 @@ pub(crate) struct Judged<'a> {
 /// Records a refused verdict: nothing but an event, so the attempt stays open. The caller
 /// commits `tx` and bails with the returned message.
 pub(crate) fn refuse_verdict(tx: &Connection, j: &Judged, c: &TrackedChanges) -> Result<String> {
-    let all: Vec<String> = c.in_head.iter().chain(&c.new).cloned().collect();
+    let all: Vec<String> = c
+        .in_head
+        .iter()
+        .chain(&c.new)
+        .map(|p| path_text(p))
+        .collect();
     let shown: Vec<&String> = all.iter().take(20).collect();
     let mut body = format!(
         "{} verdict from {} {REFUSED_MARK}{}",
@@ -3506,20 +3534,20 @@ mod tests {
     /// A build task whose worktree is a fresh repo, with an approved plan and a running
     /// validator at HEAD. Returns the connection, the worktree and HEAD.
     fn validating(at_start: &[&str]) -> (Connection, tempfile::TempDir, String) {
-        validating_with(at_start, &[])
+        validating_with::<&str>(at_start, &[])
     }
 
     /// Like [`validating`], with `files` (path, content) committed alongside `.gitignore`.
-    fn validating_with(
+    fn validating_with<P: AsRef<Path>>(
         at_start: &[&str],
-        files: &[(&str, &str)],
+        files: &[(P, &str)],
     ) -> (Connection, tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
         let wt = dir.path();
         git_in(wt, &["init", "-q"]);
         std::fs::write(wt.join(".gitignore"), "notes/\ntarget/\n").unwrap();
         for (path, text) in files {
-            if let Some(parent) = Path::new(path).parent() {
+            if let Some(parent) = path.as_ref().parent() {
                 std::fs::create_dir_all(wt.join(parent)).unwrap();
             }
             std::fs::write(wt.join(path), text).unwrap();
@@ -3708,6 +3736,23 @@ mod tests {
         let err = refusal(&mut conn, wt, &head);
         run_printed_commands(&err);
         assert_eq!(std::fs::read_to_string(wt.join("a b'c")).unwrap(), "one");
+        submit(&mut conn, wt, &head).unwrap();
+        assert_eq!(verdicts(&conn), 1);
+    }
+
+    #[test]
+    fn a_non_utf8_path_is_restored_by_the_printed_command() {
+        let name = OsStr::from_bytes(b"bad\xff.rs");
+        let (mut conn, dir, head) = validating_with(&[], &[(name, "one")]);
+        let wt = dir.path();
+        std::fs::write(wt.join(name), "two").unwrap();
+        let err = refusal(&mut conn, wt, &head);
+        assert!(
+            !err.contains("not in HEAD") && !err.contains("rm --cached"),
+            "{err}"
+        );
+        run_printed_commands(&err);
+        assert_eq!(std::fs::read_to_string(wt.join(name)).unwrap(), "one");
         submit(&mut conn, wt, &head).unwrap();
         assert_eq!(verdicts(&conn), 1);
     }
