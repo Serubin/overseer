@@ -181,6 +181,10 @@ pub fn derive(f: &TaskFacts) -> Status {
     {
         return Status::Waiting;
     }
+    // The author waits on its own plan question while the plan is reviewed: not the user's.
+    if f.stage.is_some_and(Stage::is_plan_review) {
+        return Status::Review;
+    }
     if running.iter().any(|a| a.role == Role::Builder) {
         return Status::InProgress;
     }
@@ -235,7 +239,7 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
     let mut stmt = conn.prepare_cached(
         "SELECT kind FROM wait WHERE task_id = ?1 AND closed_at IS NULL ORDER BY id",
     )?;
-    let open_wait_kinds = stmt
+    let mut open_wait_kinds = stmt
         .query_map(params![task_id], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<String>>>()?;
     let open_escalations: i64 = conn.query_row(
@@ -285,6 +289,24 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         (attempts, None)
     };
+    if stage.is_some_and(Stage::is_plan_review)
+        && let Some(qid) = crate::plan_review::open_plan_question_id(conn, task_id)?
+    {
+        // The wait of the plan's open question; any other open wait stays.
+        let own: Option<String> = conn
+            .query_row(
+                "SELECT kind FROM wait WHERE task_id = ?1 AND closed_at IS NULL
+                   AND kind = 'user_input' AND question_id = ?2 ORDER BY id LIMIT 1",
+                params![task_id, qid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(kind) = own
+            && let Some(i) = open_wait_kinds.iter().position(|k| *k == kind)
+        {
+            open_wait_kinds.remove(i);
+        }
+    }
     Ok(TaskFacts {
         terminal,
         terminal_event_id,

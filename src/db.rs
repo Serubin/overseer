@@ -29,6 +29,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0018_stack_send_back.sql"),
     include_str!("migrations/0019_stack_gate.sql"),
     include_str!("migrations/0020_watch.sql"),
+    include_str!("migrations/0021_plan_review.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -1245,6 +1246,100 @@ mod tests {
             "DELETE FROM adjudication",
             "UPDATE adjudication_ruling SET why = 'x'",
             "DELETE FROM adjudication_ruling",
+        ] {
+            let err = conn.execute(sql, []).unwrap_err().to_string();
+            assert!(err.contains("append-only"), "{sql}: {err}");
+        }
+    }
+
+    fn attempt_columns(conn: &Connection) -> Vec<String> {
+        conn.prepare("SELECT name FROM pragma_table_info('attempt') ORDER BY cid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn migration_0021_keeps_attempt_triggers_and_columns() {
+        let conn = open_memory_at(20).unwrap();
+        seed(&conn);
+        conn.execute_batch(
+            "INSERT INTO plan(task_id, revision, body, sha256, steps, event_id)
+               VALUES (1, 1, 'p', 'abc', '[]', 1);
+             INSERT INTO attempt(task_id, orca_dispatch_id, role, plan_id, config_role, model,
+                                 effort, base_pin_sha, base_pin_local, base_pin_source,
+                                 orca_run_id, outcome)
+               VALUES (1, 'ctx_1', 'validator', 1, 'validator', 'm', 'high', 'abc', 1, 'origin',
+                       'run_a', 'succeeded');
+             INSERT INTO attempt(task_id, orca_dispatch_id) VALUES (1, 'ctx_2');",
+        )
+        .unwrap();
+        let schema = attempt_schema(&conn);
+        let columns = attempt_columns(&conn);
+        let rows = attempt_rows(&conn);
+        assert!(
+            conn.execute(
+                "INSERT INTO attempt(task_id, orca_dispatch_id, role) VALUES (1, 'ctx_3', 'plan_reviewer')",
+                [],
+            )
+            .is_err(),
+            "the old CHECK refuses the new role"
+        );
+
+        apply(&conn, 21, MIGRATIONS[20]).unwrap();
+        assert_eq!(attempt_schema(&conn), schema, "triggers and indexes");
+        assert_eq!(attempt_columns(&conn), columns, "columns");
+        assert_eq!(attempt_rows(&conn), rows, "rows");
+        let broken: Vec<String> = conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(broken.is_empty(), "{broken:?}");
+
+        conn.execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id, role, config_role, plan_id)
+             VALUES (1, 'ctx_3', 'plan_reviewer', 'plan-reviewer', 1)",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO attempt(task_id, orca_dispatch_id, role) VALUES (1, 'ctx_4', 'bogus')",
+                [],
+            )
+            .is_err()
+        );
+        for sql in [
+            "UPDATE attempt SET role = 'builder' WHERE orca_dispatch_id = 'ctx_1'",
+            "UPDATE attempt SET base_pin_source = 'local' WHERE orca_dispatch_id = 'ctx_1'",
+            "UPDATE attempt SET outcome = 'failed' WHERE orca_dispatch_id = 'ctx_1'",
+            "DELETE FROM attempt",
+        ] {
+            let err = conn.execute(sql, []).unwrap_err().to_string();
+            assert!(err.contains("append-only"), "{sql}: {err}");
+        }
+
+        let required: i64 = conn
+            .query_row("SELECT review_required FROM plan", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            required, 0,
+            "plans from before the migration need no review"
+        );
+        conn.execute(
+            "INSERT INTO plan_verdict(task_id, attempt_id, plan_id, result, body, event_id)
+             VALUES (1, 3, 1, 'pass', '{}', 1)",
+            [],
+        )
+        .unwrap();
+        for sql in [
+            "UPDATE plan_verdict SET result = 'fail'",
+            "DELETE FROM plan_verdict",
         ] {
             let err = conn.execute(sql, []).unwrap_err().to_string();
             assert!(err.contains("append-only"), "{sql}: {err}");

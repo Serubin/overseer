@@ -361,15 +361,23 @@ pub fn ensure_plan(conn: &mut Connection, stack: &Stack, r: &Resolved) -> Result
         (Source::File, None) => "the stack's gate file".to_owned(),
         (Source::Repo, _) => "the repo setting".to_owned(),
     };
-    let (revision, sha, plan_id) =
-        flow::insert_plan(&tx, stack.carrier, &body, &steps, None, "sr", |rev, sha| {
+    let (revision, sha, plan_id) = flow::insert_plan(
+        &tx,
+        stack.carrier,
+        &body,
+        &steps,
+        None,
+        "sr",
+        false,
+        |rev, sha| {
             format!(
                 "r{rev} sha256 {}: gate for stack {} from {from}: {} steps",
                 &sha[..SHA_PREFIX],
                 stack.name,
                 steps.len()
             )
-        })?;
+        },
+    )?;
     tx.execute(
         "INSERT INTO stack_gate(stack_id, plan_id, source, commands) VALUES (?1, ?2, ?3, ?4)",
         params![stack.id, plan_id, r.source.as_str(), r.commands.join("\n")],

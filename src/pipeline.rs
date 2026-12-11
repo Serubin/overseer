@@ -42,6 +42,8 @@ pub enum Role {
     Validator,
     /// Rules on the failed steps of a validation verdict (D-26).
     Adjudicator,
+    /// Reviews a plan revision before the user sees it (D-33).
+    PlanReviewer,
 }
 
 impl Role {
@@ -51,6 +53,7 @@ impl Role {
             Role::Reviewer => "reviewer",
             Role::Validator => "validator",
             Role::Adjudicator => "adjudicator",
+            Role::PlanReviewer => "plan_reviewer",
         }
     }
 
@@ -60,6 +63,7 @@ impl Role {
             Some("reviewer") => Role::Reviewer,
             Some("validator") => Role::Validator,
             Some("adjudicator") => Role::Adjudicator,
+            Some("plan_reviewer") => Role::PlanReviewer,
             _ => Role::Builder,
         }
     }
@@ -117,6 +121,12 @@ pub enum Stage {
     DocApproval,
     DocChanges,
     StuckNoDoc,
+    /// A plan revision that needs review has no reviewer yet (D-33).
+    AwaitingPlanReview,
+    PlanReviewing,
+    PlanReviewFailed,
+    PlanReviewIncomplete,
+    StuckPlanReviewLimit,
 }
 
 impl Stage {
@@ -156,6 +166,11 @@ impl Stage {
             Stage::DocApproval => "doc_approval",
             Stage::DocChanges => "doc_changes",
             Stage::StuckNoDoc => "stuck_no_doc",
+            Stage::AwaitingPlanReview => "awaiting_plan_review",
+            Stage::PlanReviewing => "plan_reviewing",
+            Stage::PlanReviewFailed => "plan_review_failed",
+            Stage::PlanReviewIncomplete => "plan_review_incomplete",
+            Stage::StuckPlanReviewLimit => "stuck_plan_review_limit",
         }
     }
 
@@ -196,6 +211,11 @@ impl Stage {
             Stage::DocApproval => "doc approval",
             Stage::DocChanges => "doc changes",
             Stage::StuckNoDoc => "no doc",
+            Stage::AwaitingPlanReview => "plan review",
+            Stage::PlanReviewing => "plan reviewing",
+            Stage::PlanReviewFailed => "plan review failed",
+            Stage::PlanReviewIncomplete => "plan review incomplete",
+            Stage::StuckPlanReviewLimit => "plan review limit",
         }
     }
 
@@ -207,7 +227,23 @@ impl Stage {
     pub fn is_stuck(self) -> bool {
         matches!(
             self,
-            Stage::StuckNoPlan | Stage::StuckRoundLimit | Stage::StuckNoVerdict | Stage::StuckNoDoc
+            Stage::StuckNoPlan
+                | Stage::StuckRoundLimit
+                | Stage::StuckNoVerdict
+                | Stage::StuckNoDoc
+                | Stage::StuckPlanReviewLimit
+        )
+    }
+
+    /// The four stages between a plan's submission and its review passing, which the user is
+    /// not asked about (D-33).
+    pub fn is_plan_review(self) -> bool {
+        matches!(
+            self,
+            Stage::AwaitingPlanReview
+                | Stage::PlanReviewing
+                | Stage::PlanReviewFailed
+                | Stage::PlanReviewIncomplete
         )
     }
 
@@ -216,6 +252,9 @@ impl Stage {
         matches!(
             self,
             Stage::AwaitingBuild
+                | Stage::AwaitingPlanReview
+                | Stage::PlanReviewFailed
+                | Stage::PlanReviewIncomplete
                 | Stage::AwaitingReview
                 | Stage::ReviewFailed
                 | Stage::ReviewIncomplete
@@ -247,6 +286,8 @@ pub struct PlanFacts {
     pub decision: Option<(bool, i64)>,
     /// The revision this one amends: it differs from it only in the VALIDATION section (D-22).
     pub amends: Option<i64>,
+    /// Whether a passing plan review must precede the user's approval (D-33).
+    pub review_required: bool,
 }
 
 /// The user's answer to a validation verdict that reported `step_invalid`.
@@ -377,6 +418,14 @@ impl VerdictFacts {
     }
 }
 
+/// A plan reviewer's verdict, as stage derivation reads it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanVerdictFacts {
+    pub pass: bool,
+    pub plan_id: i64,
+    pub event_id: i64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RoleAttempt {
     pub id: i64,
@@ -389,6 +438,8 @@ pub struct RoleAttempt {
     pub verdict: Option<VerdictFacts>,
     /// An adjudicator's ruling on a gate verdict.
     pub adjudication: Option<AdjudicationFacts>,
+    /// A plan reviewer's verdict on a revision.
+    pub plan_verdict: Option<PlanVerdictFacts>,
     /// A planner: it writes the plan and never builds it.
     pub plan_only: bool,
     /// The approved revision the attempt started on; `None` for builders from before the pipeline.
@@ -411,6 +462,10 @@ pub struct PipelineFacts {
     pub stacked: bool,
     /// Set for a stack task only: what its gate stages derive from.
     pub stack: Option<StackGateFacts>,
+    /// `plan_findings_sent` events: plan-review findings handed to the plan's author.
+    pub findings_sent: Vec<i64>,
+    /// Failed plan reviews in one review cycle before the task needs the user.
+    pub plan_review_max_rounds: usize,
 }
 
 /// The latest complete assembly of a stack.
@@ -449,6 +504,8 @@ impl Default for PipelineFacts {
             max_failed_rounds: crate::config::DEFAULT_FAILED_ROUND_CAP,
             stacked: false,
             stack: None,
+            findings_sent: Vec::new(),
+            plan_review_max_rounds: crate::config::DEFAULT_PLAN_REVIEW_ROUNDS,
         }
     }
 }
@@ -456,7 +513,7 @@ impl Default for PipelineFacts {
 impl RoleAttempt {
     /// Whether the attempt ended with what its role produces: a verdict, or a ruling.
     fn concluded(&self) -> bool {
-        self.verdict.is_some() || self.adjudication.is_some()
+        self.verdict.is_some() || self.adjudication.is_some() || self.plan_verdict.is_some()
     }
 
     /// A gate attempt whose adjudication found a real failure: it stays in force after an
@@ -524,7 +581,9 @@ impl PipelineFacts {
     pub fn build_attempts(&self, plan: &PlanFacts) -> Vec<&RoleAttempt> {
         self.attempts
             .iter()
-            .filter(|a| !a.plan_only && !self.superseded_gate(a, plan))
+            .filter(|a| {
+                !a.plan_only && a.role != Role::PlanReviewer && !self.superseded_gate(a, plan)
+            })
             .collect()
     }
 
@@ -584,7 +643,7 @@ impl PipelineFacts {
         self.attempts
             .iter()
             .rev()
-            .filter(|a| !superseded(a))
+            .filter(|a| a.role != Role::PlanReviewer && !superseded(a))
             .take_while(|a| {
                 a.role != Role::Builder
                     && a.start_event > since
@@ -592,6 +651,105 @@ impl PipelineFacts {
                     && !a.concluded()
             })
             .count()
+    }
+
+    /// The review cycle of the latest revision: it and the undecided revisions just before it
+    /// (D-33). A resubmit leaves its predecessor in the cycle; any decision ends it.
+    pub fn review_cycle(&self) -> Vec<&PlanFacts> {
+        self.plans
+            .last()
+            .map_or_else(Vec::new, |p| self.review_cycle_of(p.id))
+    }
+
+    /// The review cycle that ends at revision `plan_id`, newest first.
+    pub fn review_cycle_of(&self, plan_id: i64) -> Vec<&PlanFacts> {
+        let Some(at) = self.plans.iter().position(|p| p.id == plan_id) else {
+            return Vec::new();
+        };
+        let mut out = vec![&self.plans[at]];
+        for plan in self.plans[..at].iter().rev() {
+            if plan.decision.is_some() || plan.amends.is_some() {
+                break;
+            }
+            out.push(plan);
+        }
+        out
+    }
+
+    /// Plan verdicts on the revisions of `cycle`, oldest first.
+    pub fn plan_verdicts<'a>(&'a self, cycle: &[&PlanFacts]) -> Vec<&'a PlanVerdictFacts> {
+        let mut out: Vec<&PlanVerdictFacts> = self
+            .attempts
+            .iter()
+            .filter_map(|a| a.plan_verdict.as_ref())
+            .filter(|v| cycle.iter().any(|p| p.id == v.plan_id))
+            .collect();
+        out.sort_by_key(|v| v.event_id);
+        out
+    }
+
+    /// Failed plan reviews in `cycle` since the last round-limit override.
+    pub fn plan_review_rounds(&self, cycle: &[&PlanFacts]) -> usize {
+        let since = self.last_override.unwrap_or(0);
+        self.plan_verdicts(cycle)
+            .into_iter()
+            .filter(|v| !v.pass && v.event_id > since)
+            .count()
+    }
+
+    /// The stage of an undecided revision: review stages while its plan review is required and
+    /// has not passed, else `plan_approval`.
+    fn plan_review_stage(&self, plan: &PlanFacts) -> Stage {
+        let cycle = self.review_cycle();
+        let verdicts = self.plan_verdicts(&cycle);
+        if !plan.review_required || verdicts.iter().any(|v| v.plan_id == plan.id && v.pass) {
+            return Stage::PlanApproval;
+        }
+        if self.plan_review_rounds(&cycle) >= self.plan_review_max_rounds {
+            return Stage::StuckPlanReviewLimit;
+        }
+        let since = self.last_override.unwrap_or(0);
+        let reviewers: Vec<&RoleAttempt> = self
+            .attempts
+            .iter()
+            .filter(|a| a.role == Role::PlanReviewer)
+            .filter(|a| a.plan_id.is_some_and(|id| cycle.iter().any(|p| p.id == id)))
+            .collect();
+        let no_verdict = reviewers
+            .iter()
+            .rev()
+            .take_while(|a| a.start_event > since && !a.facts.is_running() && !a.concluded())
+            .count();
+        if no_verdict >= MAX_NO_VERDICT {
+            return Stage::StuckNoVerdict;
+        }
+        if self
+            .attempts
+            .iter()
+            .any(|a| a.role == Role::PlanReviewer && a.facts.is_running())
+        {
+            return Stage::PlanReviewing;
+        }
+        if let Some(failed) = verdicts.iter().find(|v| v.plan_id == plan.id && !v.pass) {
+            let sent = self.findings_sent.iter().any(|e| *e > failed.event_id);
+            let revising = self
+                .attempts
+                .iter()
+                .any(|a| a.role == Role::Builder && a.facts.is_running());
+            return if sent && revising {
+                Stage::Planning
+            } else {
+                Stage::PlanReviewFailed
+            };
+        }
+        if reviewers
+            .iter()
+            .rfind(|a| a.plan_id == Some(plan.id))
+            .is_some_and(|a| !a.facts.is_running() && !a.concluded())
+        {
+            return Stage::PlanReviewIncomplete;
+        }
+        Stage::AwaitingPlanReview
     }
 
     fn moved_after(&self, event: i64) -> bool {
@@ -743,7 +901,7 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
         return None;
     };
     let approved_at = match plan.decision {
-        None => return Some(Stage::PlanApproval),
+        None => return Some(p.plan_review_stage(plan)),
         Some((false, _)) => return Some(Stage::PlanChanges),
         Some((true, _)) => p.build_approved_at(plan)?,
     };
@@ -790,6 +948,8 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
             Role::Reviewer => Stage::Reviewing,
             Role::Validator => Stage::Validating,
             Role::Adjudicator => Stage::Adjudicating,
+            // build_attempts never holds a plan reviewer.
+            Role::PlanReviewer => Stage::PlanReviewing,
         });
     }
     let Some(last) = build.last() else {
@@ -826,12 +986,13 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
             }
         }
         Role::Adjudicator => Stage::AdjudicationIncomplete,
+        Role::PlanReviewer => return None,
     })
 }
 
 pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
     let mut stmt = conn.prepare_cached(
-        "SELECT p.id, p.revision, p.event_id, d.decision, d.event_id, p.amends
+        "SELECT p.id, p.revision, p.event_id, d.decision, d.event_id, p.amends, p.review_required
          FROM plan p LEFT JOIN plan_decision d ON d.plan_id = p.id
          WHERE p.task_id = ?1 AND NOT (p.amends IS NOT NULL AND coalesce(d.decision, '') = 'changes_requested')
          ORDER BY p.revision",
@@ -846,6 +1007,7 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 event_id: r.get(2)?,
                 decision: decision.zip(ev).map(|(d, e)| (d == "approved", e)),
                 amends: r.get(5)?,
+                review_required: r.get::<_, i64>(6)? != 0,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -865,8 +1027,10 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 j.id, j.real_count, j.unsure_count, j.waived_count, j.fixed_count, j.signal_ok,
                 j.event_id,
                 k.id, k.real_count, k.unsure_count, k.waived_count, k.fixed_count, k.signal_ok,
-                k.event_id, a.head_sha
+                k.event_id, a.head_sha,
+                pv.result, pv.plan_id, pv.event_id
          FROM attempt a LEFT JOIN verdict v ON v.attempt_id = a.id
+              LEFT JOIN plan_verdict pv ON pv.attempt_id = a.id
               LEFT JOIN verdict_decision d ON d.verdict_id = v.id
               LEFT JOIN adjudication j ON j.verdict_id = v.id
               LEFT JOIN adjudication k ON k.attempt_id = a.id
@@ -941,6 +1105,18 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 facts,
                 verdict,
                 adjudication: adjudication_at(r, 26)?,
+                plan_verdict: match (
+                    r.get::<_, Option<String>>(34)?,
+                    r.get::<_, Option<i64>>(35)?,
+                    r.get::<_, Option<i64>>(36)?,
+                ) {
+                    (Some(res), Some(plan_id), Some(event_id)) => Some(PlanVerdictFacts {
+                        pass: res == "pass",
+                        plan_id,
+                        event_id,
+                    }),
+                    _ => None,
+                },
                 plan_only,
                 plan_id: r.get(16)?,
                 head_sha: r.get(33)?,
@@ -973,6 +1149,12 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
     } else {
         None
     };
+    let mut stmt = conn.prepare_cached(
+        "SELECT id FROM task_event WHERE task_id = ?1 AND kind = 'plan_findings_sent' ORDER BY id",
+    )?;
+    let findings_sent = stmt
+        .query_map(params![task_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
     Ok(PipelineFacts {
         plans,
         attempts,
@@ -981,6 +1163,8 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
         max_failed_rounds: settings.max_failed_rounds,
         stacked,
         stack,
+        findings_sent,
+        plan_review_max_rounds: settings.plan_review_max_rounds,
     })
 }
 
@@ -2325,6 +2509,7 @@ mod tests {
             plan_only: false,
             plan_id: None,
             head_sha: None,
+            plan_verdict: None,
         }
     }
 
@@ -2345,6 +2530,7 @@ mod tests {
             plan_only: false,
             plan_id: None,
             head_sha: None,
+            plan_verdict: None,
         }
     }
 
@@ -2365,6 +2551,7 @@ mod tests {
             event_id: ev,
             decision,
             amends: None,
+            review_required: false,
         }
     }
 
@@ -2412,6 +2599,154 @@ mod tests {
             Some(Stage::PlanApproval),
             "a new revision voids the approval"
         );
+    }
+
+    fn reviewing_plan(plan_id: i64, mut a: RoleAttempt) -> RoleAttempt {
+        a.plan_id = Some(plan_id);
+        a
+    }
+
+    fn plan_verdict(mut a: RoleAttempt, pass: bool, ev: i64) -> RoleAttempt {
+        let plan_id = a.plan_id.unwrap();
+        a.plan_verdict = Some(PlanVerdictFacts {
+            pass,
+            plan_id,
+            event_id: ev,
+        });
+        a
+    }
+
+    fn reviewed_plan(id: i64, ev: i64, decision: Option<(bool, i64)>) -> PlanFacts {
+        PlanFacts {
+            review_required: true,
+            ..plan(id, ev, decision)
+        }
+    }
+
+    #[test]
+    fn plan_review_stages_derive_in_order() {
+        let author = || running(Role::Builder, 1);
+        let reviewer_done = |plan_id: i64, start: i64| {
+            reviewing_plan(
+                plan_id,
+                ended(Role::PlanReviewer, "succeeded", start, start + 1),
+            )
+        };
+        let facts = |plans: Vec<PlanFacts>, attempts: Vec<RoleAttempt>| PipelineFacts {
+            plans,
+            attempts,
+            plan_review_max_rounds: 2,
+            ..Default::default()
+        };
+
+        // 1. A revision that needs no review, or whose review passed, waits for the user.
+        let mut p = facts(vec![plan(1, 2, None)], vec![author()]);
+        assert_eq!(derive_stage(&p), Some(Stage::PlanApproval));
+        p.plans = vec![reviewed_plan(1, 2, None)];
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingPlanReview), "8");
+        p.attempts
+            .push(plan_verdict(reviewer_done(1, 10), true, 11));
+        assert_eq!(derive_stage(&p), Some(Stage::PlanApproval), "1: passed");
+
+        // 4. A running plan reviewer.
+        let p = facts(
+            vec![reviewed_plan(1, 2, None)],
+            vec![author(), reviewing_plan(1, running(Role::PlanReviewer, 10))],
+        );
+        assert_eq!(derive_stage(&p), Some(Stage::PlanReviewing));
+
+        // 6. A failed verdict on this revision, findings not sent yet.
+        let failed = || vec![author(), plan_verdict(reviewer_done(1, 10), false, 11)];
+        let mut p = facts(vec![reviewed_plan(1, 2, None)], failed());
+        assert_eq!(derive_stage(&p), Some(Stage::PlanReviewFailed));
+        // 5. Findings sent and the author running: it is revising.
+        p.findings_sent = vec![12];
+        assert_eq!(derive_stage(&p), Some(Stage::Planning));
+        p.findings_sent = vec![9];
+        assert_eq!(
+            derive_stage(&p),
+            Some(Stage::PlanReviewFailed),
+            "findings sent before the verdict are not these"
+        );
+        p.findings_sent = vec![12];
+        p.attempts[0] = ended(Role::Builder, "succeeded", 1, 5);
+        assert_eq!(
+            derive_stage(&p),
+            Some(Stage::PlanReviewFailed),
+            "no author running: advance starts a fresh one"
+        );
+
+        // 7. The last plan reviewer on this revision ended without a verdict.
+        let p = facts(
+            vec![reviewed_plan(1, 2, None)],
+            vec![author(), reviewer_done(1, 10)],
+        );
+        assert_eq!(derive_stage(&p), Some(Stage::PlanReviewIncomplete));
+
+        // 3. Three plan reviewers in a row without a verdict, counted since an override.
+        let mut p = facts(
+            vec![reviewed_plan(1, 2, None)],
+            vec![
+                author(),
+                reviewer_done(1, 10),
+                reviewer_done(1, 20),
+                reviewer_done(1, 30),
+            ],
+        );
+        assert_eq!(derive_stage(&p), Some(Stage::StuckNoVerdict));
+        p.last_override = Some(25);
+        assert_eq!(derive_stage(&p), Some(Stage::PlanReviewIncomplete));
+
+        // 2. The round limit counts failed verdicts across the revisions of one cycle, ahead of
+        // everything below it, and an override restarts the count.
+        let two_failed = || {
+            vec![
+                author(),
+                plan_verdict(reviewer_done(1, 10), false, 11),
+                plan_verdict(reviewer_done(2, 20), false, 21),
+            ]
+        };
+        let plans = || vec![reviewed_plan(1, 2, None), reviewed_plan(2, 15, None)];
+        let mut p = facts(plans(), two_failed());
+        assert_eq!(derive_stage(&p), Some(Stage::StuckPlanReviewLimit));
+        p.attempts
+            .push(reviewing_plan(2, running(Role::PlanReviewer, 30)));
+        assert_eq!(
+            derive_stage(&p),
+            Some(Stage::StuckPlanReviewLimit),
+            "ahead of a running reviewer"
+        );
+        let mut p = facts(plans(), two_failed());
+        p.last_override = Some(22);
+        assert_eq!(derive_stage(&p), Some(Stage::PlanReviewFailed));
+        // A decision ends the cycle: r3 starts again at zero rounds.
+        let p = facts(
+            vec![
+                reviewed_plan(1, 2, Some((false, 12))),
+                reviewed_plan(2, 15, None),
+            ],
+            two_failed(),
+        );
+        assert_eq!(derive_stage(&p), Some(Stage::PlanReviewFailed), "one round");
+
+        // An amendment is never reviewed, and a stray reviewer never touches the build.
+        let mut a = plan(2, 15, None);
+        a.amends = Some(1);
+        let p = facts(
+            vec![reviewed_plan(1, 2, Some((true, 3))), a],
+            vec![ended(Role::Builder, "succeeded", 1, 10)],
+        );
+        assert_eq!(derive_stage(&p), Some(Stage::PlanApproval));
+        let mut p = approved();
+        p.attempts.push(reviewing_plan(
+            1,
+            ended(Role::PlanReviewer, "failed", 20, 21),
+        ));
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingReview));
+        p.attempts
+            .push(reviewing_plan(1, running(Role::PlanReviewer, 30)));
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingReview));
+        assert_eq!(p.trailing_no_verdict(), 0);
     }
 
     fn planner(mut a: RoleAttempt) -> RoleAttempt {
@@ -3149,6 +3484,7 @@ mod tests {
             event_id: 40,
             decision: approve.then_some((true, 41)),
             amends: Some(1),
+            review_required: false,
         });
         p
     }
@@ -3273,6 +3609,7 @@ mod tests {
             event_id: 90,
             decision: Some((true, 91)),
             amends: Some(2),
+            review_required: false,
         });
         assert_eq!(p.chain_ids(p.plans.last().unwrap()), [3, 2, 1]);
         assert_eq!(p.failed_rounds(), p.max_failed_rounds);
@@ -3541,6 +3878,7 @@ mod tests {
                 event_id: 20,
                 decision: Some((true, 21)),
                 amends: Some(1),
+                review_required: false,
             });
             p
         };
@@ -3586,6 +3924,7 @@ mod tests {
             event_id: 20,
             decision: Some((true, 21)),
             amends: Some(1),
+            review_required: false,
         });
         assert_eq!(rounds(&p), 1);
         // Verdicts without an adjudication keep the D-19 counting.

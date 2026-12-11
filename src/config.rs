@@ -27,16 +27,20 @@ pub enum ConfigRole {
     /// Rules on each failed validation step: real, not real or unsure (D-26).
     #[serde(rename = "adjudicator")]
     Adjudicator,
+    /// Reviews a plan before the user sees it, and re-reviews each revision (D-33).
+    #[serde(rename = "plan-reviewer")]
+    PlanReviewer,
 }
 
 impl ConfigRole {
-    pub const ALL: [ConfigRole; 6] = [
+    pub const ALL: [ConfigRole; 7] = [
         ConfigRole::Planner,
         ConfigRole::Builder,
         ConfigRole::Reviewer,
         ConfigRole::ReReview,
         ConfigRole::Validator,
         ConfigRole::Adjudicator,
+        ConfigRole::PlanReviewer,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -47,6 +51,7 @@ impl ConfigRole {
             ConfigRole::ReReview => "re-review",
             ConfigRole::Validator => "validator",
             ConfigRole::Adjudicator => "adjudicator",
+            ConfigRole::PlanReviewer => "plan-reviewer",
         }
     }
 
@@ -62,6 +67,8 @@ impl ConfigRole {
             ConfigRole::ReReview => ("claude-sonnet-5-5", "high"),
             ConfigRole::Validator => ("claude-haiku-5-5", "high"),
             ConfigRole::Adjudicator => ("claude-opus-5-5", "high"),
+            // Replaced by the effective reviewer value in `load_with_home`.
+            ConfigRole::PlanReviewer => ("claude-opus-5-5", "high"),
         }
     }
 }
@@ -106,6 +113,11 @@ const AMENDMENTS_RANGE: std::ops::RangeInclusive<i64> = 0..=10;
 const RERUN_TIMEOUT_RANGE: std::ops::RangeInclusive<i64> = 60..=7200;
 pub const DEFAULT_MAX_AUTO_AMENDMENTS: usize = 2;
 pub const DEFAULT_RERUN_TIMEOUT_SECS: u64 = 1800;
+const PLAN_REVIEW: &str = "plan_review";
+const PLAN_REVIEW_KEYS: [&str; 2] = ["enabled", "max_rounds"];
+/// Bounds for `plan_review.max_rounds`.
+const PLAN_REVIEW_ROUNDS_RANGE: std::ops::RangeInclusive<i64> = 1..=20;
+pub const DEFAULT_PLAN_REVIEW_ROUNDS: usize = 2;
 const DECISIONS: &str = "decisions";
 const DECISIONS_KEYS: [&str; 4] = ["enabled", "model", "effort", "timeout_secs"];
 /// Bounds for `decisions.timeout_secs`.
@@ -523,6 +535,24 @@ impl Default for Adjudicate {
     }
 }
 
+/// The `[plan_review]` section: an adversarial review of each plan before the user's approval
+/// (D-33).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanReview {
+    pub enabled: bool,
+    /// Failed plan reviews in one review cycle before the task needs the user.
+    pub max_rounds: usize,
+}
+
+impl Default for PlanReview {
+    fn default() -> Self {
+        PlanReview {
+            enabled: true,
+            max_rounds: DEFAULT_PLAN_REVIEW_ROUNDS,
+        }
+    }
+}
+
 /// Whether workers get their own Rust target directory under a cache root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetRoot {
@@ -716,6 +746,8 @@ pub struct Config {
     decisions_entries: Vec<Entry>,
     pub adjudicate: Adjudicate,
     adjudicate_entries: Vec<Entry>,
+    pub plan_review: PlanReview,
+    plan_review_entries: Vec<Entry>,
 }
 
 impl Config {
@@ -758,6 +790,7 @@ impl Config {
         out.extend(self.build_entries.iter().cloned());
         out.extend(self.decisions_entries.iter().cloned());
         out.extend(self.adjudicate_entries.iter().cloned());
+        out.extend(self.plan_review_entries.iter().cloned());
         out
     }
 }
@@ -802,9 +835,18 @@ fn load_with_home(path: &Path, home: Option<std::ffi::OsString>) -> Result<Confi
         .iter()
         .map(|&role| {
             let (model, effort) = role.defaults();
+            // An unset plan-reviewer key follows the reviewer: the file's value, else its default.
+            let fallback = if role == ConfigRole::PlanReviewer {
+                ConfigRole::Reviewer
+            } else {
+                role
+            };
             let get = |key: &str, default: &str| match str_at(&doc, role.as_str(), key) {
                 Some(v) => (v.to_owned(), Source::File),
-                None => (default.to_owned(), Source::Default),
+                None => match str_at(&doc, fallback.as_str(), key) {
+                    Some(v) => (v.to_owned(), Source::Default),
+                    None => (default.to_owned(), Source::Default),
+                },
             };
             let (model, model_source) = get("model", model);
             let (effort, effort_source) = get("effort", effort);
@@ -842,6 +884,7 @@ fn load_with_home(path: &Path, home: Option<std::ffi::OsString>) -> Result<Confi
     let (build, orca_bin, build_entries) = load_build(&doc);
     let (decisions, decisions_entries) = load_decisions(&doc);
     let (adjudicate, adjudicate_entries) = load_adjudicate(&doc);
+    let (plan_review, plan_review_entries) = load_plan_review(&doc);
     Ok(Config {
         path: path.to_owned(),
         exists: text.is_some(),
@@ -861,15 +904,19 @@ fn load_with_home(path: &Path, home: Option<std::ffi::OsString>) -> Result<Confi
         decisions_entries,
         adjudicate,
         adjudicate_entries,
+        plan_review,
+        plan_review_entries,
     })
 }
 
-/// The pipeline settings every stage derivation reads: the failed-round limit and whether
-/// failed validation steps are adjudicated.
+/// The pipeline settings every stage derivation reads: the failed-round limit, whether failed
+/// validation steps are adjudicated, and the plan-review limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PipelineSettings {
     pub max_failed_rounds: usize,
     pub adjudicate: bool,
+    pub plan_review: bool,
+    pub plan_review_max_rounds: usize,
 }
 
 /// Re-read only when the file's mtime or size changes, so a status listing does not parse the
@@ -896,6 +943,8 @@ pub fn pipeline_settings() -> Result<PipelineSettings> {
     let n = PipelineSettings {
         max_failed_rounds: c.max_failed_rounds(),
         adjudicate: c.adjudicate.enabled,
+        plan_review: c.plan_review.enabled,
+        plan_review_max_rounds: c.plan_review.max_rounds,
     };
     *cache = Some((stamp, n));
     Ok(n)
@@ -1140,6 +1189,39 @@ fn load_adjudicate(doc: &DocumentMut) -> (Adjudicate, Vec<Entry>) {
     (a, entries)
 }
 
+/// The `[plan_review]` settings and one entry per key; `parse` has already checked them.
+fn load_plan_review(doc: &DocumentMut) -> (PlanReview, Vec<Entry>) {
+    let get = |key: &str| {
+        doc.get(PLAN_REVIEW)
+            .and_then(|i| i.as_table_like())
+            .and_then(|t| t.get(key))
+    };
+    let src = |key: &str| {
+        if get(key).is_some() {
+            Source::File
+        } else {
+            Source::Default
+        }
+    };
+    let mut p = PlanReview::default();
+    if let Some(v) = get("enabled").and_then(Item::as_bool) {
+        p.enabled = v;
+    }
+    if let Some(v) = get("max_rounds").and_then(Item::as_integer) {
+        p.max_rounds = v as usize;
+    }
+    let key = |k: &str| format!("{PLAN_REVIEW}.{k}");
+    let entries = vec![
+        Entry::scalar(key("enabled"), p.enabled.to_string(), src("enabled")),
+        Entry::scalar(
+            key("max_rounds"),
+            p.max_rounds.to_string(),
+            src("max_rounds"),
+        ),
+    ];
+    (p, entries)
+}
+
 /// `~/…` expanded against `$HOME`; any other path as given.
 pub fn expand_home(path: &str) -> Result<PathBuf> {
     match path.strip_prefix("~/") {
@@ -1196,13 +1278,17 @@ fn parse(path: &Path, text: &str) -> Result<DocumentMut> {
             check_adjudicate(&file.to_string(), item)?;
             continue;
         }
+        if section == PLAN_REVIEW {
+            check_plan_review(&file.to_string(), item)?;
+            continue;
+        }
         let keys: &[&str] = if section == COORDINATOR {
             &["subagent_model", "code_review_model"]
         } else if ConfigRole::parse(section).is_some() {
             &ROLE_KEYS
         } else {
             bail!(
-                "{file}: unknown section `{section}`; known: {}, {COORDINATOR}, {PIPELINE}, {LEAN}, {CLEANUP}, {HOOKS}, {BUILD}, {ORCA}, {DECISIONS}, {ADJUDICATE}",
+                "{file}: unknown section `{section}`; known: {}, {COORDINATOR}, {PIPELINE}, {LEAN}, {CLEANUP}, {HOOKS}, {BUILD}, {ORCA}, {DECISIONS}, {ADJUDICATE}, {PLAN_REVIEW}",
                 ConfigRole::ALL.map(ConfigRole::as_str).join(", ")
             );
         };
@@ -1413,6 +1499,44 @@ fn check_adjudicate(file: &str, item: &Item) -> Result<()> {
     Ok(())
 }
 
+fn check_plan_review(file: &str, item: &Item) -> Result<()> {
+    let table = item
+        .as_table_like()
+        .with_context(|| format!("{file}: `{PLAN_REVIEW}` must be a table"))?;
+    for (key, value) in table.iter() {
+        let at = || format!("{file}: `{PLAN_REVIEW}.{key}`");
+        match key {
+            "enabled" => {
+                value
+                    .as_bool()
+                    .with_context(|| format!("{} must be true or false", at()))?;
+            }
+            "max_rounds" => {
+                let n = value
+                    .as_integer()
+                    .with_context(|| format!("{} must be an integer", at()))?;
+                check_plan_review_rounds(n).with_context(at)?;
+            }
+            _ => bail!(
+                "{file}: unknown key `{PLAN_REVIEW}.{key}`; known in [{PLAN_REVIEW}]: {}",
+                PLAN_REVIEW_KEYS.join(", ")
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn check_plan_review_rounds(n: i64) -> Result<()> {
+    if !PLAN_REVIEW_ROUNDS_RANGE.contains(&n) {
+        bail!(
+            "must be a whole number from {} to {} (got {n})",
+            PLAN_REVIEW_ROUNDS_RANGE.start(),
+            PLAN_REVIEW_ROUNDS_RANGE.end()
+        );
+    }
+    Ok(())
+}
+
 fn check_amendments(n: i64) -> Result<()> {
     if !AMENDMENTS_RANGE.contains(&n) {
         bail!(
@@ -1580,6 +1704,7 @@ pub fn known_keys() -> Vec<String> {
     keys.extend(ORCA_KEYS.map(|k| format!("{ORCA}.{k}")));
     keys.extend(DECISIONS_KEYS.map(|k| format!("{DECISIONS}.{k}")));
     keys.extend(ADJUDICATE_KEYS.map(|k| format!("{ADJUDICATE}.{k}")));
+    keys.extend(PLAN_REVIEW_KEYS.map(|k| format!("{PLAN_REVIEW}.{k}")));
     keys
 }
 
@@ -1638,6 +1763,21 @@ pub fn set(path: &Path, key: &str, value: &str) -> Result<()> {
                     check_rerun_timeout(n)
                 }
                 .with_context(|| format!("`{key}`"))?;
+                toml_edit::value(n)
+            }
+        }
+    } else if section == PLAN_REVIEW {
+        match field {
+            "enabled" => toml_edit::value(match value {
+                "true" => true,
+                "false" => false,
+                _ => bail!("`{key}`: must be true or false (got {value:?})"),
+            }),
+            _ => {
+                let n: i64 = value
+                    .parse()
+                    .with_context(|| format!("`{key}`: {value:?} is not a whole number"))?;
+                check_plan_review_rounds(n).with_context(|| format!("`{key}`"))?;
                 toml_edit::value(n)
             }
         }
@@ -1754,6 +1894,7 @@ mod tests {
             ("re-review", "claude-sonnet-5-5", "high"),
             ("validator", "claude-haiku-5-5", "high"),
             ("adjudicator", "claude-opus-5-5", "high"),
+            ("plan-reviewer", "claude-opus-5-5", "high"),
         ];
         for (role, model, effort) in want {
             let s = c.role(ConfigRole::parse(role).unwrap());
@@ -1761,13 +1902,13 @@ mod tests {
             assert_eq!(s.source_label(), "default");
         }
         let e = c.entries();
-        assert_eq!(e.len(), 38);
+        assert_eq!(e.len(), 42);
         assert!(e.iter().all(|e| e.source == Source::Default));
-        assert_eq!(e[12].key, "coordinator.subagent_model");
-        assert_eq!(e[12].value, "claude-sonnet-5-5");
-        assert_eq!(e[13].value, "claude-opus-5-5");
-        assert_eq!(e[14].key, "pipeline.max_failed_rounds");
-        assert_eq!(e[14].value, "2");
+        assert_eq!(e[14].key, "coordinator.subagent_model");
+        assert_eq!(e[14].value, "claude-sonnet-5-5");
+        assert_eq!(e[15].value, "claude-opus-5-5");
+        assert_eq!(e[16].key, "pipeline.max_failed_rounds");
+        assert_eq!(e[16].value, "2");
         let adj: Vec<_> = e
             .iter()
             .filter(|e| e.key.starts_with("adjudicate."))
@@ -1783,6 +1924,106 @@ mod tests {
         );
         assert!(c.adjudicate.enabled);
         assert_eq!(c.max_failed_rounds(), DEFAULT_FAILED_ROUND_CAP);
+    }
+
+    #[test]
+    fn plan_reviewer_defaults_to_the_reviewer_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let pr = |c: &Config| {
+            let s = c.role(ConfigRole::PlanReviewer);
+            let label = s.source_label();
+            (s.model, s.effort, label)
+        };
+        let c = load_from(&dir.path().join("none.toml")).unwrap();
+        assert_eq!(
+            pr(&c),
+            ("claude-opus-5-5".into(), "high".into(), "default".into())
+        );
+
+        let p = write(&dir, "[reviewer]\nmodel = \"m1\"\neffort = \"low\"\n");
+        let c = load_from(&p).unwrap();
+        assert_eq!(pr(&c), ("m1".into(), "low".into(), "default".into()));
+
+        let p = write(
+            &dir,
+            "[reviewer]\nmodel = \"m1\"\n[plan-reviewer]\neffort = \"max\"\n",
+        );
+        let c = load_from(&p).unwrap();
+        assert_eq!(
+            pr(&c),
+            (
+                "m1".into(),
+                "max".into(),
+                "model from default, effort from file".into()
+            )
+        );
+
+        let p = write(
+            &dir,
+            "[reviewer]\nmodel = \"m1\"\n[plan-reviewer]\nmodel = \"m2\"\neffort = \"low\"\n",
+        );
+        let c = load_from(&p).unwrap();
+        assert_eq!(pr(&c), ("m2".into(), "low".into(), "file".into()));
+        let keys = c.entries();
+        assert!(
+            keys.iter()
+                .any(|e| e.key == "plan-reviewer.model" && e.value == "m2")
+        );
+        assert!(known_keys().contains(&"plan-reviewer.effort".to_owned()));
+    }
+
+    #[test]
+    fn plan_review_settings_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = load_from(&dir.path().join("none.toml")).unwrap();
+        assert_eq!(c.plan_review, PlanReview::default());
+        assert!(c.plan_review.enabled);
+        assert_eq!(c.plan_review.max_rounds, 2);
+        let rows: Vec<_> = c
+            .entries()
+            .into_iter()
+            .filter(|e| e.key.starts_with("plan_review."))
+            .map(|e| (e.key, e.value))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("plan_review.enabled".to_owned(), "true".to_owned()),
+                ("plan_review.max_rounds".to_owned(), "2".to_owned()),
+            ]
+        );
+
+        let p = write(&dir, "[plan_review]\nenabled = false\nmax_rounds = 20\n");
+        let c = load_from(&p).unwrap();
+        assert_eq!(
+            (c.plan_review.enabled, c.plan_review.max_rounds),
+            (false, 20)
+        );
+
+        for (text, key) in [
+            ("[plan_review]\nmax_rounds = 0\n", "plan_review.max_rounds"),
+            ("[plan_review]\nmax_rounds = 21\n", "plan_review.max_rounds"),
+            (
+                "[plan_review]\nmax_rounds = \"2\"\n",
+                "plan_review.max_rounds",
+            ),
+            ("[plan_review]\nenabled = \"yes\"\n", "plan_review.enabled"),
+            ("[plan_review]\nenable = true\n", "plan_review.enable"),
+        ] {
+            let e = err(text);
+            assert!(e.contains(key) && e.contains("config.toml"), "{text}: {e}");
+        }
+
+        let p = dir.path().join("set.toml");
+        set(&p, "plan_review.max_rounds", "3").unwrap();
+        set(&p, "plan_review.enabled", "false").unwrap();
+        let c = load_from(&p).unwrap();
+        assert_eq!(
+            (c.plan_review.enabled, c.plan_review.max_rounds),
+            (false, 3)
+        );
+        assert!(set(&p, "plan_review.max_rounds", "0").is_err());
+        assert!(set(&p, "plan_review.enabled", "maybe").is_err());
     }
 
     #[test]

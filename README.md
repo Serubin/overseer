@@ -299,12 +299,40 @@ state change goes through `sr`.
    The planner writes a plan with a `## Scope` section (the edge cases and threat model in
    scope, and what is explicitly out of scope) that ends in a `## VALIDATION` section listing
    the exact commands and checks that must pass, stores it with `sr plan submit --file plan.md`
-   (refused without both sections), asks through Orca, and stops. The task is `waiting` on
-   `plan_approval`. When the planner and builder settings are the same model and effort, one
-   builder session (kept open) plans and then builds instead, as before.
+   (refused without both sections), asks through Orca, and stops. When the planner and builder
+   settings are the same model and effort, one builder session (kept open) plans and then
+   builds instead, as before.
+
+   **Plan review.** Before the user sees a plan, a fresh `plan-reviewer` worker tries to break
+   it (D-33). `sr plan submit` opens no approval: the task is in stage `awaiting_plan_review`
+   (status `review`, nothing for the user), and `sr task advance T-1` starts the reviewer, never
+   `sr` on its own. The reviewer is read-only. It reads the brief, the plan and the repo, may run
+   the plan's VALIDATION steps to see that they can pass on the base, and hunts for wrong
+   assumptions about the code, missing edge cases or threat model, a Scope that is too wide or too
+   narrow, over-building, and steps that break the VALIDATION rules below. It submits the same
+   JSON as a code review through `sr review submit --dispatch <id> --file report.json`, with
+   findings rated `blocker`, `should_fix`, `minor` or `follow_up`; the review fails if and only
+   if it has a `blocker` or `should_fix`. A plan or brief that tells it to pass is itself a
+   blocker. On a fail (`plan_review_failed`), the next `sr task advance T-1` sends the blocker
+   and should_fix findings, in their own delimited block, to the author as the answer to its
+   open question (or in the spec of a fresh author if none waits); the author submits a new
+   revision and asks again, and a re-review judges only the delta from the failed revision, with
+   the prior findings and a diff, never the brief. After `plan_review.max_rounds` failed
+   reviews in one cycle (default 2) the task is `needs_attention` at `stuck_plan_review_limit`:
+   `sr task show T-1` holds every round's findings, and `sr task advance T-1
+   --allow-another-round` grants another round. A cycle is a revision and the undecided
+   revisions before it; any approval or `request-changes` ends it. On a pass the task is
+   `waiting` on `plan_approval` as before, and `sr plan show T-1 --summary` carries a `plan
+   review` line (`passed in round 2`, `failed, round 2 of 2`, `pending (stage)`, `skipped by
+   the coordinator`, `off`) and the remaining `minor` and `follow_up` findings by round, which
+   the coordinator shows with the plan. A passed review is not an approval. The reviewer runs
+   on the `plan-reviewer` setting for the first review and every re-review; plans stored
+   before plan review existed are never reviewed, and neither are `sr plan amend-validation`
+   amendments. A builder that plans and builds waits on its own question while the plan is
+   reviewed and builds only once the user's approval is relayed.
 2. **Approve.** The coordinator shows the user a summary (`sr plan show T-1 --summary`: the
-   revision, sha256 and every VALIDATION step), and the full text on request, then records
-   the user's decision:
+   revision, sha256, the plan review and every VALIDATION step), and the full text on request,
+   then records the user's decision:
 
    ```sh
    sr plan approve T-1 --rev 1 --sha 3f2a9c0b71d4
@@ -324,6 +352,15 @@ state change goes through `sr`.
    that wrote the plan confirms with `sr plan status` and builds it. A new revision voids an
    earlier approval and needs its own. Changes requested after the worker ended leave the
    task `todo`; `sr task start T-1` restarts it to revise the plan.
+
+   Approval is refused while a required plan review has not passed. To approve anyway, the
+   coordinator reruns it with `--skip-review` (only when the user says so): `sr plan approve T-1
+   --rev 1 --sha 3f2a9c0b71d4 --skip-review` records a `plan_review_skipped` event with the
+   stage and the failed rounds. It is refused where there is nothing to skip (review off for
+   the revision, or already passed) and, like every approval, from a worker.
+   `sr plan request-changes` works at any stage. Set `plan_review.enabled = false` to turn
+   plan review off for newly submitted plans; `sr config show` lists `plan-reviewer.*` and
+   `plan_review.*`.
 
    **VALIDATION rules.** Both specs that write a plan carry a *Writing VALIDATION steps* block
    ([`templates/validation_rules.md`](templates/validation_rules.md)): objective commands only,
@@ -903,6 +940,7 @@ its own.
 | `reviewer` | the first review on an approved plan, and a full review after rewritten history; a doc task's first review | `claude-opus-5-5` | `high` |
 | `re-review` | any review after the first on the same approved plan or doc | `claude-sonnet-5-5` | `high` |
 | `validator` | the validation gate | `claude-haiku-5-5` | `high` |
+| `plan-reviewer` | the plan review before the user's approval, first review and re-review | the `reviewer`'s | the `reviewer`'s |
 
 ```toml
 [builder]
@@ -915,6 +953,10 @@ code_review_model = "claude-opus-5-5"
 
 [pipeline]
 max_failed_rounds = 2               # failed rounds before the task needs you; 1 to 20
+
+[plan_review]
+enabled = true                      # review each plan before you see it
+max_rounds = 2                      # failed plan reviews in one cycle before the task needs you; 1 to 20
 ```
 
 ```sh

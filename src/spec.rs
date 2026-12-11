@@ -147,6 +147,10 @@ struct BuilderPlan<'a> {
     branch: &'a str,
     brief: &'a str,
     brief_nonce: &'a str,
+    plan_rev: i64,
+    plan_sha: &'a str,
+    findings: &'a str,
+    findings_nonce: &'a str,
 }
 
 #[derive(Template)]
@@ -161,6 +165,10 @@ struct Planner<'a> {
     branch: &'a str,
     brief: &'a str,
     brief_nonce: &'a str,
+    plan_rev: i64,
+    plan_sha: &'a str,
+    findings: &'a str,
+    findings_nonce: &'a str,
 }
 
 #[derive(Template)]
@@ -313,6 +321,54 @@ struct Adjudicator<'a> {
     suspects_nonce: &'a str,
     carried: &'a str,
     carried_nonce: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "plan_reviewer.md", escape = "none")]
+struct PlanReviewer<'a> {
+    house_rules: Option<&'a str>,
+    target_dir: Option<&'a str>,
+    task_ref: &'a str,
+    title: &'a str,
+    kind: &'a str,
+    worktree: &'a str,
+    round: usize,
+    brief: &'a str,
+    brief_nonce: &'a str,
+    plan_rev: i64,
+    plan_sha: &'a str,
+    plan: &'a str,
+    plan_nonce: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "plan_re_reviewer.md", escape = "none")]
+struct PlanReReviewer<'a> {
+    house_rules: Option<&'a str>,
+    target_dir: Option<&'a str>,
+    task_ref: &'a str,
+    title: &'a str,
+    kind: &'a str,
+    worktree: &'a str,
+    round: usize,
+    from_rev: i64,
+    to_rev: i64,
+    plan_sha: &'a str,
+    findings: &'a str,
+    findings_nonce: &'a str,
+    diff: &'a str,
+    diff_nonce: &'a str,
+    plan: &'a str,
+    plan_nonce: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "plan_findings.md", escape = "none")]
+struct PlanFindings<'a> {
+    plan_rev: i64,
+    plan_sha: &'a str,
+    findings: &'a str,
+    findings_nonce: &'a str,
 }
 
 #[derive(Template)]
@@ -486,8 +542,25 @@ fn sha(s: &str) -> Result<&str> {
     Ok(s)
 }
 
-pub fn render_builder_plan(t: &TaskInfo<'_>) -> Result<String> {
-    let [brief_nonce] = nonces::<1>(&[t.brief])?;
+/// A failed plan review's blocking findings, for the author who revises the plan.
+pub struct PlanFindingsInfo<'a> {
+    /// The revision that failed.
+    pub rev: i64,
+    pub sha: &'a str,
+    pub findings: &'a str,
+}
+
+/// The revision, sha and text of the findings block; empty values when there are none.
+fn findings_parts<'a>(f: Option<&PlanFindingsInfo<'a>>) -> Result<(i64, &'a str, &'a str)> {
+    match f {
+        Some(f) => Ok((f.rev, sha(f.sha)?, f.findings)),
+        None => Ok((0, "", "")),
+    }
+}
+
+pub fn render_builder_plan(t: &TaskInfo<'_>, f: Option<&PlanFindingsInfo<'_>>) -> Result<String> {
+    let (plan_rev, plan_sha, findings) = findings_parts(f)?;
+    let [brief_nonce, findings_nonce] = nonces::<2>(&[t.brief, findings])?;
     let title = one_line(t.title);
     Ok(BuilderPlan {
         house_rules: t.house_rules,
@@ -499,13 +572,18 @@ pub fn render_builder_plan(t: &TaskInfo<'_>) -> Result<String> {
         branch: t.branch,
         brief: t.brief,
         brief_nonce: &brief_nonce,
+        plan_rev,
+        plan_sha,
+        findings,
+        findings_nonce: &findings_nonce,
     }
     .render()?)
 }
 
 /// The plan-only spec: the worker stops once its plan is approved and a builder builds it.
-pub fn render_planner(t: &TaskInfo<'_>) -> Result<String> {
-    let [brief_nonce] = nonces::<1>(&[t.brief])?;
+pub fn render_planner(t: &TaskInfo<'_>, f: Option<&PlanFindingsInfo<'_>>) -> Result<String> {
+    let (plan_rev, plan_sha, findings) = findings_parts(f)?;
+    let [brief_nonce, findings_nonce] = nonces::<2>(&[t.brief, findings])?;
     let title = one_line(t.title);
     Ok(Planner {
         house_rules: t.house_rules,
@@ -517,6 +595,78 @@ pub fn render_planner(t: &TaskInfo<'_>) -> Result<String> {
         branch: t.branch,
         brief: t.brief,
         brief_nonce: &brief_nonce,
+        plan_rev,
+        plan_sha,
+        findings,
+        findings_nonce: &findings_nonce,
+    }
+    .render()?)
+}
+
+/// The answer relayed to the plan's author when its revision failed plan review.
+pub fn render_plan_findings(f: &PlanFindingsInfo<'_>) -> Result<String> {
+    let [findings_nonce] = nonces::<1>(&[f.findings])?;
+    let short = sha(f.sha)?;
+    Ok(PlanFindings {
+        plan_rev: f.rev,
+        plan_sha: &short[..short.len().min(12)],
+        findings: f.findings,
+        findings_nonce: &findings_nonce,
+    }
+    .render()?)
+}
+
+/// The first plan review: the brief and the full revision.
+pub fn render_plan_reviewer(t: &TaskInfo<'_>, p: &PlanInfo<'_>, round: usize) -> Result<String> {
+    let [brief_nonce, plan_nonce] = nonces::<2>(&[t.brief, p.body])?;
+    let title = one_line(t.title);
+    Ok(PlanReviewer {
+        house_rules: t.house_rules,
+        target_dir: safe_dir(t.target_dir),
+        task_ref: t.task_ref,
+        title: &title,
+        kind: t.kind,
+        worktree: t.worktree,
+        round,
+        brief: t.brief,
+        brief_nonce: &brief_nonce,
+        plan_rev: p.rev,
+        plan_sha: sha(p.sha)?,
+        plan: p.body,
+        plan_nonce: &plan_nonce,
+    }
+    .render()?)
+}
+
+/// A plan review after the first: the prior blocking findings, the diff between the two
+/// revisions and the full new one, never the brief.
+pub fn render_plan_re_reviewer(
+    t: &TaskInfo<'_>,
+    round: usize,
+    prior_findings: &str,
+    from_rev: i64,
+    to: &PlanInfo<'_>,
+    diff: &str,
+) -> Result<String> {
+    let [findings_nonce, diff_nonce, plan_nonce] = nonces::<3>(&[prior_findings, diff, to.body])?;
+    let title = one_line(t.title);
+    Ok(PlanReReviewer {
+        house_rules: t.house_rules,
+        target_dir: safe_dir(t.target_dir),
+        task_ref: t.task_ref,
+        title: &title,
+        kind: t.kind,
+        worktree: t.worktree,
+        round,
+        from_rev,
+        to_rev: to.rev,
+        plan_sha: sha(to.sha)?,
+        findings: prior_findings,
+        findings_nonce: &findings_nonce,
+        diff,
+        diff_nonce: &diff_nonce,
+        plan: to.body,
+        plan_nonce: &plan_nonce,
     }
     .render()?)
 }
@@ -1061,7 +1211,7 @@ mod tests {
 
     #[test]
     fn builder_plan_spec() {
-        let out = render_builder_plan(&task()).unwrap();
+        let out = render_builder_plan(&task(), None).unwrap();
         check_blocks(&out, &["SR-BRIEF"]);
         assert!(out.contains("sr plan submit --file"));
         assert!(out.contains("sr plan status"));
@@ -1072,7 +1222,7 @@ mod tests {
 
     #[test]
     fn planner_spec_plans_only_and_stops_once_approved() {
-        let out = render_planner(&task()).unwrap();
+        let out = render_planner(&task(), None).unwrap();
         check_blocks(&out, &["SR-BRIEF"]);
         assert!(out.contains("Overseer planner for task T-9"));
         assert!(out.contains("You plan only: do not change code."));
@@ -1494,8 +1644,8 @@ mod tests {
     #[test]
     fn planner_and_builder_plan_specs_carry_the_validation_rules() {
         let blocks = [
-            render_builder_plan(&task()).unwrap(),
-            render_planner(&task()).unwrap(),
+            render_builder_plan(&task(), None).unwrap(),
+            render_planner(&task(), None).unwrap(),
         ]
         .map(|out| {
             let heading = out.find(RULES_HEADING).expect("no rules block");
@@ -1557,8 +1707,8 @@ mod tests {
                 })
                 .unwrap(),
             ),
-            ("builder_plan", render_builder_plan(&t).unwrap()),
-            ("planner", render_planner(&t).unwrap()),
+            ("builder_plan", render_builder_plan(&t, None).unwrap()),
+            ("planner", render_planner(&t, None).unwrap()),
             ("builder_build", render_builder_build(&t, &p).unwrap()),
             (
                 "builder_followup",

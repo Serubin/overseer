@@ -808,38 +808,13 @@ pub fn show(
     Ok(())
 }
 
-/// A unified diff of two revisions, from `git diff --no-index` on private copies, so no repo
-/// config, attribute or external diff driver applies.
 fn unified_diff(a: &DocRow, b: &DocRow) -> Result<String> {
-    let dir = tempfile::tempdir().context("creating a temp dir for the diff")?;
-    let (fa, fb) = (format!("r{}.md", a.revision), format!("r{}.md", b.revision));
-    std::fs::write(dir.path().join(&fa), &a.body)?;
-    std::fs::write(dir.path().join(&fb), &b.body)?;
-    let out = std::process::Command::new("git")
-        .current_dir(dir.path())
-        .args([
-            "diff",
-            "--no-index",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-prefix",
-            "--",
-            &fa,
-            &fb,
-        ])
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_EXTERNAL_DIFF")
-        .output()
-        .context("running git diff")?;
-    match out.status.code() {
-        Some(0 | 1) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
-        _ => bail!(
-            "git diff failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ),
-    }
+    crate::git::unified_diff(
+        &format!("r{}.md", a.revision),
+        &a.body,
+        &format!("r{}.md", b.revision),
+        &b.body,
+    )
 }
 
 pub fn diff(ctx: &mut Ctx, task: Option<&str>, from: i64, to: Option<i64>) -> Result<()> {

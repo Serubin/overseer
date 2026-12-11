@@ -554,6 +554,9 @@ enum PlanCmd {
         /// Effort for the builder started after a planner, instead of builder.effort.
         #[arg(long)]
         effort: Option<String>,
+        /// Approve a revision whose plan review has not passed; recorded as plan_review_skipped.
+        #[arg(long)]
+        skip_review: bool,
         /// Required to act on a task in another workspace: that workspace's path or Orca id.
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
@@ -1404,6 +1407,7 @@ fn run(cli: Cli) -> Result<()> {
                 agent,
                 model,
                 effort,
+                skip_review,
                 confirm_workspace,
             } => flow::plan_decide(
                 &mut ctx,
@@ -1417,6 +1421,7 @@ fn run(cli: Cli) -> Result<()> {
                     agent,
                     overrides: Overrides { model, effort },
                 },
+                skip_review,
             ),
             PlanCmd::RequestChanges {
                 task,
@@ -1433,6 +1438,7 @@ fn run(cli: Cli) -> Result<()> {
                 Some(&changes),
                 confirm_workspace.as_deref(),
                 flow::Handoff::default(),
+                false,
             ),
         },
         Cmd::Decisions(d) => match d {

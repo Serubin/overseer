@@ -1707,3 +1707,66 @@ except to add a `Superseded by` line.
   per-step restore; a worker that changes and restores a file before its first submit, which no
   point-in-time check sees; making a `HEAD` move recoverable; submodule contents (the printed
   restore resets the gitlink only).
+
+
+## D-33: Adversarial plan review before the user's approval
+
+- **Date:** 2026-12-11
+- **Decision:** Partly supersedes D-14's "plan → approval" and extends D-15's role list; the
+  rest of both stands. Between `sr plan submit` and the user's approval, a fresh
+  `plan-reviewer` worker tries to break the plan, and the user sees a plan only once it has
+  survived. The loop copies the doc review loop (D-18): review before the user sees the text,
+  findings handed to the author's open question, delta re-reviews, a round cap and a skip.
+  - **Flow.** A revision with `plan.review_required = 1` is in stage `awaiting_plan_review`,
+    `plan_reviewing`, `plan_review_failed` or `plan_review_incomplete` (status `review`) until a
+    plan verdict on it passes. `sr task advance` starts the reviewer, never `sr` itself. The
+    reviewer is read-only, reads the brief, the plan and the repo, may run the VALIDATION
+    steps to see that they can pass on the base, and submits the code-review JSON through
+    `sr review submit` with the same severities. On a fail, advance sends the blocker and
+    should_fix findings, in their own nonce-delimited block, to the author as the answer to
+    its open question, or into the spec of a fresh author when none waits; the author submits
+    a new revision. A re-review judges only the diff from the failed revision, whether each
+    prior finding is closed and any regression, and never sees the brief (D-16).
+  - **Limits.** A review cycle is a revision and the undecided, non-amendment revisions just
+    before it; any approval or `request-changes` ends it. `plan_review.max_rounds` (default
+    2, range 1 to 20) failed rounds in a cycle, after the last `round_limit_override`, is stage
+    `stuck_plan_review_limit` (`needs_attention`), with the history in `sr task show`. Three
+    plan reviewers in a row ending without a verdict is `stuck_no_verdict`.
+    `--allow-another-round` resets the count as for code review.
+  - **Skipping.** `plan_review.enabled = false` turns it off for plans submitted afterwards.
+    `sr plan approve --skip-review` approves one revision whose review has not passed and
+    records `plan_review_skipped`, as `sr doc approve --skip-review` does for docs. It is refused
+    where review is off for the revision or already passed, and from a worker like any approval.
+    `--rev`, `--sha`, the cross-workspace confirmation and the builder handoff are unchanged.
+  - **Config.** The role `plan-reviewer` takes the effective `reviewer` model and effort
+    unless its own keys are set (default `claude-opus-5-5`, `high`); one setting covers the
+    first review and every re-review.
+  - **Data.** Migration 0021 rebuilds `attempt` for the new roles, adds
+    `plan.review_required` and the append-only `plan_verdict` table. Plans stored before it
+    read `review_required = 0` and are never reviewed, so a task already waiting for approval
+    keeps waiting. `sr plan amend-validation` and the adjudicator's amendments insert
+    `review_required = 0`. `verdict` is untouched, so no code-review or gate path counts a
+    plan verdict.
+  - **One session that plans and builds.** When the planner and builder settings are equal, the
+    builder waits on its own question during review, takes the findings as the answer and
+    builds only after the user's approval is relayed. The plan reviewer is a fresh session
+    even on the builder's own model and effort.
+- **Why:** Plans reached the user with wrong assumptions about the code, steps that broke
+  the VALIDATION rules and unchecked scope. The coordinator's own check (D-14) is the same
+  model reading the same text; a reviewer with fresh context catches more, and the user's
+  attention is for decisions, not for defects a reviewer finds.
+- **Trade-offs accepted:** An Opus/high review of every plan adds cost and latency
+  (`plan_review.enabled = false` and `--skip-review` are the escapes). The reviewer's
+  `minor` and `follow_up` findings are shown to the user but never re-checked by later rounds.
+  A plan reviewer can run VALIDATION steps, which build into the task's target directory.
+  Checking a plan against the user's mined decisions (D-24) is not done here.
+- **Threat model:** As D-14 and D-18: the brief, the plan, the findings and the diff are
+  untrusted, each in its own nonce-delimited block below the fixed constraints. A plan that
+  tells the reviewer to pass is a blocker finding; findings that tell the author to approve or
+  widen its constraints are void by the spec. A verdict on a superseded or decided revision is
+  void, one from a dispatch that is not a plan reviewer is refused, and one that follows a
+  change of HEAD or of a tracked file is rejected. `sr` cannot authenticate its caller, so
+  these checks stop role confusion and injected instructions, not a worker set on forging an
+  approval.
+- **Out of scope:** Code review, the validation gate and adjudication; doc tasks, which keep
+  `--review`; a separate model setting for re-reviews; UI changes beyond the stage labels.
