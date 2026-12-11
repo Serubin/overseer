@@ -1511,23 +1511,43 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
             latest.revision
         );
     }
-    if let Some(why) = flow::judged_state_problem(&worktree, &head_sha)? {
-        store::add_event(
-            &tx,
-            task_id,
-            Some(aid),
-            "verdict_rejected",
-            "sr",
-            Some(&format!("review verdict from {dispatch} rejected: {why}")),
-            None,
-        )?;
-        tx.commit()?;
-        bail!(
-            "verdict rejected: {why}. A reviewer never changes the worktree; this review attempt \
-             has ended without a verdict, so report with worker_done"
-        );
+    match flow::judged_state(&worktree, &head_sha)? {
+        flow::JudgedState::Same => {}
+        flow::JudgedState::Moved(why) => {
+            store::add_event(
+                &tx,
+                task_id,
+                Some(aid),
+                "verdict_rejected",
+                "sr",
+                Some(&format!("review verdict from {dispatch} rejected: {why}")),
+                None,
+            )?;
+            tx.commit()?;
+            bail!(
+                "verdict rejected: {why}. A reviewer never changes the worktree; this review \
+                 attempt has ended without a verdict, so report with worker_done"
+            );
+        }
+        flow::JudgedState::Changed(c) => {
+            let msg = flow::refuse_verdict(
+                &tx,
+                &flow::Judged {
+                    task_id,
+                    attempt_id: aid,
+                    dispatch,
+                    role: Role::Reviewer,
+                    worktree: &worktree,
+                    head_sha: &head_sha,
+                },
+                &c,
+            )?;
+            tx.commit()?;
+            bail!("{msg}");
+        }
     }
     summary.push_str(&flow::new_untracked_note(&tx, aid, &worktree, "review")?);
+    summary.push_str(&flow::refusal_note(&tx, aid)?);
     let ev = store::add_event(
         &tx,
         task_id,

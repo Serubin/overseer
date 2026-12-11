@@ -7010,8 +7010,92 @@ fn a_review_verdict_for_a_decided_revision_is_void() {
     assert_ne!(env.task("T-1")["task"]["status"], "waiting");
 }
 
+/// Runs every `git -C` command in a refusal message, as the refused worker would.
+fn run_printed_restore(refusal: &str) {
+    let cmds: Vec<&str> = refusal
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("git -C"))
+        .collect();
+    assert!(!cmds.is_empty(), "{refusal}");
+    for c in cmds {
+        let out = Command::new("sh").args(["-c", c]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{c}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 #[test]
-fn a_reviewer_that_changes_the_worktree_is_rejected() {
+fn a_reviewer_that_changes_a_tracked_file_is_refused_until_restored() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved(&env, &mut p);
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_r1");
+
+    fs::write(p.wt.join("one.rs"), "tampered\n").unwrap();
+    let err = refused(&p.submit("review", "ctx_fake2", CLEAN));
+    assert!(
+        err.contains("verdict refused") && err.contains("\"one.rs\"") && err.contains("git -C"),
+        "{err}"
+    );
+    assert!(db_events(&env, "verdict_rejected").is_empty());
+    assert_eq!(db_events(&env, "verdict_refused").len(), 1);
+    assert_eq!(p.stage(), "reviewing");
+    run_printed_restore(&err);
+    let out = ok(&p.submit("review", "ctx_fake2", CLEAN));
+    assert!(out.contains("verdict recorded"), "{out}");
+    assert!(
+        db_events(&env, "review_verdict")[0].contains("recorded after 1 refused submit"),
+        "{:?}",
+        db_events(&env, "review_verdict")
+    );
+    p.done("ctx_fake2", "succeeded", false);
+    assert_eq!(p.stage(), "awaiting_validation");
+}
+
+#[test]
+fn a_validator_that_changes_a_tracked_file_is_refused_until_restored() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved(&env, &mut p);
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_r1");
+    ok(&p.submit("review", "ctx_fake2", CLEAN));
+    p.done("ctx_fake2", "succeeded", false);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake3", "term_v1");
+    assert_eq!(p.stage(), "validating");
+
+    let pass = r#"{"steps":[{"step":1,"result":"pass","evidence":"ok"},{"step":2,"result":"pass","evidence":"ok"}]}"#;
+    fs::write(p.wt.join("one.rs"), "rewritten by a build\n").unwrap();
+    let err = refused(&p.submit("validate", "ctx_fake3", pass));
+    assert!(
+        err.contains("verdict refused") && err.contains("\"one.rs\"") && err.contains("re-run"),
+        "{err}"
+    );
+    assert!(db_events(&env, "verdict_rejected").is_empty());
+    assert_eq!(p.stage(), "validating");
+    run_printed_restore(&err);
+    ok(&p.submit("validate", "ctx_fake3", pass));
+    assert!(
+        db_events(&env, "validation_verdict")[0].contains("recorded after 1 refused submit"),
+        "{:?}",
+        db_events(&env, "validation_verdict")
+    );
+    p.done("ctx_fake3", "succeeded", false);
+    assert_ne!(p.stage(), "validating");
+}
+
+#[test]
+fn a_doc_reviewer_that_changes_a_tracked_file_is_refused_until_restored() {
     let env = setup(true);
     let mut p = Pipe::new(&env, "T-1");
     reviewed_doc(&env, &mut p);
@@ -7020,12 +7104,18 @@ fn a_reviewer_that_changes_the_worktree_is_rejected() {
     fs::write(p.wt.join("README"), "tampered\n").unwrap();
     let err = refused(&p.submit("review", "ctx_fake2", CLEAN));
     assert!(
-        err.contains("verdict rejected") && err.contains("M README"),
+        err.contains("verdict refused") && err.contains("\"README\""),
         "{err}"
     );
-    assert_eq!(db_events(&env, "verdict_rejected").len(), 1);
+    assert!(db_events(&env, "verdict_rejected").is_empty());
+    assert_eq!(db_events(&env, "verdict_refused").len(), 1);
     git(&p.wt, &["checkout", "-q", "README"]);
-    assert!(refused(&p.submit("review", "ctx_fake2", CLEAN)).contains("had a verdict rejected"));
+    ok(&p.submit("review", "ctx_fake2", CLEAN));
+    assert!(
+        db_events(&env, "review_verdict")[0].contains("recorded after 1 refused submit"),
+        "{:?}",
+        db_events(&env, "review_verdict")
+    );
 }
 
 #[test]

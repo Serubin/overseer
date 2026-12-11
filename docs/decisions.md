@@ -380,13 +380,14 @@ except to add a `Superseded by` line.
     take structured JSON, validated by `sr`: findings with severity `blocking|minor` (any
     blocking fails), or one pass/fail result per VALIDATION step (all must pass). They go into
     an append-only `verdict` row with the commit judged. A verdict is rejected when the
-    worktree's `HEAD` moved or a tracked file changed since the worker started
-    (`verdict_rejected`); that attempt has then ended without a verdict, so it cannot submit
-    again, and `advance` reruns the role fresh. The attempt checks, the worktree checks and
-    the insert share one `BEGIN IMMEDIATE` transaction, so a racing submit for the same
-    dispatch sees the other's verdict or rejection. A step's side effect on a tracked file
-    counts as a change; the validator spec has the validator fail that step and restore just
-    those files before submitting. Untracked files do not reject a verdict; those new since
+    worktree's `HEAD` moved since the worker started (`verdict_rejected`); that attempt has
+    then ended without a verdict, so it cannot submit again, and `advance` reruns the role
+    fresh. When `HEAD` is unchanged but a tracked file differs, the submit is refused instead
+    (`verdict_refused`, D-27): nothing is recorded and the attempt stays open. The attempt
+    checks, the worktree checks and the insert share one `BEGIN IMMEDIATE` transaction, so a
+    racing submit for the same dispatch sees the other's verdict, rejection or refusal. A
+    step's side effect on a tracked file counts as a change; the validator spec has the
+    validator fail that step and restore just those files before submitting. Untracked files do not reject a verdict; those new since
     the attempt started (`attempt.untracked_at_start`, recorded at start) are listed (up to
     20) in the verdict event: unignored ones, and ignored ones outside cleanup's build output
     (D-12).
@@ -1212,3 +1213,46 @@ except to add a `Superseded by` line.
   decisions log, the validator's step list or doc-review findings; non-claude agents and
   sessions already running; a column recording which verdict a fix round was sent; ingesting
   Orca's inbox before injecting.
+
+## D-27: Refuse a verdict on changed tracked files without ending the attempt
+
+- **Date:** 2026-12-10
+- **Decision:** `sr review submit`, `sr validate submit` and the doc review submit classify the
+  worktree under the same `BEGIN IMMEDIATE` transaction that records the verdict
+  (`flow::judged_state`):
+  - **`HEAD` moved:** rejected as before (`verdict_rejected`); the attempt ends and `advance`
+    starts a fresh one. A moved `HEAD` is not recoverable by restoring files.
+  - **`HEAD` unchanged, tracked files differ:** refused. `sr` writes a `verdict_refused` event
+    (actor `sr`, the paths as a JSON list, at most 20), records no verdict and opens or closes
+    no wait, and bails with the paths and the commands that restore them. The attempt stays
+    open, so the worker restores and submits again. Untracked files are unchanged: never a
+    refusal, still listed in the verdict event.
+  - **Clean:** recorded as before.
+- **The restore commands.** Paths come from `git status --porcelain=v1 -z`, so unusual names
+  arrive unquoted; each is placed by `git ls-tree HEAD`, not by status letters. Paths HEAD has
+  get `git --literal-pathspecs restore --source=HEAD --staged --worktree --`, not plain
+  `git restore`, which restores from the index and would leave a staged change to be refused
+  again. Staged or intent-to-add paths HEAD lacks (added files, rename targets) get
+  `git --literal-pathspecs rm --cached --quiet --`: the file stays on disk as an untracked
+  file. `--literal-pathspecs` keeps a path such as `src/*.rs` from matching other files.
+  Paths are `shell_quote`d.
+- **In `sr`, not a PreToolUse hook.** The authoritative check has to sit inside the
+  transaction, because the tree can change between a hook and the insert, so a hook could only
+  duplicate it. The worker hooks (D-25, D-26) are read by Claude Code alone: a Codex worker, a
+  tracked settings file or `hooks.enabled = false` gets none, while the `sr` check covers every
+  agent. A hook would also have to recognise `sr review submit` inside an arbitrary shell
+  command string.
+- **Keeping the refusal visible.** When a verdict is recorded for an attempt with refusals,
+  the `review_verdict` / `validation_verdict` event text ends with `(recorded after N refused
+  submit(s); tracked files restored: ...)`, computed from the stored events in the same
+  transaction. It does not change pass or fail.
+- **Threat model:** Reviewers and validators are untrusted with respect to the code they judge.
+  The invariant is unchanged: no verdict row unless `HEAD` equals the judged commit and no
+  tracked file differs, checked under the lock. The new risk is evidence gathered on a changed
+  tree and submitted after a restore. The specs tell the worker to re-run or recheck, and the
+  suffix puts the refusal in front of the coordinator and the user. Worker-supplied paths are
+  untrusted text: `{:?}`-escaped in events and shell-quoted in commands.
+- **Out of scope, deliberately:** Untracked-file rules, round limits and the validator's
+  per-step restore; a worker that changes and restores a file before its first submit, which no
+  point-in-time check sees; making a `HEAD` move recoverable; submodule contents (the printed
+  restore resets the gitlink only).

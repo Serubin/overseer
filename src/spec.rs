@@ -940,9 +940,53 @@ mod tests {
         assert!(out.contains("1. cargo test\n2. x"));
         assert!(out.contains("exactly the 2 numbered steps"));
         assert!(out.contains("sr validate submit --dispatch"));
-        assert!(out.contains("ends this attempt for good"));
+        let flat = out.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("if HEAD moved, and that ends this attempt for good"));
+        assert!(flat.contains("`sr validate submit` refuses and lists them"));
+        assert!(flat.contains("and submit again"));
         assert!(out.contains("rewriting `Cargo.lock`"));
         assert!(out.contains("git status --porcelain --untracked-files=no"));
+    }
+
+    #[test]
+    fn every_reviewer_spec_says_a_tracked_change_is_refused_not_fatal() {
+        let t = task();
+        let d = DocInfo {
+            rev: 2,
+            sha: "3333333",
+            body: "# Doc",
+        };
+        let outs = [
+            render_reviewer(&t, &plan(), 1, "1111111", "2222222", &pin(), &no_log()).unwrap(),
+            render_re_reviewer(
+                &t,
+                &plan(),
+                2,
+                "f",
+                "1111111",
+                "3333333",
+                "2222222",
+                &pin(),
+                &no_log(),
+            )
+            .unwrap(),
+            render_doc_reviewer(&t, &d, 1).unwrap(),
+            render_doc_re_reviewer(&t, 2, "f", 1, &d).unwrap(),
+        ];
+        for out in &outs {
+            let flat = out.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                flat.contains(
+                    "rejects your verdict if HEAD moved, and that ends this attempt for good"
+                ),
+                "{out}"
+            );
+            assert!(
+                flat.contains("`sr review submit` refuses and lists them"),
+                "{out}"
+            );
+            assert!(flat.contains("and submit again"), "{out}");
+        }
     }
 
     #[test]

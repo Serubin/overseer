@@ -414,14 +414,15 @@ the flags) or runs `sr task advance T-1 --despite-suspect`, which records `suspe
 `sr task show T-1` prints the stage, the next action, the plan, the failed-round count, the
 pinned base and the latest findings and step results. `sr` never starts a worker on its own.
 
-A verdict is rejected when the worktree's `HEAD` or a tracked file changed under the
-reviewer or validator, including a step's own side effect such as a rewritten `Cargo.lock`;
-that attempt then ends without a verdict and cannot submit again, and the next
-`sr task advance` starts a fresh one. The validator spec says so, and has the validator check
-`git status` after each step, fail a step that changed tracked files, and restore just those
-files, so a side effect becomes a failed step rather than a lost attempt. Untracked files
-that appeared since the reviewer or validator started are listed in the verdict event but do
-not reject it: unignored ones, and ignored ones outside build output (a `conftest.py` in an
+A verdict is rejected when the worktree's `HEAD` moved under the reviewer or validator; that
+attempt then ends without a verdict and cannot submit again, and the next `sr task advance`
+starts a fresh one. When `HEAD` is unchanged but a tracked file differs, including a step's
+own side effect such as a rewritten `Cargo.lock`, the submit is refused instead: nothing is
+recorded, the attempt stays open, and `sr` lists the files with the commands that restore
+exactly them, so the worker restores and submits again. The recorded verdict then notes that
+it came after refused submits. The validator spec also has the validator check `git status`
+after each step, fail a step that changed tracked files, and restore just those files. Untracked files that appeared since the reviewer or validator
+started are listed in the verdict event but do not reject it: unignored ones, and ignored ones outside build output (a `conftest.py` in an
 ignored `notes/`, say). `pipeline.max_failed_rounds` failed rounds (reviews and gates; default
 2) against one approved plan, or three reviewers or validators in a row that end without a
 verdict, make the task

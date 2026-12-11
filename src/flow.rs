@@ -2316,18 +2316,214 @@ struct Submission<'a> {
     steps: Option<(usize, usize)>,
 }
 
-/// Why the worktree no longer matches the judged commit: HEAD moved or a tracked file changed.
-pub(crate) fn judged_state_problem(worktree: &str, head_sha: &str) -> Result<Option<String>> {
+/// How the worktree compares with the commit a verdict judges.
+pub(crate) enum JudgedState {
+    Same,
+    /// HEAD moved; the text says how, and lists any tracked changes too.
+    Moved(String),
+    /// HEAD is unchanged but tracked files differ from it.
+    Changed(TrackedChanges),
+}
+
+/// Tracked paths that differ from HEAD, split by whether HEAD has them.
+pub(crate) struct TrackedChanges {
+    /// Modified, deleted, type-changed, unmerged, or the source of a rename or copy.
+    pub in_head: Vec<String>,
+    /// Staged or intent-to-add, absent from HEAD: added files and rename or copy targets.
+    pub new: Vec<String>,
+}
+
+pub(crate) fn judged_state(worktree: &str, head_sha: &str) -> Result<JudgedState> {
     let now = head(worktree)?;
     let (tracked, _) = changes(worktree)?;
-    let mut why = Vec::new();
     if now != head_sha {
-        why.push(format!("HEAD moved from {head_sha} to {now}"));
+        let mut why = format!("HEAD moved from {head_sha} to {now}");
+        if !tracked.is_empty() {
+            why.push_str(&format!("; tracked files changed: {}", tracked.join("; ")));
+        }
+        return Ok(JudgedState::Moved(why));
     }
-    if !tracked.is_empty() {
-        why.push(format!("tracked files changed: {}", tracked.join("; ")));
+    if tracked.is_empty() {
+        return Ok(JudgedState::Same);
     }
-    Ok((!why.is_empty()).then(|| why.join("; ")))
+    let paths = tracked_paths(worktree)?;
+    if paths.is_empty() {
+        bail!("the worktree changed while it was being checked; submit again");
+    }
+    let mut in_head = BTreeSet::new();
+    for chunk in paths.chunks(256) {
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(["-C", worktree, "--literal-pathspecs", "ls-tree", "-z"])
+            .args(["--name-only", "HEAD", "--"])
+            .args(chunk);
+        for name in git_stdout(cmd)?.split('\0').filter(|n| !n.is_empty()) {
+            in_head.insert(name.to_owned());
+        }
+    }
+    let (in_head, new) = paths.into_iter().partition(|p| in_head.contains(p));
+    Ok(JudgedState::Changed(TrackedChanges { in_head, new }))
+}
+
+/// Every path in a tracked porcelain entry, rename and copy sources included: sorted, deduplicated.
+fn tracked_paths(worktree: &str) -> Result<Vec<String>> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["-C", worktree, "status", "--porcelain=v1", "-z"])
+        .arg("--untracked-files=no");
+    let out = git_stdout(cmd)?;
+    let mut fields = out.split('\0').filter(|f| !f.is_empty());
+    let mut paths = BTreeSet::new();
+    while let Some(entry) = fields.next() {
+        let (xy, path) = entry.split_at_checked(3).unwrap_or(("", entry));
+        paths.insert(path.to_owned());
+        if xy.contains(['R', 'C'])
+            && let Some(from) = fields.next()
+        {
+            paths.insert(from.to_owned());
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
+
+/// Stdout of `cmd` untrimmed and NUL-intact, which `git::run` would not keep.
+fn git_stdout(mut cmd: std::process::Command) -> Result<String> {
+    let out = cmd.output().context("running git")?;
+    if !out.status.success() {
+        bail!(
+            "git failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Names up to `SHOWN` of `items`, then how many more there are.
+fn shown_list(items: &[String]) -> String {
+    const SHOWN: usize = 20;
+    let mut list: Vec<String> = items.iter().take(SHOWN).map(|p| format!("{p:?}")).collect();
+    if items.len() > SHOWN {
+        list.push(format!("and {} more", items.len() - SHOWN));
+    }
+    list.join(", ")
+}
+
+/// The text a worker reads when its verdict is refused, with commands that restore the files.
+fn refusal_message(c: &TrackedChanges, worktree: &str, head_sha: &str, role: Role) -> String {
+    let what = role_what(role);
+    let wt = shell_quote(worktree);
+    let quoted = |paths: &[String]| {
+        paths
+            .iter()
+            .map(|p| shell_quote(p))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut out = format!(
+        "verdict refused: tracked files changed with HEAD unchanged at {}:\n",
+        short(head_sha)
+    );
+    for p in &c.in_head {
+        out.push_str(&format!("  {p:?}\n"));
+    }
+    for p in &c.new {
+        out.push_str(&format!("  {p:?} (staged, not in HEAD)\n"));
+    }
+    out.push_str(&format!(
+        "Nothing was recorded and this {what} attempt is still open. Restore exactly these \
+         files, then submit again:\n"
+    ));
+    if !c.in_head.is_empty() {
+        out.push_str(&format!(
+            "  git -C {wt} --literal-pathspecs restore --source=HEAD --staged --worktree -- {}\n",
+            quoted(&c.in_head)
+        ));
+    }
+    if !c.new.is_empty() {
+        out.push_str(&format!(
+            "  git -C {wt} --literal-pathspecs rm --cached --quiet -- {}\n",
+            quoted(&c.new)
+        ));
+    }
+    out.push_str(if role == Role::Validator {
+        "Steps run after the change saw the changed tree: re-run them after the restore and \
+         report their new results."
+    } else {
+        "Your findings were made on a tree that differed from HEAD: check any finding about \
+         these files against the restored tree."
+    });
+    out
+}
+
+const REFUSED_MARK: &str = "refused: tracked files changed: ";
+
+/// Who is submitting, and against which tree.
+pub(crate) struct Judged<'a> {
+    pub task_id: i64,
+    pub attempt_id: i64,
+    pub dispatch: &'a str,
+    pub role: Role,
+    pub worktree: &'a str,
+    pub head_sha: &'a str,
+}
+
+/// Records a refused verdict: nothing but an event, so the attempt stays open. The caller
+/// commits `tx` and bails with the returned message.
+pub(crate) fn refuse_verdict(tx: &Connection, j: &Judged, c: &TrackedChanges) -> Result<String> {
+    let all: Vec<String> = c.in_head.iter().chain(&c.new).cloned().collect();
+    let shown: Vec<&String> = all.iter().take(20).collect();
+    let mut body = format!(
+        "{} verdict from {} {REFUSED_MARK}{}",
+        role_what(j.role),
+        j.dispatch,
+        serde_json::to_string(&shown)?
+    );
+    if all.len() > shown.len() {
+        body.push_str(&format!(" and {} more", all.len() - shown.len()));
+    }
+    store::add_event(
+        tx,
+        j.task_id,
+        Some(j.attempt_id),
+        "verdict_refused",
+        "sr",
+        Some(&body),
+        None,
+    )?;
+    Ok(refusal_message(c, j.worktree, j.head_sha, j.role))
+}
+
+/// A summary suffix when the attempt's earlier submits were refused, or "".
+pub(crate) fn refusal_note(conn: &Connection, attempt_id: i64) -> Result<String> {
+    let mut stmt = conn.prepare(
+        "SELECT body FROM task_event WHERE attempt_id = ?1 AND kind = 'verdict_refused' ORDER BY id",
+    )?;
+    let bodies: Vec<String> = stmt
+        .query_map(params![attempt_id], |r| r.get::<_, Option<String>>(0))?
+        .filter_map(|b| b.transpose())
+        .collect::<rusqlite::Result<_>>()?;
+    if bodies.is_empty() {
+        return Ok(String::new());
+    }
+    let mut paths = BTreeSet::new();
+    let mut truncated = false;
+    for b in &bodies {
+        let Some((_, tail)) = b.split_once(REFUSED_MARK) else {
+            continue;
+        };
+        let mut it = serde_json::Deserializer::from_str(tail).into_iter::<Vec<String>>();
+        if let Some(Ok(list)) = it.next() {
+            paths.extend(list);
+            truncated |= tail[it.byte_offset()..].contains(" more");
+        }
+    }
+    let paths: Vec<String> = paths.into_iter().collect();
+    let mut listed = shown_list(&paths);
+    if truncated {
+        listed.push_str(", and others");
+    }
+    Ok(format!(
+        " (recorded after {} refused submit(s); tracked files restored: {listed})",
+        bodies.len()
+    ))
 }
 
 /// A summary suffix naming untracked files that are new since the attempt started, or "".
@@ -2356,48 +2552,64 @@ pub(crate) fn new_untracked_note(
     if new.is_empty() {
         return Ok(String::new());
     }
-    const SHOWN: usize = 20;
-    let mut list: Vec<String> = new.iter().take(SHOWN).map(|p| format!("{p:?}")).collect();
-    if new.len() > SHOWN {
-        list.push(format!("and {} more", new.len() - SHOWN));
-    }
     Ok(format!(
         " (untracked files new since the {what} started: {})",
-        list.join(", ")
+        shown_list(&new)
     ))
 }
 
-/// Records the verdict, or rejects it when the worktree moved off the judged commit. The
-/// attempt and worktree checks run under the write lock, so a racing submit for the same
-/// attempt sees this one's verdict or rejection. Returns the recorded summary.
+/// Records the verdict, rejects it when HEAD moved off the judged commit, or refuses it (the
+/// attempt stays open) when only tracked files changed. The attempt and worktree checks run
+/// under the write lock, so a racing submit for the same attempt sees this one's outcome.
+/// Returns the recorded summary.
 fn record_verdict(conn: &mut Connection, v: &Submission) -> Result<String> {
     let what = role_what(v.role);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     attempt_open_for_verdict(&tx, v.attempt_id, v.dispatch, v.role)?;
     verdict_plan(&tx, v.task_id, v.role, v.plan_id)?;
-    if let Some(why) = judged_state_problem(v.worktree, v.head_sha)? {
-        store::add_event(
-            &tx,
-            v.task_id,
-            Some(v.attempt_id),
-            "verdict_rejected",
-            "sr",
-            Some(&format!(
-                "{what} verdict from {} rejected: {why}",
-                v.dispatch
-            )),
-            None,
-        )?;
-        tx.commit()?;
-        bail!(
-            "verdict rejected: {why}. A {} never changes the code, and a step that changes a \
-             tracked file counts; this {what} attempt has ended without a verdict, so report \
-             with worker_done",
-            v.role.as_str()
-        );
+    match judged_state(v.worktree, v.head_sha)? {
+        JudgedState::Same => {}
+        JudgedState::Moved(why) => {
+            store::add_event(
+                &tx,
+                v.task_id,
+                Some(v.attempt_id),
+                "verdict_rejected",
+                "sr",
+                Some(&format!(
+                    "{what} verdict from {} rejected: {why}",
+                    v.dispatch
+                )),
+                None,
+            )?;
+            tx.commit()?;
+            bail!(
+                "verdict rejected: {why}. A {} never changes the code, and a step that changes a \
+                 tracked file counts; this {what} attempt has ended without a verdict, so report \
+                 with worker_done",
+                v.role.as_str()
+            );
+        }
+        JudgedState::Changed(c) => {
+            let msg = refuse_verdict(
+                &tx,
+                &Judged {
+                    task_id: v.task_id,
+                    attempt_id: v.attempt_id,
+                    dispatch: v.dispatch,
+                    role: v.role,
+                    worktree: v.worktree,
+                    head_sha: v.head_sha,
+                },
+                &c,
+            )?;
+            tx.commit()?;
+            bail!("{msg}");
+        }
     }
     let mut summary = v.summary.clone();
     summary.push_str(&new_untracked_note(&tx, v.attempt_id, v.worktree, what)?);
+    summary.push_str(&refusal_note(&tx, v.attempt_id)?);
     let ev = store::add_event(
         &tx,
         v.task_id,
@@ -3294,11 +3506,25 @@ mod tests {
     /// A build task whose worktree is a fresh repo, with an approved plan and a running
     /// validator at HEAD. Returns the connection, the worktree and HEAD.
     fn validating(at_start: &[&str]) -> (Connection, tempfile::TempDir, String) {
+        validating_with(at_start, &[])
+    }
+
+    /// Like [`validating`], with `files` (path, content) committed alongside `.gitignore`.
+    fn validating_with(
+        at_start: &[&str],
+        files: &[(&str, &str)],
+    ) -> (Connection, tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
         let wt = dir.path();
         git_in(wt, &["init", "-q"]);
         std::fs::write(wt.join(".gitignore"), "notes/\ntarget/\n").unwrap();
-        git_in(wt, &["add", ".gitignore"]);
+        for (path, text) in files {
+            if let Some(parent) = Path::new(path).parent() {
+                std::fs::create_dir_all(wt.join(parent)).unwrap();
+            }
+            std::fs::write(wt.join(path), text).unwrap();
+        }
+        git_in(wt, &["--literal-pathspecs", "add", "-A"]);
         git_in(wt, &["commit", "-q", "-m", "init"]);
         let head = git_in(wt, &["rev-parse", "HEAD"]);
         let conn = crate::db::open_memory().unwrap();
@@ -3372,6 +3598,180 @@ mod tests {
             "{err:#}"
         );
         assert_eq!(verdicts(&conn), 0);
+    }
+
+    fn events(conn: &Connection, kind: &str) -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM task_event WHERE kind = ?1",
+            params![kind],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Runs every `git -C` command a refusal printed.
+    fn run_printed_commands(msg: &str) {
+        let cmds: Vec<&str> = msg
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("git -C"))
+            .collect();
+        assert!(!cmds.is_empty(), "{msg}");
+        for c in cmds {
+            let out = std::process::Command::new("sh")
+                .args(["-c", c])
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{c}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    fn refusal(conn: &mut Connection, wt: &Path, head: &str) -> String {
+        let err = format!("{:#}", submit(conn, wt, head).unwrap_err());
+        assert!(err.contains("verdict refused"), "{err}");
+        err
+    }
+
+    fn porcelain(wt: &Path) -> String {
+        git_in(wt, &["status", "--porcelain", "--untracked-files=no"])
+    }
+
+    #[test]
+    fn a_tracked_change_is_refused_without_ending_the_attempt() {
+        let (mut conn, dir, head) = validating(&[]);
+        let wt = dir.path();
+        std::fs::write(wt.join(".gitignore"), "changed\n").unwrap();
+        let err = refusal(&mut conn, wt, &head);
+        assert!(err.contains("\".gitignore\""), "{err}");
+        assert!(err.contains("restore --source=HEAD"), "{err}");
+        assert_eq!(verdicts(&conn), 0);
+        assert_eq!(events(&conn, "verdict_rejected"), 0);
+        assert_eq!(events(&conn, "verdict_refused"), 1);
+        run_printed_commands(&err);
+        let summary = submit(&mut conn, wt, &head).unwrap();
+        assert_eq!(verdicts(&conn), 1);
+        assert!(
+            summary.contains("recorded after 1 refused submit"),
+            "{summary}"
+        );
+        assert!(summary.contains("\".gitignore\""), "{summary}");
+    }
+
+    #[test]
+    fn a_staged_new_file_is_unstaged_not_deleted() {
+        let (mut conn, dir, head) = validating(&[]);
+        let wt = dir.path();
+        std::fs::write(wt.join("added.rs"), "x").unwrap();
+        git_in(wt, &["add", "added.rs"]);
+        let err = refusal(&mut conn, wt, &head);
+        assert!(err.contains("\"added.rs\" (staged, not in HEAD)"), "{err}");
+        assert!(err.contains("rm --cached"), "{err}");
+        assert!(!err.contains("restore --source"), "{err}");
+        run_printed_commands(&err);
+        assert!(wt.join("added.rs").is_file());
+        let summary = submit(&mut conn, wt, &head).unwrap();
+        assert!(
+            summary.contains(r#"untracked files new since the validation started: "added.rs""#),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn a_deleted_and_a_renamed_file_are_both_restored() {
+        let gone = "gone\n".repeat(20);
+        let old = "old\n".repeat(20);
+        let (mut conn, dir, head) = validating_with(&[], &[("gone.rs", &gone), ("old.rs", &old)]);
+        let wt = dir.path();
+        git_in(wt, &["rm", "-q", "gone.rs"]);
+        git_in(wt, &["mv", "old.rs", "new.rs"]);
+        let err = refusal(&mut conn, wt, &head);
+        for p in ["gone.rs", "old.rs", "new.rs"] {
+            assert!(err.contains(&format!("{p:?}")), "{p}: {err}");
+        }
+        run_printed_commands(&err);
+        assert_eq!(porcelain(wt), "");
+        assert!(wt.join("new.rs").is_file());
+        submit(&mut conn, wt, &head).unwrap();
+        assert_eq!(verdicts(&conn), 1);
+    }
+
+    #[test]
+    fn refusal_commands_survive_odd_paths() {
+        let (mut conn, dir, head) = validating_with(&[], &[("a b'c", "one")]);
+        let wt = dir.path();
+        std::fs::write(wt.join("a b'c"), "two").unwrap();
+        let err = refusal(&mut conn, wt, &head);
+        run_printed_commands(&err);
+        assert_eq!(std::fs::read_to_string(wt.join("a b'c")).unwrap(), "one");
+        submit(&mut conn, wt, &head).unwrap();
+        assert_eq!(verdicts(&conn), 1);
+    }
+
+    #[test]
+    fn refusal_commands_touch_only_a_glob_named_path() {
+        let (mut conn, dir, head) =
+            validating_with(&[], &[("src/*.rs", "star"), ("src/other.rs", "other")]);
+        let wt = dir.path();
+        std::fs::write(wt.join("src/*.rs"), "star changed").unwrap();
+        let err = refusal(&mut conn, wt, &head);
+        assert!(err.contains("--literal-pathspecs"), "{err}");
+        assert!(!err.contains("src/other.rs"), "{err}");
+        std::fs::write(wt.join("src/other.rs"), "other changed").unwrap();
+        run_printed_commands(&err);
+        assert_eq!(
+            std::fs::read_to_string(wt.join("src/*.rs")).unwrap(),
+            "star"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.join("src/other.rs")).unwrap(),
+            "other changed"
+        );
+    }
+
+    #[test]
+    fn a_moved_head_is_still_rejected_and_ends_the_attempt() {
+        let (mut conn, dir, head) = validating(&[]);
+        let wt = dir.path();
+        std::fs::write(wt.join("sneaky.rs"), "x").unwrap();
+        git_in(wt, &["add", "sneaky.rs"]);
+        git_in(wt, &["commit", "-q", "-m", "sneaky"]);
+        let err = format!("{:#}", submit(&mut conn, wt, &head).unwrap_err());
+        assert!(err.contains("verdict rejected"), "{err}");
+        assert!(err.contains("HEAD moved"), "{err}");
+        assert_eq!(events(&conn, "verdict_rejected"), 1);
+        git_in(wt, &["reset", "-q", "--hard", &head]);
+        let err = format!("{:#}", submit(&mut conn, wt, &head).unwrap_err());
+        assert!(err.contains("had a verdict rejected"), "{err}");
+        assert_eq!(verdicts(&conn), 0);
+    }
+
+    #[test]
+    fn a_moved_head_with_tracked_changes_is_rejected_not_refused() {
+        let (mut conn, dir, head) = validating(&[]);
+        let wt = dir.path();
+        std::fs::write(wt.join("sneaky.rs"), "x").unwrap();
+        git_in(wt, &["add", "sneaky.rs"]);
+        git_in(wt, &["commit", "-q", "-m", "sneaky"]);
+        std::fs::write(wt.join(".gitignore"), "changed\n").unwrap();
+        let err = format!("{:#}", submit(&mut conn, wt, &head).unwrap_err());
+        assert!(err.contains("verdict rejected"), "{err}");
+        assert!(err.contains("tracked files changed"), "{err}");
+        assert_eq!(events(&conn, "verdict_rejected"), 1);
+        assert_eq!(events(&conn, "verdict_refused"), 0);
+    }
+
+    #[test]
+    fn a_clean_tree_records_without_a_refusal_note() {
+        let (mut conn, dir, head) = validating(&[]);
+        let summary = submit(&mut conn, dir.path(), &head).unwrap();
+        assert!(!summary.contains("refused"), "{summary}");
+        assert_eq!(events(&conn, "verdict_refused"), 0);
+        assert_eq!(verdicts(&conn), 1);
     }
 
     #[test]
