@@ -120,11 +120,47 @@ pub fn pr_text(message: &str, k: i64, n: usize, stack: &str) -> (String, String)
     (first.trim().to_owned(), body)
 }
 
+/// Characters that render as nothing or change how text reads: the format characters (Unicode
+/// category Cf, tag characters included), private use, noncharacters, variation selectors and
+/// the blank fillers.
+fn invisible(c: char) -> bool {
+    let u = c as u32;
+    gate::is_hidden(c)
+        || matches!(
+            u,
+            0x00AD
+                | 0x034F
+                | 0x0600..=0x0605
+                | 0x06DD
+                | 0x070F
+                | 0x0890..=0x0891
+                | 0x08E2
+                | 0x115F..=0x1160
+                | 0x17B4..=0x17B5
+                | 0x180B..=0x180F
+                | 0x2028..=0x2029
+                | 0x2061..=0x2064
+                | 0x206A..=0x206F
+                | 0x3164
+                | 0xE000..=0xF8FF
+                | 0xFDD0..=0xFDEF
+                | 0xFE00..=0xFE0F
+                | 0xFFA0
+                | 0xFFF9..=0xFFFB
+                | 0x110BD
+                | 0x110CD
+                | 0x13430..=0x1343F
+                | 0x1BCA0..=0x1BCA3
+                | 0x1D173..=0x1D17A
+                | 0xE0000..=0xE007F
+                | 0xE0100..=0xE01EF
+                | 0xF0000..=0x10FFFF
+        )
+        || u & 0xFFFE == 0xFFFE
+}
+
 fn forbidden(c: char, newline_ok: bool) -> bool {
-    c == '\r'
-        || (c.is_control() && c != '\t' && !(newline_ok && c == '\n'))
-        || gate::is_hidden(c)
-        || matches!(c, '\u{2028}' | '\u{2029}')
+    c == '\r' || (c.is_control() && c != '\t' && !(newline_ok && c == '\n')) || invisible(c)
 }
 
 /// Why `title` and `body` cannot be shown and posted as they are, if they cannot.
@@ -1644,6 +1680,19 @@ mod tests {
             ("zero width", "Title\u{200b}\n\nbody"),
             ("c1", "Title\n\nbody \u{85} more"),
             ("line separator", "Title\n\nbody \u{2028} more"),
+            ("tag character", "Title\n\nbody \u{E0041} more"),
+            ("tag character in title", "Ti\u{E0041}tle\n\nbody"),
+            ("soft hyphen", "Title\n\nbody \u{00AD} more"),
+            ("invisible math", "Title\n\nbody \u{2062} more"),
+            ("mongolian vowel separator", "Title\n\nbody \u{180E} more"),
+            ("variation selector", "Title\n\nbody \u{FE0F} more"),
+            (
+                "variation selector supplement",
+                "Title\n\nbody \u{E0100} more",
+            ),
+            ("hangul filler", "Title\n\nbody \u{3164} more"),
+            ("private use", "Title\n\nbody \u{E000} more"),
+            ("noncharacter", "Title\n\nbody \u{FFFF} more"),
             ("empty title", "\n\nbody"),
             ("long title", &format!("{}\n\nbody", "x".repeat(257))),
             ("long body", &format!("Title\n\n{}", "x".repeat(65_537))),

@@ -18184,6 +18184,28 @@ fn stack_push_refuses_control_and_hidden_characters_in_pr_text() {
     assert!(err.contains("U+202E"), "{err}");
     assert_untouched(&env, "bad text");
 
+    // Invisible format characters other than bidi marks are refused too: a tag character
+    // (ASCII smuggling) and a soft hyphen, each as a lead message.
+    for (name, text, code) in [
+        ("tag.md", "feat: Title\n\nbody \u{E0041}hidden\n", "U+E0041"),
+        ("shy.md", "feat: Ti\u{00AD}tle\n\nbody\n", "U+00AD"),
+    ] {
+        let note = write_note(&env, name, text.as_bytes());
+        env.sr(&[
+            "stack",
+            "assemble",
+            "s",
+            "--lead-message",
+            &format!("T-1={note}"),
+        ]);
+        let err = refused(&gh_sr(&env, &["stack", "show", "s", "--push-plan"]));
+        assert!(
+            err.contains("layer 1 of 2 (T-1)") && err.contains(code),
+            "{code}: {err}"
+        );
+        assert_untouched(&env, code);
+    }
+
     // A clean lead message makes a plan that can be shown.
     let note = write_note(&env, "lead.md", b"feat: Clean title\n\nClean body.\n");
     env.sr(&[
