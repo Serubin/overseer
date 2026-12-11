@@ -340,6 +340,19 @@ enum StackCmd {
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
+    /// Coordinator: push an assembled stack that passed the gate as one native GitHub stack:
+    /// every layer branch atomically (create-only on the first push), one ready PR per layer
+    /// with the approved text, one `gh stack link`, then a check through GitHub's API. Needs
+    /// `--sha` from `sr stack show <name> --push-plan`, which the user has seen. Rerun with the
+    /// same --sha to finish an interrupted push. Refused from a worker.
+    Push {
+        name: String,
+        /// At least 12 hex characters of the push plan's sha256.
+        #[arg(long, value_name = "HEX")]
+        sha: String,
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
+    },
     /// List the workspace's stacks.
     List {
         /// Stacks of every workspace.
@@ -355,6 +368,10 @@ enum StackCmd {
         name: String,
         #[arg(long)]
         json: bool,
+        /// Print the exact push plan (branches, shas, PR titles and bodies) and its sha256
+        /// instead; writes nothing.
+        #[arg(long, conflicts_with = "json")]
+        push_plan: bool,
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
@@ -1185,9 +1202,24 @@ fn run(cli: Cli) -> Result<()> {
                 json,
                 workspace,
             } => sr::stack::list(&mut ctx, workspace.as_deref(), all, json),
+            StackCmd::Push {
+                name,
+                sha,
+                workspace,
+            } => sr::push::push_cmd(&mut ctx, &name, &sha, workspace.as_deref()),
             StackCmd::Show {
                 name,
                 json,
+                push_plan: true,
+                workspace,
+            } => {
+                let _ = json;
+                sr::push::show_plan(&mut ctx, &name, workspace.as_deref())
+            }
+            StackCmd::Show {
+                name,
+                json,
+                push_plan: false,
                 workspace,
             } => sr::stack::show(&mut ctx, &name, workspace.as_deref(), json),
         },

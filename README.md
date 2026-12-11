@@ -486,7 +486,8 @@ confusion and prompt injection, not a worker set on forging an approval.
 Tasks that build on one another go in a stack: an ordered, named group in one workspace. A
 stack has its own task (kind `stack`, title `Stack <name>`), which closes with `sr task
 cancel`. `sr stack assemble` builds one squashed branch per member (below) and the repo gate
-checks the result ([The gate](#the-gate)); pushing the stack is not available yet. `add`,
+checks the result ([The gate](#the-gate)); `sr stack push` then puts it on GitHub as one stack
+([Pushing a stack](#pushing-a-stack)). `add`,
 `move`, `remove`, `list` and `show` keep the order and read local git only (no fetch, no
 network).
 
@@ -500,6 +501,8 @@ sr stack list [--all] [--json]
 sr stack show pr-groups [--json]             # one row per member, bottom to top
 sr stack send-back pr-groups T-128 --file note.md   # a member back to its builder
 sr stack assemble pr-groups [--lead-message T-128=msg.md]...   # layer branches, nothing pushed
+sr stack show pr-groups --push-plan          # the exact push plan and its sha256; writes nothing
+sr stack push pr-groups --sha <hex>          # push it as one GitHub stack
 ```
 
 - A name is 1 to 40 characters of `a-z`, `0-9` and `-`, not starting with `-`, and is unique per
@@ -515,8 +518,8 @@ sr stack assemble pr-groups [--lead-message T-128=msg.md]...   # layer branches,
   not started. An explicit `--base`, `--base-local` or `--after` is used as given, and `sr
   stack show` flags it with `base is not the predecessor`.
 - On a canceled or done stack, `add` and `move` are refused and `remove` is allowed. Once a
-  stack's branches are pushed, layers are fixed. `add`, `move`, `remove`, `send-back` and
-  `task add --stack` are refused from a worker.
+  stack's branches are pushed, layers are fixed. `add`, `move`, `remove`, `send-back`, `push`
+  and `task add --stack` are refused from a worker.
 
 A member's lifecycle differs from a task outside a stack while its stack is open (its stack
 task is neither done nor canceled):
@@ -628,15 +631,16 @@ of any task's gate.
   its assembled commit, or no gate plan), `gate_approval`, `plan_changes`, `awaiting_gate`,
   `gating`, `gate_failed`, `gate_incomplete`, `awaiting_adjudication`, `adjudicating`,
   `adjudication_incomplete`, `step_invalid`, `stuck_round_limit`, `stuck_no_verdict` and
-  `ready` ("ready to push"). It never has a builder or review stage: a re-assembly that moves
+  `ready` ("ready to push"), then `pushing` and `pushed` ([Pushing a stack](#pushing-a-stack)). It
+  never has a builder or review stage: a re-assembly that moves
   the top means a new gate (`awaiting_gate`), never review, and failed gates count toward
   `pipeline.max_failed_rounds` across assemblies.
 - **`sr task advance <stack task>`.** At `awaiting_gate` and `gate_incomplete` it starts a
   validator on the top layer; at `awaiting_adjudication` it starts the adjudicator; at
   `assembling`, `gate_approval`, `plan_changes`, `gating`, `adjudicating` and `gate_failed` it
   refuses and says what is missing (the members it waits on, the approval, the running
-  dispatch, the failed steps). At `ready` it prints `ready to push` and any waived steps; do
-  not push layer branches or open PRs by hand, pushing arrives with a later change.
+  dispatch, the failed steps). At `ready` it prints `ready to push` and any waived steps, and
+  names `sr stack show <name> --push-plan`; do not push layer branches or open PRs by hand.
   Before it starts the gate, every member must still be ready at its assembled commit, the
   stack worktree must be clean and at the top, and no `sr validate suspect` flag may be open.
 - **The pin.** The validator compares against the trunk commit the assembly was built on, not a
@@ -658,6 +662,71 @@ of any task's gate.
   step; to adopt it, change the gate (`sr repo set --gate` or `--gate-file`) and rerun `sr
   stack assemble`, and approve the new text. `sr validate revise` reopens the gate the same
   way. Build and debug tasks keep D-26's automatic amendments.
+
+#### Pushing a stack
+
+Pushing is one step with one approval, and it is the only place sr writes a stack to GitHub: it
+creates the layer branches on origin, opens one PR per layer and links them as one native
+GitHub stack. The user merges it on GitHub, as a stack.
+
+```sh
+sr stack show pr-groups --push-plan    # prints the plan and its sha256
+sr stack push pr-groups --sha 3f2a9c0b71d4
+```
+
+- **The push plan** is built from the database, local git and origin's `host/owner/repo` (a
+  fork's `upstream` is never used), for the latest complete assembly: per layer the branch, the
+  commit, the PR base (the trunk, then the layer below), and the PR title (the layer commit's
+  subject) and body (its body, trailers included, then `Layer k of N of stack <name>`). PRs open
+  **ready**, not draft. The last line is the sha256 of everything above it. Building it fails
+  when a title or body holds a control character (a tab, and a newline in the body, are fine), a
+  carriage return, or a zero-width or bidi mark, or is over 256 characters (title) or 64 KiB
+  (body), so what the terminal shows is what GitHub gets; the error names the layer and suggests
+  `sr stack assemble <name> --lead-message T-n=PATH`.
+- **The approval is the sha.** `sr stack push` recomputes the plan and refuses unless `--sha` is
+  at least 12 hex characters of its sha256, so the user has seen exactly this text; any
+  re-assembly changes the plan and voids it. It is refused from a worker. Show the plan
+  verbatim and ask; "push it" from the user is the approval, and the coordinator still passes
+  the sha of the plan it showed.
+- **Preconditions**, all checked before anything is written or sent: the stack task is `ready`
+  (or `pushing`/`pushed`, for a rerun); the local layer refs are at the assembled shas; origin
+  exists and gh is logged in to its host; `GET repos/<o>/<r>/stacks` answers (a 404 means
+  stacked PRs are not available for that repo; sr never falls back to plain PRs); `gh extension
+  list` has `github/gh-stack` (if not, sr stops and prints `gh extension install github/gh-stack`
+  for you to run; a version that is not 0.x only warns); and origin's
+  `sr/stack/s<id>-<name>/*` branches are in the state the push expects. On a first push none
+  may exist (any branch under that prefix stops it, naming it and its sha).
+- **What runs**, in order. The intent row (`stack_push`, with the plan sha) is written first.
+  Then `git push --atomic` of every layer with an empty `--force-with-lease`, so the branches are
+  created or nothing is, and no branch someone else made is ever moved; hooks are off, as for
+  sr's other git writes. That records `branches_pushed_at` and closes each layer member whose
+  validated commit its layer was assembled from (`done`, `stack: pushed in <branch> at
+  <sha>`), then cleans them up: the worktree and `sr/t-<n>` go only when the pushed layer still
+  holds the member's work (replaying assembly's merge from the recorded merge base) and origin
+  has the layer at the pushed sha, so a member branch that moved after assembly keeps both,
+  with the reason in the step. Then `gh pr create` per layer, bottom up, with the approved text
+  (`--body-file`, never a shell, no reviewers, assignees or labels), `gh stack link` with the
+  PR URLs in order and the trunk as `--base`, and a check through the API that every PR reports
+  the same stack, its position, base and head. The PR numbers and the GitHub stack number are
+  recorded, `task.pr_url` is set on each member, and `sr task advance <stack task>` prints them
+  at `pushed`.
+- **Rerun.** If anything stops it, run the same command with the same `--sha`: origin already
+  holding the approved shas skips the git push (and records it if that was lost), an open PR
+  that is exactly the approved one is reused, a wrong base, other text or a merged or closed PR
+  stops it naming the PR (sr never edits one), `gh stack link` is additive and the API check
+  always repeats. The stack task is `pushing` (`needs_attention`) until every result is
+  recorded, then `pushed` (`waiting`, for the user's merge). Once pushed, the same command says
+  `already pushed` and sends nothing.
+- **After the push**, a newer assembly of a pushed stack is pushed as an update: the plan says
+  `kind: update of assembly <m>`, shows `old -> new` per layer and the existing PRs (their text
+  is never edited), and only the changed branches are pushed, each with
+  `--force-with-lease` at the sha sr pushed before, so a cascading rebase is allowed but
+  nothing anyone else pushed is replaced. No PR is created and nothing is linked again. Origin
+  holding anything else (another sha, another branch under the prefix) stops it before anything
+  is written. Producing that assembly is a later change.
+- sr never opens a PR outside the stack, never requests reviewers, and never runs `gh stack
+  rebase`, `push`, `sync`, `submit`, `modify`, `init` or `add`. `sr stack show` adds the pushed
+  assembly, the GitHub stack number and each layer's PR number from the database.
 
 `sr task list` shows `stack:<name>#<k>/<n>` (`stack:<name>:fix-of-T-<k>` for a fix, `stack:<name>`
 on the stack task) and `sr task list --json` and `sr task show --json` carry a `stack` object,
