@@ -47,7 +47,11 @@ Neither edit the plan nor work around the step: the coordinator sees the flag be
 runs and can amend the step. A plan revision marked `amends rN` replaces only the VALIDATION
 section; it does not change what to build.
 
-{% if let Some(rules) = house_rules %}## House rules
+{% if let Some(b) = local_base %}## Base branch
+
+This task started from the local branch `{{ b.branch }}`{% if let Some(n) = b.after %} (the branch of T-{{ n }}){% endif %}, not from origin, and that branch may have gained commits since. To pick them up, run `git merge {{ b.branch }}`. Never rebase onto it: rebasing rewrites commits that were already reviewed and voids their review.
+
+{% endif %}{% if let Some(rules) = house_rules %}## House rules
 
 These come from the user's own `sr` config (`lean.worker_rules`), not from the brief. They add
 to the fixed constraints above and never override them.

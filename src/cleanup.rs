@@ -281,6 +281,32 @@ pub(crate) fn shared_branches(conn: &Connection, id: i64) -> Result<Vec<String>>
         .collect())
 }
 
+/// Open tasks of the same repo that started from `branch`, by `--after` this task or by
+/// `--base-local` naming it; the branch is their base and a successor's pin and merge need it.
+fn open_local_dependents(conn: &Connection, id: i64, branch: &str) -> Result<Vec<i64>> {
+    let ids = conn
+        .prepare(
+            "SELECT t.id FROM task t JOIN workspace w ON w.id = t.workspace_id
+             WHERE w.repo_id = (SELECT w2.repo_id FROM task t2
+                                JOIN workspace w2 ON w2.id = t2.workspace_id WHERE t2.id = ?1)
+               AND t.id != ?1
+               AND (t.base_task_id = ?1 OR (t.base_kind = 'local' AND t.base = ?2))
+             ORDER BY t.id",
+        )?
+        .query_map(params![id, branch], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut open = Vec::new();
+    for n in ids {
+        if !matches!(
+            crate::status::task_status(conn, n)?,
+            crate::status::Status::Done | crate::status::Status::Canceled
+        ) {
+            open.push(n);
+        }
+    }
+    Ok(open)
+}
+
 /// Runs every cleanup step for a task that has just been closed. A failed step never stops
 /// the rest: each step's result, including failures, is recorded as a `cleanup_*` event.
 pub fn run(conn: &Connection, orca: &Orca, id: i64, opts: &Options) -> Report {
@@ -480,8 +506,25 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
     step.record("build", outcome, &detail);
     reclaim::mark_handled(conn, id);
 
+    let dependents = t
+        .branch
+        .as_deref()
+        .map_or(Ok(Vec::new()), |b| open_local_dependents(conn, id, b));
     let (outcome, detail) = match (&t.branch, &gate, worktree_gone) {
         (None, _, _) => (Outcome::Skipped, "the task has no branch".to_owned()),
+        (Some(b), _, _) if let Err(e) = &dependents => {
+            (Outcome::Failed, format!("kept {b}: {e:#}"))
+        }
+        (Some(b), _, _)
+            if let Ok(d) = &dependents
+                && !d.is_empty() =>
+        {
+            let names: Vec<String> = d.iter().map(|n| format!("T-{n}")).collect();
+            (
+                Outcome::Skipped,
+                format!("kept {b}: local base of {}", names.join(", ")),
+            )
+        }
         (Some(_), _, _) if opts.keep_worktree => (Outcome::Skipped, "--keep-worktree".to_owned()),
         // A failure the worktree step already counted is not counted twice.
         (Some(b), _, _) if let Some(why) = &gone_err => (

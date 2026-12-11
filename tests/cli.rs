@@ -13198,3 +13198,723 @@ fn durable_empty_list_keeps_the_old_reason() {
         &["ignored files that are not build output: investigations/"],
     );
 }
+
+// ---- local and predecessor bases (T-149 item 1) --------------------------------------------
+
+/// A local-only branch `name` off `main` with one commit; `main` stays checked out.
+fn local_branch(env: &Env, name: &str) -> String {
+    git(&env.repo, &["checkout", "-q", "-b", name, "main"]);
+    fs::write(
+        env.repo.join(format!("{}.txt", name.replace('/', "_"))),
+        "local\n",
+    )
+    .unwrap();
+    git(&env.repo, &["add", "."]);
+    git(&env.repo, &["commit", "-q", "-m", &format!("local {name}")]);
+    git(&env.repo, &["checkout", "-q", "main"]);
+    git(&env.repo, &["rev-parse", &format!("refs/heads/{name}")])
+}
+
+/// Branch `name` on origin only, one commit off its `main`, pushed from a second clone.
+fn origin_branch(env: &Env, name: &str) -> String {
+    let other = env.root.join("other");
+    if !other.exists() {
+        let origin = env.root.join("origin.git");
+        git(
+            &env.root,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                other.to_str().unwrap(),
+            ],
+        );
+    }
+    git(&other, &["checkout", "-q", "-B", name, "origin/main"]);
+    fs::write(
+        other.join(format!("{}.origin.txt", name.replace('/', "_"))),
+        "origin\n",
+    )
+    .unwrap();
+    git(&other, &["add", "."]);
+    git(&other, &["commit", "-q", "-m", &format!("origin {name}")]);
+    git(
+        &other,
+        &["push", "-q", "origin", &format!("HEAD:refs/heads/{name}")],
+    );
+    git(&other, &["rev-parse", "HEAD"])
+}
+
+fn ref_present(env: &Env, r: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(&env.repo)
+        .args(["rev-parse", "--verify", "--quiet", r])
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+fn task_row(env: &Env, id: i64) -> (String, String, Option<i64>, Option<String>) {
+    db(env)
+        .query_row(
+            "SELECT coalesce(base, ''), base_kind, base_task_id, start_sha FROM task WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+}
+
+fn wt_of(env: &Env, n: u32) -> PathBuf {
+    env.repo.join(format!(".claude/worktrees/t-{n}"))
+}
+
+fn commit_in(wt: &Path, file: &str) -> String {
+    fs::write(wt.join(file), format!("{file}\n")).unwrap();
+    git(wt, &["add", file]);
+    git(wt, &["commit", "-q", "-m", file]);
+    git(wt, &["rev-parse", "HEAD"])
+}
+
+/// T-1 started and holding one commit, plus a plain T-2 not started yet.
+fn predecessor_and_successor(env: &Env) -> String {
+    env.init();
+    env.sr(&["task", "add", "First"]);
+    env.sr(&["task", "add", "Second"]);
+    env.sr(&["task", "start", "T-1"]);
+    commit_in(&wt_of(env, 1), "one.txt")
+}
+
+#[test]
+fn base_with_a_local_and_origin_branch_of_the_same_name_starts_from_origin() {
+    let env = setup(true);
+    env.init();
+    let local = local_branch(&env, "side");
+    let remote = origin_branch(&env, "side");
+    assert_ne!(local, remote);
+    env.sr(&["task", "add", "Side"]);
+    env.sr(&["task", "start", "T-1", "--base", "side"]);
+    let (base, kind, after, start) = task_row(&env, 1);
+    assert_eq!(
+        (base.as_str(), kind.as_str(), after),
+        ("side", "remote", None)
+    );
+    assert_eq!(start.as_deref(), Some(remote.as_str()));
+    assert_eq!(git(&wt_of(&env, 1), &["rev-parse", "HEAD"]), remote);
+    let body = &events_of(&env, "T-1", "worktree_created")[0];
+    assert!(
+        body.contains("from origin/side") && !body.contains("local"),
+        "{body}"
+    );
+}
+
+#[test]
+fn base_missing_on_origin_but_present_locally_hints_base_local() {
+    let env = setup(true);
+    env.init();
+    local_branch(&env, "side");
+    env.sr(&["task", "add", "Side"]);
+    let err = env.sr_err(&["task", "start", "T-1", "--base", "side"]);
+    assert!(err.contains("--base-local side"), "{err}");
+    assert!(err.contains("--after T-n"), "{err}");
+    assert!(!wt_of(&env, 1).exists());
+
+    // A network failure is not "origin has no such branch": no hint.
+    let origin = env.root.join("origin.git");
+    let away = env.root.join("origin.away");
+    fs::rename(&origin, &away).unwrap();
+    let err = env.sr_err(&["task", "start", "T-1", "--base", "side"]);
+    fs::rename(&away, &origin).unwrap();
+    assert!(!err.contains("--base-local"), "{err}");
+    assert!(!wt_of(&env, 1).exists());
+}
+
+#[test]
+fn base_rejects_an_option_like_name_before_running_git() {
+    let env = setup(true);
+    env.init();
+    env.sr(&["task", "add", "Hostile"]);
+    let err = env.sr_err(&["task", "start", "T-1", "--base=--upload-pack=x"]);
+    assert!(err.contains("is not a branch name sr can pin"), "{err}");
+    assert!(!wt_of(&env, 1).exists());
+    assert!(events_of(&env, "T-1", "start_failed").is_empty());
+    assert!(!env.log().contains("worker-start"));
+}
+
+#[test]
+fn base_local_starts_from_the_local_branch_without_fetching() {
+    let env = setup(true);
+    env.init();
+    let local = local_branch(&env, "feature/x");
+    let remote = origin_branch(&env, "feature/x");
+    assert_ne!(local, remote);
+    env.sr(&["task", "add", "Local"]);
+    env.sr(&["task", "start", "T-1", "--base-local", "feature/x"]);
+    let (base, kind, after, start) = task_row(&env, 1);
+    assert_eq!(
+        (base.as_str(), kind.as_str(), after),
+        ("feature/x", "local", None)
+    );
+    assert_eq!(start.as_deref(), Some(local.as_str()));
+    assert_eq!(git(&wt_of(&env, 1), &["rev-parse", "HEAD"]), local);
+    assert!(!ref_present(&env, "refs/remotes/origin/feature/x"));
+    let body = &events_of(&env, "T-1", "worktree_created")[0];
+    assert!(body.contains("from local feature/x"), "{body}");
+    assert!(body.contains(&local) && !body.contains(", after"), "{body}");
+    let shown = env.task("T-1");
+    assert_eq!(shown["task"]["base"], "feature/x");
+    assert_eq!(shown["task"]["base_kind"], "local");
+    assert!(shown["task"]["base_task"].is_null());
+}
+
+#[test]
+fn base_local_rejects_a_missing_branch_and_a_bad_name() {
+    let env = setup(true);
+    env.init();
+    env.sr(&["task", "add", "Local"]);
+    let err = env.sr_err(&["task", "start", "T-1", "--base-local", "nope"]);
+    assert!(err.contains("no local branch nope"), "{err}");
+    for bad in [
+        "--base-local=-x",
+        "--base-local=a..b",
+        "--base-local=a b",
+        "--base-local=",
+    ] {
+        let err = env.sr_err(&["task", "start", "T-1", bad]);
+        assert!(
+            err.contains("is not a branch name sr can pin"),
+            "{bad}: {err}"
+        );
+    }
+    assert!(!wt_of(&env, 1).exists());
+    assert!(events_of(&env, "T-1", "start_failed").is_empty());
+}
+
+#[test]
+fn base_flags_are_mutually_exclusive() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "One"]);
+    for pair in [
+        ["--base", "a", "--base-local", "b"],
+        ["--base", "a", "--after", "T-1"],
+        ["--base-local", "a", "--after", "T-1"],
+    ] {
+        let mut args = vec!["task", "start", "T-1"];
+        args.extend(pair);
+        let err = env.sr_err(&args);
+        assert!(err.contains("cannot be used with"), "{pair:?}: {err}");
+    }
+    assert!(!wt_of(&env, 1).exists());
+}
+
+#[test]
+fn after_starts_from_the_predecessor_branch_and_records_it() {
+    let env = setup(true);
+    let tip = predecessor_and_successor(&env);
+    env.sr(&["task", "start", "T-2", "--after", "T-1"]);
+    let (base, kind, after, start) = task_row(&env, 2);
+    assert_eq!(
+        (base.as_str(), kind.as_str(), after),
+        ("sr/t-1", "local", Some(1))
+    );
+    assert_eq!(start.as_deref(), Some(tip.as_str()));
+    assert_eq!(git(&wt_of(&env, 2), &["rev-parse", "HEAD"]), tip);
+    assert!(!ref_present(&env, "refs/remotes/origin/sr/t-1"));
+    let body = &events_of(&env, "T-2", "worktree_created")[0];
+    assert!(body.contains("from local sr/t-1"), "{body}");
+    assert!(body.ends_with(", after T-1"), "{body}");
+    let shown = env.task("T-2");
+    assert_eq!(shown["task"]["base"], "sr/t-1");
+    assert_eq!(shown["task"]["base_kind"], "local");
+    assert_eq!(shown["task"]["base_task"], "T-1");
+    let text = env.sr(&["task", "show", "T-2"]);
+    assert!(
+        text.contains("base       sr/t-1 (local, after T-1)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn after_a_predecessor_that_never_started_is_refused() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "First"]);
+    env.sr(&["task", "add", "Second"]);
+    let err = env.sr_err(&["task", "start", "T-2", "--after", "T-1"]);
+    assert!(err.contains("T-1 has no branch"), "{err}");
+    assert!(!wt_of(&env, 2).exists());
+    assert!(events_of(&env, "T-2", "start_failed").is_empty());
+}
+
+#[test]
+fn after_a_doc_predecessor_is_refused() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "Spec", "--kind", "doc"]);
+    env.sr(&["task", "add", "Second"]);
+    env.sr(&["task", "start", "T-1"]);
+    assert!(branch_exists(&env, "sr/t-1"));
+    let err = env.sr_err(&["task", "start", "T-2", "--after", "T-1"]);
+    assert!(err.contains("T-1 is a doc task"), "{err}");
+    assert!(!wt_of(&env, 2).exists());
+}
+
+#[test]
+fn after_a_missing_predecessor_branch_is_refused() {
+    let env = setup(false);
+    predecessor_and_successor(&env);
+    let wt = wt_of(&env, 1);
+    git(
+        &env.repo,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
+    git(&env.repo, &["branch", "-D", "sr/t-1"]);
+    let err = env.sr_err(&["task", "start", "T-2", "--after", "T-1"]);
+    assert!(
+        err.contains("sr/t-1") && err.contains("no longer exists"),
+        "{err}"
+    );
+    assert!(!wt_of(&env, 2).exists());
+}
+
+#[test]
+fn after_a_canceled_predecessor_is_refused() {
+    let env = setup(false);
+    predecessor_and_successor(&env);
+    env.sr(&["task", "cancel", "T-1", "--keep-worktree"]);
+    assert!(branch_exists(&env, "sr/t-1"));
+    let err = env.sr_err(&["task", "start", "T-2", "--after", "T-1"]);
+    assert!(err.contains("T-1 is canceled"), "{err}");
+    assert!(!wt_of(&env, 2).exists());
+}
+
+#[test]
+fn after_a_done_predecessor_is_allowed() {
+    let env = setup(false);
+    let tip = predecessor_and_successor(&env);
+    env.sr(&["task", "done", "T-1", "--keep-worktree"]);
+    assert_eq!(env.task("T-1")["task"]["status"], "done");
+    env.sr(&["task", "start", "T-2", "--after", "T-1"]);
+    assert_eq!(task_row(&env, 2).3.as_deref(), Some(tip.as_str()));
+}
+
+#[test]
+fn after_itself_is_refused() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "One"]);
+    let err = env.sr_err(&["task", "start", "T-1", "--after", "T-1"]);
+    assert!(err.contains("cannot start after itself"), "{err}");
+    assert!(!wt_of(&env, 1).exists());
+}
+
+/// A second workspace on the same repo, as a linked worktree `<root>/ws2`.
+fn second_workspace(env: &Env) -> (PathBuf, [(&'static str, String); 2]) {
+    let ws2 = env.root.join("ws2");
+    git(
+        &env.repo,
+        &["worktree", "add", "-q", "-b", "ws2", ws2.to_str().unwrap()],
+    );
+    let vars = [
+        ("FAKE_WS", ws2.to_str().unwrap().to_owned()),
+        ("FAKE_REPO", "repo1".to_owned()),
+    ];
+    let extra: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    ok(&env.sr_in(
+        &ws2,
+        &[
+            "init",
+            "--done-when",
+            "merged",
+            "--claude-config",
+            env.cfg_trusted.to_str().unwrap(),
+        ],
+        &extra,
+    ));
+    (ws2, vars)
+}
+
+#[test]
+fn after_a_predecessor_in_another_workspace_needs_confirm_workspace() {
+    let env = setup(false);
+    let tip = predecessor_and_successor(&env);
+    let (ws2, vars) = second_workspace(&env);
+    let extra: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    ok(&env.sr_in(&ws2, &["task", "add", "Elsewhere"], &extra));
+    let id = "T-3";
+
+    let err = refused(&env.sr_in(&ws2, &["task", "start", id, "--after", "T-1"], &extra));
+    assert!(err.contains("--confirm-workspace"), "{err}");
+    assert!(!wt_of(&env, 3).exists());
+    assert!(events_of(&env, id, "cross_workspace").is_empty());
+
+    let wrong = ws2.to_str().unwrap();
+    let err = refused(&env.sr_in(
+        &ws2,
+        &[
+            "task",
+            "start",
+            id,
+            "--after",
+            "T-1",
+            "--confirm-workspace",
+            wrong,
+        ],
+        &extra,
+    ));
+    assert!(err.contains("--confirm-workspace names"), "{err}");
+    assert!(!wt_of(&env, 3).exists());
+
+    ok(&env.sr_in(
+        &ws2,
+        &[
+            "task",
+            "start",
+            id,
+            "--after",
+            "T-1",
+            "--confirm-workspace",
+            env.repo.to_str().unwrap(),
+        ],
+        &extra,
+    ));
+    assert_eq!(task_row(&env, 3).3.as_deref(), Some(tip.as_str()));
+    let cross = events_of(&env, id, "cross_workspace");
+    assert_eq!(cross.len(), 1, "{cross:?}");
+    assert!(
+        cross[0].starts_with("task start --after T-1 from workspace "),
+        "{cross:?}"
+    );
+
+    // The flag cannot confirm two workspaces: a task of ws2 started from the home workspace.
+    ok(&env.sr_in(&ws2, &["task", "add", "Another"], &extra));
+    let err = env.sr_err(&[
+        "task",
+        "start",
+        "T-4",
+        "--after",
+        "T-1",
+        "--confirm-workspace",
+        env.repo.to_str().unwrap(),
+    ]);
+    assert!(err.contains("can name only one"), "{err}");
+    assert!(!wt_of(&env, 4).exists());
+}
+
+#[test]
+fn after_a_predecessor_in_another_repo_is_refused() {
+    let (env, other) = two_workspaces();
+    let ws = [("FAKE_WS", other.to_str().unwrap()), ("FAKE_REPO", "repo2")];
+    ok(&env.sr_in(&other, &["task", "add", "Third"], &ws));
+    let err = refused(&env.sr_in(&other, &["task", "start", "T-3", "--after", "T-1"], &ws));
+    assert!(err.contains("another repo"), "{err}");
+    assert!(!other.join(".claude/worktrees/t-3").exists());
+}
+
+#[test]
+fn local_base_flags_on_a_task_with_a_worktree_are_refused() {
+    let env = setup(false);
+    predecessor_and_successor(&env);
+    local_branch(&env, "side");
+    for args in [["--after", "T-2"], ["--base-local", "side"]] {
+        let mut a = vec!["task", "start", "T-1"];
+        a.extend(args);
+        let err = env.sr_err(&a);
+        assert!(
+            err.contains("the base is fixed when the worktree is created"),
+            "{err}"
+        );
+    }
+    assert_eq!(task_row(&env, 1).1, "remote");
+}
+
+/// Submits PLAN_MD for build task `T-<n>` from its live planner `dispatch`, then approves it.
+/// `p` is the task's Pipe with the planner already running.
+fn plan_and_approve(env: &Env, p: &mut Pipe, n: u32, dispatch: &str) {
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, PLAN_MD).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    let sha = out.split("sha256 ").nth(1).unwrap()[..64].to_owned();
+    p.ask(dispatch, "Plan r1 ready");
+    env.sr(&[
+        "plan",
+        "approve",
+        &format!("T-{n}"),
+        "--rev",
+        "1",
+        "--sha",
+        &sha[..12],
+    ]);
+}
+
+fn pin_source(env: &Env, dispatch: &str) -> Option<String> {
+    db(env)
+        .query_row(
+            "SELECT base_pin_source FROM attempt WHERE orca_dispatch_id = ?1",
+            [dispatch],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn review_pin_follows_the_predecessor_after_it_moved() {
+    let env = setup(true);
+    env.init();
+    env.sr(&["task", "add", "First", "--kind", "misc"]);
+    env.sr(&[
+        "task",
+        "add",
+        "Second",
+        "--kind",
+        "build",
+        "--brief",
+        "Build the thing.",
+    ]);
+    env.sr(&["task", "start", "T-1"]);
+    let old_tip = commit_in(&wt_of(&env, 1), "one.txt");
+    git(&wt_of(&env, 1), &["push", "-q", "origin", "sr/t-1"]);
+    env.sr(&["task", "start", "T-2", "--after", "T-1"]);
+    let mut p = Pipe::new(&env, "T-2");
+    p.live("ctx_fake2", "term_b");
+    plan_and_approve(&env, &mut p, 2, "ctx_fake2");
+    let mine = p.commit("two.rs");
+    p.done("ctx_fake2", "succeeded", true);
+
+    // The predecessor gains a fix commit after T-2 branched.
+    let new_tip = commit_in(&wt_of(&env, 1), "one-fix.txt");
+    assert_ne!(old_tip, new_tip);
+
+    env.sr(&["task", "advance", "T-2"]);
+    assert_eq!(
+        attempt_pin(&env, "ctx_fake3"),
+        (Some(new_tip.clone()), Some("sr/t-1".into()), Some(true))
+    );
+    assert_eq!(
+        pin_source(&env, "ctx_fake3").as_deref(),
+        Some("predecessor")
+    );
+    let spec = spec_of(&env, 3);
+    assert!(
+        spec.contains(&format!(
+            "the base is `{new_tip}` (local branch `sr/t-1` of T-1 at 20"
+        )),
+        "{spec}"
+    );
+    assert!(spec.contains(", not fetched)"), "{spec}");
+    // The range is this task's own work only.
+    let base_sha: String = db(&env)
+        .query_row(
+            "SELECT base_sha FROM attempt WHERE orca_dispatch_id = 'ctx_fake3'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(base_sha, old_tip);
+    assert!(spec.contains(&format!("diff {old_tip}...{mine}")), "{spec}");
+    // Nothing fetched: the tracking ref is still where the push left it.
+    assert_eq!(
+        git(&env.repo, &["rev-parse", "refs/remotes/origin/sr/t-1"]),
+        old_tip
+    );
+    assert!(db_events(&env, "base_fetch_failed").is_empty());
+    let shown = env.task("T-2");
+    let pins: Vec<&Value> = shown["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| &a["base_pin"])
+        .collect();
+    assert_eq!(pins.last().unwrap()["source"], "predecessor");
+}
+
+/// T-1 (build, started with `--base-local side`) planned, built and done; origin has its own
+/// `side`. Returns the commit `side` was started from.
+fn built_on_a_local_base(env: &Env, p: &mut Pipe) -> String {
+    env.init();
+    let side = local_branch(env, "side");
+    origin_branch(env, "side");
+    planned_and_approved_with(env, p, "merged", &["--base-local", "side"]);
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    side
+}
+
+#[test]
+fn local_base_pin_does_not_fetch_a_same_named_remote_branch() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let side = built_on_a_local_base(&env, &mut p);
+    env.sr(&["task", "advance", "T-1"]);
+    assert_eq!(
+        attempt_pin(&env, "ctx_fake2"),
+        (Some(side.clone()), Some("side".into()), Some(true))
+    );
+    assert_eq!(pin_source(&env, "ctx_fake2").as_deref(), Some("local"));
+    let spec = spec_of(&env, 2);
+    assert!(
+        spec.contains(&format!("the base is `{side}` (local branch `side` at 20")),
+        "{spec}"
+    );
+    assert!(spec.contains(", not fetched)"), "{spec}");
+    assert!(!ref_present(&env, "refs/remotes/origin/side"));
+    assert!(db_events(&env, "base_fetch_failed").is_empty());
+}
+
+#[test]
+fn pin_falls_back_to_start_sha_when_the_local_base_is_gone() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let side = built_on_a_local_base(&env, &mut p);
+    git(&env.repo, &["branch", "-D", "side"]);
+    env.sr(&["task", "advance", "T-1"]);
+    assert_eq!(
+        attempt_pin(&env, "ctx_fake2"),
+        (Some(side.clone()), Some("side".into()), Some(true))
+    );
+    assert_eq!(pin_source(&env, "ctx_fake2").as_deref(), Some("start_sha"));
+    let spec = spec_of(&env, 2);
+    assert!(
+        spec.contains("this task's start commit; its base branch `side` no longer exists"),
+        "{spec}"
+    );
+    let fallback = db_events(&env, "base_pin_fallback");
+    assert_eq!(fallback.len(), 1, "{fallback:?}");
+    assert!(
+        fallback[0].contains("side") && fallback[0].contains(&side),
+        "{fallback:?}"
+    );
+    assert!(!ref_present(&env, "refs/remotes/origin/side"));
+}
+
+/// T-1 landed on main and done; T-2 started from it by `args` and still open.
+fn done_predecessor_with_open_successor(env: &Env, args: &[&str]) {
+    env.init();
+    env.sr(&["task", "add", "First"]);
+    env.sr(&["task", "add", "Second"]);
+    env.sr(&["task", "start", "T-1"]);
+    commit_in(&wt_of(env, 1), "one.txt");
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "succeeded", "liveness": "exited"}]));
+    git(&env.repo, &["merge", "-q", "--ff-only", "sr/t-1"]);
+    let mut start = vec!["task", "start", "T-2"];
+    start.extend_from_slice(args);
+    env.sr(&start);
+    env.sr(&["task", "done", "T-1"]);
+}
+
+#[test]
+fn cleanup_keeps_a_branch_that_is_an_open_tasks_local_base() {
+    let env = setup(false);
+    done_predecessor_with_open_successor(&env, &["--after", "T-1"]);
+    let branch = steps(&env, "branch");
+    assert_eq!(
+        branch,
+        ["skipped: kept sr/t-1: local base of T-2"],
+        "{branch:?}"
+    );
+    assert!(branch_exists(&env, "sr/t-1"));
+    assert!(!wt_of(&env, 1).exists(), "the worktree step is unchanged");
+
+    env.sr(&["task", "cancel", "T-2"]);
+    env.sr(&["task", "cleanup", "T-1"]);
+    assert!(
+        !branch_exists(&env, "sr/t-1"),
+        "{:?}",
+        steps(&env, "branch")
+    );
+    assert!(
+        steps(&env, "branch")
+            .last()
+            .unwrap()
+            .starts_with("taken: deleted sr/t-1")
+    );
+}
+
+#[test]
+fn cleanup_keeps_a_branch_named_by_base_local() {
+    let env = setup(false);
+    done_predecessor_with_open_successor(&env, &["--base-local", "sr/t-1"]);
+    assert_eq!(task_row(&env, 2).2, None);
+    let branch = steps(&env, "branch");
+    assert_eq!(
+        branch,
+        ["skipped: kept sr/t-1: local base of T-2"],
+        "{branch:?}"
+    );
+    assert!(branch_exists(&env, "sr/t-1"));
+}
+
+#[test]
+fn builder_spec_for_a_local_base_says_merge_never_rebase() {
+    let env = setup(false);
+    defaults(&env);
+    env.init();
+    env.sr(&["task", "add", "First", "--kind", "misc"]);
+    env.sr(&[
+        "task",
+        "add",
+        "Second",
+        "--kind",
+        "build",
+        "--brief",
+        "Build the thing.",
+    ]);
+    env.sr(&[
+        "task",
+        "add",
+        "Third",
+        "--kind",
+        "build",
+        "--brief",
+        "Build the other thing.",
+    ]);
+    env.sr(&["task", "start", "T-1"]);
+    commit_in(&wt_of(&env, 1), "one.txt");
+
+    // Each build task: a planner (spec n), done before approval, then the builder (spec n+1).
+    let mut inbox = Vec::new();
+    let mut workers = serde_json::Map::new();
+    let mut spec_no = 1;
+    let mut build_spec = |n: u32, args: &[&str]| -> String {
+        let mut start = vec!["task".to_owned(), "start".to_owned(), format!("T-{n}")];
+        start.extend(args.iter().map(|a| (*a).to_owned()));
+        let refs: Vec<&str> = start.iter().map(String::as_str).collect();
+        env.sr(&refs);
+        spec_no += 1;
+        let dispatch = format!("ctx_fake{spec_no}");
+        let mut p = Pipe::new(&env, &format!("T-{n}"));
+        p.inbox = std::mem::take(&mut inbox);
+        p.workers = std::mem::take(&mut workers);
+        p.live(&dispatch, &format!("term_{n}"));
+        let plan = env.root.join("plan.md");
+        fs::write(&plan, PLAN_MD).unwrap();
+        let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+        let sha = out.split("sha256 ").nth(1).unwrap()[..12].to_owned();
+        p.done(&dispatch, "succeeded", true);
+        env.sr(&[
+            "plan",
+            "approve",
+            &format!("T-{n}"),
+            "--rev",
+            "1",
+            "--sha",
+            &sha,
+        ]);
+        spec_no += 1;
+        inbox = std::mem::take(&mut p.inbox);
+        workers = std::mem::take(&mut p.workers);
+        let spec = spec_of(&env, spec_no);
+        assert!(spec.contains("You are the Overseer builder"), "{spec}");
+        spec
+    };
+    let after = build_spec(2, &["--after", "T-1"]);
+    assert!(after.contains("`git merge sr/t-1`"), "{after}");
+    assert!(after.contains("(the branch of T-1)"), "{after}");
+    assert!(after.contains("Never rebase onto it"), "{after}");
+    let plain = build_spec(3, &[]);
+    assert!(!plain.contains("git merge"), "{plain}");
+    assert!(!plain.contains("Never rebase"), "{plain}");
+}

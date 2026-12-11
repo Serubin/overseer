@@ -24,6 +24,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0013_user_decisions.sql"),
     include_str!("migrations/0014_adjudication.sql"),
     include_str!("migrations/0015_cleanup_hint.sql"),
+    include_str!("migrations/0016_local_base.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -954,6 +955,113 @@ mod tests {
     }
 
     #[test]
+    fn local_base_migration_keeps_old_tasks_remote_and_checks_the_new_columns() {
+        let conn = open_memory_at(15).unwrap();
+        seed(&conn);
+        conn.execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id) VALUES (1, 'ctx_old')",
+            [],
+        )
+        .unwrap();
+        migrate_for_test(&conn).unwrap();
+        let (kind, after): (String, Option<i64>) = conn
+            .query_row("SELECT base_kind, base_task_id FROM task", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((kind.as_str(), after), ("remote", None));
+        let source: Option<String> = conn
+            .query_row("SELECT base_pin_source FROM attempt", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(source, None);
+
+        for sql in [
+            "UPDATE task SET base_kind = 'sideways'",
+            "UPDATE task SET base_task_id = 1",
+            "UPDATE task SET base_kind = 'local', base_task_id = 99",
+        ] {
+            assert!(conn.execute(sql, []).is_err(), "{sql}");
+        }
+        conn.execute(
+            "INSERT INTO task(workspace_id, title, kind, base_kind, base_task_id)
+             VALUES (1, 'u', 'misc', 'local', 1)",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO task(workspace_id, title, kind, base_kind, base_task_id)
+                 VALUES (1, 'v', 'misc', 'remote', 1)",
+                [],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_base_is_fixed_once_the_task_has_a_start_commit() {
+        let conn = open_memory().unwrap();
+        seed(&conn);
+        conn.execute(
+            "UPDATE task SET base = 'main', base_kind = 'remote', start_sha = 'abc' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        for col in ["base = 'x'", "base_kind = 'local'"] {
+            assert!(
+                conn.execute(&format!("UPDATE task SET {col} WHERE id = 1"), [])
+                    .is_err(),
+                "{col}"
+            );
+        }
+        conn.execute(
+            "INSERT INTO task(workspace_id, title, kind) VALUES (1, 'u', 'misc')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute("UPDATE task SET base_task_id = 2 WHERE id = 1", [])
+                .is_err()
+        );
+        // Before a start commit exists, the worktree step may still set all of it.
+        conn.execute(
+            "UPDATE task SET base = 'b', base_kind = 'local', base_task_id = 1, start_sha = 'd'
+             WHERE id = 2",
+            [],
+        )
+        .unwrap();
+        // Other columns stay writable.
+        conn.execute("UPDATE task SET title = 'renamed' WHERE id = 2", [])
+            .unwrap();
+    }
+
+    #[test]
+    fn the_pin_source_is_checked_and_append_only() {
+        let conn = open_memory().unwrap();
+        seed(&conn);
+        for source in ["origin", "no_origin", "local", "predecessor", "start_sha"] {
+            conn.execute(
+                "INSERT INTO attempt(task_id, orca_dispatch_id, base_pin_source)
+                 VALUES (1, ?1, ?1)",
+                [source],
+            )
+            .unwrap();
+        }
+        assert!(
+            conn.execute(
+                "INSERT INTO attempt(task_id, orca_dispatch_id, base_pin_source)
+                 VALUES (1, 'ctx_bad', 'guess')",
+                [],
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute("UPDATE attempt SET base_pin_source = 'local'", [])
+                .is_err()
+        );
+    }
+
+    #[test]
     fn a_revision_request_needs_its_note() {
         let conn = open_memory().unwrap();
         let ev = seed(&conn);
@@ -1074,7 +1182,7 @@ mod tests {
             "the old CHECK refuses the new role"
         );
 
-        migrate_for_test(&conn).unwrap();
+        apply(&conn, 14, MIGRATIONS[13]).unwrap();
         assert_eq!(attempt_schema(&conn), schema, "triggers and indexes");
         assert_eq!(attempt_rows(&conn), rows, "rows");
         let broken: Vec<String> = conn

@@ -56,6 +56,7 @@ pub(crate) fn latest_gate(conn: &Connection, task_id: i64) -> Result<Option<Gate
         .query_row(
             "SELECT v.id, v.attempt_id, a.orca_dispatch_id, v.plan_id, v.head_sha, v.body,
                     a.base_pin_sha, a.base_pin_ref, a.base_pin_local, a.base_pin_at,
+                    a.base_pin_source,
                     (SELECT j.id FROM adjudication j WHERE j.verdict_id = v.id)
              FROM verdict v JOIN attempt a ON a.id = v.attempt_id
              WHERE v.task_id = ?1 AND v.role = 'validator' ORDER BY v.id DESC LIMIT 1",
@@ -69,7 +70,7 @@ pub(crate) fn latest_gate(conn: &Connection, task_id: i64) -> Result<Option<Gate
                     r.get(4)?,
                     r.get(5)?,
                     flow::pin_from_row(r, 6)?,
-                    r.get(10)?,
+                    r.get(11)?,
                 ))
             },
         )
