@@ -162,8 +162,9 @@ pub fn derive(f: &TaskFacts) -> Status {
     if f.open_escalations > 0
         || trailing_failures >= RETRY_BREAKER
         || running.iter().any(|a| a.flagged_failure())
-        || f.stage
-            .is_some_and(|s| s.is_stuck() || matches!(s, Stage::StepInvalid | Stage::GateFailed))
+        || f.stage.is_some_and(|s| {
+            s.is_stuck() || matches!(s, Stage::StepInvalid | Stage::GateFailed | Stage::Pushing)
+        })
     {
         return Status::NeedsAttention;
     }
@@ -174,7 +175,10 @@ pub fn derive(f: &TaskFacts) -> Status {
     {
         return Status::Failed;
     }
-    if !f.open_wait_kinds.is_empty() || (f.assembled && f.stage == Some(Stage::Assembling)) {
+    if !f.open_wait_kinds.is_empty()
+        || (f.assembled && f.stage == Some(Stage::Assembling))
+        || f.stage == Some(Stage::Pushed)
+    {
         return Status::Waiting;
     }
     if running.iter().any(|a| a.role == Role::Builder) {
@@ -748,6 +752,15 @@ mod tests {
         assert_eq!(
             derive(&f(Stage::Ready, true, vec![ended("succeeded")], vec![])),
             Status::Ready
+        );
+        // The push is the user's to finish or merge: an unfinished one needs a rerun.
+        assert_eq!(
+            derive(&f(Stage::Pushing, true, vec![ended("succeeded")], vec![])),
+            Status::NeedsAttention
+        );
+        assert_eq!(
+            derive(&f(Stage::Pushed, true, vec![ended("succeeded")], vec![])),
+            Status::Waiting
         );
         assert_eq!(
             derive(&f(Stage::PlanChanges, true, vec![], vec![])),

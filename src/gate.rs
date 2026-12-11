@@ -11,7 +11,8 @@ use crate::assemble::{self, Complete};
 use crate::config::{self, ConfigRole, Overrides};
 use crate::flow::{self, PinSource, PinnedBase, TaskRow};
 use crate::pipeline::{
-    self, AssemblyFacts, MAX_REPORT_BYTES, MAX_STEPS, PipelineFacts, Role, StackGateFacts, Stage,
+    self, AssemblyFacts, MAX_REPORT_BYTES, MAX_STEPS, PipelineFacts, PushFacts, Role,
+    StackGateFacts, Stage,
 };
 use crate::stack::{self, Stack};
 use crate::status;
@@ -28,7 +29,7 @@ pub const MISE_COMMAND: &str = "mise run check";
 // ---- the gate text ------------------------------------------------------------------------
 
 /// Characters that hide or reorder text: zero-width and bidirectional-format marks.
-fn is_hidden(c: char) -> bool {
+pub(crate) fn is_hidden(c: char) -> bool {
     matches!(
         c,
         '\u{061c}'
@@ -463,7 +464,9 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<StackGateFacts> {
     let members = stack::layer_members(conn, stack.id)?;
     let layer_tasks: Vec<i64> = done.layers.iter().map(|l| l.task).collect();
     let mut waiting_on = Vec::new();
-    if members != layer_tasks {
+    // Once pushed the members are closed and the layers fixed, so they are not checked again.
+    let pushed = stack::is_pushed(conn, stack.id)?;
+    if !pushed && members != layer_tasks {
         for m in members.iter().filter(|m| !layer_tasks.contains(m)) {
             waiting_on.push((*m, format!("is not in assembly {}", done.n)));
         }
@@ -473,13 +476,23 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<StackGateFacts> {
         if waiting_on.is_empty() {
             waiting_on.push((0, format!("the order changed since assembly {}", done.n)));
         }
-    } else {
+    } else if !pushed {
         for l in &done.layers {
             if let Some(why) = member_wait(conn, l.task, &l.source_tip)? {
                 waiting_on.push((l.task, why));
             }
         }
     }
+    let push = conn
+        .query_row(
+            "SELECT pr_numbers IS NOT NULL AND gh_stack_number IS NOT NULL FROM stack_push
+             WHERE stack_id = ?1 AND assembly = ?2 AND branches_pushed_at IS NOT NULL
+             ORDER BY id LIMIT 1",
+            params![stack.id, done.n],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()?
+        .map(|complete| PushFacts { complete });
     Ok(StackGateFacts {
         assembly: Some(AssemblyFacts {
             n: done.n,
@@ -488,6 +501,7 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<StackGateFacts> {
             created_at,
         }),
         waiting_on,
+        push,
     })
 }
 
@@ -696,12 +710,49 @@ pub(crate) fn next_action(
              change the stack; then rerun `sr stack assemble {name}`"
         ),
         Stage::Ready => format!(
-            "stack {name} passed the gate and is ready to push; tell the user. Do not push \
-             layer branches or open PRs by hand"
+            "stack {name} passed the gate: run `sr stack show {name} --push-plan`, show the user \
+             its output verbatim and ask; run `sr stack push {name} --sha <sha shown>` only on a \
+             yes. Do not push layer branches or open PRs by hand"
+        ),
+        Stage::Pushing => format!(
+            "the branches of stack {name} are pushed but its PRs or link are not recorded; rerun \
+             `sr stack push {name} --sha {}`",
+            recorded_sha(conn, t.id)?
+        ),
+        Stage::Pushed => format!(
+            "stack {name} is on GitHub as one stack ({}); the user merges it there, as a stack. \
+             Never open a PR for a member by hand",
+            pushed_summary(conn, t.id)?
         ),
         Stage::StepInvalid => step_invalid_hint(conn, t)?,
         other => return Ok(format!("stage {other}")),
     })
+}
+
+/// The first 12 hex characters of the plan sha the current assembly's push recorded.
+fn recorded_sha(conn: &Connection, task: i64) -> Result<String> {
+    let stack = stack::of_carrier(conn, task)?.context("not a stack task")?;
+    let sha: Option<String> = conn
+        .query_row(
+            "SELECT plan_sha256 FROM stack_push WHERE stack_id = ?1 AND branches_pushed_at IS NOT NULL
+             ORDER BY assembly DESC, id LIMIT 1",
+            params![stack.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(sha.map_or_else(
+        || "<sha>".to_owned(),
+        |s| s[..s.len().min(SHA_PREFIX)].to_owned(),
+    ))
+}
+
+/// `stack #N, PRs #a, #b` for the latest pushed assembly, or what is missing.
+fn pushed_summary(conn: &Connection, task: i64) -> Result<String> {
+    let stack = stack::of_carrier(conn, task)?.context("not a stack task")?;
+    Ok(
+        crate::push::recorded_summary(conn, &stack)?
+            .unwrap_or_else(|| "no PRs recorded".to_owned()),
+    )
 }
 
 fn assembling_reason(facts: &PipelineFacts) -> String {
@@ -818,6 +869,19 @@ pub(crate) fn advance(
         Stage::AwaitingGate | Stage::GateIncomplete => {
             start(ctx, t, facts, &stack, agent, despite_suspect, ov)
         }
+        Stage::Pushing => bail!(
+            "{r}: the branches of stack {name} are pushed but its PRs or link are not recorded; \
+             rerun `sr stack push {name} --sha {}`",
+            recorded_sha(&ctx.conn, t.id)?
+        ),
+        Stage::Pushed => {
+            outln!(
+                "stack {name} is pushed: {}. The user merges it on GitHub, as a stack; there is \
+                 nothing to start.",
+                pushed_summary(&ctx.conn, t.id)?
+            );
+            Ok(())
+        }
         other => bail!("internal: stage {other} is not a gate stage"),
     }
 }
@@ -828,11 +892,14 @@ pub(crate) fn print_ready(ctx: &Ctx, t: &TaskRow) -> Result<()> {
     let done = assemble::latest_complete(&ctx.conn, stack.id)?
         .context("the stack task is ready but has no complete assembly")?;
     outln!(
-        "stack {} passed the gate at top {} (assembly {}): ready to push. Pushing arrives with a \
-         later change; do not push layer branches or open PRs by hand.",
+        "stack {} passed the gate at top {} (assembly {}): ready to push. Show the user `sr stack \
+         show {} --push-plan` verbatim, then `sr stack push {} --sha <sha shown>` on their yes; do \
+         not push layer branches or open PRs by hand.",
         stack.name,
         short(done.top()),
-        done.n
+        done.n,
+        stack.name,
+        stack.name
     );
     for l in crate::adjudicate::ready_lines(&ctx.conn, t.id) {
         outln!("{l}");
@@ -866,8 +933,13 @@ fn start(
     let top = done.top().to_owned();
     let repo = repo_path(&ctx.conn, t.id)?;
 
-    // 1. The assembly is current with git.
-    let members = stack::layer_members(&ctx.conn, stack.id)?;
+    // 1. The assembly is current with git. A pushed stack's members are closed and its layers
+    // fixed, so there is nothing to compare.
+    let members = if stack::is_pushed(&ctx.conn, stack.id)? {
+        Vec::new()
+    } else {
+        stack::layer_members(&ctx.conn, stack.id)?
+    };
     let mut problems = Vec::new();
     for (i, id) in members.iter().enumerate() {
         match assemble::check_member(ctx, &repo, *id, i + 1, members.len())? {

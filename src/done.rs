@@ -93,6 +93,8 @@ pub struct Gate {
     deadline: Option<Instant>,
     /// A doc task's gate (D-18): met only at this commit, whatever the repo's rule.
     unchanged: Option<String>,
+    /// A stacked member's gate: met while its pushed layer still holds the tip.
+    stacked: Option<Stacked>,
     /// Offline (list hint): read refs as last fetched, never fetch or ask gh; `Some` holds the
     /// PR recorded for the task, which is all the `pr` rule may go by.
     offline: Option<Option<String>>,
@@ -105,6 +107,34 @@ pub struct Gate {
     spr: RefCell<HashMap<String, Result<Vec<Pr>, PrError>>>,
     /// The commits of a tip and their spr PRs, by tip.
     prs: RefCell<HashMap<String, CommitLookup>>,
+}
+
+/// A layer member's pushed layer: what its gate tests against.
+struct Stacked {
+    layer: crate::assemble::LayerRow,
+    pushed_sha: String,
+}
+
+/// The sha `refs/heads/<branch>` is at on origin (`git ls-remote`), or `None` when it is absent.
+pub(crate) fn origin_branch_sha(
+    repo: &Path,
+    branch: &str,
+    deadline: Option<Instant>,
+) -> Result<Option<String>> {
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + std::time::Duration::from_secs(60));
+    let (ok, out, err) = git::run_by(
+        repo,
+        &["ls-remote", "origin", &format!("refs/heads/{branch}")],
+        Some(deadline),
+    )?;
+    if !ok {
+        bail!("git ls-remote origin failed: {err}");
+    }
+    Ok(out
+        .lines()
+        .find_map(|l| l.split_once('\t'))
+        .filter(|(_, r)| *r == format!("refs/heads/{branch}"))
+        .map(|(sha, _)| sha.to_owned()))
 }
 
 /// The commits of a tip with their spr PRs, or why they could not be looked up.
@@ -245,6 +275,7 @@ impl Gate {
             shared,
             deadline,
             unchanged: None,
+            stacked: None,
             offline: None,
             trunk_ref: OnceCell::new(),
             remote_ref: OnceCell::new(),
@@ -259,6 +290,32 @@ impl Gate {
     pub fn unchanged(repo: &Path, branch: &str, start: &str) -> Self {
         let mut g = Gate::new(repo, DoneWhen::Merged, "", false, branch, Vec::new(), None);
         g.unchanged = Some(start.to_owned());
+        g
+    }
+
+    /// The gate of a layer member of a pushed stack (T-149, section 6): its work is in `layer`
+    /// (replaying assembly's merge from the recorded merge base) and `layer.branch` is on origin
+    /// at `pushed_sha`.
+    pub fn stacked_member(
+        repo: &Path,
+        layer: crate::assemble::LayerRow,
+        pushed_sha: &str,
+        deadline: Option<Instant>,
+    ) -> Self {
+        let branch = layer.branch.clone();
+        let mut g = Gate::new(
+            repo,
+            DoneWhen::Merged,
+            "",
+            true,
+            &branch,
+            Vec::new(),
+            deadline,
+        );
+        g.stacked = Some(Stacked {
+            layer,
+            pushed_sha: pushed_sha.to_owned(),
+        });
         g
     }
 
@@ -277,6 +334,8 @@ impl Gate {
     pub fn rule_name(&self) -> &'static str {
         if self.unchanged.is_some() {
             "unchanged"
+        } else if self.stacked.is_some() {
+            "stacked"
         } else {
             self.done_when.as_str()
         }
@@ -322,6 +381,9 @@ impl Gate {
         if let Some(start) = &self.unchanged {
             return self.at_start(tip, start);
         }
+        if let Some(s) = &self.stacked {
+            return self.in_pushed_layer(tip, s);
+        }
         let primary = match self.done_when {
             DoneWhen::Merged => return self.landed(tip),
             DoneWhen::Pushed => self.on_remote(tip)?,
@@ -352,6 +414,53 @@ impl Gate {
             (Ok(Verdict::Unmet(l)), Verdict::Unmet(p)) => Ok(Verdict::Unmet(format!("{p}; {l}"))),
             (_, primary) => Ok(primary),
         }
+    }
+
+    /// Whether the layer holds `tip` and origin has the layer at the sha sr pushed.
+    fn in_pushed_layer(&self, tip: &str, s: &Stacked) -> Result<Verdict> {
+        let tip = raw_commit(&self.repo, tip)?;
+        let short = |sha: &str| sha[..sha.len().min(10)].to_owned();
+        if !crate::assemble::layer_holds(&self.repo, &s.layer, &tip)? {
+            return Ok(Verdict::Unmet(format!(
+                "{} is not what layer {} was assembled from (the member moved after assembly)",
+                short(&tip),
+                s.layer.branch
+            )));
+        }
+        let on_origin = match self.offline {
+            Some(_) => {
+                let tracking = format!("refs/remotes/origin/{}", s.layer.branch);
+                git::run(
+                    &self.repo,
+                    &[
+                        "--no-replace-objects",
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        &tracking,
+                    ],
+                )
+                .ok()
+            }
+            None => match origin_branch_sha(&self.repo, &s.layer.branch, self.deadline) {
+                Ok(sha) => sha,
+                Err(e) => return Ok(Verdict::Unknown(format!("{e:#}"))),
+            },
+        };
+        Ok(match on_origin {
+            Some(sha) if sha == s.pushed_sha => Verdict::Met(format!(
+                "its work is in {}, which origin has at {}",
+                s.layer.branch,
+                short(&sha)
+            )),
+            Some(sha) => Verdict::Unmet(format!(
+                "origin has {} at {}, not the pushed {}",
+                s.layer.branch,
+                short(&sha),
+                short(&s.pushed_sha)
+            )),
+            None => Verdict::Unmet(format!("origin has no branch {}", s.layer.branch)),
+        })
     }
 
     fn at_start(&self, tip: &str, start: &str) -> Result<Verdict> {
@@ -798,14 +907,14 @@ fn spr_branch(repo: &Path, trunk: &str) -> String {
     named().unwrap_or_else(|| trunk.to_owned())
 }
 
-fn gh_bin() -> std::ffi::OsString {
+pub(crate) fn gh_bin() -> std::ffi::OsString {
     std::env::var_os("SR_GH").unwrap_or_else(|| "gh".into())
 }
 
 /// Origin as `host/owner/repo` for `gh --repo`, so gh never picks another remote such as a
 /// fork's `upstream`. A single candidate (see [`gh_candidates`]) is used as is; when they
 /// disagree, see [`first_known`].
-fn origin_gh_repo(repo: &Path, deadline: Option<Instant>) -> Result<String> {
+pub(crate) fn origin_gh_repo(repo: &Path, deadline: Option<Instant>) -> Result<String> {
     let raw = git::run(repo, &["config", "--get", "remote.origin.url"]).ok();
     let cands = gh_candidates([git::origin_url(repo), raw], |h| ssh_hostname(h, deadline))?;
     match cands.as_slice() {
@@ -932,7 +1041,7 @@ fn ssh_hostname(host: &str, deadline: Option<Instant>) -> Result<Option<String>>
 }
 
 /// The hosts gh is logged in to (`gh auth status --json hosts`).
-fn gh_hosts(deadline: Option<Instant>) -> Result<Vec<String>> {
+pub(crate) fn gh_hosts(deadline: Option<Instant>) -> Result<Vec<String>> {
     let mut cmd = Command::new(gh_bin());
     cmd.env("GH_PROMPT_DISABLED", "1")
         .args(["auth", "status", "--json", "hosts", "--no-refresh"]);

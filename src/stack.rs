@@ -1308,6 +1308,9 @@ struct MemberJson {
     base_is_predecessor: Option<bool>,
     tip: Option<String>,
     layer_branch: String,
+    /// The layer's PR, once the stack is pushed.
+    pr_number: Option<i64>,
+    pr_url: Option<String>,
     fixes: Vec<FixJson>,
 }
 
@@ -1323,6 +1326,9 @@ struct ShowJson {
     /// The latest complete assembly; `None` until one completes.
     assembly: Option<assemble::AssemblyJson>,
     pushed: bool,
+    /// The assembly of the latest push, and the GitHub stack it made; from the database.
+    pushed_assembly: Option<i64>,
+    gh_stack_number: Option<i64>,
     members: Vec<MemberJson>,
 }
 
@@ -1381,6 +1387,8 @@ pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> R
     let assembled = complete.is_some();
     let pushed = is_pushed(&ctx.conn, stack.id)?;
     let layers = layer_members(&ctx.conn, stack.id)?;
+    let push_rows = crate::push::push_rows(&ctx.conn, stack.id)?;
+    let last_push = push_rows.iter().rev().find(|r| r.pushed_at.is_some());
     let mut members = Vec::new();
     for (i, task) in layers.iter().enumerate() {
         let position = i as i64 + 1;
@@ -1391,6 +1399,17 @@ pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> R
             Some(p) => row.base_kind == "local" && row.base_task_id == Some(p),
             None => row.base_kind == "remote" && row.base == stack.trunk,
         });
+        let pr_number = last_push
+            .and_then(|r| r.prs.as_ref())
+            .and_then(|p| p.get(i))
+            .copied();
+        let pr_url: Option<String> = ctx.conn.query_row(
+            "SELECT pr_url FROM task WHERE id = ?1",
+            params![task],
+            |r| r.get(0),
+        )?;
+        let pr_url =
+            pr_url.filter(|u| pr_number.is_some_and(|n| u.ends_with(&format!("/pull/{n}"))));
         let facts = status::load_facts(&ctx.conn, *task)?;
         let tip = row
             .branch
@@ -1436,6 +1455,8 @@ pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> R
             base_is_predecessor,
             tip,
             layer_branch: layer_branch(stack.id, &stack.name, position, *task),
+            pr_number,
+            pr_url,
             fixes,
         });
     }
@@ -1449,6 +1470,8 @@ pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> R
         assembled,
         assembly: complete.as_ref().map(assemble::AssemblyJson::from),
         pushed,
+        pushed_assembly: last_push.map(|r| r.assembly),
+        gh_stack_number: last_push.and_then(|r| r.gh_stack),
         members,
     };
     if json {
@@ -1467,6 +1490,13 @@ pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> R
         doc.stack_task,
         doc.state,
     );
+    if let Some(a) = doc.pushed_assembly {
+        outln!(
+            "pushed: assembly {a}, GitHub stack {}",
+            doc.gh_stack_number
+                .map_or_else(|| "not recorded yet".to_owned(), |n| format!("#{n}"))
+        );
+    }
     if doc.members.is_empty() {
         outln!(
             "no members; add tasks with `sr stack add {} T-n...`",
@@ -1499,6 +1529,14 @@ pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> R
             m.layer_branch,
             flag
         );
+        if let Some(n) = m.pr_number {
+            outln!(
+                "     PR #{n}{}",
+                m.pr_url
+                    .as_deref()
+                    .map_or_else(String::new, |u| format!(" {u}"))
+            );
+        }
         for f in &m.fixes {
             outln!(
                 "     fix {} (#{})  {}  {}",

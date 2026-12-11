@@ -978,7 +978,9 @@ fn amend_refusal(t: &TaskRow, stage: Option<Stage>, plan: Option<&PlanRow>) -> O
             | Stage::AwaitingGate
             | Stage::Gating
             | Stage::GateFailed
-            | Stage::GateIncomplete,
+            | Stage::GateIncomplete
+            | Stage::Pushing
+            | Stage::Pushed,
         ) => "a stack gate's VALIDATION is generated from the gate text".to_owned(),
         None => format!("it has no pipeline step to take; `sr task show {r}` says why"),
     };
@@ -1658,7 +1660,7 @@ pub(crate) fn advance(
     if st == Status::Waiting
         && !matches!(
             stage,
-            Stage::PlanApproval | Stage::Assembling | Stage::GateApproval
+            Stage::PlanApproval | Stage::Assembling | Stage::GateApproval | Stage::Pushed
         )
     {
         bail!(
@@ -1701,9 +1703,9 @@ pub(crate) fn advance(
         | Stage::AwaitingGate
         | Stage::Gating
         | Stage::GateFailed
-        | Stage::GateIncomplete => {
-            crate::gate::advance(ctx, t, &facts, stage, agent, despite_suspect, ov)
-        }
+        | Stage::GateIncomplete
+        | Stage::Pushing
+        | Stage::Pushed => crate::gate::advance(ctx, t, &facts, stage, agent, despite_suspect, ov),
         Stage::Adjudicating if t.kind == "stack" => {
             crate::gate::advance(ctx, t, &facts, stage, agent, despite_suspect, ov)
         }
@@ -3668,7 +3670,9 @@ pub(crate) fn next_action(
         | Stage::AwaitingGate
         | Stage::Gating
         | Stage::GateFailed
-        | Stage::GateIncomplete => crate::gate::next_action(conn, t, facts, stage)?,
+        | Stage::GateIncomplete
+        | Stage::Pushing
+        | Stage::Pushed => crate::gate::next_action(conn, t, facts, stage)?,
     })
 }
 

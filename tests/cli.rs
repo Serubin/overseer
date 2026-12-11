@@ -15356,8 +15356,8 @@ fn drive_build(
     task: u32,
     first: u32,
     start: &[&str],
-    file: &str,
-    text: &str,
+    (file, text): (&str, &str),
+    message: Option<&str>,
 ) {
     let t = format!("T-{task}");
     p.wt = wt_of(env, task);
@@ -15376,7 +15376,12 @@ fn drive_build(
     git(&p.wt, &["add", file]);
     git(
         &p.wt,
-        &["commit", "-q", "-m", &format!("feat: Add {file} for {t}")],
+        &[
+            "commit",
+            "-q",
+            "-m",
+            &message.map_or_else(|| format!("feat: Add {file} for {t}"), str::to_owned),
+        ],
     );
     p.done(&d(0), "succeeded", true);
     env.sr(&["task", "advance", &t]);
@@ -15397,6 +15402,17 @@ fn drive_build(
 /// Two build members T-1 and T-2 of stack `s` (stack task T-3) at awaiting_assembly; T-2 started
 /// with `start_two`.
 fn build_stack(env: &Env, p: &mut Pipe, start_two: &[&str], files: [(&str, &str); 2]) {
+    build_stack_with_message(env, p, start_two, files, None);
+}
+
+/// `build_stack`, with `message` as T-1's commit message when given.
+fn build_stack_with_message(
+    env: &Env,
+    p: &mut Pipe,
+    start_two: &[&str],
+    files: [(&str, &str); 2],
+    message: Option<&str>,
+) {
     env.init();
     give_identity(env);
     give_gate(env);
@@ -15412,8 +15428,8 @@ fn build_stack(env: &Env, p: &mut Pipe, start_two: &[&str], files: [(&str, &str)
         ]);
     }
     env.sr(&["stack", "add", "s", "T-1", "T-2"]);
-    drive_build(env, p, 1, 1, &[], files[0].0, files[0].1);
-    drive_build(env, p, 2, 4, start_two, files[1].0, files[1].1);
+    drive_build(env, p, 1, 1, &[], files[0], message);
+    drive_build(env, p, 2, 4, start_two, files[1], None);
 }
 
 #[test]
@@ -17214,5 +17230,972 @@ fn stack_gate_send_back_attaches_the_gate_report() {
     assert!(
         report.contains("STOP-MARKER") && !report.contains("GATE-BOOM"),
         "{report}"
+    );
+}
+
+// ---- push a stack as one GitHub stack (T-159) -----------------------------------------------
+
+/// A stateful fake `gh` for `sr stack push`: pointed at by `SR_GH` in these tests only. It logs
+/// every call to `gh.log` and keeps PRs and the stack under `$FAKE_DIR/ghs/`. The bare
+/// `origin.git` is the real remote, so heads are read from it.
+const FAKE_GH_STACK: &str = r#"#!/bin/sh
+printf 'gh %s\n' "$*" >> "$FAKE_DIR/gh.log"
+S="$FAKE_DIR/ghs"
+mkdir -p "$S"
+esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | awk 'BEGIN{ORS=""} NR>1{print "\\n"} {print}'; }
+case "$1 $2" in
+"auth status")
+  if [ -f "$S/hosts.json" ]; then cat "$S/hosts.json"; else echo '{"hosts":{"github.example":[]}}'; fi
+  exit 0 ;;
+"extension list")
+  [ -f "$S/no_ext" ] || printf 'gh stack\tgithub/gh-stack\tv0.1.0\n'
+  exit 0 ;;
+esac
+if [ "$1" = api ]; then
+  for a in "$@"; do ep=$a; done
+  case "$ep" in
+  */stacks)
+    if [ -f "$S/no_stacks" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
+    echo '[]'; exit 0 ;;
+  */pulls/*)
+    n=${ep##*/}
+    [ -f "$S/pr_$n.head" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    head=$(cat "$S/pr_$n.head"); base=$(cat "$S/pr_$n.base")
+    sha=$(git --git-dir="$FAKE_DIR/origin.git" rev-parse "refs/heads/$head" 2>/dev/null)
+    stack=null
+    if [ -f "$S/stack" ]; then
+      size=0; mine=0
+      for x in $(cat "$S/stack"); do size=$((size+1)); [ "$x" = "$n" ] && mine=$size; done
+      [ "$mine" -gt 0 ] && stack="{\"number\":7,\"position\":$mine,\"size\":$size}"
+    fi
+    printf '{"number":%s,"base":{"ref":"%s"},"head":{"sha":"%s"},"stack":%s}\n' "$n" "$base" "$sha" "$stack"
+    exit 0 ;;
+  esac
+fi
+if [ "$1 $2" = "pr list" ]; then
+  head=""
+  for a in "$@"; do case "$a" in --head=*) head=${a#--head=} ;; esac; done
+  out=""
+  for f in "$S"/pr_*.head; do
+    [ -f "$f" ] || continue
+    [ "$(cat "$f")" = "$head" ] || continue
+    n=${f##*/pr_}; n=${n%.head}
+    sha=$(git --git-dir="$FAKE_DIR/origin.git" rev-parse "refs/heads/$head" 2>/dev/null)
+    item=$(printf '{"number":%s,"state":"%s","url":"https://github.example/acme/widgets/pull/%s","baseRefName":"%s","headRefOid":"%s","title":"%s","body":"%s","isCrossRepository":false}' "$n" "$(cat "$S/pr_$n.state")" "$n" "$(cat "$S/pr_$n.base")" "$sha" "$(esc "$(cat "$S/pr_$n.title")")" "$(esc "$(cat "$S/pr_$n.body")")")
+    out="${out:+$out,}$item"
+  done
+  printf '%s\n' "[$out]"; exit 0
+fi
+if [ "$1 $2" = "pr create" ]; then
+  for a in "$@"; do case "$a" in
+    --head=*) head=${a#--head=} ;;
+    --base=*) base=${a#--base=} ;;
+    --title=*) title=${a#--title=} ;;
+    --body-file=*) bf=${a#--body-file=} ;;
+  esac; done
+  count=$(cat "$S/count" 2>/dev/null || echo 0)
+  k=$((count+1))
+  if [ -f "$S/fail_create_$k" ]; then echo "gh: HTTP 500" >&2; exit 1; fi
+  n=$((100+k))
+  printf '%s' "$head" > "$S/pr_$n.head"
+  printf '%s' "$base" > "$S/pr_$n.base"
+  printf '%s' "$title" > "$S/pr_$n.title"
+  cp "$bf" "$S/pr_$n.body"
+  printf OPEN > "$S/pr_$n.state"
+  echo $k > "$S/count"
+  echo "https://github.example/acme/widgets/pull/$n"
+  exit 0
+fi
+if [ "$1 $2" = "stack link" ]; then
+  shift 2
+  nums=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --remote|--base) shift 2; continue ;;
+      https://*) nums="$nums ${1##*/}" ;;
+      *) echo "$1" >> "$S/link_branch_args" ;;
+    esac
+    shift
+  done
+  echo "GH_REPO=$GH_REPO" > "$S/link_env"
+  if [ -f "$S/link_misorder" ]; then rev=""; for x in $nums; do rev="$x $rev"; done; nums=$rev; fi
+  echo $nums > "$S/stack"
+  exit 0
+fi
+echo "fake gh: unexpected: $*" >&2; exit 2
+"#;
+
+fn install_gh_stack(env: &Env) {
+    let bin = env.root.join("gh-stack");
+    fs::write(&bin, FAKE_GH_STACK).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(env.root.join("ghs")).unwrap();
+}
+
+fn gh_sr(env: &Env, args: &[&str]) -> Output {
+    gh_sr_with(env, args, &[])
+}
+
+fn gh_sr_with(env: &Env, args: &[&str], extra: &[(&str, &str)]) -> Output {
+    let gh = env.root.join("gh-stack");
+    let mut vars = vec![("SR_GH", gh.to_str().unwrap())];
+    vars.extend_from_slice(extra);
+    env.sr_in(&env.repo, args, &vars)
+}
+
+fn ghs(env: &Env, file: &str) -> String {
+    fs::read_to_string(env.root.join("ghs").join(file)).unwrap_or_default()
+}
+
+fn gh_log(env: &Env) -> String {
+    fs::read_to_string(env.root.join("gh.log")).unwrap_or_default()
+}
+
+/// The `gh` calls that write to GitHub.
+fn gh_writes(env: &Env) -> Vec<String> {
+    gh_log(env)
+        .lines()
+        .filter(|l| l.starts_with("gh pr create") || l.starts_with("gh stack "))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Stack `s` (T-1, T-2, stack task T-3) assembled, gated and `ready`; the stateful gh is
+/// installed. Dispatches 1 to 7 are used.
+fn ready_stack(env: &Env) -> Pipe<'_> {
+    install_gh_stack(env);
+    let mut p = Pipe::new(env, "T-1");
+    approved_build_stack(env, &mut p);
+    env.sr(&["task", "advance", "T-3"]);
+    p.live("ctx_fake7", "term_v");
+    ok(&p.submit("validate", "ctx_fake7", PASS_ONE));
+    p.done("ctx_fake7", "succeeded", false);
+    assert_eq!(stage_of(env, "T-3"), "ready");
+    p
+}
+
+/// `(plan text without the sha line, sha256)` from `sr stack show s --push-plan`.
+fn push_plan(env: &Env) -> (String, String) {
+    let out = gh_sr(env, &["stack", "show", "s", "--push-plan"]);
+    let out = ok(&out);
+    let (text, last) = out.trim_end().rsplit_once('\n').unwrap();
+    let sha = last.strip_prefix("sha256 ").unwrap().to_owned();
+    (format!("{text}\n"), sha)
+}
+
+fn push_with(env: &Env, sha: &str) -> Output {
+    gh_sr(env, &["stack", "push", "s", "--sha", &sha[..12]])
+}
+
+/// `(branch, sha)` of every branch under `sr/stack` on origin.
+fn origin_layers(env: &Env) -> Vec<(String, String)> {
+    git(
+        &env.root.join("origin.git"),
+        &[
+            "for-each-ref",
+            "--format=%(refname:short) %(objectname)",
+            "refs/heads/sr/stack",
+        ],
+    )
+    .lines()
+    .filter_map(|l| l.split_once(' '))
+    .map(|(b, s)| (b.to_owned(), s.to_owned()))
+    .collect()
+}
+
+fn push_rows_count(env: &Env) -> i64 {
+    db(env)
+        .query_row("SELECT count(*) FROM stack_push", [], |r| r.get(0))
+        .unwrap()
+}
+
+type PushRowDb = (i64, bool, Option<String>, Option<i64>);
+
+/// `(assembly, branches pushed, pr_numbers, gh_stack_number)` of every push row.
+fn push_rows_db(env: &Env) -> Vec<PushRowDb> {
+    db(env)
+        .prepare(
+            "SELECT assembly, branches_pushed_at IS NOT NULL, pr_numbers, gh_stack_number
+             FROM stack_push ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn layer1() -> String {
+    layer_branch(1, "s", 1, 1)
+}
+
+fn layer2() -> String {
+    layer_branch(1, "s", 2, 2)
+}
+
+/// Nothing left the machine and nothing was recorded.
+fn assert_untouched(env: &Env, what: &str) {
+    assert!(origin_layers(env).is_empty(), "{what}: origin has layers");
+    assert_eq!(push_rows_count(env), 0, "{what}: a push row exists");
+    assert!(gh_writes(env).is_empty(), "{what}: {:?}", gh_writes(env));
+}
+
+#[test]
+fn stack_push_plan_prints_layers_and_a_stable_sha() {
+    let env = setup(true);
+    let _p = ready_stack(&env);
+    let (text, sha) = push_plan(&env);
+    let (l1, l2) = (top_layer(&env, 1, "s", 1, 1), top_layer(&env, 1, "s", 2, 2));
+    assert!(
+        text.starts_with(&format!(
+            "sr push plan for stack s (s1), assembly 1\nrepo: github.example/acme/widgets   \
+             trunk: main   kind: first push\nPRs open: ready (not draft)\n\nlayer 1 of 2: {}\n  \
+             commit: {l1}\n  PR base: main\n  title: feat: Add one.txt for T-1\n  body:\n  \
+             | sr-task: T-1\n  |\n  | Layer 1 of 2 of stack s\n\nlayer 2 of 2: {}\n  commit: \
+             {l2}\n  PR base: {}\n  title: feat: Add two.txt for T-2\n",
+            layer1(),
+            layer2(),
+            layer1()
+        )),
+        "{text}"
+    );
+    assert_eq!(sha, sr::sha256::hex(text.as_bytes()));
+    assert_eq!(push_plan(&env), (text, sha), "stable across calls");
+    // It writes nothing and sends nothing.
+    assert_untouched(&env, "plan");
+    assert!(
+        gh_sr(&env, &["stack", "show", "s", "--push-plan", "--json"])
+            .status
+            .code()
+            != Some(0)
+    );
+}
+
+#[test]
+fn stack_push_first_push_creates_branches_prs_and_links_one_stack() {
+    let env = setup(true);
+    let _p = ready_stack(&env);
+    let (_, sha) = push_plan(&env);
+    let out = ok(&push_with(&env, &sha));
+    assert!(
+        out.contains("stack s is pushed as GitHub stack #7 (assembly 1)")
+            && out.contains("https://github.example/acme/widgets/pull/101")
+            && out.contains("https://github.example/acme/widgets/pull/102"),
+        "{out}"
+    );
+    let (l1, l2) = (top_layer(&env, 1, "s", 1, 1), top_layer(&env, 1, "s", 2, 2));
+    assert_eq!(
+        origin_layers(&env),
+        vec![(layer1(), l1.clone()), (layer2(), l2.clone())]
+    );
+    // PR bases chain trunk -> layer 1; titles and bodies are the approved ones.
+    assert_eq!(ghs(&env, "pr_101.base"), "main");
+    assert_eq!(ghs(&env, "pr_102.base"), layer1());
+    assert_eq!(ghs(&env, "pr_101.head"), layer1());
+    assert_eq!(ghs(&env, "pr_101.title"), "feat: Add one.txt for T-1");
+    assert_eq!(
+        ghs(&env, "pr_101.body"),
+        "sr-task: T-1\n\nLayer 1 of 2 of stack s"
+    );
+    assert_eq!(
+        ghs(&env, "pr_102.body"),
+        "sr-task: T-2\n\nLayer 2 of 2 of stack s"
+    );
+    // One link call, by URL, in order, with the trunk as base, aimed at origin's repo.
+    let links: Vec<String> = gh_log(&env)
+        .lines()
+        .filter(|l| l.starts_with("gh stack link"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        links,
+        vec![
+            "gh stack link --remote origin --base main \
+             https://github.example/acme/widgets/pull/101 \
+             https://github.example/acme/widgets/pull/102"
+        ]
+    );
+    assert_eq!(
+        ghs(&env, "link_env").trim(),
+        "GH_REPO=github.example/acme/widgets"
+    );
+    assert_eq!(ghs(&env, "link_branch_args"), "");
+    // Nothing else was written to GitHub.
+    let log = gh_log(&env);
+    for banned in [
+        "--draft",
+        "--reviewer",
+        "--assignee",
+        "--label",
+        "stack rebase",
+        "stack push",
+        "stack sync",
+        "stack submit",
+        "stack modify",
+        "stack init",
+        "stack add",
+    ] {
+        assert!(!log.contains(banned), "{banned}: {log}");
+    }
+    // The row is complete and the stage says so.
+    assert_eq!(
+        push_rows_db(&env),
+        vec![(1, true, Some("[101,102]".to_owned()), Some(7))]
+    );
+    let shas: String = db(&env)
+        .query_row("SELECT pushed_shas FROM stack_push", [], |r| r.get(0))
+        .unwrap();
+    let shas: Value = serde_json::from_str(&shas).unwrap();
+    assert_eq!(shas[layer1()], json!(l1));
+    assert_eq!(shas[layer2()], json!(l2));
+    assert_eq!(stage_of(&env, "T-3"), "pushed");
+    assert_eq!(status_of(&env, "T-3"), "waiting");
+    let adv = env.sr(&["task", "advance", "T-3"]);
+    assert!(
+        adv.contains("stack #7, PRs #101, #102") && adv.contains("nothing to start"),
+        "{adv}"
+    );
+    let shown: Value = serde_json::from_str(&env.sr(&["stack", "show", "s", "--json"])).unwrap();
+    assert_eq!(shown["pushed_assembly"], 1);
+    assert_eq!(shown["gh_stack_number"], 7);
+    assert_eq!(shown["members"][1]["pr_number"], 102);
+    assert_eq!(
+        events_of(&env, "T-3", "stack_pushed"),
+        vec!["assembly 1: stack #7, PRs #101, #102"]
+    );
+    assert_eq!(events_of(&env, "T-3", "stack_pr_opened").len(), 2);
+    assert_eq!(events_of(&env, "T-3", "stack_push_approved").len(), 1);
+    assert_eq!(events_of(&env, "T-3", "stack_branches_pushed").len(), 1);
+}
+
+#[test]
+fn stack_push_refuses_a_wrong_or_short_sha_and_writes_nothing() {
+    let env = setup(true);
+    let _p = ready_stack(&env);
+    let (_, sha) = push_plan(&env);
+    let short = &sha[..11];
+    let wrong = "0".repeat(12);
+    for (what, given, expect) in [
+        ("short", short, "at least 12 hex"),
+        ("not hex", "zzzzzzzzzzzz", "at least 12 hex"),
+        (
+            "wrong",
+            wrong.as_str(),
+            "does not match the current push plan",
+        ),
+    ] {
+        let err = refused(&gh_sr(&env, &["stack", "push", "s", "--sha", given]));
+        assert!(err.contains(expect), "{what}: {err}");
+        assert_untouched(&env, what);
+    }
+    // The wrong sha names the right one, so the coordinator shows the plan again.
+    let err = refused(&gh_sr(&env, &["stack", "push", "s", "--sha", &wrong]));
+    assert!(err.contains(&sha), "{err}");
+}
+
+#[test]
+fn stack_push_refused_from_a_worker() {
+    let env = setup(true);
+    let _p = ready_stack(&env);
+    let (_, sha) = push_plan(&env);
+    let err = refused(&gh_sr_with(
+        &env,
+        &["stack", "push", "s", "--sha", &sha[..12]],
+        &[("SR_TASK", "T-1")],
+    ));
+    assert!(
+        err.contains("sr stack push") && err.contains("SR_TASK=T-1"),
+        "{err}"
+    );
+    assert_untouched(&env, "worker");
+    // The plan is a read, open to a worker.
+    ok(&gh_sr_with(
+        &env,
+        &["stack", "show", "s", "--push-plan"],
+        &[("SR_TASK", "T-1")],
+    ));
+}
+
+#[test]
+fn stack_push_refuses_before_the_gate_passes() {
+    let env = setup(true);
+    install_gh_stack(&env);
+    let mut p = Pipe::new(&env, "T-1");
+    approved_build_stack(&env, &mut p);
+    assert_eq!(stage_of(&env, "T-3"), "awaiting_gate");
+    let out = gh_sr(&env, &["stack", "show", "s", "--push-plan"]);
+    let text = ok(&out);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("awaiting_gate"),
+        "a note says the push will refuse"
+    );
+    let sha = text.trim_end().rsplit_once("sha256 ").unwrap().1.to_owned();
+    let err = refused(&push_with(&env, &sha));
+    assert!(
+        err.contains("not ready to push")
+            && err.contains("awaiting_gate")
+            && err.contains("sr task show T-3"),
+        "{err}"
+    );
+    assert_untouched(&env, "gate");
+}
+
+#[test]
+fn stack_push_preconditions_stop_before_anything_leaves() {
+    let env = setup(true);
+    let _p = ready_stack(&env);
+    let (_, sha) = push_plan(&env);
+
+    // gh is logged in to another host only.
+    fs::write(
+        env.root.join("ghs/hosts.json"),
+        r#"{"hosts":{"other.example":[]}}"#,
+    )
+    .unwrap();
+    let err = refused(&push_with(&env, &sha));
+    assert!(
+        err.contains("gh is not logged in to github.example"),
+        "{err}"
+    );
+    assert_untouched(&env, "not logged in");
+    fs::remove_file(env.root.join("ghs/hosts.json")).unwrap();
+
+    // The Stacks API answers 404.
+    fs::write(env.root.join("ghs/no_stacks"), "").unwrap();
+    let err = refused(&push_with(&env, &sha));
+    assert!(
+        err.contains("stacked pull requests are not available for github.example/acme/widgets"),
+        "{err}"
+    );
+    assert_untouched(&env, "no stacks api");
+    fs::remove_file(env.root.join("ghs/no_stacks")).unwrap();
+
+    // gh-stack is not installed.
+    fs::write(env.root.join("ghs/no_ext"), "").unwrap();
+    let err = refused(&push_with(&env, &sha));
+    assert!(
+        err.contains("gh extension install github/gh-stack"),
+        "{err}"
+    );
+    assert_untouched(&env, "no extension");
+    fs::remove_file(env.root.join("ghs/no_ext")).unwrap();
+
+    // No origin.
+    git(&env.repo, &["remote", "remove", "origin"]);
+    let err = refused(&push_with(&env, &sha));
+    assert!(err.contains("no origin remote"), "{err}");
+    assert!(gh_writes(&env).is_empty());
+    assert_eq!(push_rows_count(&env), 0);
+}
+
+#[test]
+fn stack_push_existing_remote_branch_stops_the_first_push() {
+    let env = setup(true);
+    let _p = ready_stack(&env);
+    let (_, sha) = push_plan(&env);
+    // Any branch under the stack's prefix stops it, layer or not.
+    let extra = "sr/stack/s1-s/9-extra";
+    git(
+        &env.repo,
+        &["push", "-q", "origin", &format!("main:refs/heads/{extra}")],
+    );
+    let main = rev(&env, "main");
+    let err = refused(&push_with(&env, &sha));
+    assert!(
+        err.contains("origin is not in the state this push expects")
+            && err.contains(extra)
+            && err.contains(&main),
+        "{err}"
+    );
+    assert_eq!(origin_layers(&env), vec![(extra.to_owned(), main.clone())]);
+    assert_eq!(push_rows_count(&env), 0);
+    git(
+        &env.repo,
+        &["push", "-q", "origin", &format!(":refs/heads/{extra}")],
+    );
+    // A layer branch someone else made, at another sha, is never moved.
+    git(
+        &env.repo,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("main:refs/heads/{}", layer1()),
+        ],
+    );
+    let err = refused(&push_with(&env, &sha));
+    assert!(err.contains(&layer1()) && err.contains(&main), "{err}");
+    assert_eq!(origin_layers(&env), vec![(layer1(), main)]);
+    assert_eq!(push_rows_count(&env), 0);
+    assert!(gh_writes(&env).is_empty());
+}
+
+#[test]
+fn stack_push_atomic_push_lands_all_or_nothing() {
+    let env = setup(true);
+    let _p = ready_stack(&env);
+    let (_, sha) = push_plan(&env);
+    let hook = env.root.join("origin.git/hooks/update");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(
+        &hook,
+        "#!/bin/sh\ncase \"$1\" in *2-t-2) echo 'rejected by the hook' >&2; exit 1 ;; esac\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let err = refused(&push_with(&env, &sha));
+    assert!(err.contains("git push --atomic failed"), "{err}");
+    assert!(origin_layers(&env).is_empty(), "{:?}", origin_layers(&env));
+    // The intent row is there, with no result.
+    assert_eq!(push_rows_db(&env), vec![(1, false, None, None)]);
+    assert!(gh_writes(&env).is_empty());
+    assert_eq!(stage_of(&env, "T-3"), "ready");
+    // With the hook gone the same sha finishes the job.
+    fs::remove_file(&hook).unwrap();
+    ok(&push_with(&env, &sha));
+    assert_eq!(origin_layers(&env).len(), 2);
+    assert_eq!(push_rows_count(&env), 1, "the intent row was reused");
+}
+
+#[test]
+fn stack_push_rerun_after_the_branch_push_was_not_recorded() {
+    let env = setup(true);
+    let _p = ready_stack(&env);
+    let (_, sha) = push_plan(&env);
+    // A crash after the git push: the intent row exists, the branches are on origin, and
+    // nothing else was recorded.
+    db(&env)
+        .execute(
+            "INSERT INTO stack_push(stack_id, assembly, plan_sha256, approved_by)
+             VALUES (1, 1, ?1, 'coordinator')",
+            [&sha],
+        )
+        .unwrap();
+    let (l1, l2) = (top_layer(&env, 1, "s", 1, 1), top_layer(&env, 1, "s", 2, 2));
+    git(
+        &env.repo,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{l1}:refs/heads/{}", layer1()),
+            &format!("{l2}:refs/heads/{}", layer2()),
+        ],
+    );
+    let marker = env.root.join("received");
+    let hook = env.root.join("origin.git/hooks/pre-receive");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = ok(&push_with(&env, &sha));
+    assert!(!marker.exists(), "the git push was skipped");
+    assert!(!out.contains("pushing stack"), "{out}");
+    assert!(out.contains("GitHub stack #7"), "{out}");
+    assert_eq!(
+        push_rows_db(&env),
+        vec![(1, true, Some("[101,102]".to_owned()), Some(7))]
+    );
+    // Recording the push closed the members.
+    for t in ["T-1", "T-2"] {
+        assert_eq!(events_of(&env, t, "done").len(), 1, "{t}");
+    }
+    assert_eq!(push_rows_count(&env), 1);
+}
+
+#[test]
+fn stack_push_rerun_after_a_pr_create_failure_reuses_the_open_prs() {
+    let env = setup(true);
+    let _p = ready_stack(&env);
+    let (_, sha) = push_plan(&env);
+    fs::write(env.root.join("ghs/fail_create_2"), "").unwrap();
+    let err = refused(&push_with(&env, &sha));
+    assert!(err.contains("gh pr create for layer 2"), "{err}");
+    // The branches are pushed and recorded; layer 1's PR exists.
+    assert_eq!(push_rows_db(&env), vec![(1, true, None, None)]);
+    assert_eq!(stage_of(&env, "T-3"), "pushing");
+    assert_eq!(status_of(&env, "T-3"), "needs_attention");
+    let adv = env.sr_err(&["task", "advance", "T-3"]);
+    assert!(
+        adv.contains(&format!("sr stack push s --sha {}", &sha[..12])),
+        "{adv}"
+    );
+    assert_eq!(ghs(&env, "count").trim(), "1");
+
+    fs::remove_file(env.root.join("ghs/fail_create_2")).unwrap();
+    let out = ok(&push_with(&env, &sha));
+    assert!(out.contains("layer 1: reusing PR #101"), "{out}");
+    assert!(out.contains("layer 2: opened PR #102"), "{out}");
+    let creates = |branch: String| {
+        gh_log(&env)
+            .lines()
+            .filter(|l| l.starts_with("gh pr create") && l.contains(&format!("--head={branch}")))
+            .count()
+    };
+    assert_eq!(creates(layer1()), 1, "layer 1 was created once");
+    assert_eq!(ghs(&env, "count").trim(), "2");
+    assert_eq!(
+        push_rows_db(&env),
+        vec![(1, true, Some("[101,102]".to_owned()), Some(7))]
+    );
+    assert_eq!(stage_of(&env, "T-3"), "pushed");
+}
+
+#[test]
+fn stack_push_stops_on_an_open_pr_with_a_wrong_base() {
+    let env = setup(true);
+    let _p = ready_stack(&env);
+    let (_, sha) = push_plan(&env);
+    // Someone opened a PR for layer 1's branch against the wrong base.
+    let s = env.root.join("ghs");
+    for (f, v) in [
+        ("pr_101.head", layer1()),
+        ("pr_101.base", "develop".to_owned()),
+        ("pr_101.title", "feat: Add one.txt for T-1".to_owned()),
+        ("pr_101.body", "other".to_owned()),
+        ("pr_101.state", "OPEN".to_owned()),
+        ("count", "1".to_owned()),
+    ] {
+        fs::write(s.join(f), v).unwrap();
+    }
+    let err = refused(&push_with(&env, &sha));
+    assert!(
+        err.contains("PR #101")
+            && err.contains(&layer1())
+            && err.contains("never edits or reopens a PR"),
+        "{err}"
+    );
+    assert!(gh_writes(&env).is_empty(), "{:?}", gh_writes(&env));
+    assert_eq!(ghs(&env, "pr_101.base"), "develop", "the PR was not edited");
+    assert_eq!(stage_of(&env, "T-3"), "pushing");
+}
+
+#[test]
+fn stack_push_link_mismatch_is_reported_and_a_rerun_finishes() {
+    let env = setup(true);
+    let _p = ready_stack(&env);
+    let (_, sha) = push_plan(&env);
+    fs::write(env.root.join("ghs/link_misorder"), "").unwrap();
+    let err = refused(&push_with(&env, &sha));
+    assert!(
+        err.contains("does not show the PRs as one stack as planned")
+            && err.contains("PR #101 (layer 1)")
+            && err.contains("stack position 2/2 instead of 1/2")
+            && err.contains("PR #102 (layer 2)")
+            && err.contains("nothing was undone"),
+        "{err}"
+    );
+    assert_eq!(push_rows_db(&env), vec![(1, true, None, None)]);
+    assert_eq!(stage_of(&env, "T-3"), "pushing");
+
+    fs::remove_file(env.root.join("ghs/link_misorder")).unwrap();
+    let out = ok(&push_with(&env, &sha));
+    assert!(
+        out.contains("reusing PR #101") && out.contains("reusing PR #102"),
+        "{out}"
+    );
+    assert_eq!(ghs(&env, "count").trim(), "2", "no PR was created again");
+    assert_eq!(
+        push_rows_db(&env),
+        vec![(1, true, Some("[101,102]".to_owned()), Some(7))]
+    );
+    assert_eq!(stage_of(&env, "T-3"), "pushed");
+}
+
+#[test]
+fn stack_push_closes_members_and_cleans_them_up() {
+    let env = setup(true);
+    let _p = ready_stack(&env);
+    let (_, sha) = push_plan(&env);
+    let (wt1, wt2) = (wt_of(&env, 1), wt_of(&env, 2));
+    assert!(wt1.exists() && wt2.exists());
+    let out = ok(&push_with(&env, &sha));
+    let l = [top_layer(&env, 1, "s", 1, 1), top_layer(&env, 1, "s", 2, 2)];
+    for (i, t) in ["T-1", "T-2"].iter().enumerate() {
+        assert_eq!(status_of(&env, t), "done", "{t}: {out}");
+        assert_eq!(
+            events_of(&env, t, "done"),
+            vec![format!(
+                "stack: pushed in {} at {}",
+                layer_branch(1, "s", i as u32 + 1, i as u32 + 1),
+                l[i]
+            )]
+        );
+        assert_eq!(
+            db(&env)
+                .query_row(
+                    "SELECT pr_url FROM task WHERE id = ?1",
+                    [i as i64 + 1],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+            format!("https://github.example/acme/widgets/pull/{}", 101 + i)
+        );
+    }
+    assert!(!wt1.exists() && !wt2.exists(), "{out}");
+    assert!(!branch_exists(&env, "sr/t-1") && !branch_exists(&env, "sr/t-2"));
+    // The layer refs stay: they are what is on origin.
+    assert!(branch_exists(&env, &layer1()) && branch_exists(&env, &layer2()));
+    assert!(wt_of(&env, 3).exists(), "the stack task keeps its worktree");
+}
+
+#[test]
+fn stack_push_member_moved_after_assembly_keeps_its_worktree() {
+    let env = setup(true);
+    let _p = ready_stack(&env);
+    let (_, sha) = push_plan(&env);
+    // A commit lands in T-2's worktree after assembly; nothing has noticed yet.
+    commit_in(&wt_of(&env, 2), "late.txt");
+    let out = ok(&push_with(&env, &sha));
+    assert_eq!(status_of(&env, "T-2"), "done", "{out}");
+    assert!(
+        wt_of(&env, 2).exists(),
+        "the moved member keeps its worktree"
+    );
+    assert!(branch_exists(&env, "sr/t-2"));
+    let kept = events_of(&env, "T-2", "cleanup_worktree");
+    assert!(
+        kept.len() == 1 && kept[0].contains("moved after assembly"),
+        "{kept:?} / {out}"
+    );
+    assert!(events_of(&env, "T-2", "cleanup_branch")[0].contains("worktree remains"));
+    // T-1 did not move and is cleaned up as usual.
+    assert!(!wt_of(&env, 1).exists());
+    assert!(!branch_exists(&env, "sr/t-1"));
+    assert_eq!(stage_of(&env, "T-3"), "pushed");
+}
+
+/// Writes assembly 2 of stack `s` directly after the first push: both layers rebased (new
+/// commits with the same trees), the local refs moved, the stack worktree at the new top and the
+/// gate passed there. Returns the new layer shas.
+fn second_assembly<'a>(env: &'a Env, p: &mut Pipe<'a>) -> [String; 2] {
+    let c = db(env);
+    let trunk: String = c
+        .query_row(
+            "SELECT trunk_sha FROM stack_assembly WHERE n = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let old = [top_layer(env, 1, "s", 1, 1), top_layer(env, 1, "s", 2, 2)];
+    let new1 = git(
+        &env.repo,
+        &[
+            "commit-tree",
+            &format!("{}^{{tree}}", old[0]),
+            "-p",
+            &trunk,
+            "-m",
+            "feat: Add one.txt for T-1\n\nsr-task: T-1",
+        ],
+    );
+    let new2 = git(
+        &env.repo,
+        &[
+            "commit-tree",
+            &format!("{}^{{tree}}", old[1]),
+            "-p",
+            &new1,
+            "-m",
+            "feat: Add two.txt for T-2\n\nsr-task: T-2",
+        ],
+    );
+    c.execute(
+        "INSERT INTO stack_assembly(stack_id, n, state, trunk_sha) VALUES (1, 2, 'complete', ?1)",
+        [&trunk],
+    )
+    .unwrap();
+    for (pos, sha) in [(1, &new1), (2, &new2)] {
+        c.execute(
+            "INSERT INTO stack_layer(stack_id, assembly, position, task_id, branch, sha, tree,
+                                     source_tip, merge_base)
+             SELECT stack_id, 2, position, task_id, branch, ?1, tree, source_tip, merge_base
+             FROM stack_layer WHERE assembly = 1 AND position = ?2",
+            rusqlite::params![sha, pos],
+        )
+        .unwrap();
+    }
+    git(
+        &env.repo,
+        &[
+            "update-ref",
+            &format!("refs/heads/{}", layer1()),
+            &new1,
+            &old[0],
+        ],
+    );
+    git(
+        &env.repo,
+        &[
+            "update-ref",
+            &format!("refs/heads/{}", layer2()),
+            &new2,
+            &old[1],
+        ],
+    );
+    git(&wt_of(env, 3), &["checkout", "-q", "--detach", &new2]);
+    p.wt = wt_of(env, 3);
+    env.sr(&["task", "advance", "T-3"]);
+    p.live("ctx_fake8", "term_v2");
+    ok(&p.submit("validate", "ctx_fake8", PASS_ONE));
+    p.done("ctx_fake8", "succeeded", false);
+    assert_eq!(stage_of(env, "T-3"), "ready");
+    [new1, new2]
+}
+
+#[test]
+fn stack_push_update_replaces_changed_layers_with_lease() {
+    let env = setup(true);
+    let mut p = ready_stack(&env);
+    let (_, first) = push_plan(&env);
+    ok(&push_with(&env, &first));
+    let old = [top_layer_at(&env, 1), top_layer_at(&env, 2)];
+    let writes_before = gh_writes(&env);
+    assert_eq!(writes_before.len(), 3, "two creates and one link");
+
+    let new = second_assembly(&env, &mut p);
+    let (text, sha) = push_plan(&env);
+    assert!(text.contains("kind: update of assembly 1"), "{text}");
+    assert!(
+        text.contains(&format!("  commit: {} -> {}\n", old[0], new[0]))
+            && text.contains("  PR: #101 (existing; title and body are not changed)")
+            && text.contains("  PR: #102 (existing; title and body are not changed)")
+            && !text.contains("title:"),
+        "{text}"
+    );
+    let out = ok(&push_with(&env, &sha));
+    assert!(out.contains("2 of 2 branch(es) replaced"), "{out}");
+    assert_eq!(
+        origin_layers(&env),
+        vec![(layer1(), new[0].clone()), (layer2(), new[1].clone())]
+    );
+    // No PR was created, nothing was linked again; GitHub's answer was checked.
+    assert_eq!(gh_writes(&env), writes_before);
+    assert_eq!(
+        push_rows_db(&env),
+        vec![
+            (1, true, Some("[101,102]".to_owned()), Some(7)),
+            (2, true, Some("[101,102]".to_owned()), Some(7)),
+        ]
+    );
+    assert_eq!(stage_of(&env, "T-3"), "pushed");
+    assert!(out.contains("GitHub stack #7 (assembly 2)"), "{out}");
+    // The members were closed by the first push; the update closes nobody.
+    assert_eq!(events_of(&env, "T-1", "done").len(), 1);
+}
+
+fn top_layer_at(env: &Env, k: u32) -> String {
+    top_layer(env, 1, "s", k, k)
+}
+
+#[test]
+fn stack_push_update_stops_when_origin_moved() {
+    let env = setup(true);
+    let mut p = ready_stack(&env);
+    let (_, first) = push_plan(&env);
+    ok(&push_with(&env, &first));
+    let old1 = top_layer_at(&env, 1);
+    let _new = second_assembly(&env, &mut p);
+    let (_, sha) = push_plan(&env);
+    // Someone pushed to layer 1 on origin since sr did.
+    let someone = git(
+        &env.repo,
+        &[
+            "commit-tree",
+            &format!("{old1}^{{tree}}"),
+            "-p",
+            &old1,
+            "-m",
+            "someone else",
+        ],
+    );
+    git(
+        &env.repo,
+        &[
+            "push",
+            "-q",
+            "-f",
+            "origin",
+            &format!("{someone}:refs/heads/{}", layer1()),
+        ],
+    );
+    let writes = gh_writes(&env);
+    let err = refused(&push_with(&env, &sha));
+    assert!(
+        err.contains("origin is not in the state this push expects")
+            && err.contains(&format!(
+                "{}: expected {old1}, origin has {someone}",
+                layer1()
+            )),
+        "{err}"
+    );
+    assert!(origin_layers(&env).contains(&(layer1(), someone)));
+    assert_eq!(gh_writes(&env), writes);
+    assert_eq!(push_rows_db(&env).len(), 1, "no row for assembly 2");
+}
+
+#[test]
+fn stack_push_is_idempotent_once_pushed() {
+    let env = setup(true);
+    let _p = ready_stack(&env);
+    let (_, sha) = push_plan(&env);
+    ok(&push_with(&env, &sha));
+    let log = gh_log(&env);
+    let origin = origin_layers(&env);
+    let out = ok(&push_with(&env, &sha));
+    assert!(
+        out.contains("already pushed: stack #7, PRs #101, #102"),
+        "{out}"
+    );
+    assert_eq!(gh_log(&env), log, "no gh call at all");
+    assert_eq!(origin_layers(&env), origin);
+    assert_eq!(push_rows_count(&env), 1);
+    assert_eq!(events_of(&env, "T-3", "stack_pushed").len(), 1);
+    // The plan is stable after the push, so the same sha still matches.
+    assert_eq!(push_plan(&env).1, sha);
+}
+
+#[test]
+fn stack_push_refuses_control_and_hidden_characters_in_pr_text() {
+    let env = setup(true);
+    install_gh_stack(&env);
+    let mut p = Pipe::new(&env, "T-1");
+    build_stack_with_message(
+        &env,
+        &mut p,
+        &[],
+        [("one.txt", "one\n"), ("two.txt", "two\n")],
+        Some("feat: Add one.txt for T-1\n\nlooks fine \u{202e}but is reordered"),
+    );
+    set_gate(&env, &["true"]);
+    env.sr(&["stack", "assemble", "s"]);
+
+    let err = refused(&gh_sr(&env, &["stack", "show", "s", "--push-plan"]));
+    assert!(
+        err.contains("layer 1 of 2 (T-1)")
+            && err.contains("U+202E")
+            && err.contains("--lead-message T-1=PATH"),
+        "{err}"
+    );
+    let err = refused(&gh_sr(
+        &env,
+        &["stack", "push", "s", "--sha", "0123456789ab"],
+    ));
+    assert!(err.contains("U+202E"), "{err}");
+    assert_untouched(&env, "bad text");
+
+    // A clean lead message makes a plan that can be shown.
+    let note = write_note(&env, "lead.md", b"feat: Clean title\n\nClean body.\n");
+    env.sr(&[
+        "stack",
+        "assemble",
+        "s",
+        "--lead-message",
+        &format!("T-1={note}"),
+    ]);
+    let (text, _) = push_plan(&env);
+    assert!(
+        text.contains("  title: feat: Clean title\n") && !text.contains('\u{202e}'),
+        "{text}"
     );
 }

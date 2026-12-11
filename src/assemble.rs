@@ -176,7 +176,7 @@ pub fn escape(s: &str) -> String {
 
 // ---- reading what is recorded --------------------------------------------------------------
 
-fn layers_of(conn: &Connection, stack_id: i64, n: i64) -> Result<Vec<LayerRow>> {
+pub(crate) fn layers_of(conn: &Connection, stack_id: i64, n: i64) -> Result<Vec<LayerRow>> {
     Ok(conn
         .prepare(
             "SELECT assembly, position, task_id, branch, sha, tree, source_tip, merge_base

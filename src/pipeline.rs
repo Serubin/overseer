@@ -108,6 +108,10 @@ pub enum Stage {
     GateFailed,
     /// Stack task: the last gate validator ended without a verdict.
     GateIncomplete,
+    /// Stack task: the branches are pushed, but the PRs or the stack link are not recorded.
+    Pushing,
+    /// Stack task: the stack is on GitHub as one stack; the user merges it there.
+    Pushed,
     /// Doc tasks (D-18): the writer is writing or revising the doc.
     Writing,
     DocApproval,
@@ -146,6 +150,8 @@ impl Stage {
             Stage::Gating => "gating",
             Stage::GateFailed => "gate_failed",
             Stage::GateIncomplete => "gate_incomplete",
+            Stage::Pushing => "pushing",
+            Stage::Pushed => "pushed",
             Stage::Writing => "writing",
             Stage::DocApproval => "doc_approval",
             Stage::DocChanges => "doc_changes",
@@ -184,6 +190,8 @@ impl Stage {
             Stage::Gating => "gating",
             Stage::GateFailed => "gate failed",
             Stage::GateIncomplete => "gate incomplete",
+            Stage::Pushing => "pushing",
+            Stage::Pushed => "pushed",
             Stage::Writing => "writing",
             Stage::DocApproval => "doc approval",
             Stage::DocChanges => "doc changes",
@@ -414,10 +422,19 @@ pub struct AssemblyFacts {
     pub created_at: String,
 }
 
+/// How far the push of the current assembly got.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PushFacts {
+    /// The PR numbers and the GitHub stack number are recorded too.
+    pub complete: bool,
+}
+
 /// What a stack task's stage derives from, besides its attempts and plans (no git).
 #[derive(Debug, Clone, Default)]
 pub struct StackGateFacts {
     pub assembly: Option<AssemblyFacts>,
+    /// The current assembly's push, from the database alone.
+    pub push: Option<PushFacts>,
     /// Members that make the assembly not current: `(task id, why)`.
     pub waiting_on: Vec<(i64, String)>,
 }
@@ -616,6 +633,13 @@ pub fn derive_stage(p: &PipelineFacts) -> Option<Stage> {
 /// The stage of a stack task: the gate on the top layer of its latest assembly. It never yields
 /// a builder or review stage, and ignores `head_moved`: a moved top means a new gate.
 fn derive_stack_stage(p: &PipelineFacts, s: &StackGateFacts) -> Option<Stage> {
+    if let Some(push) = &s.push {
+        return Some(if push.complete {
+            Stage::Pushed
+        } else {
+            Stage::Pushing
+        });
+    }
     let gate_running = |role| {
         p.attempts
             .iter()
@@ -3914,6 +3938,7 @@ mod tests {
                     created_at: "2026-12-10T00:00:00.000Z".into(),
                 }),
                 waiting_on: Vec::new(),
+                push: None,
             }),
             ..Default::default()
         }
@@ -3963,6 +3988,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(stack_stage(&empty), Stage::Assembling);
+    }
+
+    #[test]
+    fn stack_stage_pushing_and_pushed_come_from_the_push_row() {
+        let mut p = stack_facts("A");
+        p.stack.as_mut().unwrap().push = Some(PushFacts { complete: false });
+        assert_eq!(stack_stage(&p), Stage::Pushing);
+        p.stack.as_mut().unwrap().push = Some(PushFacts { complete: true });
+        assert_eq!(stack_stage(&p), Stage::Pushed);
+        // A running gate or a moved head cannot reopen a pushed stack.
+        p.attempts = vec![running_at(Role::Validator, 10, "A")];
+        p.head_moved = vec![100];
+        assert_eq!(stack_stage(&p), Stage::Pushed);
+        // Without a gate plan or members that match, the push still decides.
+        p.plans.clear();
+        p.stack.as_mut().unwrap().waiting_on = vec![(1, "x".into())];
+        assert_eq!(stack_stage(&p), Stage::Pushed);
     }
 
     #[test]

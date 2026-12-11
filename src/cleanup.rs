@@ -426,7 +426,7 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
         _ if opts.keep_worktree => Err(Hold::Keep("--keep-worktree".to_owned())),
         _ if build_only.is_some() => Err(Hold::Keep(build_only.clone().unwrap_or_default())),
         Some(g) => Ok(g),
-        None => gate_for(repo, &t, opts.deadline),
+        None => gate_for(conn, id, repo, &t, opts.deadline),
     };
 
     let claim = match lean::claim(conn, id, &worktree) {
@@ -671,7 +671,7 @@ pub fn offline_verdict(conn: &Connection, id: i64, scan: &ScanCell) -> Result<(b
         conn.query_row("SELECT pr_url FROM task WHERE id = ?1", params![id], |r| {
             r.get(0)
         })?;
-    let gate = match gate_for(repo, &t, None) {
+    let gate = match gate_for(conn, id, repo, &t, None) {
         Ok(g) => g.offline(pr_url),
         Err(h) => return no(h.why().to_owned()),
     };
@@ -1665,7 +1665,18 @@ fn unreported_unproven(
 
 /// The gate for the repo's done-when rule; `Err` keeps the work while the rule is unset and
 /// fails the step when it does not parse.
-fn gate_for(repo: &Path, t: &TaskRow, deadline: Option<Instant>) -> Result<Gate, Hold> {
+fn gate_for(
+    conn: &Connection,
+    id: i64,
+    repo: &Path,
+    t: &TaskRow,
+    deadline: Option<Instant>,
+) -> Result<Gate, Hold> {
+    match crate::push::member_gate(conn, id, repo, deadline) {
+        Ok(Some(g)) => return Ok(g),
+        Ok(None) => {}
+        Err(e) => return Err(Hold::Error(format!("{e:#}"))),
+    }
     if t.kind == "doc" {
         let branch = t.branch.as_deref().unwrap_or_default();
         return match &t.start_sha {
