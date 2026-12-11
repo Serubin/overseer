@@ -721,7 +721,9 @@ pub(crate) fn next_action(
         ),
         Stage::Pushed => format!(
             "stack {name} is on GitHub as one stack ({}); the user merges it there, as a stack. \
-             Never open a PR for a member by hand",
+             Never open a PR for a member by hand. The stack task closes on its own under the \
+             repo's done-when; then `sr stack cleanup {name}` deletes the merged layer branches \
+             on origin, only on the user's go-ahead",
             pushed_summary(conn, t.id)?
         ),
         Stage::StepInvalid => step_invalid_hint(conn, t)?,
@@ -877,7 +879,7 @@ pub(crate) fn advance(
         Stage::Pushed => {
             outln!(
                 "stack {name} is pushed: {}. The user merges it on GitHub, as a stack; there is \
-                 nothing to start.",
+                 nothing to start. The stack task closes on its own under the repo's done-when.",
                 pushed_summary(&ctx.conn, t.id)?
             );
             Ok(())

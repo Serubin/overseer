@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::app::Ctx;
 use crate::assemble::{self, Complete, LayerRow};
-use crate::done::{Gate, gh_bin, gh_hosts, origin_gh_repo};
+use crate::done::{DoneWhen, Gate, PushedLayer, StackPushed, gh_bin, gh_hosts, origin_gh_repo};
 use crate::pipeline::{self, Stage};
 use crate::stack::{self, Stack};
 use crate::status::{self, Status};
@@ -665,6 +665,112 @@ pub(crate) fn member_gate(
     Ok(Some(Gate::stacked_member(repo, layer, &pushed, deadline)))
 }
 
+/// What a stack task's gate is built from: the stack's pushed layers, or why it has none.
+pub(crate) enum StackGate {
+    Ready(Box<Gate>),
+    /// Something keeps the work and no gate can be built: done-when is not set.
+    Keep(String),
+    /// The latest assembly has no complete push; the text says so.
+    NotPushed(String),
+}
+
+/// The layers of `stack`'s latest complete assembly as its complete push recorded them; `Err`
+/// says why the stack has no such push.
+pub(crate) fn stack_pushed(
+    conn: &Connection,
+    stack: &Stack,
+) -> Result<std::result::Result<StackPushed, String>> {
+    let never = || format!("stack {} was never pushed", stack.name);
+    let Some(complete) =
+        assemble::latest_complete(conn, stack.id)?.filter(|c| !c.layers.is_empty())
+    else {
+        return Ok(Err(never()));
+    };
+    let rows = push_rows(conn, stack.id)?;
+    let Some(row) = rows
+        .iter()
+        .rev()
+        .find(|r| r.assembly == complete.n && r.complete())
+    else {
+        return Ok(Err(if rows.iter().any(|r| r.pushed_at.is_some()) {
+            format!(
+                "stack {} has no complete push of its latest assembly ({})",
+                stack.name, complete.n
+            )
+        } else {
+            never()
+        }));
+    };
+    let prs = row.prs.clone().unwrap_or_default();
+    if prs.len() != complete.layers.len() {
+        bail!(
+            "the push of assembly {} recorded {} PR(s) for {} layer(s)",
+            complete.n,
+            prs.len(),
+            complete.layers.len()
+        );
+    }
+    let layers = complete
+        .layers
+        .iter()
+        .zip(prs)
+        .map(|(l, pr)| PushedLayer {
+            position: l.position,
+            branch: l.branch.clone(),
+            sha: row
+                .shas
+                .as_ref()
+                .and_then(|s| s.get(&l.branch))
+                .cloned()
+                .unwrap_or_else(|| l.sha.clone()),
+            pr,
+        })
+        .collect();
+    Ok(Ok(StackPushed {
+        name: stack.name.clone(),
+        prefix: format!("sr/stack/s{}-{}/", stack.id, stack.name),
+        layers,
+        gh_stack: row.gh_stack.unwrap_or_default(),
+    }))
+}
+
+/// A stack task's gate: `None` for a task that is not a stack task.
+pub(crate) fn stack_gate(
+    conn: &Connection,
+    task: i64,
+    repo: &Path,
+    deadline: Option<Instant>,
+) -> Result<Option<StackGate>> {
+    let Some(stack) = stack::of_carrier(conn, task)? else {
+        return Ok(None);
+    };
+    let pushed = match stack_pushed(conn, &stack)? {
+        Ok(p) => p,
+        Err(why) => return Ok(Some(StackGate::NotPushed(why))),
+    };
+    let (done_when, has_remote): (Option<String>, bool) = conn.query_row(
+        "SELECT r.done_when, r.remote IS NOT NULL FROM workspace w JOIN repo r ON r.id = w.repo_id
+         WHERE w.id = ?1",
+        params![stack.workspace_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let Some(done_when) = done_when else {
+        return Ok(Some(StackGate::Keep(format!(
+            "done-when is not set for {}; {}",
+            repo.display(),
+            crate::done::SET_HINT
+        ))));
+    };
+    Ok(Some(StackGate::Ready(Box::new(Gate::stack_task(
+        repo,
+        DoneWhen::parse(&done_when)?,
+        &stack.trunk,
+        has_remote,
+        pushed,
+        deadline,
+    )))))
+}
+
 // ---- reading local state ----------------------------------------------------------------------
 
 /// The message of commit `sha`, read without replace refs.
@@ -867,10 +973,19 @@ fn gh_stack_version(dir: &Path) -> Result<Option<String>> {
 
 /// Every branch under `prefix` on origin, by name without `refs/heads/`.
 fn ls_remote(repo: &Path, prefix: &str) -> Result<BTreeMap<String, String>> {
+    ls_remote_by(repo, prefix, None)
+}
+
+/// `ls_remote` bounded by `deadline`, else by the usual read time.
+pub(crate) fn ls_remote_by(
+    repo: &Path,
+    prefix: &str,
+    deadline: Option<Instant>,
+) -> Result<BTreeMap<String, String>> {
     let (ok, out, err) = git::run_by(
         repo,
         &["ls-remote", "origin", &format!("refs/heads/{prefix}*")],
-        Some(Instant::now() + Duration::from_secs(READ_SECS)),
+        Some(deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(READ_SECS))),
     )?;
     if !ok {
         bail!("git ls-remote origin failed: {}", assemble::escape(&err));
@@ -886,33 +1001,35 @@ fn ls_remote(repo: &Path, prefix: &str) -> Result<BTreeMap<String, String>> {
         .collect())
 }
 
-/// The atomic push. Hooks are off, as for sr's other git writes, and nothing but the named
-/// refs can ride along.
-fn git_push(repo: &Path, args: &[String]) -> Result<()> {
+/// `git push` to origin as sr runs it (hooks off, no prompts, tags or submodules); `atomic`
+/// makes the refs land together or not at all.
+pub(crate) fn hardened_push(repo: &Path, atomic: bool, args: &[String]) -> Result<Output> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(repo)
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "push.followTags=false",
-            "push",
-            "--atomic",
-            "--porcelain",
-            "--recurse-submodules=no",
-            "origin",
-        ])
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0");
+    cmd.arg("-C").arg(repo).args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "push.followTags=false",
+        "push",
+    ]);
+    if atomic {
+        cmd.arg("--atomic");
+    }
+    cmd.args(["--porcelain", "--recurse-submodules=no"]);
+    cmd.arg("origin").args(args).env("GIT_TERMINAL_PROMPT", "0");
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
     }
-    let out = git::output_by(
+    git::output_by(
         &mut cmd,
         Some(Instant::now() + Duration::from_secs(PUSH_SECS)),
     )
-    .context("running git push")?;
+    .context("running git push")
+}
+
+/// The atomic push of the layers.
+fn git_push(repo: &Path, args: &[String]) -> Result<()> {
+    let out = hardened_push(repo, true, args)?;
     if !out.status.success() {
         bail!(
             "git push --atomic failed, so no layer branch was pushed or recorded: {}",
@@ -1520,6 +1637,7 @@ fn close_and_clean(ctx: &mut Ctx, closed: &[i64]) {
                 to_stderr: false,
                 expect_tip: None,
                 scan: scan.clone(),
+                remote_layers: false,
             },
         );
         if !report.failed.is_empty() {

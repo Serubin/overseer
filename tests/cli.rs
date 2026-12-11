@@ -15961,43 +15961,6 @@ fn stack_show_reports_the_assembly_and_resolves_a_pending_one() {
     assert_eq!(events_of(&env, "T-3", "stack_assembly_abandoned").len(), 1);
 }
 
-#[test]
-fn stack_task_cleanup_after_cancel_leaves_layer_refs() {
-    let env = setup(false);
-    misc_stack(&env, 2);
-    env.sr(&["stack", "assemble", "s"]);
-    let wt = wt_of(&env, 3);
-    assert!(wt.exists());
-    let refs = assembly_footprint(&env, 3).2;
-    assert_eq!(refs.lines().count(), 2);
-
-    let out = env.sr_in(&env.repo, &["task", "cancel", "T-3"], &[]);
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(out.status.success(), "{text}");
-    assert_eq!(env.task("T-3")["task"]["status"], "canceled");
-    assert_eq!(
-        assembly_footprint(&env, 3).2,
-        refs,
-        "layer refs are not the stack task's to delete"
-    );
-    assert!(
-        text.contains("branch    skipped: the task has no branch"),
-        "{text}"
-    );
-    // The layers are not on the trunk yet, so the detached worktree is kept, with its reason.
-    assert!(
-        text.contains("worktree  skipped: kept") && wt.exists(),
-        "{text}"
-    );
-    assert!(git(&env.repo, &["worktree", "list", "--porcelain"]).contains(wt.to_str().unwrap()));
-    // Members are free of the closed stack and keep their own branches.
-    assert!(branch_exists(&env, "sr/t-1") && branch_exists(&env, "sr/t-2"));
-}
-
 // ---- the stack gate (T-158) ---------------------------------------------------------------
 
 const PASS_ONE: &str = r#"{"steps":[{"step":1,"result":"pass","evidence":"ok"}]}"#;
@@ -17257,6 +17220,23 @@ if [ "$1" = api ]; then
   */stacks)
     if [ -f "$S/no_stacks" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
     echo '[]'; exit 0 ;;
+  */stacks/*)
+    if [ -f "$S/stack_gone" ] || [ ! -f "$S/stack" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
+    if [ -f "$S/stack_error" ]; then echo "gh: HTTP 500" >&2; exit 1; fi
+    items=""
+    for n in $(cat "$S/stack"); do
+      head=$(cat "$S/pr_$n.head"); base=$(cat "$S/pr_$n.base"); st=$(cat "$S/pr_$n.state")
+      sha=$(git --git-dir="$FAKE_DIR/origin.git" rev-parse "refs/heads/$head" 2>/dev/null)
+      case "$st" in
+        OPEN) state=open; merged=null ;;
+        MERGED) state=closed; merged='"2026-12-11T00:00:00Z"' ;;
+        *) state=closed; merged=null ;;
+      esac
+      item=$(printf '{"number":%s,"state":"%s","merged_at":%s,"draft":false,"head":{"ref":"%s","sha":"%s"},"base":{"ref":"%s"}}' "$n" "$state" "$merged" "$head" "$sha" "$base")
+      items="${items:+$items,}$item"
+    done
+    printf '{"number":7,"open":true,"base":{"ref":"main"},"pull_requests":[%s]}\n' "$items"
+    exit 0 ;;
   */pulls/*)
     n=${ep##*/}
     [ -f "$S/pr_$n.head" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
@@ -17273,8 +17253,24 @@ if [ "$1" = api ]; then
   esac
 fi
 if [ "$1 $2" = "pr list" ]; then
-  head=""
-  for a in "$@"; do case "$a" in --head=*) head=${a#--head=} ;; esac; done
+  head=""; base=""
+  for a in "$@"; do case "$a" in --head=*) head=${a#--head=} ;; --base=*) base=${a#--base=} ;; esac; done
+  if [ -n "$base" ]; then
+    if [ -f "$S/fail_base_list" ]; then echo "gh: HTTP 500" >&2; exit 1; fi
+    if [ -f "$S/move_on_base_list" ]; then
+      read -r mb msha < "$S/move_on_base_list"
+      git --git-dir="$FAKE_DIR/origin.git" update-ref "refs/heads/$mb" "$msha"
+      rm "$S/move_on_base_list"
+    fi
+    out=""
+    for f in "$S"/pr_*.head; do
+      [ -f "$f" ] || continue
+      n=${f##*/pr_}; n=${n%.head}
+      [ "$(cat "$S/pr_$n.base")" = "$base" ] && [ "$(cat "$S/pr_$n.state")" = OPEN ] || continue
+      out="${out:+$out,}{\"number\":$n}"
+    done
+    printf '%s\n' "[$out]"; exit 0
+  fi
   out=""
   for f in "$S"/pr_*.head; do
     [ -f "$f" ] || continue
@@ -18219,5 +18215,631 @@ fn stack_push_refuses_control_and_hidden_characters_in_pr_text() {
     assert!(
         text.contains("  title: feat: Clean title\n") && !text.contains('\u{202e}'),
         "{text}"
+    );
+}
+
+// ---- done-when and cleanup for stacks (T-160) -----------------------------------------------
+
+fn set_pr_state(env: &Env, pr: i64, state: &str) {
+    fs::write(env.root.join(format!("ghs/pr_{pr}.state")), state).unwrap();
+}
+
+fn layer_sha(env: &Env, k: u32) -> String {
+    db(env)
+        .query_row(
+            "SELECT sha FROM stack_layer WHERE assembly = 1 AND position = ?1",
+            [k],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn origin_main(env: &Env) -> String {
+    git(
+        &env.root.join("origin.git"),
+        &["rev-parse", "refs/heads/main"],
+    )
+}
+
+/// Simulates GitHub merging layers 1..=k of stack `s`: one squash commit of layer k on origin's
+/// main, those PRs merged, and the PR above retargeted to main.
+fn merge_layers(env: &Env, k: u32) {
+    let origin = env.root.join("origin.git");
+    let tree = git(
+        &origin,
+        &["rev-parse", &format!("{}^{{tree}}", layer_sha(env, k))],
+    );
+    let squash = git(
+        &origin,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &origin_main(env),
+            "-m",
+            &format!("squash of layer {k}"),
+        ],
+    );
+    git(&origin, &["update-ref", "refs/heads/main", &squash]);
+    for i in 1..=k {
+        set_pr_state(env, 100 + i64::from(i), "MERGED");
+    }
+    if k < 2 {
+        fs::write(env.root.join("ghs/pr_102.base"), "main").unwrap();
+    }
+}
+
+/// A commit on origin that is not any layer's, for a branch someone else moved.
+fn someone_elses_commit(env: &Env) -> String {
+    let origin = env.root.join("origin.git");
+    let tree = git(&origin, &["rev-parse", "refs/heads/main^{tree}"]);
+    git(&origin, &["commit-tree", &tree, "-m", "someone else"])
+}
+
+/// Stack `s` pushed under done-when `done_when`: T-1 and T-2 done, the stack task T-3 at `pushed`.
+fn pushed_stack<'a>(env: &'a Env, done_when: &str) -> Pipe<'a> {
+    let p = ready_stack(env);
+    env.sr(&["repo", "set", "--done-when", done_when]);
+    let (_, sha) = push_plan(env);
+    ok(&push_with(env, &sha));
+    assert_eq!(stage_of(env, "T-3"), "pushed");
+    p
+}
+
+/// `sr task list` with automatic done on, every probe due; stdout and stderr together.
+fn auto_done(env: &Env) -> String {
+    let out = gh_sr_with(
+        env,
+        &["task", "list"],
+        &[
+            ("SR_DETECT_MAX", "2"),
+            ("SR_DETECT_TTL_SECS", "0"),
+            ("SR_DETECT_BUDGET_MS", "30000"),
+        ],
+    );
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// The latest probe of the stack task: `(outcome, detail)`.
+fn probe_of(env: &Env, task: i64) -> Option<(String, String)> {
+    db(env)
+        .query_row(
+            "SELECT outcome, detail FROM done_probe WHERE task_id = ?1",
+            [task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()
+}
+
+fn stack_cleanup(env: &Env, extra: &[&str]) -> String {
+    let mut args = vec!["stack", "cleanup", "s"];
+    args.extend_from_slice(extra);
+    let out = gh_sr(env, &args);
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn origin_layer_names(env: &Env) -> Vec<String> {
+    origin_layers(env).into_iter().map(|(b, _)| b).collect()
+}
+
+#[test]
+fn stack_done_pushed_closes_the_stack_task_automatically() {
+    let env = setup(true);
+    let _p = pushed_stack(&env, "pushed");
+    let (l1, l2) = (layer_sha(&env, 1), layer_sha(&env, 2));
+    let out = auto_done(&env);
+    assert_eq!(status_of(&env, "T-3"), "done", "{out}");
+    let done = events_of(&env, "T-3", "done");
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert!(
+        done[0].starts_with("auto: ") && done[0].ends_with("(done when pushed)"),
+        "{done:?}"
+    );
+    // The stack worktree and the local layer refs go: origin holds the layers at those shas.
+    assert!(!wt_of(&env, 3).exists(), "{out}");
+    assert!(!branch_exists(&env, &layer1()) && !branch_exists(&env, &layer2()));
+    // Origin keeps them: automatic done never pushes.
+    assert_eq!(
+        origin_layers(&env),
+        vec![(layer1(), l1), (layer2(), l2)],
+        "{out}"
+    );
+    assert!(events_of(&env, "T-3", "stack_remote_deleted").is_empty());
+    let remote = events_of(&env, "T-3", "cleanup_remote");
+    assert!(
+        remote.len() == 1
+            && remote[0].starts_with("skipped: ")
+            && remote[0].contains("sr stack cleanup s"),
+        "{remote:?}"
+    );
+    assert!(events_of(&env, "T-3", "cleanup_layers")[0].starts_with("taken: deleted "));
+}
+
+#[test]
+fn stack_done_pr_needs_every_pr_open_or_merged_in_one_stack() {
+    let env = setup(true);
+    let _p = pushed_stack(&env, "pr");
+    let unmet = |env: &Env, needle: &str| {
+        let out = auto_done(env);
+        assert_eq!(status_of(env, "T-3"), "waiting", "{out}");
+        let (outcome, detail) = probe_of(env, 3).unwrap();
+        assert!(
+            outcome == "unmet" && detail.contains(needle) && detail.contains("done when pr"),
+            "want {needle:?}: {outcome} {detail}"
+        );
+    };
+    // A PR closed without merging.
+    set_pr_state(&env, 102, "CLOSED");
+    unmet(&env, "PR #102 was closed without merging");
+    set_pr_state(&env, 102, "OPEN");
+    // Reordered, then extended, then from another branch.
+    fs::write(env.root.join("ghs/stack"), "102 101\n").unwrap();
+    unmet(&env, "has PRs #102, #101 where sr pushed #101, #102");
+    for (f, v) in [
+        ("pr_103.head", "feature"),
+        ("pr_103.base", "main"),
+        ("pr_103.state", "OPEN"),
+    ] {
+        fs::write(env.root.join("ghs").join(f), v).unwrap();
+    }
+    fs::write(env.root.join("ghs/stack"), "101 102 103\n").unwrap();
+    unmet(&env, "has PRs #101, #102, #103 where sr pushed #101, #102");
+    fs::write(env.root.join("ghs/stack"), "101 102\n").unwrap();
+    let real = ghs(&env, "pr_102.head");
+    fs::write(env.root.join("ghs/pr_102.head"), "other").unwrap();
+    unmet(&env, "PR #102 is from other");
+    fs::write(env.root.join("ghs/pr_102.head"), real).unwrap();
+    // The GitHub stack is gone: unmet. A failing call is unknown, not a verdict.
+    fs::write(env.root.join("ghs/stack_gone"), "").unwrap();
+    unmet(&env, "GitHub stack #7 is gone");
+    fs::remove_file(env.root.join("ghs/stack_gone")).unwrap();
+    fs::write(env.root.join("ghs/stack_error"), "").unwrap();
+    auto_done(&env);
+    assert_eq!(probe_of(&env, 3).unwrap().0, "unknown");
+    assert_eq!(status_of(&env, "T-3"), "waiting");
+    fs::remove_file(env.root.join("ghs/stack_error")).unwrap();
+    // Open counts; merged (closed with merged_at) counts; one Stacks API call per probe.
+    set_pr_state(&env, 101, "MERGED");
+    let before = gh_log(&env).matches("/stacks/7").count();
+    let out = auto_done(&env);
+    assert_eq!(status_of(&env, "T-3"), "done", "{out}");
+    assert_eq!(gh_log(&env).matches("/stacks/7").count(), before + 1);
+    let done = events_of(&env, "T-3", "done");
+    assert!(
+        done[0].contains("GitHub stack #7 holds its PRs"),
+        "{done:?}"
+    );
+}
+
+#[test]
+fn stack_done_merged_waits_for_the_top_layer_to_land() {
+    let env = setup(true);
+    let _p = pushed_stack(&env, "merged");
+    let out = auto_done(&env);
+    assert_eq!(status_of(&env, "T-3"), "waiting", "{out}");
+    assert_eq!(probe_of(&env, 3).unwrap().0, "unmet");
+    // Layer 1 landed, the top not yet.
+    merge_layers(&env, 1);
+    auto_done(&env);
+    assert_eq!(status_of(&env, "T-3"), "waiting");
+    assert_eq!(probe_of(&env, 3).unwrap().0, "unmet");
+    merge_layers(&env, 2);
+    let out = auto_done(&env);
+    assert_eq!(status_of(&env, "T-3"), "done", "{out}");
+    let done = events_of(&env, "T-3", "done");
+    assert!(done[0].ends_with("(done when merged)"), "{done:?}");
+    assert!(!wt_of(&env, 3).exists(), "{out}");
+    // Landed layers go locally; origin keeps its branches until `sr stack cleanup`.
+    assert!(!branch_exists(&env, &layer1()) && !branch_exists(&env, &layer2()));
+    assert_eq!(origin_layer_names(&env), vec![layer1(), layer2()]);
+}
+
+#[test]
+fn stack_done_never_before_the_push() {
+    let env = setup(true);
+    let mut p = ready_stack(&env);
+    env.sr(&["repo", "set", "--done-when", "pushed"]);
+    // Ready, not pushed: not a candidate, so never even probed.
+    auto_done(&env);
+    assert_eq!(stage_of(&env, "T-3"), "ready");
+    assert_eq!(status_of(&env, "T-3"), "ready");
+    assert!(probe_of(&env, 3).is_none());
+    // The branches are pushed but a PR failed: stage pushing, still not a candidate.
+    fs::write(env.root.join("ghs/fail_create_2"), "").unwrap();
+    let (_, sha) = push_plan(&env);
+    assert!(!push_with(&env, &sha).status.success());
+    assert_eq!(stage_of(&env, "T-3"), "pushing");
+    auto_done(&env);
+    assert_eq!(status_of(&env, "T-3"), "needs_attention");
+    assert!(probe_of(&env, 3).is_none());
+    assert!(events_of(&env, "T-3", "done").is_empty());
+    // Finish the push, then a newer assembly: not pushed again until its own push.
+    fs::remove_file(env.root.join("ghs/fail_create_2")).unwrap();
+    ok(&push_with(&env, &sha));
+    let _new = second_assembly(&env, &mut p);
+    assert_eq!(stage_of(&env, "T-3"), "ready");
+    auto_done(&env);
+    assert!(probe_of(&env, 3).is_none());
+    assert!(events_of(&env, "T-3", "done").is_empty());
+}
+
+#[test]
+fn stack_task_done_by_hand_once_pushed() {
+    let env = setup(true);
+    let _p = ready_stack(&env);
+    env.sr(&["repo", "set", "--done-when", "pushed"]);
+    let err = env.sr_err(&["task", "done", "T-3"]);
+    assert!(
+        err.contains("T-3 is a stack task at stage ready; it can be marked done once pushed")
+            && err.contains("`sr task cancel` closes the stack"),
+        "{err}"
+    );
+    assert_eq!(status_of(&env, "T-3"), "ready");
+    let (_, sha) = push_plan(&env);
+    ok(&push_with(&env, &sha));
+    // GitHub rewrote layer 2 on origin: the rule is unmet, but the user may still close the task.
+    let moved = someone_elses_commit(&env);
+    git(
+        &env.root.join("origin.git"),
+        &["update-ref", &format!("refs/heads/{}", layer2()), &moved],
+    );
+    let out = env.sr(&["task", "done", "T-3"]);
+    assert_eq!(status_of(&env, "T-3"), "done", "{out}");
+    assert!(
+        out.contains("run `sr stack cleanup s` to delete merged layer branches on origin"),
+        "{out}"
+    );
+    let worktree = events_of(&env, "T-3", "cleanup_worktree");
+    assert!(
+        worktree[0].starts_with("skipped: kept ") && worktree[0].contains("not the pushed"),
+        "{worktree:?}"
+    );
+    assert!(wt_of(&env, 3).exists());
+    // Layer 1 is on origin as pushed, so it goes locally; layer 2 is not, so it stays.
+    assert!(!branch_exists(&env, &layer1()) && branch_exists(&env, &layer2()));
+    let layers = events_of(&env, "T-3", "cleanup_layers");
+    assert!(
+        layers[0].contains(&format!("kept {}: origin has {} at", layer2(), layer2())),
+        "{layers:?}"
+    );
+    // Done by hand never touches origin.
+    assert_eq!(origin_layer_names(&env), vec![layer1(), layer2()]);
+    assert!(events_of(&env, "T-3", "stack_remote_deleted").is_empty());
+}
+
+#[test]
+fn stack_automatic_done_never_deletes_remote_branches() {
+    let env = setup(true);
+    let _p = pushed_stack(&env, "merged");
+    merge_layers(&env, 2);
+    let before = origin_layers(&env);
+    let out = auto_done(&env);
+    assert_eq!(status_of(&env, "T-3"), "done", "{out}");
+    assert_eq!(origin_layers(&env), before, "{out}");
+    assert!(events_of(&env, "T-3", "stack_remote_deleted").is_empty());
+    assert!(!out.contains("on origin (was"), "{out}");
+    // Nor does a bulk cleanup, which prints the explicit command instead.
+    let all = env.sr(&["task", "cleanup", "--all"]);
+    assert_eq!(origin_layers(&env), before, "{all}");
+    let remote = events_of(&env, "T-3", "cleanup_remote");
+    assert!(
+        remote
+            .iter()
+            .all(|r| r.starts_with("skipped: ") && r.contains("sr stack cleanup s")),
+        "{remote:?}"
+    );
+}
+
+#[test]
+fn stack_cleanup_deletes_merged_remote_layers_with_lease() {
+    let env = setup(true);
+    let _p = pushed_stack(&env, "merged");
+    merge_layers(&env, 2);
+    auto_done(&env);
+    assert_eq!(status_of(&env, "T-3"), "done");
+    let (l1, l2) = (layer_sha(&env, 1), layer_sha(&env, 2));
+    let out = stack_cleanup(&env, &[]);
+    assert!(
+        out.contains(&format!("deleted {} on origin (was {l1})", layer1()))
+            && out.contains(&format!("deleted {} on origin (was {l2})", layer2())),
+        "{out}"
+    );
+    assert!(origin_layers(&env).is_empty(), "{out}");
+    assert_eq!(
+        events_of(&env, "T-3", "stack_remote_deleted"),
+        vec![
+            format!("{} at {l1}", layer1()),
+            format!("{} at {l2}", layer2())
+        ]
+    );
+    // main is untouched, and a rerun finds nothing to do and records nothing again.
+    let again = stack_cleanup(&env, &[]);
+    assert!(again.contains("already gone from origin"), "{again}");
+    assert_eq!(events_of(&env, "T-3", "stack_remote_deleted").len(), 2);
+}
+
+#[test]
+fn stack_cleanup_keeps_a_remote_layer_that_moved() {
+    let env = setup(true);
+    let _p = pushed_stack(&env, "merged");
+    merge_layers(&env, 2);
+    auto_done(&env);
+    // Someone pushed to layer 2 after sr did: kept, and layer 1 still goes.
+    let moved = someone_elses_commit(&env);
+    git(
+        &env.root.join("origin.git"),
+        &["update-ref", &format!("refs/heads/{}", layer2()), &moved],
+    );
+    let out = stack_cleanup(&env, &[]);
+    assert_eq!(origin_layers(&env), vec![(layer2(), moved)], "{out}");
+    assert!(
+        out.contains(&format!("kept {}: origin has it at", layer2()))
+            && out.contains("not the pushed"),
+        "{out}"
+    );
+    assert_eq!(events_of(&env, "T-3", "stack_remote_deleted").len(), 1);
+
+    // The race: the branch moves between sr's last check and its push; the lease refuses.
+    let env = setup(true);
+    let _p = pushed_stack(&env, "merged");
+    merge_layers(&env, 2);
+    auto_done(&env);
+    let moved = someone_elses_commit(&env);
+    fs::write(
+        env.root.join("ghs/move_on_base_list"),
+        format!("{} {moved}\n", layer1()),
+    )
+    .unwrap();
+    let out = stack_cleanup(&env, &[]);
+    assert!(
+        out.contains(&format!(
+            "kept {}: origin moved it after the check",
+            layer1()
+        )),
+        "{out}"
+    );
+    assert_eq!(origin_layers(&env), vec![(layer1(), moved)], "{out}");
+    assert_eq!(events_of(&env, "T-3", "stack_remote_deleted").len(), 1);
+}
+
+#[test]
+fn stack_cleanup_keeps_a_layer_with_an_open_pr_on_it() {
+    let env = setup(true);
+    let _p = pushed_stack(&env, "merged");
+    merge_layers(&env, 2);
+    auto_done(&env);
+    // Someone's PR still targets layer 1 (not part of the stack).
+    for (f, v) in [
+        ("pr_105.head", "feature"),
+        ("pr_105.base", layer1().as_str()),
+        ("pr_105.state", "OPEN"),
+    ] {
+        fs::write(env.root.join("ghs").join(f), v).unwrap();
+    }
+    let out = stack_cleanup(&env, &[]);
+    assert!(
+        out.contains(&format!("kept {}: PR #105 is based on it", layer1())),
+        "{out}"
+    );
+    assert_eq!(origin_layer_names(&env), vec![layer1()], "{out}");
+    // Once that PR is gone, a rerun deletes it.
+    set_pr_state(&env, 105, "CLOSED");
+    let out = stack_cleanup(&env, &[]);
+    assert!(origin_layers(&env).is_empty(), "{out}");
+}
+
+#[test]
+fn stack_cleanup_keeps_unmerged_remote_layers() {
+    let env = setup(true);
+    let _p = pushed_stack(&env, "pushed");
+    // Only layer 1 merged: the PR above is open (retargeted to main).
+    merge_layers(&env, 1);
+    auto_done(&env);
+    assert_eq!(status_of(&env, "T-3"), "done");
+    let out = stack_cleanup(&env, &[]);
+    assert!(
+        out.contains(&format!("deleted {} on origin", layer1()))
+            && out.contains(&format!("kept {}: PR #102 is open", layer2())),
+        "{out}"
+    );
+    assert_eq!(origin_layer_names(&env), vec![layer2()]);
+    // Closed without merging is not merged either.
+    set_pr_state(&env, 102, "CLOSED");
+    let out = stack_cleanup(&env, &[]);
+    assert!(out.contains("PR #102 was closed without merging"), "{out}");
+    // Merged on GitHub's side but its work is not on the trunk: kept.
+    set_pr_state(&env, 102, "MERGED");
+    let out = stack_cleanup(&env, &[]);
+    assert!(
+        out.contains(&format!("kept {}:", layer2())) && out.contains("not on origin/main"),
+        "{out}"
+    );
+    assert_eq!(origin_layer_names(&env), vec![layer2()]);
+    assert_eq!(events_of(&env, "T-3", "stack_remote_deleted").len(), 1);
+}
+
+#[test]
+fn stack_cleanup_keep_remote_skips_remote_deletion() {
+    let env = setup(true);
+    let _p = pushed_stack(&env, "merged");
+    merge_layers(&env, 2);
+    auto_done(&env);
+    // Cleaning up by `sr task cleanup` deletes remote layers too, unless --keep-remote.
+    let out = stack_cleanup(&env, &["--keep-remote"]);
+    assert_eq!(origin_layer_names(&env), vec![layer1(), layer2()], "{out}");
+    assert!(out.contains("--keep-remote never delete"), "{out}");
+    assert!(events_of(&env, "T-3", "stack_remote_deleted").is_empty());
+    let out = gh_sr(&env, &["task", "cleanup", "T-3", "--keep-remote"]);
+    ok(&out);
+    assert_eq!(origin_layer_names(&env), vec![layer1(), layer2()]);
+    let out = ok(&gh_sr(&env, &["task", "cleanup", "T-3"]));
+    assert!(origin_layers(&env).is_empty(), "{out}");
+}
+
+#[test]
+fn stack_cleanup_refused_from_a_worker_and_while_open() {
+    let env = setup(true);
+    let _p = pushed_stack(&env, "merged");
+    merge_layers(&env, 2);
+    // Open: the stack task has not closed yet.
+    let err = refused(&gh_sr(&env, &["stack", "cleanup", "s"]));
+    assert!(
+        err.contains("is still open")
+            && err.contains("close it first")
+            && err.contains("`sr task done T-3` once pushed"),
+        "{err}"
+    );
+    auto_done(&env);
+    assert_eq!(status_of(&env, "T-3"), "done");
+    let before = origin_layers(&env);
+    for args in [
+        vec!["stack", "cleanup", "s"],
+        vec!["task", "cleanup", "T-3"],
+    ] {
+        let err = refused(&gh_sr_with(&env, &args, &[("SR_TASK", "T-1")]));
+        assert!(
+            err.contains("refusing") && err.contains("branches on origin"),
+            "{args:?}: {err}"
+        );
+    }
+    assert_eq!(origin_layers(&env), before);
+    // From the coordinator it goes through.
+    ok(&gh_sr(&env, &["stack", "cleanup", "s"]));
+    assert!(origin_layers(&env).is_empty());
+}
+
+#[test]
+fn stack_cleanup_keeps_a_moved_local_layer_ref() {
+    let env = setup(true);
+    let _p = pushed_stack(&env, "pushed");
+    // A commit lands on the local layer 2 ref before the stack task closes.
+    let l2 = layer_sha(&env, 2);
+    let tree = git(&env.repo, &["rev-parse", &format!("{l2}^{{tree}}")]);
+    let moved = git(&env.repo, &["commit-tree", &tree, "-p", &l2, "-m", "late"]);
+    git(
+        &env.repo,
+        &[
+            "update-ref",
+            &format!("refs/heads/{}", layer2()),
+            &moved,
+            &l2,
+        ],
+    );
+    let out = auto_done(&env);
+    assert_eq!(status_of(&env, "T-3"), "done", "{out}");
+    assert!(!branch_exists(&env, &layer1()));
+    assert_eq!(rev(&env, &format!("refs/heads/{}", layer2())), moved);
+    let layers = events_of(&env, "T-3", "cleanup_layers");
+    assert!(
+        layers[0].contains(&format!("kept {}: it is at", layer2()))
+            && layers[0].contains("not the assembled"),
+        "{layers:?}"
+    );
+    // The stack task still has something left, so a bulk cleanup revisits it.
+    let all = env.sr(&["task", "cleanup", "--all"]);
+    assert!(all.contains("T-3"), "{all}");
+}
+
+#[test]
+fn stack_cleanup_of_a_canceled_unpushed_stack_keeps_its_layers() {
+    let env = setup(false);
+    misc_stack(&env, 2);
+    env.sr(&["stack", "assemble", "s"]);
+    let wt = wt_of(&env, 3);
+    assert!(wt.exists());
+    let refs = assembly_footprint(&env, 3).2;
+    assert_eq!(refs.lines().count(), 2);
+
+    let out = env.sr_in(&env.repo, &["task", "cancel", "T-3"], &[]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{text}");
+    assert_eq!(env.task("T-3")["task"]["status"], "canceled");
+    assert!(
+        text.contains("branch    skipped: the task has no branch"),
+        "{text}"
+    );
+    // The clean worktree at the top layer's commit goes: the layer refs keep that commit.
+    assert!(
+        text.contains("worktree  taken: removed") && !wt.exists(),
+        "{text}"
+    );
+    assert!(!git(&env.repo, &["worktree", "list", "--porcelain"]).contains(wt.to_str().unwrap()));
+    assert_eq!(assembly_footprint(&env, 3).2, refs, "layer refs are kept");
+    assert!(
+        text.contains("stack s was canceled before the push; its layer refs are kept"),
+        "{text}"
+    );
+    // Members are free of the closed stack and keep their own branches.
+    assert!(branch_exists(&env, "sr/t-1") && branch_exists(&env, "sr/t-2"));
+    // `sr stack cleanup` has nothing to push for a stack that never was.
+    let out = env.sr(&["stack", "cleanup", "s"]);
+    assert!(
+        out.contains("remote    skipped: stack s was never pushed"),
+        "{out}"
+    );
+    assert_eq!(assembly_footprint(&env, 3).2, refs);
+}
+
+#[test]
+fn stack_cleanup_of_a_canceled_stack_with_a_moved_worktree_keeps_it() {
+    let env = setup(false);
+    misc_stack(&env, 2);
+    env.sr(&["stack", "assemble", "s"]);
+    let wt = wt_of(&env, 3);
+    commit_in(&wt, "late.txt");
+    let out = env.sr_in(&env.repo, &["task", "cancel", "T-3"], &[]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains("worktree  skipped: kept")
+            && text.contains("is not the top layer commit")
+            && wt.exists(),
+        "{text}"
+    );
+}
+
+#[test]
+fn tasks_outside_stacks_done_and_cleanup_unchanged() {
+    let env = setup(true);
+    let wt = settled_task_as(&env, "pushed");
+    env.push_branch(&wt);
+    // A plain task is refused --keep-remote, before anything runs.
+    let err = env.sr_err(&["task", "cleanup", "T-1", "--keep-remote"]);
+    assert!(
+        err.contains("--keep-remote applies only to the cleanup of a stack task"),
+        "{err}"
+    );
+    detect(&env);
+    assert_eq!(events_of(&env, "T-1", "done").len(), 1);
+    assert!(!wt.exists());
+    // Its cleanup has no stack steps.
+    for kind in ["cleanup_remote", "cleanup_layers"] {
+        assert!(events_of(&env, "T-1", kind).is_empty(), "{kind}");
+    }
+    assert_eq!(step(&env, "worktree").split(':').next(), Some("taken"));
+    let again = env.sr(&["task", "cleanup", "T-1"]);
+    assert!(
+        !again.contains("remote") && !again.contains("layers"),
+        "{again}"
+    );
+    let err = env.sr_err(&["task", "cleanup", "T-1", "--keep-remote"]);
+    assert!(
+        err.contains("applies only to the cleanup of a stack task"),
+        "{err}"
     );
 }

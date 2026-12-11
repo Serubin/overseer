@@ -484,8 +484,9 @@ confusion and prompt injection, not a worker set on forging an approval.
 ### Stacks
 
 Tasks that build on one another go in a stack: an ordered, named group in one workspace. A
-stack has its own task (kind `stack`, title `Stack <name>`), which closes with `sr task
-cancel`. `sr stack assemble` builds one squashed branch per member (below) and the repo gate
+stack has its own task (kind `stack`, title `Stack <name>`), which closes on its own once the
+stack is pushed and the repo's done-when is met ([Merging a stack](#merging-a-stack)), or with
+`sr task cancel`. `sr stack assemble` builds one squashed branch per member (below) and the repo gate
 checks the result ([The gate](#the-gate)); `sr stack push` then puts it on GitHub as one stack
 ([Pushing a stack](#pushing-a-stack)). `add`,
 `move`, `remove`, `list` and `show` keep the order and read local git only (no fetch, no
@@ -503,6 +504,7 @@ sr stack send-back pr-groups T-128 --file note.md   # a member back to its build
 sr stack assemble pr-groups [--lead-message T-128=msg.md]...   # layer branches, nothing pushed
 sr stack show pr-groups --push-plan          # the exact push plan and its sha256; writes nothing
 sr stack push pr-groups --sha <hex>          # push it as one GitHub stack
+sr stack cleanup pr-groups [--keep-remote]   # after it closed: layer refs, merged branches on origin
 ```
 
 - A name is 1 to 40 characters of `a-z`, `0-9` and `-`, not starting with `-`, and is unique per
@@ -631,7 +633,8 @@ of any task's gate.
   its assembled commit, or no gate plan), `gate_approval`, `plan_changes`, `awaiting_gate`,
   `gating`, `gate_failed`, `gate_incomplete`, `awaiting_adjudication`, `adjudicating`,
   `adjudication_incomplete`, `step_invalid`, `stuck_round_limit`, `stuck_no_verdict` and
-  `ready` ("ready to push"), then `pushing` and `pushed` ([Pushing a stack](#pushing-a-stack)). It
+  `ready` ("ready to push"), then `pushing` and `pushed` ([Pushing a stack](#pushing-a-stack)), where it waits for the user's merge
+  and closes under the repo's done-when ([Merging a stack](#merging-a-stack)). It
   never has a builder or review stage: a re-assembly that moves
   the top means a new gate (`awaiting_gate`), never review, and failed gates count toward
   `pipeline.max_failed_rounds` across assemblies.
@@ -715,7 +718,8 @@ sr stack push pr-groups --sha 3f2a9c0b71d4
   that is exactly the approved one is reused, a wrong base, other text or a merged or closed PR
   stops it naming the PR (sr never edits one), `gh stack link` is additive and the API check
   always repeats. The stack task is `pushing` (`needs_attention`) until every result is
-  recorded, then `pushed` (`waiting`, for the user's merge). Once pushed, the same command says
+  recorded, then `pushed` (`waiting`, for the user's merge; the stack task closes under the
+  repo's done-when, see [Merging a stack](#merging-a-stack)). Once pushed, the same command says
   `already pushed` and sends nothing.
 - **After the push**, a newer assembly of a pushed stack is pushed as an update: the plan says
   `kind: update of assembly <m>`, shows `old -> new` per layer and the existing PRs (their text
@@ -731,6 +735,66 @@ sr stack push pr-groups --sha 3f2a9c0b71d4
 `sr task list` shows `stack:<name>#<k>/<n>` (`stack:<name>:fix-of-T-<k>` for a fix, `stack:<name>`
 on the stack task) and `sr task list --json` and `sr task show --json` carry a `stack` object,
 `null` for a task outside every stack. The status page shows a `stack <name> · k/n` chip.
+
+#### Merging a stack
+
+sr does not merge. Merge the stack on GitHub **as a stack**: the merge button of the top PR
+(which merges every PR below it), or `gh stack merge <stack number> --yes [--squash]`. Merging a
+lower PR first also works inside the native stack: GitHub retargets the PRs above it. **Never
+open a PR for a stack member outside the stack**, and never retarget one by hand: a PR that is
+not in the native stack is not retargeted when the PR below it merges, and is left pointing at a
+merged branch (sanic-review #66).
+
+**Done.** The stack task is the done candidate, not its members (they closed at the push). Its
+tip is the top pushed layer, so a stack worktree that gained a commit is not done. Under the
+repo's `done_when` ([Close a task](#close-a-task)) it is done when:
+
+| `done_when` | the stack task is done when |
+|---|---|
+| `pushed` | every layer is on origin at the sha sr pushed, or has landed on the trunk |
+| `pr` | `pushed`, and one Stacks API call (`GET repos/<o>/<r>/stacks/<n>`) shows exactly the recorded PRs in order, each from its layer branch and open or merged. A GitHub stack that is gone, reordered, extended, or has a PR closed without merging is not done |
+| `merged` | the top pushed layer has landed on the trunk (the content test of `merged`, against a fresh `origin/<trunk>`) |
+
+The top having landed always meets `pushed` and `pr` too. A layer someone pushed to on origin
+(or that GitHub's "Rebase stack" rewrote) is not at its pushed sha, so the rule is unmet; once
+the user decides the stack is done anyway, `sr task done T-n` closes the stack task by hand,
+allowed only once it is `pushed` (earlier it says so and names `sr task cancel`).
+
+**Automatic done** ([Automatic done](#automatic-done)) probes a stack task only at stage
+`pushed`, under the same budget, cache and `done_check` events as any task: a stack that is
+`ready`, `pushing`, or has a newer assembly than its push is never closed. A closed stack task
+is cleaned up like any task, except that **automatic done never deletes a branch on origin**.
+
+**Cleanup** of a stack task adds two steps after `terminals`, `worktree`, `build`, `branch` (it
+has none) and `trust`:
+
+- `layers`: deletes each local layer ref `sr/stack/s<id>-<name>/<k>-t-<n>` with a
+  compare-and-swap at its assembled sha, once the rule is met for that layer (landed for
+  `merged`; on origin at that sha, or landed, for `pushed` and `pr`). A ref at another sha, a
+  layer that does not meet the rule yet, or an unset done-when keeps it, with the reason. A
+  stack that was canceled before its push keeps its layer refs; its clean worktree still goes
+  once its HEAD is the top layer's commit, which the refs keep reachable.
+- `remote`: deletes layer branches **on origin**, and only on request: `sr stack cleanup
+  <name>` or `sr task cleanup T-n` of the stack task, never automatic done, `sr task done`,
+  `sr task cleanup --all` or `--keep-remote`. Both are refused from a worker and are the
+  coordinator's, on the user's go-ahead. Per layer, bottom to top, just before, all of these
+  must hold: its recorded PR is **merged** (not merely closed) in the GitHub stack, its pushed
+  sha has landed on the trunk, no open PR in the repo has it as its base, origin has it at the
+  sha sr pushed (a branch that is already gone counts as deleted), and it is under the stack's
+  own `sr/stack/s<id>-<name>/`. The delete is `git push origin
+  --force-with-lease=refs/heads/<layer>:<pushed sha> :refs/heads/<layer>`, one per layer, so a
+  branch that moved between the check and the push is kept. A layer that fails a condition is
+  kept and the step names it and why (`PR #102 is open`, `origin has it at <x>, not the pushed
+  <y>`, `PR #105 is based on it`). Each deletion is a `stack_remote_deleted` event.
+
+```sh
+sr stack cleanup pr-groups                 # the stack task is closed: delete what is merged
+sr stack cleanup pr-groups --keep-remote   # layer refs and worktree only; origin is left alone
+```
+
+`sr stack cleanup` refuses while the stack task is open. Enabling **Automatically delete head
+branches** in the repo's settings does the same on GitHub's side and is compatible; sr suggests
+it and never changes repo settings.
 
 ### Doc tasks
 
@@ -952,6 +1016,7 @@ sr task done T-1 --reason "merged #42"
 sr task cancel T-1 --reason "superseded by T-3"
 sr task cleanup T-1          # retry cleanup on a done or canceled task
 sr task cleanup --all        # every done or canceled task of the workspace that has something left
+sr task cleanup T-9 [--keep-remote]   # a stack task: also deletes merged layer branches on origin
 sr task sweep [--apply]      # open tasks whose PRs merged or closed, or whose work landed
 ```
 

@@ -353,6 +353,18 @@ enum StackCmd {
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
+    /// Coordinator: clean up a closed stack task: its worktree, local layer refs, and the layer
+    /// branches on origin whose PR merged and whose work landed (each only at the sha sr pushed,
+    /// with no open PR based on it). Deletes on origin: only on the user's go-ahead. Refused
+    /// from a worker and while the stack task is open.
+    Cleanup {
+        name: String,
+        /// Keep the layer branches on origin.
+        #[arg(long)]
+        keep_remote: bool,
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
+    },
     /// List the workspace's stacks.
     List {
         /// Stacks of every workspace.
@@ -899,6 +911,10 @@ enum TaskCmd {
         /// Keep the worktree, branch and trust; still release settled worker terminals.
         #[arg(long)]
         keep_worktree: bool,
+        /// For a stack task: keep its layer branches on origin. Without it, cleaning up a stack
+        /// task deletes the layer branches whose PR merged and whose work landed on the trunk.
+        #[arg(long, conflicts_with = "all")]
+        keep_remote: bool,
         /// Confirm that a worker has ended when sr's process probe cannot prove it: Orca keeps
         /// its terminal, reports it abandoned, or no longer reports it. Never covers a process
         /// sr can see.
@@ -1126,15 +1142,19 @@ fn run(cli: Cli) -> Result<()> {
                 task,
                 all,
                 keep_worktree,
+                keep_remote,
                 worker_ended,
                 confirm_workspace,
             } => match task {
                 Some(task) if !all => app::task_cleanup(
                     &mut ctx,
                     &task,
-                    keep_worktree,
-                    worker_ended,
-                    confirm_workspace.as_deref(),
+                    app::CleanupArgs {
+                        keep_worktree,
+                        worker_ended,
+                        keep_remote,
+                        confirm: confirm_workspace.as_deref(),
+                    },
                 ),
                 _ => app::task_cleanup_all(&mut ctx, confirm_workspace.as_deref()),
             },
@@ -1197,6 +1217,11 @@ fn run(cli: Cli) -> Result<()> {
                 gate_file.as_deref(),
                 workspace.as_deref(),
             ),
+            StackCmd::Cleanup {
+                name,
+                keep_remote,
+                workspace,
+            } => sr::stack_cleanup::cleanup_cmd(&mut ctx, &name, keep_remote, workspace.as_deref()),
             StackCmd::List {
                 all,
                 json,

@@ -12,6 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::done::{self, DoneWhen, Gate, Uncheckable, Verdict};
 use crate::orca::Orca;
 use crate::procs::{self, Probe, Scan};
+use crate::push::StackGate;
 use crate::reclaim::{self, Inodes, is_build_output, list_some, nested_repos};
 use crate::status::AttemptFacts;
 use crate::{durable, git, lean, orca, store, trust};
@@ -43,6 +44,9 @@ pub struct Options {
     pub expect_tip: Option<String>,
     /// The `/proc` scan shared by every attempt, and by every task of one command (D-27).
     pub scan: ScanCell,
+    /// Delete a stack task's merged layer branches on origin (D-28); set only by an explicit
+    /// `sr stack cleanup` or `sr task cleanup` of the stack task, never with `--keep-remote`.
+    pub remote_layers: bool,
 }
 
 /// One lazily-made `/proc` scan, shared by clones.
@@ -65,7 +69,7 @@ fn sccache_bin() -> Option<PathBuf> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Outcome {
+pub(crate) enum Outcome {
     Taken,
     Skipped,
     Failed,
@@ -84,7 +88,7 @@ impl Outcome {
 /// Why a step kept something: a rule sr honoured (`skipped`), or an error that stopped it
 /// deciding (`failed`), which `Uncheckable` says no retry can clear.
 #[derive(Debug)]
-enum Hold {
+pub(crate) enum Hold {
     Keep(String),
     Error(String),
     Uncheckable(String, Uncheckable),
@@ -98,7 +102,7 @@ impl Hold {
         }
     }
 
-    fn why(&self) -> &str {
+    pub(crate) fn why(&self) -> &str {
         match self {
             Hold::Keep(w) | Hold::Error(w) | Hold::Uncheckable(w, _) => w,
         }
@@ -353,6 +357,11 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
         for s in ["worktree", "build", "branch", "trust"] {
             step.record(s, Outcome::Skipped, why);
         }
+        if t.kind == "stack" {
+            for s in ["remote", "layers"] {
+                step.record(s, Outcome::Skipped, why);
+            }
+        }
     };
 
     if !opts.orca_state_fresh {
@@ -576,10 +585,25 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
         untrust(&t, &worktree)
     };
     step.record("trust", outcome, &detail);
+
+    if t.kind == "stack" {
+        let (outcome, detail) =
+            crate::stack_cleanup::remote(conn, id, repo, opts.remote_layers, opts.deadline);
+        step.record("remote", outcome, &detail);
+        let (outcome, detail) = if opts.keep_worktree {
+            (Outcome::Skipped, "--keep-worktree".to_owned())
+        } else if let Some(why) = &build_only {
+            (Outcome::Skipped, why.clone())
+        } else {
+            crate::stack_cleanup::layers(conn, id, repo, opts.deadline, gate.as_ref().ok())
+        };
+        step.record("layers", outcome, &detail);
+    }
 }
 
 /// What cleanup of a closed task would still have to deal with: `worktree` while its directory
-/// exists, `branch` while its ref does, `terminals` while an attempt's terminal is unreleased.
+/// exists, `branch` while its ref does, `terminals` while an attempt's terminal is unreleased,
+/// `layers` while a stack task's layer refs exist.
 pub fn leftovers(conn: &Connection, id: i64) -> Result<Vec<&'static str>> {
     let (worktree, branch, repo): (Option<String>, Option<String>, String) = conn.query_row(
         "SELECT t.worktree, t.branch, r.path
@@ -600,6 +624,9 @@ pub fn leftovers(conn: &Connection, id: i64) -> Result<Vec<&'static str>> {
     }
     if !unreleased_attempts(conn, id)?.is_empty() {
         left.push("terminals");
+    }
+    if crate::stack_cleanup::layers_remain(conn, id, Path::new(&repo))? {
+        left.push("layers");
     }
     Ok(left)
 }
@@ -1677,6 +1704,15 @@ fn gate_for(
         Ok(None) => {}
         Err(e) => return Err(Hold::Error(format!("{e:#}"))),
     }
+    if t.kind == "stack" {
+        match crate::push::stack_gate(conn, id, repo, deadline) {
+            Ok(Some(StackGate::Ready(g))) => return Ok(*g),
+            Ok(Some(StackGate::Keep(why))) => return Err(Hold::Keep(why)),
+            Ok(Some(StackGate::NotPushed(why))) => return unpushed_stack_gate(conn, id, repo, why),
+            Ok(None) => {}
+            Err(e) => return Err(Hold::Error(format!("{e:#}"))),
+        }
+    }
     if t.kind == "doc" {
         let branch = t.branch.as_deref().unwrap_or_default();
         return match &t.start_sha {
@@ -1705,6 +1741,31 @@ fn gate_for(
         t.shared.clone(),
         deadline,
     ))
+}
+
+/// The gate of a stack task that never pushed: kept, but a canceled stack's worktree may go at
+/// the top layer ref's commit, which the layer refs keep reachable.
+fn unpushed_stack_gate(conn: &Connection, id: i64, repo: &Path, why: String) -> Result<Gate, Hold> {
+    let canceled = crate::status::task_status(conn, id)
+        .map_err(|e| Hold::Error(format!("{e:#}")))?
+        == crate::status::Status::Canceled;
+    if !canceled {
+        return Err(Hold::Keep(why));
+    }
+    let top = crate::stack::of_carrier(conn, id)
+        .and_then(|st| match st {
+            Some(st) => Ok(crate::assemble::latest_complete(conn, st.id)?),
+            None => Ok(None),
+        })
+        .map_err(|e| Hold::Error(format!("{e:#}")))?
+        .and_then(|c| c.layers.last().map(|l| l.branch.clone()));
+    let commit = top.and_then(|b| raw_commit(repo, &format!("refs/heads/{b}")).ok());
+    match commit {
+        Some(c) => Ok(Gate::at_commit(repo, "", &c, "the top layer commit")),
+        None => Err(Hold::Keep(format!(
+            "{why}, and no top layer ref holds its commit"
+        ))),
+    }
 }
 
 /// `origin/main` for `refs/remotes/origin/main`, `main` for `refs/heads/main`.
@@ -2292,7 +2353,7 @@ fn not_expected(what: &str, sha: &str, expect: Option<&str>) -> Option<String> {
 
 /// The commit the ref `full` points at, `None` when there is no such ref. A ref to a missing
 /// or non-commit object is an error, not absence.
-fn branch_tip(repo: &Path, full: &str) -> Result<Option<String>> {
+pub(crate) fn branch_tip(repo: &Path, full: &str) -> Result<Option<String>> {
     let refs = git::run(
         repo,
         &["for-each-ref", "--format=%(refname) %(objectname)", full],
@@ -2327,7 +2388,7 @@ fn branch_tip(repo: &Path, full: &str) -> Result<Option<String>> {
 }
 
 /// Compare-and-swap delete: the ref goes only if it still points at the tested `sha`.
-fn delete_if_at(repo: &Path, branch: &str, sha: &str) -> Result<Result<String, Hold>> {
+pub(crate) fn delete_if_at(repo: &Path, branch: &str, sha: &str) -> Result<Result<String, Hold>> {
     let full = format!("refs/heads/{branch}");
     let out = std::process::Command::new("git")
         .arg("-C")

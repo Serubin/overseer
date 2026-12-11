@@ -1,7 +1,7 @@
 //! When a task's work counts as done (D-13): the repo's `done_when` rule and the gate that tests it.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -91,10 +91,13 @@ pub struct Gate {
     branch: String,
     shared: Vec<String>,
     deadline: Option<Instant>,
-    /// A doc task's gate (D-18): met only at this commit, whatever the repo's rule.
-    unchanged: Option<String>,
+    /// A doc task's gate (D-18): met only at this commit, whatever the repo's rule; the text says
+    /// what the commit is.
+    unchanged: Option<(String, &'static str)>,
     /// A stacked member's gate: met while its pushed layer still holds the tip.
     stacked: Option<Stacked>,
+    /// A pushed stack's gate (D-28): the stack task is done when its layers meet the rule.
+    stack_task: Option<StackPushed>,
     /// Offline (list hint): read refs as last fetched, never fetch or ask gh; `Some` holds the
     /// PR recorded for the task, which is all the `pr` rule may go by.
     offline: Option<Option<String>>,
@@ -107,6 +110,124 @@ pub struct Gate {
     spr: RefCell<HashMap<String, Result<Vec<Pr>, PrError>>>,
     /// The commits of a tip and their spr PRs, by tip.
     prs: RefCell<HashMap<String, CommitLookup>>,
+    /// The stack's layer branches on origin (`ls-remote`, or the tracking refs offline).
+    layer_origin: OnceCell<Result<BTreeMap<String, String>, String>>,
+    /// The GitHub stack's PRs: one Stacks API read per gate.
+    stack_prs: OnceCell<Result<Vec<ApiPr>, StackApiError>>,
+}
+
+/// A pushed stack as the database records it, which a stack task's gate tests (D-28).
+#[derive(Debug, Clone)]
+pub struct StackPushed {
+    pub name: String,
+    /// `sr/stack/s<id>-<name>/`: every layer branch starts with it.
+    pub prefix: String,
+    /// Bottom to top.
+    pub layers: Vec<PushedLayer>,
+    pub gh_stack: i64,
+}
+
+/// One layer of a pushed stack: its branch, the sha sr pushed and its recorded PR.
+#[derive(Debug, Clone)]
+pub struct PushedLayer {
+    pub position: i64,
+    pub branch: String,
+    pub sha: String,
+    pub pr: i64,
+}
+
+impl StackPushed {
+    /// The pushed sha of the top layer, which contains every layer below it.
+    pub fn top(&self) -> &str {
+        self.layers.last().map_or("", |l| l.sha.as_str())
+    }
+}
+
+/// A PR of the GitHub stack as the Stacks API lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiPr {
+    pub number: i64,
+    pub open: bool,
+    pub merged: bool,
+    pub head_ref: String,
+}
+
+/// Why the Stacks API could not be read: the stack is gone (404), or the call failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StackApiError {
+    Gone(String),
+    Failed(String),
+}
+
+/// The PRs of `GET repos/{o}/{r}/stacks/{n}`, bottom first.
+pub fn parse_stack_api(v: &Value) -> Result<Vec<ApiPr>, String> {
+    let list = v
+        .get("pull_requests")
+        .and_then(Value::as_array)
+        .ok_or("the Stacks API answer has no pull_requests list")?;
+    list.iter()
+        .map(|p| {
+            let number = p
+                .get("number")
+                .and_then(Value::as_i64)
+                .ok_or("a PR of the Stacks API answer has no number")?;
+            let state = p
+                .get("state")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("PR #{number} has no state in the Stacks API answer"))?;
+            let merged = p
+                .get("merged_at")
+                .and_then(Value::as_str)
+                .is_some_and(|m| !m.is_empty());
+            let head_ref = p
+                .pointer("/head/ref")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            Ok(ApiPr {
+                number,
+                open: state == "open" && !merged,
+                merged,
+                head_ref,
+            })
+        })
+        .collect()
+}
+
+/// Whether `prs` are exactly the stack's recorded PRs, in order, each from its layer branch and
+/// open or merged; else why not.
+pub fn judge_prs(prs: &[ApiPr], s: &StackPushed) -> Result<(), String> {
+    let list = |n: &mut dyn Iterator<Item = i64>| {
+        n.map(|n| format!("#{n}")).collect::<Vec<_>>().join(", ")
+    };
+    let have: Vec<i64> = prs.iter().map(|p| p.number).collect();
+    let want: Vec<i64> = s.layers.iter().map(|l| l.pr).collect();
+    if have != want {
+        return Err(format!(
+            "GitHub stack #{} has PRs {} where sr pushed {}",
+            s.gh_stack,
+            list(&mut have.iter().copied()),
+            list(&mut want.iter().copied())
+        ));
+    }
+    let mut problems = Vec::new();
+    for (p, l) in prs.iter().zip(&s.layers) {
+        if p.head_ref != l.branch {
+            problems.push(format!(
+                "PR #{} is from {}, not {}",
+                p.number,
+                crate::assemble::escape(&p.head_ref),
+                l.branch
+            ));
+        } else if !p.open && !p.merged {
+            problems.push(format!("PR #{} was closed without merging", p.number));
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
 }
 
 /// A layer member's pushed layer: what its gate tests against.
@@ -276,6 +397,7 @@ impl Gate {
             deadline,
             unchanged: None,
             stacked: None,
+            stack_task: None,
             offline: None,
             trunk_ref: OnceCell::new(),
             remote_ref: OnceCell::new(),
@@ -283,14 +405,41 @@ impl Gate {
             pr: OnceCell::new(),
             spr: RefCell::new(HashMap::new()),
             prs: RefCell::new(HashMap::new()),
+            layer_origin: OnceCell::new(),
+            stack_prs: OnceCell::new(),
         }
     }
 
     /// A gate met only while the tip is `start`, for a task whose worktree must carry no work.
     pub fn unchanged(repo: &Path, branch: &str, start: &str) -> Self {
+        Gate::at_commit(repo, branch, start, "its start commit")
+    }
+
+    /// A gate met only while the tip is `commit`, which `what` names in messages.
+    pub fn at_commit(repo: &Path, branch: &str, commit: &str, what: &'static str) -> Self {
         let mut g = Gate::new(repo, DoneWhen::Merged, "", false, branch, Vec::new(), None);
-        g.unchanged = Some(start.to_owned());
+        g.unchanged = Some((commit.to_owned(), what));
         g
+    }
+
+    /// The gate of a pushed stack's stack task (D-28): `pushed` is the layers of the latest
+    /// complete push, `trunk` the stack's trunk.
+    pub fn stack_task(
+        repo: &Path,
+        done_when: DoneWhen,
+        trunk: &str,
+        has_remote: bool,
+        pushed: StackPushed,
+        deadline: Option<Instant>,
+    ) -> Self {
+        let mut g = Gate::new(repo, done_when, trunk, has_remote, "", Vec::new(), deadline);
+        g.stack_task = Some(pushed);
+        g
+    }
+
+    /// The pushed stack this gate tests, for a stack task's gate.
+    pub fn pushed_stack(&self) -> Option<&StackPushed> {
+        self.stack_task.as_ref()
     }
 
     /// The gate of a layer member of a pushed stack (T-149, section 6): its work is in `layer`
@@ -336,6 +485,12 @@ impl Gate {
             "unchanged"
         } else if self.stacked.is_some() {
             "stacked"
+        } else if self.stack_task.is_some() {
+            match self.done_when {
+                DoneWhen::Pushed => "stack pushed",
+                DoneWhen::Pr => "stack pr",
+                DoneWhen::Merged => "stack merged",
+            }
         } else {
             self.done_when.as_str()
         }
@@ -367,6 +522,8 @@ impl Gate {
         let rule = self.done_when;
         let instead = if rule.needs_remote() && !self.has_remote {
             DoneWhen::Merged
+        } else if rule == DoneWhen::Pr && self.stack_task.is_some() {
+            self.gh_repo.get()?.as_ref().err()?.instead?
         } else if rule == DoneWhen::Pr {
             self.pr.get()?.as_ref().err()?.instead?
         } else {
@@ -378,11 +535,14 @@ impl Gate {
     /// Whether `tip` meets the rule. Landing on the trunk always counts; for `pushed` and
     /// `pr` it is only a fallback, so its errors cannot turn a remote verdict into a failure.
     pub fn check(&self, tip: &str) -> Result<Verdict> {
-        if let Some(start) = &self.unchanged {
-            return self.at_start(tip, start);
+        if let Some((start, what)) = &self.unchanged {
+            return self.at_start(tip, start, what);
         }
         if let Some(s) = &self.stacked {
             return self.in_pushed_layer(tip, s);
+        }
+        if let Some(s) = &self.stack_task {
+            return self.check_stack(tip, s);
         }
         let primary = match self.done_when {
             DoneWhen::Merged => return self.landed(tip),
@@ -463,18 +623,160 @@ impl Gate {
         })
     }
 
-    fn at_start(&self, tip: &str, start: &str) -> Result<Verdict> {
+    fn at_start(&self, tip: &str, start: &str, what: &str) -> Result<Verdict> {
         let tip = raw_commit(&self.repo, tip)?;
         let start = raw_commit(&self.repo, start)?;
         let short = |s: &str| s[..s.len().min(12)].to_owned();
         Ok(if tip == start {
-            Verdict::Met(format!("it is at its start commit {}", short(&start)))
+            Verdict::Met(format!("it is at {what} {}", short(&start)))
         } else {
-            Verdict::Unmet(format!(
-                "{} is not its start commit {}",
+            Verdict::Unmet(format!("{} is not {what} {}", short(&tip), short(&start)))
+        })
+    }
+
+    /// A pushed stack's stack task (D-28): `tip` must be the pushed top, then the repo's rule
+    /// applies to the layers. The top having landed always counts, as for any task.
+    fn check_stack(&self, tip: &str, s: &StackPushed) -> Result<Verdict> {
+        let tip = raw_commit(&self.repo, tip)?;
+        let short = |sha: &str| sha[..sha.len().min(10)].to_owned();
+        if tip != s.top() {
+            return Ok(Verdict::Unmet(format!(
+                "{} is not the pushed top {}",
                 short(&tip),
-                short(&start)
-            ))
+                short(s.top())
+            )));
+        }
+        if self.done_when.needs_remote() && !self.has_remote {
+            return Ok(Verdict::Unknown(format!(
+                "the repo has no origin remote, so done-when {} cannot be checked",
+                self.done_when.as_str()
+            )));
+        }
+        let primary = match self.done_when {
+            DoneWhen::Merged => return self.landed(s.top()),
+            DoneWhen::Pushed => self.layers_pushed(s)?,
+            DoneWhen::Pr => match self.layers_pushed(s)? {
+                Verdict::Met(d) => self.stack_prs_verdict(s, d),
+                v => v,
+            },
+        };
+        if matches!(primary, Verdict::Met(_)) {
+            return Ok(primary);
+        }
+        match (self.landed(s.top()), primary) {
+            (Ok(v @ Verdict::Met(_)), _) => Ok(v),
+            (Ok(Verdict::Unmet(l)), Verdict::Unmet(p)) => Ok(Verdict::Unmet(format!("{p}; {l}"))),
+            (_, primary) => Ok(primary),
+        }
+    }
+
+    /// Every layer is on origin at its pushed sha, or has landed.
+    fn layers_pushed(&self, s: &StackPushed) -> Result<Verdict> {
+        for l in &s.layers {
+            match self.layer_met(s, l)? {
+                Verdict::Met(_) => {}
+                v => return Ok(v),
+            }
+        }
+        Ok(Verdict::Met(format!(
+            "all {} layers of stack {} are on origin",
+            s.layers.len(),
+            s.name
+        )))
+    }
+
+    /// Whether one layer meets the rule: for `merged` it has landed; otherwise origin has it at
+    /// the pushed sha, or it has landed.
+    pub fn layer_met(&self, s: &StackPushed, l: &PushedLayer) -> Result<Verdict> {
+        let short = |sha: &str| sha[..sha.len().min(10)].to_owned();
+        if self.done_when == DoneWhen::Merged {
+            return self.landed(&l.sha);
+        }
+        let at = match self.layer_origin(s) {
+            Ok(m) => m.get(&l.branch).cloned(),
+            Err(e) => return Ok(Verdict::Unknown(e.clone())),
+        };
+        if at.as_deref() == Some(l.sha.as_str()) {
+            return Ok(Verdict::Met(format!(
+                "{} is on origin at {}",
+                l.branch,
+                short(&l.sha)
+            )));
+        }
+        Ok(match self.landed(&l.sha)? {
+            Verdict::Met(d) => Verdict::Met(format!("{}: {d}", l.branch)),
+            Verdict::Unknown(d) => Verdict::Unknown(d),
+            Verdict::Unmet(_) => Verdict::Unmet(match at {
+                Some(x) => format!(
+                    "origin has {} at {}, not the pushed {}",
+                    l.branch,
+                    short(&x),
+                    short(&l.sha)
+                ),
+                None => format!("origin has no branch {}", l.branch),
+            }),
+        })
+    }
+
+    /// The `pr` rule for a stack: one Stacks API read shows exactly the recorded PRs.
+    fn stack_prs_verdict(&self, s: &StackPushed, pushed: String) -> Verdict {
+        if self.offline.is_some() {
+            return Verdict::Met(format!("{pushed} and a complete push is recorded"));
+        }
+        match self.stack_prs() {
+            Ok(prs) => match judge_prs(prs, s) {
+                Ok(()) => Verdict::Met(format!(
+                    "{pushed} and GitHub stack #{} holds its PRs, each open or merged",
+                    s.gh_stack
+                )),
+                Err(why) => Verdict::Unmet(why),
+            },
+            Err(StackApiError::Gone(w)) => {
+                Verdict::Unmet(format!("GitHub stack #{} is gone: {w}", s.gh_stack))
+            }
+            Err(StackApiError::Failed(w)) => Verdict::Unknown(w.clone()),
+        }
+    }
+
+    /// The layer branches on origin under the stack's prefix, read once.
+    fn layer_origin(&self, s: &StackPushed) -> &Result<BTreeMap<String, String>, String> {
+        self.layer_origin.get_or_init(|| {
+            if self.offline.is_some() {
+                let pat = format!("refs/remotes/origin/{}", s.prefix);
+                let out = git::run(
+                    &self.repo,
+                    &["for-each-ref", "--format=%(refname) %(objectname)", &pat],
+                )
+                .map_err(|e| format!("{e:#}"))?;
+                return Ok(out
+                    .lines()
+                    .filter_map(|l| l.split_once(' '))
+                    .filter_map(|(r, sha)| {
+                        Some((
+                            r.strip_prefix("refs/remotes/origin/")?.to_owned(),
+                            sha.to_owned(),
+                        ))
+                    })
+                    .collect());
+            }
+            crate::push::ls_remote_by(&self.repo, &s.prefix, self.deadline)
+                .map_err(|e| format!("{e:#}"))
+        })
+    }
+
+    /// The PRs of the stack's GitHub stack, one `gh api` call per gate.
+    pub fn stack_prs(&self) -> &Result<Vec<ApiPr>, StackApiError> {
+        self.stack_prs.get_or_init(|| {
+            let s = self
+                .stack_task
+                .as_ref()
+                .ok_or_else(|| StackApiError::Failed("not a stack task's gate".to_owned()))?;
+            let repo = match self.gh_repo() {
+                Ok(r) => crate::push::GhRepo::parse(r)
+                    .map_err(|e| StackApiError::Failed(format!("{e:#}")))?,
+                Err(e) => return Err(StackApiError::Failed(e.why.clone())),
+            };
+            read_stack_api(&self.repo, &repo, s.gh_stack, self.deadline)
         })
     }
 
@@ -548,7 +850,7 @@ impl Gate {
             .unwrap_or_else(|_| self.branch.clone())
     }
 
-    fn gh_repo(&self) -> &Result<String, PrError> {
+    pub(crate) fn gh_repo(&self) -> &Result<String, PrError> {
         self.gh_repo.get_or_init(|| {
             origin_gh_repo(&self.repo, self.deadline).map_err(|e| pr_error("look up PRs", &e))
         })
@@ -833,6 +1135,35 @@ fn list_prs(repo: &Path, gh_repo: &str, head: &str, deadline: Option<Instant>) -
             })
         })
         .collect())
+}
+
+/// `GET repos/{o}/{r}/stacks/{n}` through `gh api`: a 404 means the stack is gone.
+fn read_stack_api(
+    dir: &Path,
+    repo: &crate::push::GhRepo,
+    number: i64,
+    deadline: Option<Instant>,
+) -> Result<Vec<ApiPr>, StackApiError> {
+    let endpoint = format!("repos/{}/{}/stacks/{number}", repo.owner, repo.name);
+    let mut cmd = Command::new(gh_bin());
+    cmd.current_dir(dir)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .args(["api", "--hostname", &repo.host, &endpoint]);
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + std::time::Duration::from_secs(60));
+    let out = git::output_by(&mut cmd, Some(deadline))
+        .map_err(|e| StackApiError::Failed(format!("could not run gh api: {e:#}")))?;
+    if !out.status.success() {
+        let text = crate::assemble::escape(String::from_utf8_lossy(&out.stderr).trim());
+        return Err(if text.contains("404") || text.contains("Not Found") {
+            StackApiError::Gone(text)
+        } else {
+            StackApiError::Failed(format!("gh api {endpoint} failed: {text}"))
+        });
+    }
+    let v: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| StackApiError::Failed(format!("parsing gh api {endpoint}: {e}")))?;
+    parse_stack_api(&v).map_err(StackApiError::Failed)
 }
 
 /// The commits of `trunk..tip`, oldest first, each with its `commit-id` trailer.
@@ -1276,6 +1607,165 @@ mod tests {
             matches!(&v, Verdict::Unmet(d) if d.contains("is not on origin/sr/t-1")),
             "{v:?}"
         );
+    }
+
+    fn pushed_stack(branches: &[(&str, &str)]) -> StackPushed {
+        StackPushed {
+            name: "s".to_owned(),
+            prefix: "sr/stack/s1-s/".to_owned(),
+            layers: branches
+                .iter()
+                .enumerate()
+                .map(|(i, (b, sha))| PushedLayer {
+                    position: i as i64 + 1,
+                    branch: (*b).to_owned(),
+                    sha: (*sha).to_owned(),
+                    pr: 101 + i as i64,
+                })
+                .collect(),
+            gh_stack: 7,
+        }
+    }
+
+    fn api(prs: &[(i64, &str, Option<&str>, &str)]) -> Vec<ApiPr> {
+        let list: Vec<Value> = prs
+            .iter()
+            .map(|(n, state, merged, head)| {
+                serde_json::json!({"number": n, "state": state, "merged_at": merged,
+                                    "head": {"ref": head, "sha": "x"}})
+            })
+            .collect();
+        parse_stack_api(&serde_json::json!({"number": 7, "pull_requests": list})).unwrap()
+    }
+
+    const L1: &str = "sr/stack/s1-s/1-t-1";
+    const L2: &str = "sr/stack/s1-s/2-t-2";
+
+    #[test]
+    fn stacks_api_json_in_order_open_or_merged_meets_the_pr_rule() {
+        let s = pushed_stack(&[(L1, "a"), (L2, "b")]);
+        let ok = api(&[(101, "open", None, L1), (102, "open", None, L2)]);
+        assert_eq!(judge_prs(&ok, &s), Ok(()));
+        // `merged_at` set with state closed is merged; a merged PR stays listed.
+        let merged = api(&[
+            (101, "closed", Some("2026-12-11T00:00:00Z"), L1),
+            (102, "open", None, L2),
+        ]);
+        assert!(merged[0].merged && !merged[0].open);
+        assert_eq!(judge_prs(&merged, &s), Ok(()));
+    }
+
+    #[test]
+    fn stacks_api_json_that_is_not_the_recorded_stack_is_unmet() {
+        let s = pushed_stack(&[(L1, "a"), (L2, "b")]);
+        let reordered = api(&[(102, "open", None, L2), (101, "open", None, L1)]);
+        assert!(
+            judge_prs(&reordered, &s)
+                .unwrap_err()
+                .contains("#102, #101 where sr pushed #101, #102")
+        );
+        let extra = api(&[
+            (101, "open", None, L1),
+            (102, "open", None, L2),
+            (103, "open", None, "x"),
+        ]);
+        assert!(
+            judge_prs(&extra, &s)
+                .unwrap_err()
+                .contains("#101, #102, #103")
+        );
+        let short = api(&[(101, "open", None, L1)]);
+        assert!(judge_prs(&short, &s).is_err());
+        let closed = api(&[(101, "open", None, L1), (102, "closed", None, L2)]);
+        assert_eq!(
+            judge_prs(&closed, &s),
+            Err("PR #102 was closed without merging".to_owned())
+        );
+        let wrong = api(&[(101, "open", None, L1), (102, "open", None, "main")]);
+        assert!(
+            judge_prs(&wrong, &s)
+                .unwrap_err()
+                .contains("PR #102 is from main, not")
+        );
+    }
+
+    #[test]
+    fn stacks_api_json_without_a_list_is_an_error() {
+        assert!(parse_stack_api(&serde_json::json!({"number": 7})).is_err());
+        assert!(
+            parse_stack_api(&serde_json::json!({"pull_requests": [{"state": "open"}]})).is_err()
+        );
+    }
+
+    #[test]
+    fn the_stack_gate_refuses_a_tip_that_is_not_the_pushed_top() {
+        let (_d, repo) = with_origin();
+        let top = git_in(&repo, &["rev-parse", "sr/t-1"]);
+        let below = git_in(&repo, &["rev-parse", "sr/t-1~1"]);
+        let stack = pushed_stack(&[("sr/stack/s1-s/1-t-1", &top)]);
+        for dw in [DoneWhen::Pushed, DoneWhen::Pr, DoneWhen::Merged] {
+            let g = Gate::stack_task(&repo, dw, "main", true, stack.clone(), None);
+            let v = g.check(&below).unwrap();
+            assert!(
+                matches!(&v, Verdict::Unmet(d) if d.contains("is not the pushed top")),
+                "{dw:?}: {v:?}"
+            );
+        }
+        // At the top, and not yet on origin: unmet, naming the branch.
+        let g = Gate::stack_task(&repo, DoneWhen::Pushed, "main", true, stack.clone(), None);
+        let v = g.check(&top).unwrap();
+        assert!(
+            matches!(&v, Verdict::Unmet(d) if d.contains("origin has no branch sr/stack/s1-s/1-t-1")),
+            "{v:?}"
+        );
+        assert_eq!(g.rule_name(), "stack pushed");
+    }
+
+    #[test]
+    fn the_stack_gate_offline_reads_tracking_refs_and_the_recorded_push() {
+        let (_d, repo) = with_origin();
+        let top = git_in(&repo, &["rev-parse", "sr/t-1"]);
+        let layer = "sr/stack/s1-s/1-t-1";
+        let stack = pushed_stack(&[(layer, &top)]);
+        let offline =
+            |dw| Gate::stack_task(&repo, dw, "main", true, stack.clone(), None).offline(None);
+        assert!(matches!(
+            offline(DoneWhen::Pr).check(&top).unwrap(),
+            Verdict::Unmet(_)
+        ));
+        git_in(
+            &repo,
+            &["push", "-q", "origin", &format!("{top}:refs/heads/{layer}")],
+        );
+        // `git push` updated the tracking ref, so no network is needed now.
+        assert!(matches!(
+            offline(DoneWhen::Pushed).check(&top).unwrap(),
+            Verdict::Met(_)
+        ));
+        // `pr` offline is the recorded push, which a stack gate only exists for.
+        assert!(matches!(
+            offline(DoneWhen::Pr).check(&top).unwrap(),
+            Verdict::Met(_)
+        ));
+        // `merged` reads origin/main as last fetched: the layer is not on it.
+        assert!(matches!(
+            offline(DoneWhen::Merged).check(&top).unwrap(),
+            Verdict::Unmet(_)
+        ));
+    }
+
+    #[test]
+    fn a_pushed_layer_that_landed_counts_even_when_origin_dropped_the_branch() {
+        let (_d, repo) = with_origin();
+        let top = git_in(&repo, &["rev-parse", "sr/t-1"]);
+        git_in(
+            &repo,
+            &["push", "-q", "origin", &format!("{top}:refs/heads/main")],
+        );
+        let stack = pushed_stack(&[("sr/stack/s1-s/1-t-1", &top)]);
+        let g = Gate::stack_task(&repo, DoneWhen::Pushed, "main", true, stack, None);
+        let v = g.check(&top).unwrap();
+        assert!(matches!(v, Verdict::Met(_)), "{v:?}");
     }
 
     #[test]

@@ -30,6 +30,7 @@ pub mod reclaim;
 pub mod sha256;
 pub mod spec;
 pub mod stack;
+pub mod stack_cleanup;
 pub mod stats;
 pub mod status;
 pub mod store;
