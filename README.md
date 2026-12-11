@@ -479,8 +479,9 @@ confusion and prompt injection, not a worker set on forging an approval.
 
 Tasks that build on one another go in a stack: an ordered, named group in one workspace. A
 stack has its own task (kind `stack`, title `Stack <name>`), which closes with `sr task
-cancel`. Assembling a stack into one PR per task and pushing it are not available yet; these
-commands keep the order and read local git only (no fetch, no network).
+cancel`. Assembling a stack into one PR per task and pushing it are not available yet; `add`,
+`move`, `remove`, `list` and `show` keep the order and read local git only (no fetch, no
+network).
 
 ```sh
 sr stack add pr-groups T-127 T-128 T-129     # creates the stack if new, appends in this order
@@ -490,6 +491,7 @@ sr stack move pr-groups T-131 --to 2
 sr stack remove pr-groups T-131
 sr stack list [--all] [--json]
 sr stack show pr-groups [--json]             # one row per member, bottom to top
+sr stack send-back pr-groups T-128 --file note.md   # a member back to its builder
 ```
 
 - A name is 1 to 40 characters of `a-z`, `0-9` and `-`, not starting with `-`, and is unique per
@@ -505,8 +507,34 @@ sr stack show pr-groups [--json]             # one row per member, bottom to top
   not started. An explicit `--base`, `--base-local` or `--after` is used as given, and `sr
   stack show` flags it with `base is not the predecessor`.
 - On a canceled or done stack, `add` and `move` are refused and `remove` is allowed. Once a
-  stack's branches are pushed, layers are fixed. `add`, `move`, `remove` and `task add --stack`
-  are refused from a worker.
+  stack's branches are pushed, layers are fixed. `add`, `move`, `remove`, `send-back` and
+  `task add --stack` are refused from a worker.
+
+A member's lifecycle differs from a task outside a stack while its stack is open (its stack
+task is neither done nor canceled):
+
+- A build or debug member that passes review and the validation gate is at stage
+  `awaiting_assembly`, status `ready`, instead of `ready`. Nobody is asked about push: it is
+  pushed with the stack. It is not counted in NEED, and `sr task advance` says so. A commit
+  after the gate sends it back to review, as for any `ready` task.
+- A member is never closed automatically: automatic done skips it, and `sr task sweep` lists it
+  as `stacked      closes with stack <name>` without looking up its PRs. This holds for misc
+  members too, which have no pipeline stage.
+- `sr task done` on a member is refused. Take it out first with `sr stack remove`, or cancel the
+  stack task to abandon the stack; its members then behave as tasks outside a stack.
+- `sr task cancel` on a member is refused while another member is built on it, and once the
+  stack is pushed. Otherwise it cancels the task and takes it out of the stack, renumbering
+  the positions.
+- `sr stack send-back <name> T-n --file note.md` sends a build or debug member at
+  `awaiting_assembly` back to its builder with the note (UTF-8, 1 byte to 64 KiB), through the
+  same fix round as failed review findings: the builder's terminal is reused if it is live,
+  the next review sees the note, and validation runs again. The note is untrusted data in the
+  spec, and the builder's constraints (no push, no posting, plan scope) apply. It is recorded
+  in `stack_send_back` and as `stack_send_back` events on the member and the stack task.
+
+`sr task list` shows `stack:<name>#<k>/<n>` (`stack:<name>:fix-of-T-<k>` for a fix, `stack:<name>`
+on the stack task) and `sr task list --json` and `sr task show --json` carry a `stack` object,
+`null` for a task outside every stack. The status page shows a `stack <name> · k/n` chip.
 
 ### Doc tasks
 

@@ -83,6 +83,9 @@ pub enum Stage {
     Adjudicating,
     AdjudicationIncomplete,
     Ready,
+    /// Passed the gate as a member of an open stack: it waits for the stack to be assembled
+    /// and pushed, so nobody is asked about push.
+    AwaitingAssembly,
     StuckNoPlan,
     StuckRoundLimit,
     StuckNoVerdict,
@@ -114,6 +117,7 @@ impl Stage {
             Stage::Adjudicating => "adjudicating",
             Stage::AdjudicationIncomplete => "adjudication_incomplete",
             Stage::Ready => "ready",
+            Stage::AwaitingAssembly => "awaiting_assembly",
             Stage::StuckNoPlan => "stuck_no_plan",
             Stage::StuckRoundLimit => "stuck_round_limit",
             Stage::StuckNoVerdict => "stuck_no_verdict",
@@ -145,6 +149,7 @@ impl Stage {
             Stage::Adjudicating => "adjudicating",
             Stage::AdjudicationIncomplete => "adjudication incomplete",
             Stage::Ready => "ready",
+            Stage::AwaitingAssembly => "awaiting assembly",
             Stage::StuckNoPlan => "no plan",
             Stage::StuckRoundLimit => "round limit",
             Stage::StuckNoVerdict => "no verdicts",
@@ -153,6 +158,11 @@ impl Stage {
             Stage::DocChanges => "doc changes",
             Stage::StuckNoDoc => "no doc",
         }
+    }
+
+    /// Whether the gate passed at the current HEAD: `Ready`, or its stacked form.
+    pub fn passed_gate(self) -> bool {
+        matches!(self, Stage::Ready | Stage::AwaitingAssembly)
     }
 
     pub fn is_stuck(self) -> bool {
@@ -350,6 +360,8 @@ pub struct PipelineFacts {
     pub head_moved: Vec<i64>,
     /// Failed verdicts against one approved plan before the task needs the user.
     pub max_failed_rounds: usize,
+    /// A member of a stack whose stack task is still open: a pass waits for assembly.
+    pub stacked: bool,
 }
 
 impl Default for PipelineFacts {
@@ -360,6 +372,7 @@ impl Default for PipelineFacts {
             last_override: None,
             head_moved: Vec::new(),
             max_failed_rounds: crate::config::DEFAULT_FAILED_ROUND_CAP,
+            stacked: false,
         }
     }
 }
@@ -532,6 +545,13 @@ impl PipelineFacts {
 }
 
 pub fn derive_stage(p: &PipelineFacts) -> Option<Stage> {
+    match derive_unstacked_stage(p) {
+        Some(Stage::Ready) if p.stacked => Some(Stage::AwaitingAssembly),
+        other => other,
+    }
+}
+
+fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
     let running = p.attempts.iter().rev().find(|a| a.facts.is_running());
     let last = p.attempts.last();
     let Some(plan) = p.plans.last() else {
@@ -753,12 +773,22 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
     let head_moved = stmt
         .query_map(params![task_id], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
+    let stacked = conn.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM stack_member m JOIN stack s ON s.id = m.stack_id
+             WHERE m.task_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM task_event e WHERE e.task_id = s.carrier_task_id
+                               AND e.kind IN ('done', 'canceled')))",
+        params![task_id],
+        |r| r.get(0),
+    )?;
     Ok(PipelineFacts {
         plans,
         attempts,
         last_override,
         head_moved,
         max_failed_rounds: settings.max_failed_rounds,
+        stacked,
     })
 }
 
@@ -2295,6 +2325,52 @@ mod tests {
             Some(Stage::AwaitingReview),
             "a fix after a failed gate is reviewed again"
         );
+    }
+
+    #[test]
+    fn stacked_ready_derives_awaiting_assembly() {
+        use StepInvalidDecision::Accepted;
+        let stacked = |mut p: PipelineFacts| {
+            p.stacked = true;
+            p
+        };
+        // A plain pass.
+        let mut p = approved();
+        p.attempts.push(with_verdict(
+            ended(Role::Reviewer, "succeeded", 11, 13),
+            true,
+            1,
+            12,
+        ));
+        p.attempts.push(with_verdict(
+            ended(Role::Validator, "succeeded", 14, 16),
+            true,
+            1,
+            15,
+        ));
+        assert_eq!(derive_stage(&p), Some(Stage::Ready));
+        let mut q = stacked(p.clone());
+        assert_eq!(derive_stage(&q), Some(Stage::AwaitingAssembly));
+        q.head_moved.push(17);
+        assert_eq!(
+            derive_stage(&q),
+            Some(Stage::AwaitingReview),
+            "a commit after the gate goes back to review"
+        );
+        // An accepted step_invalid.
+        let p = at_validation(validated(false, 0, 2, Some(Accepted), 14));
+        assert_eq!(derive_stage(&p), Some(Stage::Ready));
+        assert_eq!(derive_stage(&stacked(p)), Some(Stage::AwaitingAssembly));
+        // An adjudicated waiver.
+        let mut p = gate_with(None, 0);
+        ruled(&mut p, adj(0, 0, 1, 0, true));
+        assert_eq!(derive_stage(&p), Some(Stage::Ready));
+        assert_eq!(derive_stage(&stacked(p)), Some(Stage::AwaitingAssembly));
+        // Stages other than ready are untouched.
+        let p = stacked(approved());
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingReview));
+        assert!(Stage::AwaitingAssembly.passed_gate() && Stage::Ready.passed_gate());
+        assert!(!Stage::AwaitingReview.passed_gate());
     }
 
     fn failed_review(p: &mut PipelineFacts, i: i64) {

@@ -39,6 +39,10 @@ enum Found {
     },
     NoPr,
     Failed(String),
+    /// A member of an open stack: it closes when the stack is pushed, so it is not looked up.
+    Stacked {
+        name: String,
+    },
 }
 
 impl Found {
@@ -60,6 +64,7 @@ impl Found {
             Found::Open { url } => format!("open         {url}"),
             Found::NoPr => "no PR".to_owned(),
             Found::Failed(why) => format!("lookup failed: {why}"),
+            Found::Stacked { name } => format!("stacked      closes with stack {name}"),
         }
     }
 }
@@ -121,6 +126,17 @@ pub fn run(ctx: &mut Ctx, apply: bool, confirm: Option<&str>) -> Result<()> {
     let (mut failed, mut found_any) = (0, false);
     let mut work = Vec::new();
     for c in candidates {
+        if let Some(m) = crate::stack::open_membership(&ctx.conn, c.id)? {
+            let found = Found::Stacked { name: m.stack.name };
+            outln!(
+                "T-{:<4} {:<16} {}",
+                c.id,
+                c.status.as_str(),
+                found.describe()
+            );
+            work.push((c, None, found));
+            continue;
+        }
         let tip = raw_commit(repo, &format!("refs/heads/{}", c.branch));
         let gate = Gate::new(
             repo,
@@ -386,6 +402,11 @@ fn mark_done(
     let st = status::task_status(&tx, id)?;
     if matches!(st, Status::Done | Status::Canceled) {
         return Ok(Marked::Skipped(format!("it is already {st}")));
+    }
+    if crate::stack::open_membership(&tx, id)?.is_some() {
+        return Ok(Marked::Skipped(
+            "it joined a stack while sweeping".to_owned(),
+        ));
     }
     if let Some(why) = unsettled(st) {
         return Ok(Marked::Skipped(format!(

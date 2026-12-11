@@ -88,6 +88,61 @@ fn stack_of(conn: &Connection, task: i64) -> Result<Option<Stack>> {
         .optional()?)
 }
 
+/// A task's place in its stack.
+#[derive(Debug, Clone)]
+pub struct Membership {
+    pub stack: Stack,
+    /// The layer position; `None` for a fix member.
+    pub position: Option<i64>,
+    /// The layer member a fix member fixes.
+    pub fixes: Option<i64>,
+    /// How many layer members the stack has.
+    pub layers: i64,
+}
+
+impl Membership {
+    /// `position k of n`, or `fix of T-k`.
+    pub fn place(&self) -> String {
+        match (self.position, self.fixes) {
+            (Some(k), _) => format!("position {k} of {}", self.layers),
+            (None, Some(t)) => format!("fix of T-{t}"),
+            (None, None) => "member".to_owned(),
+        }
+    }
+}
+
+/// The stack `task` belongs to and where, whether or not the stack is open.
+pub fn membership(conn: &Connection, task: i64) -> Result<Option<Membership>> {
+    let Some(stack) = stack_of(conn, task)? else {
+        return Ok(None);
+    };
+    let (position, fixes): (Option<i64>, Option<i64>) = conn.query_row(
+        "SELECT position, fixes_task_id FROM stack_member WHERE task_id = ?1",
+        params![task],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let layers = conn.query_row(
+        "SELECT count(*) FROM stack_member WHERE stack_id = ?1 AND position IS NOT NULL",
+        params![stack.id],
+        |r| r.get(0),
+    )?;
+    Ok(Some(Membership {
+        stack,
+        position,
+        fixes,
+        layers,
+    }))
+}
+
+/// The membership when the stack is open; `None` for no stack or a closed one, whose members
+/// behave as tasks outside a stack.
+pub fn open_membership(conn: &Connection, task: i64) -> Result<Option<Membership>> {
+    match membership(conn, task)? {
+        Some(m) if !is_closed(conn, &m.stack)? => Ok(Some(m)),
+        _ => Ok(None),
+    }
+}
+
 /// Whether the stack's branches have been pushed: layer members are fixed from then on.
 pub fn is_pushed(conn: &Connection, stack_id: i64) -> Result<bool> {
     Ok(conn.query_row(
@@ -718,67 +773,380 @@ pub fn remove(ctx: &mut Ctx, name: &str, task: &str, workspace: Option<&str>) ->
     let stack = require_stack(&ctx.conn, w.ws, name)?;
     require_changeable(&ctx.conn, &stack, true, "sr stack remove")?;
     let members = layer_members(&ctx.conn, stack.id)?;
-    let Some(from) = members.iter().position(|t| *t == id).map(|p| p + 1) else {
+    if !members.contains(&id) {
         bail!("T-{id} is not a member of stack {name}");
-    };
-    let member = Tip::load(&ctx.conn, &w.repo, id)?;
-    // A closed stack never assembles, so nothing can be built on a member in it. A started
-    // member whose branch is gone cannot be checked, and removing it is the way out.
-    let branchless = member.started() && member.tip.is_none();
-    if !is_closed(&ctx.conn, &stack)? && !branchless {
-        let refs = trunk_refs(&w.repo, &stack.trunk);
-        let mut dependents = Vec::new();
-        for other in members.iter().filter(|t| **t != id) {
-            let later = Tip::load(&ctx.conn, &w.repo, *other)?;
-            if built_on(&w.repo, &later, &member, &refs)? {
-                dependents.push(format!("T-{other}"));
+    }
+    let dependents = dependents(&ctx.conn, &w.repo, &stack, id)?;
+    if !dependents.is_empty() {
+        bail!(
+            "{} built on T-{id}'s work, so T-{id} cannot leave stack {name}. Cancel or \
+             rebuild them first, or remove them too (the dependents first)",
+            if dependents.len() == 1 {
+                format!("T-{} is", dependents[0])
+            } else {
+                format!(
+                    "{} are",
+                    dependents
+                        .iter()
+                        .map(|d| format!("T-{d}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
             }
-        }
-        if !dependents.is_empty() {
-            bail!(
-                "{} built on T-{id}'s work, so T-{id} cannot leave stack {name}. Cancel or \
-                 rebuild them first, or remove them too (the dependents first)",
-                if dependents.len() == 1 {
-                    format!("{} is", dependents[0])
-                } else {
-                    format!("{} are", dependents.join(", "))
-                }
-            );
-        }
+        );
     }
 
     let tx = ctx
         .conn
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if layer_members(&tx, stack.id)? != members || is_pushed(&tx, stack.id)? {
-        bail!("stack {name} changed while sr was checking; rerun the command");
+    remove_in_tx(&tx, &stack, id, &members, false)?;
+    tx.commit()?;
+    outln!("T-{id} removed from stack {name} (s{})", stack.id);
+    Ok(())
+}
+
+/// The layer members built on `task`'s work. A closed stack never assembles, and a started
+/// member whose branch is gone cannot be checked; both give none, so removing it stays possible.
+pub fn dependents(conn: &Connection, repo: &Path, stack: &Stack, task: i64) -> Result<Vec<i64>> {
+    let member = Tip::load(conn, repo, task)?;
+    let branchless = member.started() && member.tip.is_none();
+    if is_closed(conn, stack)? || branchless {
+        return Ok(Vec::new());
     }
+    let refs = trunk_refs(repo, &stack.trunk);
+    let mut out = Vec::new();
+    for other in layer_members(conn, stack.id)?
+        .into_iter()
+        .filter(|t| *t != task)
+    {
+        let later = Tip::load(conn, repo, other)?;
+        if built_on(repo, &later, &member, &refs)? {
+            out.push(other);
+        }
+    }
+    Ok(out)
+}
+
+/// Takes `task` out of `stack` inside the caller's IMMEDIATE transaction; writes nothing if the
+/// layer order is no longer `seen` or the stack got pushed. `canceled` marks a cancel.
+fn remove_in_tx(
+    tx: &Connection,
+    stack: &Stack,
+    task: i64,
+    seen: &[i64],
+    canceled: bool,
+) -> Result<()> {
+    if layer_members(tx, stack.id)? != seen || is_pushed(tx, stack.id)? {
+        bail!(
+            "stack {} changed while sr was checking; rerun the command",
+            stack.name
+        );
+    }
+    let was = match seen.iter().position(|t| *t == task) {
+        Some(i) => format!("was position {}", i + 1),
+        None => "a fix".to_owned(),
+    };
+    let why = if canceled { ", canceled" } else { "" };
     tx.execute(
         "DELETE FROM stack_member WHERE stack_id = ?1 AND task_id = ?2",
-        params![stack.id, id],
+        params![stack.id, task],
     )?;
-    let order: Vec<i64> = members.iter().copied().filter(|t| *t != id).collect();
-    write_positions(&tx, stack.id, &order)?;
+    let order: Vec<i64> = seen.iter().copied().filter(|t| *t != task).collect();
+    write_positions(tx, stack.id, &order)?;
     store::add_event(
-        &tx,
+        tx,
         stack.carrier,
         None,
         "stack_member_removed",
         "coordinator",
-        Some(&format!("T-{id} (was position {from})")),
+        Some(&format!("T-{task} ({was}{why})")),
+        None,
+    )?;
+    store::add_event(
+        tx,
+        task,
+        None,
+        "stack_left",
+        "coordinator",
+        Some(&format!("stack {} (s{}){why}", stack.name, stack.id)),
+        None,
+    )?;
+    Ok(())
+}
+
+/// Why `sr task done` refuses `task`, a member of an open stack.
+pub fn done_refusal(conn: &Connection, task: i64, m: &Membership) -> Result<String> {
+    let (name, carrier) = (&m.stack.name, m.stack.carrier);
+    let way_out = if m.position.is_some() && !is_pushed(conn, m.stack.id)? {
+        format!(
+            "To close it on its own, take it out first with `sr stack remove {name} T-{task}`, or \
+             cancel the stack task T-{carrier} to abandon the stack."
+        )
+    } else {
+        format!("To abandon the stack, cancel the stack task T-{carrier}.")
+    };
+    let at = match (m.position, m.fixes) {
+        (Some(k), _) => format!("position {k}"),
+        (None, Some(t)) => format!("fix of T-{t}"),
+        (None, None) => "member".to_owned(),
+    };
+    Ok(format!(
+        "T-{task} is in stack {name} ({at}); a stacked task closes when the stack is pushed.\n\
+         {way_out}"
+    ))
+}
+
+/// What `sr task cancel` decided about a member of an open stack.
+pub struct CancelPlan {
+    stack: Stack,
+    layers: Vec<i64>,
+}
+
+/// Checks that `task`, a member of an open stack, may be canceled: the stack is not pushed and
+/// no layer member is built on it. `None` when the task is in no open stack.
+pub fn plan_cancel(conn: &Connection, task: i64) -> Result<Option<CancelPlan>> {
+    let Some(m) = open_membership(conn, task)? else {
+        return Ok(None);
+    };
+    let (name, carrier) = (&m.stack.name, m.stack.carrier);
+    if is_pushed(conn, m.stack.id)? {
+        bail!(
+            "stack {name} is pushed; layer members are fixed after the push. Cancel the stack \
+             task T-{carrier} to abandon the stack"
+        );
+    }
+    let fixes: Vec<String> = conn
+        .prepare("SELECT task_id FROM stack_member WHERE fixes_task_id = ?1 ORDER BY seq")?
+        .query_map(params![task], |r| r.get::<_, i64>(0))?
+        .map(|r| r.map(|t| format!("T-{t}")))
+        .collect::<rusqlite::Result<_>>()?;
+    if !fixes.is_empty() {
+        bail!(
+            "{} fix{} T-{task} in stack {name}; cancel {} first, or cancel the stack task \
+             T-{carrier}",
+            fixes.join(", "),
+            if fixes.len() == 1 { "es" } else { "" },
+            if fixes.len() == 1 { "it" } else { "them" },
+        );
+    }
+    let repo: String = conn.query_row(
+        "SELECT r.path FROM task t JOIN workspace w ON w.id = t.workspace_id
+         JOIN repo r ON r.id = w.repo_id WHERE t.id = ?1",
+        params![task],
+        |r| r.get(0),
+    )?;
+    // Read before the git checks, so a member added meanwhile fails the transaction's re-check.
+    let layers = layer_members(conn, m.stack.id)?;
+    let deps = if m.position.is_some() {
+        dependents(conn, Path::new(&repo), &m.stack, task)?
+    } else {
+        Vec::new()
+    };
+    if !deps.is_empty() {
+        let list = deps
+            .iter()
+            .map(|d| format!("T-{d}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "{list} {} built on T-{task}'s work in stack {name}, so T-{task} cannot be canceled \
+             while they are in it. Cancel them first, top down, or cancel the stack task \
+             T-{carrier} to abandon the stack",
+            if deps.len() == 1 { "is" } else { "are" },
+        );
+    }
+    Ok(Some(CancelPlan {
+        layers,
+        stack: m.stack,
+    }))
+}
+
+/// Writes the `canceled` event for `task` and takes it out of its stack, in one transaction
+/// that re-checks the layer order and the pushed state first.
+pub fn cancel_member(
+    conn: &mut Connection,
+    plan: &CancelPlan,
+    task: i64,
+    detail: Option<&str>,
+) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    remove_in_tx(&tx, &plan.stack, task, &plan.layers, true)?;
+    store::add_event(&tx, task, None, "canceled", "coordinator", detail, None)?;
+    tx.commit()?;
+    Ok(())
+}
+
+// ---- send-back -----------------------------------------------------------------------------
+
+const MAX_NOTE_BYTES: usize = crate::pipeline::MAX_REPORT_BYTES;
+
+/// A send-back's note or report: non-blank and at most 64 KiB.
+fn check_text(text: &str, what: &str) -> Result<()> {
+    if text.trim().is_empty() {
+        bail!("the {what} is empty");
+    }
+    if text.len() > MAX_NOTE_BYTES {
+        bail!(
+            "the {what} is {} bytes; the limit is {MAX_NOTE_BYTES}",
+            text.len()
+        );
+    }
+    Ok(())
+}
+
+fn read_note(path: &Path) -> Result<String> {
+    let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    if meta.len() > MAX_NOTE_BYTES as u64 {
+        bail!(
+            "the note is {} bytes; the limit is {MAX_NOTE_BYTES}",
+            meta.len()
+        );
+    }
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let note = String::from_utf8(bytes)
+        .map_err(|_| anyhow::anyhow!("the note {} is not valid UTF-8", path.display()))?;
+    check_text(&note, "note")?;
+    Ok(note)
+}
+
+/// `sr stack send-back`.
+pub fn send_back_cmd(
+    ctx: &mut Ctx,
+    name: &str,
+    task: &str,
+    file: &Path,
+    agent: &str,
+    workspace: Option<&str>,
+) -> Result<()> {
+    refuse_worker(ctx, "sr stack send-back")?;
+    let w = locate(ctx, workspace)?;
+    let id = store::parse_task_id(task)?;
+    let stack = require_stack(&ctx.conn, w.ws, name)?;
+    require_changeable(&ctx.conn, &stack, false, "sr stack send-back")?;
+    let note = read_note(file)?;
+    send_back(ctx, &stack, id, &note, None, agent)
+}
+
+/// Sends `task`, a build or debug member of `stack` at `awaiting_assembly`, back to its builder
+/// with `note`; `report` (gate or assembly output) is shown above it. Checks run before writes.
+pub fn send_back(
+    ctx: &mut Ctx,
+    stack: &Stack,
+    task: i64,
+    note: &str,
+    report: Option<&str>,
+    agent: &str,
+) -> Result<()> {
+    ctx.ingest();
+    check_text(note, "note")?;
+    if let Some(r) = report {
+        check_text(r, "report")?;
+    }
+    require_changeable(&ctx.conn, stack, false, "sr stack send-back")?;
+    let Some(m) = membership(&ctx.conn, task)?.filter(|m| m.stack.id == stack.id) else {
+        bail!("T-{task} is not a member of stack {}", stack.name);
+    };
+    let t = flow::load_task(&ctx.conn, task)?;
+    if t.kind == "misc" {
+        bail!(
+            "T-{task} is a misc task; send-back uses the builder fix round of build and debug \
+             tasks"
+        );
+    }
+    if let Some(moved) = flow::check_ready_head(&ctx.conn, task)? {
+        bail!(
+            "T-{task}: {moved}; it goes back to review, so nothing is sent back. Run \
+             `sr task advance T-{task}`"
+        );
+    }
+    let facts = crate::pipeline::load(&ctx.conn, task)?;
+    let stage = crate::pipeline::derive_stage(&facts);
+    let st = status::task_status(&ctx.conn, task)?;
+    if stage != Some(crate::pipeline::Stage::AwaitingAssembly) || st != Status::Ready {
+        bail!(
+            "T-{task} is at stage {} (status {st}); only a member at awaiting_assembly can be \
+             sent back. `sr task show T-{task}` says what it waits for",
+            stage.map_or("-", |s| s.as_str())
+        );
+    }
+    crate::bind::guard_task(ctx, &t)?;
+    let started = flow::start_builder(
+        ctx,
+        &t,
+        &facts,
+        agent,
+        Some(&flow::FollowUp::SendBack {
+            stack: &stack.name,
+            position: m.position,
+            note,
+            report,
+        }),
+        &Default::default(),
+    )?;
+    let at = m
+        .position
+        .map_or_else(|| m.place(), |k| format!("position {k}"));
+    record_send_back(&mut ctx.conn, stack, task, &started, note, report, &at).with_context(|| {
+        format!(
+            "the builder was started ({}), but recording the send-back failed; it has the note \
+             in its spec",
+            started.dispatch_id
+        )
+    })
+}
+
+fn record_send_back(
+    conn: &mut Connection,
+    stack: &Stack,
+    task: i64,
+    started: &flow::BuilderStart,
+    note: &str,
+    report: Option<&str>,
+    at: &str,
+) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "INSERT INTO stack_send_back(stack_id, task_id, attempt_id, note, report)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![stack.id, task, started.attempt_id, note, report],
+    )?;
+    store::add_event(
+        &tx,
+        task,
+        Some(started.attempt_id),
+        "findings_sent",
+        "sr",
+        Some(&format!(
+            "stack send-back note sent to {} via {}",
+            started.dispatch_id, started.how
+        )),
         None,
     )?;
     store::add_event(
         &tx,
-        id,
-        None,
-        "stack_left",
+        task,
+        Some(started.attempt_id),
+        "stack_send_back",
         "coordinator",
-        Some(&format!("stack {name} (s{})", stack.id)),
+        Some(&format!(
+            "stack {}, sent to {} via {}",
+            stack.name, started.dispatch_id, started.how
+        )),
+        None,
+    )?;
+    store::add_event(
+        &tx,
+        stack.carrier,
+        None,
+        "stack_send_back",
+        "coordinator",
+        Some(&format!("T-{task} at {at}")),
         None,
     )?;
     tx.commit()?;
-    outln!("T-{id} removed from stack {name} (s{})", stack.id);
     Ok(())
 }
 

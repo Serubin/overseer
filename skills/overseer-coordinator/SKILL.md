@@ -113,11 +113,13 @@ Write a brief a worker can finish without you: the goal, what done looks like, f
 areas involved, what not to touch, and whether to commit.
 
 **Map before you add several tasks.** Before adding more than one task, list the modules or
-files each one touches. Tasks that overlap go in a stack: start the later one from the
-earlier one's branch with `sr task start T-4 --after T-3` instead of running them
-in parallel and rebasing afterwards. `--after` starts from T-3's local branch with no fetch and
-no push; `--base-local <branch>` does the same for any local branch, and `--base <branch>` is
-still the remote branch. `sr` keeps T-3's branch while T-4 is open. Only tasks that touch disjoint areas run in parallel.
+files each one touches. Tasks that overlap go in a stack, bottom first:
+`sr stack add pr-groups T-3 T-4`. A member starts from its predecessor's branch by default, so
+nothing runs in parallel and gets rebased afterwards. For an ad-hoc chain outside a stack,
+`sr task start T-4 --after T-3` starts from T-3's local branch with no fetch and no push;
+`--base-local <branch>` does the same for any local branch, and `--base <branch>` is still the
+remote branch. `sr` keeps T-3's branch while T-4 is open. Only tasks that touch disjoint areas
+run in parallel.
 `build` and `debug` tasks run the plan, review and validation pipeline below; `misc` tasks
 run one worker. **Spec and plan-only work is a `doc` task, never a build task** (see Doc
 tasks below): a spec, plan, design or decision record is reference material that is written
@@ -309,7 +311,18 @@ edit code. Workers never push and never approve their own plan.
    before a review.
 4. `ready` means review and the validation gate passed at the current `HEAD`. Show the user
    the verdicts and ask whether to push and open the PR (their CLAUDE.md gate). Do not push
-   unless they say so. If `sr task advance` prints `ready with N waived step(s)` (or `sr task
+   unless they say so. **A task in a stack is the exception.** It reaches `awaiting_assembly`
+   (status `ready`), not `ready`: do not ask about push or PR for it, and never push its
+   branch or open a PR for it by hand (that stranded sanic-review #66). It is pushed with the
+   stack. Report the stack's progress with `sr stack show <name>`. `sr task done` is refused
+   on a member while its stack is open, and automatic done and `sr task sweep --apply` never
+   close one. `sr task cancel` follows the stack's rules: refused for a member another member
+   is built on and once the stack is pushed, and a canceled member leaves the stack. To abandon
+   a stack, cancel its stack task; its members then behave as tasks outside a stack. To send a
+   member back to its builder, write the note to a file and run
+   `sr stack send-back <name> T-n --file note.md`. It starts a builder fix round, and review
+   and validation run again. If the task's HEAD moved after the gate, it is back at review and
+   send-back is refused until `sr task advance` has run. If `sr task advance` prints `ready with N waived step(s)` (or `sr task
    list` shows `waived:N`), show the user each waived step with the reason beside the
    verdicts, say which steps the gate did not run (`not run by the gate`), and put the same
    list in the PR body draft the user approves. A waiver is never silent: `sr task done` and
@@ -492,7 +505,7 @@ Status is derived, never set by hand:
 | `todo` | no worker has finished successfully and none is running |
 | `in_progress` | a worker is running |
 | `review` | the latest worker reported success; check it, then mark it done or start another. For build and debug tasks: in review or the validation gate; `sr task advance` takes the next step |
-| `ready` | build or debug: review and the validation gate passed; ask the user about push and PR |
+| `ready` | build or debug: review and the validation gate passed; ask the user about push and PR. A task in an open stack is at stage `awaiting_assembly` instead: no push question, not counted in NEED |
 | `waiting` | an open wait; `user_input` means a question is waiting for an answer, `plan_approval` a plan and `doc_approval` a doc waiting for the user |
 | `needs_attention` | an escalation is unanswered, Orca flagged a live worker, 3 builder attempts failed in a row, or a pipeline limit tripped (see the stage) |
 | `failed` | the last attempt failed and none is running |
