@@ -1213,7 +1213,7 @@ fn parse_leads(members: &[i64], specs: &[String]) -> Result<HashMap<i64, String>
 }
 
 /// Checks one member and returns its validated tip, or what is wrong with it.
-fn check_member(
+pub(crate) fn check_member(
     ctx: &Ctx,
     repo: &Path,
     id: i64,
@@ -1406,12 +1406,16 @@ pub fn assemble_cmd(
     ctx: &mut Ctx,
     name: &str,
     leads: &[String],
+    gate_file: Option<&Path>,
     workspace: Option<&str>,
 ) -> Result<()> {
     stack::refuse_worker(ctx, "sr stack assemble")?;
     let w = stack::locate(ctx, workspace)?;
     let st = stack::require_stack(&ctx.conn, w.ws, name)?;
     ctx.ingest();
+    refuse_while_gating(&ctx.conn, &st)?;
+    // The gate text is resolved before anything is written, so none or a bad one writes nothing.
+    let gate = crate::gate::resolve(&ctx.conn, &st, gate_file)?;
 
     let mut adopted = None;
     match resolve_pending(&mut ctx.conn, &w.repo, &st)? {
@@ -1505,6 +1509,22 @@ pub fn assemble_cmd(
             done
         }
     };
+    let plan = crate::gate::ensure_plan(&mut ctx.conn, &st, &gate).with_context(|| {
+        format!(
+            "assembly {} is complete, but the gate plan was not written; rerun `sr stack \
+             assemble {name}` to retry",
+            done.n
+        )
+    })?;
+    let stage = pipeline::derive_stage(&pipeline::load(&ctx.conn, st.carrier)?);
+    outln!("{}", crate::gate::plan_lines(&st, &plan, stage));
+    if plan.file_unrecorded {
+        outln!(
+            "note: the gate file's text equals the current gate, so no revision was written and \
+             the stack still follows the repo setting; change the file's text to make it the \
+             stack's own gate"
+        );
+    }
     ensure_stack_worktree(ctx, &w.repo, &st, &done).with_context(|| {
         format!(
             "assembly {} is complete, but the stack task's worktree is not set up; rerun \
@@ -1512,6 +1532,34 @@ pub fn assemble_cmd(
             done.n
         )
     })
+}
+
+/// Refuses while a validator or adjudicator of the stack task runs: assembly would move the
+/// worktree under it.
+fn refuse_while_gating(conn: &Connection, stack: &Stack) -> Result<()> {
+    let facts = pipeline::load(conn, stack.carrier)?;
+    let Some(running) = facts.attempts.iter().rev().find(|a| a.facts.is_running()) else {
+        return Ok(());
+    };
+    let dispatch: String = conn
+        .query_row(
+            "SELECT coalesce(orca_dispatch_id, '') FROM attempt WHERE id = ?1",
+            params![running.id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_default();
+    bail!(
+        "stack {}'s {} is running ({dispatch}); assembling now would move its worktree under it. \
+         Wait for it to finish, then rerun `sr stack assemble {}`; nothing was written",
+        stack.name,
+        if running.role == pipeline::Role::Adjudicator {
+            "adjudicator"
+        } else {
+            "gate validator"
+        },
+        stack.name
+    );
 }
 
 // ---- the stack task's detached worktree -----------------------------------------------------
@@ -1604,27 +1652,35 @@ pub fn ensure_stack_worktree(ctx: &Ctx, repo: &Path, stack: &Stack, done: &Compl
 /// Moves a recorded worktree to the new top when it is detached, clean and at an earlier
 /// assembly's top; warns and leaves it alone otherwise.
 fn move_worktree(ctx: &Ctx, stack: &Stack, wt: &str, done: &Complete) -> Result<()> {
+    if let Err(why) = try_move_worktree(ctx, stack, wt, done)? {
+        errln!(
+            "sr: warning: the stack task's worktree {wt} stays at {} (the top is {}): {why}",
+            short(&flow::head(wt)?),
+            short(done.top())
+        );
+    }
+    Ok(())
+}
+
+/// As [`move_worktree`], returning why it stayed instead of warning.
+pub(crate) fn try_move_worktree(
+    ctx: &Ctx,
+    stack: &Stack,
+    wt: &str,
+    done: &Complete,
+) -> Result<std::result::Result<(), String>> {
     let top = done.top();
     let head = flow::head(wt)?;
     if head == top {
-        return Ok(());
+        return Ok(Ok(()));
     }
-    let warn = |why: &str| {
-        errln!(
-            "sr: warning: the stack task's worktree {wt} stays at {} (the top is {}): {why}",
-            short(&head),
-            short(top)
-        );
-    };
     let detached = !git::run_status(Path::new(wt), &["symbolic-ref", "--quiet", "HEAD"])?.0;
     if !detached {
-        warn("it is on a branch");
-        return Ok(());
+        return Ok(Err("it is on a branch".to_owned()));
     }
     let (tracked, untracked) = flow::changes(wt)?;
     if !tracked.is_empty() || !untracked.is_empty() {
-        warn("it has uncommitted changes");
-        return Ok(());
+        return Ok(Err("it has uncommitted changes".to_owned()));
     }
     let earlier: bool = ctx.conn.query_row(
         "SELECT EXISTS (
@@ -1636,8 +1692,9 @@ fn move_worktree(ctx: &Ctx, stack: &Stack, wt: &str, done: &Complete) -> Result<
         |r| r.get(0),
     )?;
     if !earlier {
-        warn("it is at a commit that is not the top of an assembly of this stack");
-        return Ok(());
+        return Ok(Err(
+            "it is at a commit that is not the top of an assembly of this stack".to_owned(),
+        ));
     }
     git::run(Path::new(wt), &["checkout", "--quiet", "--detach", top])?;
     store::add_event(
@@ -1652,7 +1709,7 @@ fn move_worktree(ctx: &Ctx, stack: &Stack, wt: &str, done: &Complete) -> Result<
         )),
         None,
     )?;
-    Ok(())
+    Ok(Ok(()))
 }
 
 // ---- stack show -----------------------------------------------------------------------------

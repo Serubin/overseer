@@ -302,6 +302,7 @@ struct Adjudicator<'a> {
     exec_limit: usize,
     timeout_secs: u64,
     amendments_left: usize,
+    stack_gate: bool,
     plan_body: &'a str,
     plan_nonce: &'a str,
     steps: &'a str,
@@ -771,6 +772,8 @@ pub struct AdjudicatorInfo<'a> {
     pub exec_limit: usize,
     pub timeout_secs: u64,
     pub amendments_left: usize,
+    /// A stack task's gate: a `fix` ruling is a proposal for the user, never applied.
+    pub stack_gate: bool,
 }
 
 /// The spec for an adjudicator: the fixed constraints first, then the plan, the failed steps,
@@ -863,6 +866,7 @@ pub fn render_adjudicator(
         exec_limit: a.exec_limit,
         timeout_secs: a.timeout_secs,
         amendments_left: a.amendments_left,
+        stack_gate: a.stack_gate,
         plan_body: a.plan.body,
         plan_nonce: &plan_nonce,
         steps: steps.trim_end(),
@@ -1590,6 +1594,7 @@ mod tests {
             exec_limit: 4,
             timeout_secs: 1800,
             amendments_left: 2,
+            stack_gate: false,
         }
     }
 

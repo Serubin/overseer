@@ -139,8 +139,10 @@ pub struct TaskFacts {
     pub open_escalations: usize,
     /// Oldest first.
     pub attempts: Vec<AttemptFacts>,
-    /// Build and debug tasks only (D-14).
+    /// Build and debug tasks (D-14) and stack tasks.
     pub stage: Option<Stage>,
+    /// A stack task whose stack has a complete assembly: `assembling` then waits on a member.
+    pub assembled: bool,
 }
 
 pub fn derive(f: &TaskFacts) -> Status {
@@ -161,7 +163,7 @@ pub fn derive(f: &TaskFacts) -> Status {
         || trailing_failures >= RETRY_BREAKER
         || running.iter().any(|a| a.flagged_failure())
         || f.stage
-            .is_some_and(|s| s.is_stuck() || s == Stage::StepInvalid)
+            .is_some_and(|s| s.is_stuck() || matches!(s, Stage::StepInvalid | Stage::GateFailed))
     {
         return Status::NeedsAttention;
     }
@@ -172,7 +174,7 @@ pub fn derive(f: &TaskFacts) -> Status {
     {
         return Status::Failed;
     }
-    if !f.open_wait_kinds.is_empty() {
+    if !f.open_wait_kinds.is_empty() || (f.assembled && f.stage == Some(Stage::Assembling)) {
         return Status::Waiting;
     }
     if running.iter().any(|a| a.role == Role::Builder) {
@@ -194,7 +196,10 @@ pub fn derive(f: &TaskFacts) -> Status {
             | Stage::ValidationFailed
             | Stage::ValidationIncomplete
             | Stage::AwaitingAdjudication
-            | Stage::AdjudicationIncomplete,
+            | Stage::AdjudicationIncomplete
+            | Stage::AwaitingGate
+            | Stage::Gating
+            | Stage::GateIncomplete,
         ) => return Status::Review,
         _ => {}
     }
@@ -240,6 +245,7 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
         params![task_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    let mut assembled = false;
     let (attempts, stage) = if kind == "doc" {
         let f = crate::doc::load(conn, task_id)?;
         let stage = match terminal {
@@ -247,12 +253,13 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
             None => crate::doc::derive_stage(&f),
         };
         (f.attempts.into_iter().map(|a| a.facts).collect(), stage)
-    } else if pipeline::uses_pipeline(&kind, legacy) {
+    } else if pipeline::has_stage(&kind, legacy) {
         let p = pipeline::load(conn, task_id)?;
         let stage = match terminal {
             Some(_) => None,
             None => pipeline::derive_stage(&p),
         };
+        assembled = p.stack.as_ref().is_some_and(|s| s.assembly.is_some());
         (p.attempts.into_iter().map(|a| a.facts).collect(), stage)
     } else {
         let mut stmt = conn.prepare_cached(
@@ -281,6 +288,7 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
         open_escalations,
         attempts,
         stage,
+        assembled,
     })
 }
 
@@ -687,5 +695,74 @@ mod tests {
         .unwrap();
         let f = load_facts(&conn, 1).unwrap();
         assert_eq!((derive(&f), f.stage), (Status::Done, None));
+    }
+
+    #[test]
+    fn stack_stage_status_maps_the_gate_stages() {
+        let f = |stage, assembled, attempts: Vec<AttemptFacts>, waits: Vec<&str>| TaskFacts {
+            stage: Some(stage),
+            assembled,
+            attempts,
+            open_wait_kinds: waits.into_iter().map(str::to_owned).collect(),
+            ..Default::default()
+        };
+        // Waiting on an assembled stack's members; a stack never assembled is still todo.
+        assert_eq!(
+            derive(&f(Stage::Assembling, true, vec![], vec![])),
+            Status::Waiting
+        );
+        assert_eq!(
+            derive(&f(Stage::Assembling, false, vec![], vec![])),
+            Status::Todo
+        );
+        // The gate plan's approval wait is the user's.
+        assert_eq!(
+            derive(&f(Stage::GateApproval, true, vec![], vec!["plan_approval"])),
+            Status::Waiting
+        );
+        for s in [Stage::AwaitingGate, Stage::GateIncomplete] {
+            assert_eq!(
+                derive(&f(s, true, vec![ended("succeeded")], vec![])),
+                Status::Review,
+                "{s}"
+            );
+        }
+        assert_eq!(
+            derive(&f(
+                Stage::Gating,
+                true,
+                vec![as_role(running(), Role::Validator)],
+                vec![]
+            )),
+            Status::Review
+        );
+        assert_eq!(
+            derive(&f(
+                Stage::GateFailed,
+                true,
+                vec![ended("succeeded")],
+                vec![]
+            )),
+            Status::NeedsAttention
+        );
+        assert_eq!(
+            derive(&f(Stage::Ready, true, vec![ended("succeeded")], vec![])),
+            Status::Ready
+        );
+        assert_eq!(
+            derive(&f(Stage::PlanChanges, true, vec![], vec![])),
+            Status::Todo
+        );
+        for s in [
+            Stage::StuckRoundLimit,
+            Stage::StuckNoVerdict,
+            Stage::StepInvalid,
+        ] {
+            assert_eq!(
+                derive(&f(s, true, vec![], vec![])),
+                Status::NeedsAttention,
+                "{s}"
+            );
+        }
     }
 }
