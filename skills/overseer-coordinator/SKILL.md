@@ -68,6 +68,12 @@ doc, review or validation. The start prints `hooks     on|off|skipped: <why>` un
 line; `sr config set hooks.enabled false` turns it off. A worker in a reused terminal is gated
 only if that session started with the file.
 
+**Compaction context.** The same file registers a `SessionStart` hook with matcher `compact`
+(`sr worker-hook session-start`) that re-injects the task, role, approved plan revision, pinned
+base, open findings and fixed constraints into a worker whose context was compacted; the
+`hooks.enabled` switch covers it. `sr worker-hook context --dispatch <id>` prints the same
+state in full when the injected one was cut at 8,000 characters.
+
 `sr task show T-3` lists each attempt with its role, model, effort and token usage, and a task
 total. `sr stats` totals usage for this workspace by task, role, model and lean launch (`--all`,
 `--since YYYY-MM-DD`, `--json`); its weighted column is relative to the input price, not
