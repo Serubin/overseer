@@ -49,3 +49,10 @@ a { color: inherit; }
 .sr-pending .card[data-closed] { display: none; }
 .chip-clean { background: transparent; border: 1px solid var(--line); }
 .cleanup-hint { margin: 0 0 .5rem; font-size: .85em; opacity: .85; }
+.chip-watch { background: transparent; border: 1px solid var(--ready); color: var(--ready); }
+.chip-watch-needs_attention { border-color: var(--needs); color: var(--needs); }
+.watches ul { list-style: none; margin: 0 0 16px; padding: 0; }
+.watch { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px;
+  margin-bottom: 6px; overflow-wrap: anywhere; }
+.watch-needs_attention { border-color: var(--needs); }
+.heartbeat, .why { color: var(--muted); font-size: 12px; }

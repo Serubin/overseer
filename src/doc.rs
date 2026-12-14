@@ -1081,6 +1081,7 @@ fn close_out(
             stack_task: false,
         },
     );
+    crate::watch::on_done(ctx, &[id]);
     if !report.failed.is_empty() {
         bail!(
             "{} is done (doc r{rev} approved), but cleanup failed at {}; {}",

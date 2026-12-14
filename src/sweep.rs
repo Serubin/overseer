@@ -8,70 +8,9 @@ use rusqlite::{TransactionBehavior, params};
 
 use crate::app::{self, CrossWorkspace, Ctx};
 use crate::cleanup::{self, Scratch, raw_commit};
-use crate::done::{DoneWhen, Gate, TaskPrs, Verdict};
+use crate::done::{DoneWhen, Found, Gate, classify, short};
 use crate::status::{self, Status};
 use crate::{store, view, worker};
-
-/// What a sweep found out about one open task.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Found {
-    /// The branch's PR, or every spr PR, merged. `head` is the merged branch PR's head commit;
-    /// spr PRs pin each commit already.
-    Merged {
-        url: String,
-        head: Option<String>,
-        spr: usize,
-    },
-    /// The work is on the trunk, whatever GitHub says.
-    Landed {
-        trunk: String,
-    },
-    /// Some spr PRs merged.
-    Partly {
-        merged: usize,
-        of: usize,
-    },
-    Closed {
-        url: String,
-    },
-    Open {
-        url: String,
-    },
-    NoPr,
-    Failed(String),
-    /// A member of an open stack: it closes when the stack is pushed, so it is not looked up.
-    Stacked {
-        name: String,
-    },
-}
-
-impl Found {
-    fn describe(&self) -> String {
-        match self {
-            Found::Merged { url, head, spr: 0 } => format!(
-                "merged       PR {url}{}",
-                head.as_deref()
-                    .map_or_else(String::new, |h| format!(" (head {})", short(h)))
-            ),
-            Found::Merged { url, spr, .. } => {
-                format!("merged       {spr} spr PR(s), the first {url}")
-            }
-            Found::Landed { trunk } => format!("landed       its work is on {trunk}"),
-            Found::Partly { merged, of } => {
-                format!("partly merged ({merged} of {of} spr PRs)")
-            }
-            Found::Closed { url } => format!("closed (not merged)  {url}"),
-            Found::Open { url } => format!("open         {url}"),
-            Found::NoPr => "no PR".to_owned(),
-            Found::Failed(why) => format!("lookup failed: {why}"),
-            Found::Stacked { name } => format!("stacked      closes with stack {name}"),
-        }
-    }
-}
-
-fn short(sha: &str) -> &str {
-    &sha[..sha.len().min(7)]
-}
 
 struct Candidate {
     id: i64,
@@ -196,6 +135,7 @@ pub fn run(ctx: &mut Ctx, apply: bool, confirm: Option<&str>) -> Result<()> {
     }
 
     let mut close_failed = 0;
+    let mut closed = Vec::new();
     for (c, tip, found) in work {
         let (Some(tip), Some((body, url))) = (tip, close_body(&found, &trunk)) else {
             continue;
@@ -203,6 +143,7 @@ pub fn run(ctx: &mut Ctx, apply: bool, confirm: Option<&str>) -> Result<()> {
         match mark_done(ctx, repo, &c, &tip, &found, &body, url, confirm) {
             Ok(Marked::Closed(cross)) => {
                 outln!("T-{} done ({body})", c.id);
+                closed.push(c.id);
                 let rerun_workspace = app::rerun_workspace(&ctx.conn, c.id, &cross)?;
                 let report = cleanup::run(
                     &ctx.conn,
@@ -237,6 +178,7 @@ pub fn run(ctx: &mut Ctx, apply: bool, confirm: Option<&str>) -> Result<()> {
             }
         }
     }
+    crate::watch::on_done(ctx, &closed);
     finish(failed, close_failed)
 }
 
@@ -262,99 +204,6 @@ fn close_body(found: &Found, trunk: &str) -> Option<(String, Option<String>)> {
         Found::Landed { .. } => Some((format!("sweep: its work is on origin/{trunk}"), None)),
         _ => None,
     }
-}
-
-/// Classifies one task from its PRs and whether its work is on the trunk.
-fn classify(gate: &Gate, tip: &str, trunk: &str, lookup: bool) -> Found {
-    let prs = if lookup {
-        gate.task_prs(tip)
-    } else {
-        Ok(TaskPrs {
-            branch: Vec::new(),
-            commits: Vec::new(),
-        })
-    };
-    let landed = |gate: &Gate| match gate.landed(tip) {
-        Ok(Verdict::Met(_)) => Some(Found::Landed {
-            trunk: format!("origin/{trunk}"),
-        }),
-        _ => None,
-    };
-    let prs = match prs {
-        Ok(p) => p,
-        Err(e) => {
-            // A failed per-commit lookup must not hide the branch's own merged PR.
-            let branch = TaskPrs {
-                branch: gate.branch_pr_list().unwrap_or_default(),
-                commits: Vec::new(),
-            };
-            return merged(&branch)
-                .or_else(|| landed(gate))
-                .unwrap_or(Found::Failed(e.why));
-        }
-    };
-    if let Some(m) = merged(&prs) {
-        return m;
-    }
-    if let Some(l) = landed(gate) {
-        return l;
-    }
-    if prs.has_spr() {
-        let total = prs.commits.len();
-        let merged = prs
-            .commits
-            .iter()
-            .filter(|c| c.covering().is_some_and(|p| p.merged()))
-            .count();
-        if merged > 0 {
-            return Found::Partly { merged, of: total };
-        }
-        if let Some(p) = prs.commits.iter().find_map(|c| c.covering()) {
-            return Found::Open { url: p.url.clone() };
-        }
-        if prs.commits.iter().any(|c| c.closed()) && prs.branch.iter().all(|p| !p.live()) {
-            let url = prs
-                .commits
-                .iter()
-                .flat_map(|c| &c.prs)
-                .find(|p| p.state == "CLOSED")
-                .map(|p| p.url.clone())
-                .unwrap_or_default();
-            return Found::Closed { url };
-        }
-    }
-    if let Some(p) = prs.branch.iter().find(|p| p.live()) {
-        return Found::Open { url: p.url.clone() };
-    }
-    match prs.branch.iter().find(|p| p.state == "CLOSED") {
-        Some(p) => Found::Closed { url: p.url.clone() },
-        None => Found::NoPr,
-    }
-}
-
-/// `Merged` when the branch's PR merged, or every commit of an spr stack is in a merged PR.
-fn merged(prs: &TaskPrs) -> Option<Found> {
-    if let Some(p) = prs.branch.iter().find(|p| p.merged()) {
-        return Some(Found::Merged {
-            url: p.url.clone(),
-            head: p.head_oid.clone(),
-            spr: 0,
-        });
-    }
-    if !prs.has_spr()
-        || !prs
-            .commits
-            .iter()
-            .all(|c| c.covering().is_some_and(|p| p.merged()))
-    {
-        return None;
-    }
-    let first = prs.commits.iter().find_map(|c| c.covering())?;
-    Some(Found::Merged {
-        url: first.url.clone(),
-        head: None,
-        spr: prs.commits.len(),
-    })
 }
 
 enum Marked {

@@ -1516,6 +1516,7 @@ pub fn push_cmd(ctx: &mut Ctx, name: &str, sha: &str, workspace: Option<&str>) -
             );
         }
         close_and_clean(ctx, &closed);
+        crate::watch::on_done(ctx, &closed);
     }
 
     // Steps 2 and 3: the PRs, bottom up, then the link (first push only).

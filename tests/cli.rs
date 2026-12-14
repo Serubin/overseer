@@ -105,6 +105,9 @@ case "$1 $2" in
       prev="$a"
     done
     printf '{"ok":true,"result":{"stage":"creating"}}\n{\n  "ok": true,\n  "result": {"dispatch": {"dispatchId": "ctx_fake%s", "taskId": "task_fake%s"}}\n}\n{"ok":true,"result":{"next":"end your turn"}}\n' $n $n ;;
+  "orchestration send")
+    if [ -f "$FAKE_DIR/send_fail" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
+    echo '{"ok":true,"result":{}}' ;;
   *)
     echo "fake orca: unexpected command: $*" >&2; exit 2 ;;
 esac
@@ -124,12 +127,36 @@ if [ -f "$FAKE_DIR/gh_sleep" ]; then
   i=$(( $(cat "$FAKE_DIR/gh_sleep") * 10 ))
   while [ "$i" -gt 0 ] && kill -0 "$PPID" 2>/dev/null; do sleep 0.1; i=$((i - 1)); done
 fi
+if [ "$1 $2" = "pr view" ]; then
+  if [ -f "$FAKE_DIR/gh_exit" ]; then echo "fake gh: cannot reach the host" >&2; exit "$(cat "$FAKE_DIR/gh_exit")"; fi
+  if [ -f "$FAKE_DIR/pr_$3.json" ]; then cat "$FAKE_DIR/pr_$3.json"; exit 0; fi
+  echo "fake gh: no such PR" >&2; exit 1
+fi
+if [ "$1 $2" = "pr checks" ]; then
+  if [ -f "$FAKE_DIR/gh_exit" ]; then echo "fake gh: cannot reach the host" >&2; exit "$(cat "$FAKE_DIR/gh_exit")"; fi
+  if [ -f "$FAKE_DIR/checks_$3.none" ]; then echo "no required checks reported on the 'x' branch" >&2; exit 1; fi
+  code=0
+  if [ -f "$FAKE_DIR/checks_$3.exit" ]; then code=$(cat "$FAKE_DIR/checks_$3.exit"); fi
+  if [ -f "$FAKE_DIR/checks_$3.json" ]; then cat "$FAKE_DIR/checks_$3.json"; exit "$code"; fi
+  echo "fake gh: no checks file" >&2; exit 4
+fi
 prev=""; head=""
 for a in "$@"; do [ "$prev" = "--head" ] && head="$a"; prev="$a"; done
 per=$(printf '%s' "$head" | tr '/' '_')
 if [ -f "$FAKE_DIR/prs_$per.json" ]; then cat "$FAKE_DIR/prs_$per.json"; exit 0; fi
 if [ -f "$FAKE_DIR/prs.json" ]; then cat "$FAKE_DIR/prs.json"; exit 0; fi
 echo "fake gh: not authenticated" >&2; exit 4
+"#;
+
+/// `git spr <args>` (`SR_GIT_SPR`): logs its arguments and directory to `spr.log`; fails when
+/// `spr_fail` exists; `spr_merges` lists the PR numbers whose `pr_<n>.json` it flips to MERGED.
+const FAKE_GIT_SPR: &str = r#"#!/bin/sh
+printf '%s | %s\n' "$*" "$PWD" >> "$FAKE_DIR/spr.log"
+if [ -f "$FAKE_DIR/spr_fail" ]; then echo "spr: boom" >&2; exit 1; fi
+if [ "$1" = merge ] && [ -f "$FAKE_DIR/spr_merges" ]; then
+  for n in $(cat "$FAKE_DIR/spr_merges"); do sed -i 's/"OPEN"/"MERGED"/' "$FAKE_DIR/pr_$n.json"; done
+fi
+exit 0
 "#;
 
 /// `ssh -G <host>` resolves `<host>` to `$FAKE_DIR/ssh_hostname` if set, else to itself;
@@ -239,6 +266,7 @@ fn setup(with_remote: bool) -> Env {
         ("gh", FAKE_GH),
         ("ssh", FAKE_SSH),
         ("git-ssh", FAKE_GIT_SSH),
+        ("git-spr", FAKE_GIT_SPR),
     ] {
         let bin = root.join(name);
         fs::write(&bin, script).unwrap();
@@ -306,6 +334,7 @@ impl Env {
             .env("SR_ORCA_WAIT_MS", "3000")
             .env("SR_GH", self.root.join("gh"))
             .env("SR_SSH", self.root.join("ssh"))
+            .env("SR_GIT_SPR", self.root.join("git-spr"))
             .env("GIT_SSH_COMMAND", git_ssh_command(&self.root))
             .env("SR_DETECT_MAX", "0")
             .env("SR_CONFIG", self.root.join("config.toml"))
@@ -18884,4 +18913,1219 @@ fn stack_task_cleanup_hints_never_name_a_bare_retry() {
         "{text}"
     );
     assert!(!text.contains("`sr task cleanup`"), "{text}");
+}
+
+// ---- watches (D-29) -------------------------------------------------------------------------------
+
+const SPR_IDS: [&str; 2] = ["aaaaaaa1", "bbbbbbb2"];
+
+fn green() -> Value {
+    json!([{"name": "ci", "state": "SUCCESS", "bucket": "pass"}])
+}
+
+/// What `gh pr view` and `gh pr checks --required` print for PR `number`.
+fn pr_files(env: &Env, number: u32, state: &str, head: &str, decision: &str, checks: Value) {
+    let view = json!({"state": state, "reviewDecision": decision, "headRefOid": head,
+                      "isCrossRepository": false,
+                      "url": format!("https://example.invalid/pr/{number}")});
+    fs::write(env.root.join(format!("pr_{number}.json")), view.to_string()).unwrap();
+    fs::write(
+        env.root.join(format!("checks_{number}.json")),
+        checks.to_string(),
+    )
+    .unwrap();
+}
+
+/// T-1 with two spr commits and two open, approved PRs (#11, #12) whose checks pass; the fake
+/// `git spr merge` merges #11 and #12.
+fn merge_fixture() -> (Env, PathBuf, Vec<String>) {
+    let env = setup(true);
+    let (wt, shas) = spr_task(&env, &SPR_IDS);
+    fs::write(env.repo.join(".spr.yml"), "githubRepoOwner: acme\n").unwrap();
+    for (i, (id, sha)) in SPR_IDS.iter().zip(&shas).enumerate() {
+        let n = 11 + i as u32;
+        spr_head(&env, "main", id, vec![pr_json(n, "OPEN", sha)]);
+        pr_files(&env, n, "OPEN", sha, "APPROVED", green());
+    }
+    fs::write(env.root.join("spr_merges"), "11 12").unwrap();
+    (env, wt, shas)
+}
+
+fn digest_in(out: &str) -> String {
+    out.lines()
+        .find_map(|l| l.strip_prefix("pin digest "))
+        .unwrap_or_else(|| panic!("no pin digest in:\n{out}"))
+        .trim()
+        .to_owned()
+}
+
+/// Previews, then confirms with the printed digest; returns the confirm run's stdout.
+fn add_watch(env: &Env, args: &[&str]) -> String {
+    let mut a = vec!["watch", "add"];
+    a.extend_from_slice(args);
+    let out = env.sr_in(&env.repo, &a, &[]);
+    assert!(!out.status.success(), "a preview exits 1");
+    let digest = digest_in(&String::from_utf8_lossy(&out.stdout));
+    a.extend(["--confirm", &digest]);
+    env.sr(&a)
+}
+
+fn once(env: &Env) -> Output {
+    env.sr_in(&env.repo, &["watch", "--once"], &[])
+}
+
+fn wshow(env: &Env, id: &str) -> Value {
+    serde_json::from_str(&env.sr(&["watch", "show", id, "--json"])).unwrap()
+}
+
+fn wstate(env: &Env, id: &str) -> String {
+    wshow(env, id)["state"].as_str().unwrap().to_owned()
+}
+
+fn wreason(env: &Env, id: &str) -> String {
+    wshow(env, id)["reason"].as_str().unwrap_or("").to_owned()
+}
+
+fn wevents(env: &Env, id: &str, kind: &str) -> Vec<String> {
+    wshow(env, id)["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == kind)
+        .map(|e| e["body"].as_str().unwrap_or("").to_owned())
+        .collect()
+}
+
+fn spr_log(env: &Env) -> String {
+    fs::read_to_string(env.root.join("spr.log")).unwrap_or_default()
+}
+
+fn sends(env: &Env) -> Vec<String> {
+    env.log()
+        .lines()
+        .filter(|l| l.starts_with("orchestration send "))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn watch_count(env: &Env) -> i64 {
+    db(env)
+        .query_row("SELECT count(*) FROM watch", [], |r| r.get(0))
+        .unwrap()
+}
+
+const MERGE: [&str; 6] = ["--when", "pr-ready", "T-1", "--then", "merge", "--count=2"];
+
+#[test]
+fn watch_add_refused_from_worker() {
+    let (env, wt, _) = merge_fixture();
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "succeeded", "liveness": "exited", "terminal": "term_w1"}]));
+    env.task("T-1");
+    let cases: Vec<(&str, Vec<&str>)> = vec![
+        (
+            "watch add",
+            vec![
+                "watch", "add", "--when", "pr-ready", "T-1", "--then", "notify",
+            ],
+        ),
+        ("watch cancel", vec!["watch", "cancel", "W-1"]),
+        ("watch re-arm", vec!["watch", "re-arm", "W-1"]),
+        ("watch --once", vec!["watch", "--once"]),
+    ];
+    let places: Vec<(PathBuf, Vec<(&str, &str)>)> = vec![
+        (env.repo.clone(), vec![("SR_TASK", "T-1")]),
+        (wt.clone(), vec![]),
+        (env.repo.clone(), vec![("ORCA_TERMINAL_HANDLE", "term_w1")]),
+    ];
+    for (dir, vars) in &places {
+        for (name, args) in &cases {
+            let e = refused(&env.sr_in(dir, args, vars));
+            assert!(
+                e.contains(&format!("refusing `{name}`")),
+                "{name} {vars:?}: {e}"
+            );
+            assert!(e.contains("a worker never creates"), "{e}");
+        }
+    }
+    assert_eq!(watch_count(&env), 0);
+    assert!(spr_log(&env).is_empty() && sends(&env).is_empty());
+}
+
+#[test]
+fn watch_add_preview_and_digest() {
+    let (env, wt, shas) = merge_fixture();
+    let mut args = vec!["watch", "add"];
+    args.extend_from_slice(&MERGE);
+    let out = env.sr_in(&env.repo, &args, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    for want in [
+        "git spr merge --count 2",
+        &wt.display().to_string(),
+        "#11 https://example.invalid/pr/11",
+        &shas[0],
+        &shas[1],
+        "sr watch add --when pr-ready T-1 --then merge --count 2 --confirm ",
+    ] {
+        assert!(text.contains(want), "{want}:\n{text}");
+    }
+    assert_eq!(watch_count(&env), 0, "a preview stores nothing");
+    let digest = digest_in(&text);
+    assert_eq!(digest.len(), 12);
+
+    let mut wrong = args.clone();
+    wrong.extend(["--confirm", "000000000000"]);
+    assert!(refused(&env.sr_in(&env.repo, &wrong, &[])).contains("not the digest"));
+    let mut short = args.clone();
+    short.extend(["--confirm", &digest[..6]]);
+    assert!(refused(&env.sr_in(&env.repo, &short, &[])).contains("at least 12 hex"));
+    assert_eq!(watch_count(&env), 0);
+
+    // A PR head that moves between preview and confirm is refused.
+    spr_head(
+        &env,
+        "main",
+        SPR_IDS[0],
+        vec![pr_json(11, "OPEN", &"f".repeat(40))],
+    );
+    let mut confirm = args.clone();
+    confirm.extend(["--confirm", &digest]);
+    let e = refused(&env.sr_in(&env.repo, &confirm, &[]));
+    assert!(e.contains("no open spr PR"), "{e}");
+    assert_eq!(watch_count(&env), 0);
+    spr_head(
+        &env,
+        "main",
+        SPR_IDS[0],
+        vec![pr_json(11, "OPEN", &shas[0])],
+    );
+
+    assert_eq!(env.sr(&confirm).trim_start().lines().next(), Some("W-1"));
+    let w = wshow(&env, "W-1");
+    assert_eq!(w["state"], "pending");
+    let pin = &w["approvals"][0]["pin"];
+    assert_eq!(pin["action"], "merge");
+    assert_eq!(pin["prs"][0]["head"], shas[0].as_str());
+    assert_eq!(pin["tip"], shas[1].as_str());
+    assert!(
+        w["approvals"][0]["digest"]
+            .as_str()
+            .unwrap()
+            .starts_with(&digest)
+    );
+}
+
+#[test]
+fn watch_add_refuses_stacked_tasks() {
+    let env = setup(false);
+    misc_stack(&env, 2);
+    env.sr(&["task", "add", "Plain", "--kind", "misc"]);
+    env.sr(&["task", "start", "T-4"]);
+    commit_in(&wt_of(&env, 4), "plain.txt");
+    for args in [
+        vec!["--when", "pr-ready", "T-1", "--then", "notify"],
+        vec!["--when", "merged", "T-1", "--then", "notify"],
+        vec!["--when", "pr-ready", "T-1", "--then", "merge"],
+        vec!["--when", "merged", "T-1", "--then", "rebase", "T-2"],
+        vec!["--when", "merged", "T-3", "--then", "notify"],
+        vec!["--when", "merged", "T-4", "--then", "rebase", "T-1"],
+    ] {
+        let mut a = vec!["watch", "add"];
+        a.extend_from_slice(&args);
+        let e = refused(&env.sr_in(&env.repo, &a, &[]));
+        assert!(e.contains("stack s"), "{args:?}: {e}");
+        assert!(e.contains("--when done T-"), "{args:?}: {e}");
+        assert!(e.contains("--then notify"), "{args:?}: {e}");
+    }
+    assert_eq!(watch_count(&env), 0);
+    for args in [
+        ["--when", "done", "T-1", "--then", "notify"],
+        ["--when", "done", "T-3", "--then", "notify"],
+    ] {
+        let mut a = vec!["watch", "add"];
+        a.extend_from_slice(&args);
+        assert!(env.sr(&a).contains("W-"));
+    }
+    assert_eq!(watch_count(&env), 2);
+}
+
+#[test]
+fn watch_merge_fires_when_approved_and_green() {
+    let (env, wt, _) = merge_fixture();
+    fs::write(env.root.join("spr_merges"), "11").unwrap();
+    add_watch(
+        &env,
+        &[
+            "--when", "pr-ready", "T-1", "--then", "merge", "--count", "1",
+        ],
+    );
+    assert!(spr_log(&env).is_empty(), "nothing runs at add");
+
+    ok(&once(&env));
+    assert_eq!(wstate(&env, "W-1"), "fired");
+    assert_eq!(
+        spr_log(&env),
+        format!("merge --count 1 | {}\n", wt.display())
+    );
+    for kind in ["claimed", "action", "fired"] {
+        assert_eq!(wevents(&env, "W-1", kind).len(), 1, "{kind}");
+    }
+    assert!(wevents(&env, "W-1", "fired")[0].contains("#11"));
+    assert_eq!(events_of(&env, "T-1", "watch_fired").len(), 1);
+    let s = sends(&env);
+    assert_eq!(s.len(), 1, "{s:?}");
+    for want in [
+        "--to run:run_fake",
+        "--type status",
+        "sr W-1: pr-ready T-1 -> merge fired",
+        r#"--payload {"sr_watch":"W-1"}"#,
+    ] {
+        assert!(s[0].contains(want), "{want}: {}", s[0]);
+    }
+    ok(&once(&env));
+    assert_eq!(spr_log(&env).lines().count(), 1);
+    assert_eq!(sends(&env).len(), 1);
+}
+
+#[test]
+fn watch_merge_waits_until_ready() {
+    let (env, _wt, shas) = merge_fixture();
+    add_watch(&env, &MERGE_ARGS);
+    type Setup<'a> = Box<dyn Fn() + 'a>;
+    let cases: [(&str, Setup); 4] = [
+        (
+            "no approval",
+            Box::new(|| pr_files(&env, 11, "OPEN", &shas[0], "", green())),
+        ),
+        (
+            "pending",
+            Box::new(|| {
+                pr_files(
+                    &env,
+                    11,
+                    "OPEN",
+                    &shas[0],
+                    "APPROVED",
+                    json!([{"name": "ci", "state": "PENDING", "bucket": "pending"}]),
+                );
+                fs::write(env.root.join("checks_11.exit"), "8").unwrap();
+            }),
+        ),
+        (
+            "failing",
+            Box::new(|| {
+                pr_files(
+                    &env,
+                    11,
+                    "OPEN",
+                    &shas[0],
+                    "APPROVED",
+                    json!([{"name": "ci", "state": "FAILURE", "bucket": "fail"}]),
+                );
+                fs::write(env.root.join("checks_11.exit"), "1").unwrap();
+            }),
+        ),
+        (
+            "no required check",
+            Box::new(|| {
+                pr_files(&env, 11, "OPEN", &shas[0], "APPROVED", green());
+                fs::write(env.root.join("checks_11.none"), "").unwrap();
+            }),
+        ),
+    ];
+    for (why, setup_case) in &cases {
+        for f in ["checks_11.exit", "checks_11.none"] {
+            let _ = fs::remove_file(env.root.join(f));
+        }
+        setup_case();
+        ok(&once(&env));
+        assert_eq!(wstate(&env, "W-1"), "pending", "{why}");
+        assert!(spr_log(&env).is_empty(), "{why}");
+        let evals = wevents(&env, "W-1", "evaluated");
+        assert!(
+            evals.last().unwrap().contains("not met"),
+            "{why}: {evals:?}"
+        );
+    }
+    for f in ["checks_11.exit", "checks_11.none"] {
+        let _ = fs::remove_file(env.root.join(f));
+    }
+    pr_files(&env, 11, "OPEN", &shas[0], "APPROVED", green());
+    ok(&once(&env));
+    assert_eq!(wstate(&env, "W-1"), "fired");
+}
+
+const MERGE_ARGS: [&str; 5] = ["--when", "pr-ready", "T-1", "--then", "merge"];
+
+#[test]
+fn watch_merge_sha_pin() {
+    let (env, wt, shas) = merge_fixture();
+    add_watch(&env, &MERGE_ARGS);
+
+    // A PR head that moves after approval stops the merge.
+    pr_files(&env, 11, "OPEN", &"e".repeat(40), "APPROVED", green());
+    let e = refused(&once(&env));
+    assert!(e.contains("need attention"), "{e}");
+    assert_eq!(wstate(&env, "W-1"), "needs_attention");
+    assert!(wreason(&env, "W-1").contains("head of #11 moved"));
+    assert!(spr_log(&env).is_empty());
+
+    // Re-arming shows the digest and needs it back.
+    pr_files(&env, 11, "OPEN", &shas[0], "APPROVED", green());
+    let out = env.sr_in(&env.repo, &["watch", "re-arm", "W-1"], &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let preview = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        preview.contains("unchanged from the approved pin"),
+        "{preview}"
+    );
+    ok(&env.sr_in(
+        &env.repo,
+        &["watch", "re-arm", "W-1", "--confirm", &digest_in(&preview)],
+        &[],
+    ));
+    assert_eq!(wstate(&env, "W-1"), "pending");
+    assert_eq!(wshow(&env, "W-1")["approvals"].as_array().unwrap().len(), 2);
+
+    // A local tip that moves after approval stops it too.
+    let old_digest = wshow(&env, "W-1")["approvals"][1]["digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    git(
+        &wt,
+        &[
+            "commit",
+            "-q",
+            "--amend",
+            "-m",
+            "feature edited",
+            "-m",
+            "commit-id:bbbbbbb2",
+        ],
+    );
+    let new = git(&wt, &["rev-parse", "HEAD"]);
+    spr_head(&env, "main", SPR_IDS[1], vec![pr_json(12, "OPEN", &new)]);
+    pr_files(&env, 12, "OPEN", &new, "APPROVED", green());
+    refused(&once(&env));
+    assert_eq!(wstate(&env, "W-1"), "needs_attention");
+    assert!(
+        wreason(&env, "W-1").contains("moved: approved at"),
+        "{}",
+        wreason(&env, "W-1")
+    );
+    assert!(spr_log(&env).is_empty());
+    let out = env.sr_in(&env.repo, &["watch", "re-arm", "W-1"], &[]);
+    let preview = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(preview.contains("tip:"), "{preview}");
+    let new_digest = digest_in(&preview);
+    assert_ne!(new_digest, &old_digest[..12]);
+    let stale = env.sr_in(
+        &env.repo,
+        &["watch", "re-arm", "W-1", "--confirm", &old_digest[..12]],
+        &[],
+    );
+    assert!(refused(&stale).contains("not the digest"));
+    ok(&env.sr_in(
+        &env.repo,
+        &["watch", "re-arm", "W-1", "--confirm", &new_digest],
+        &[],
+    ));
+    ok(&once(&env));
+    assert_eq!(wstate(&env, "W-1"), "fired");
+    assert_eq!(spr_log(&env).lines().count(), 1);
+}
+
+#[test]
+fn watch_merge_refuses_dirty_or_busy_tree() {
+    let (env, wt, shas) = merge_fixture();
+    let marker = git(
+        &wt,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "CHERRY_PICK_HEAD",
+        ],
+    );
+    type Case<'a> = (&'a str, &'a str, Box<dyn Fn() + 'a>, Box<dyn Fn() + 'a>);
+    let cases: Vec<Case> = vec![
+        (
+            "uncommitted",
+            "uncommitted",
+            Box::new(|| fs::write(wt.join("README"), "changed\n").unwrap()),
+            Box::new(|| {
+                git(&wt, &["checkout", "--", "README"]);
+            }),
+        ),
+        (
+            "untracked",
+            "uncommitted or untracked",
+            Box::new(|| fs::write(wt.join("scratch.txt"), "x\n").unwrap()),
+            Box::new(|| fs::remove_file(wt.join("scratch.txt")).unwrap()),
+        ),
+        (
+            "in progress",
+            "git operation is in progress",
+            Box::new(|| fs::write(&marker, format!("{}\n", shas[1])).unwrap()),
+            Box::new(|| fs::remove_file(&marker).unwrap()),
+        ),
+        (
+            "live worker",
+            "may still be running",
+            Box::new(|| {
+                env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                                        "state": "ready", "liveness": "live"}]))
+            }),
+            Box::new(|| {
+                env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                                        "state": "succeeded", "liveness": "exited"}]))
+            }),
+        ),
+    ];
+    for (n, (name, want, dirty, clean)) in cases.iter().enumerate() {
+        add_watch(&env, &MERGE_ARGS);
+        let id = format!("W-{}", n + 1);
+        dirty();
+        refused(&once(&env));
+        assert_eq!(wstate(&env, &id), "needs_attention", "{name}");
+        assert!(
+            wreason(&env, &id).contains(want),
+            "{name}: {}",
+            wreason(&env, &id)
+        );
+        assert!(spr_log(&env).is_empty(), "{name}: nothing ran");
+        clean();
+        env.sr(&["watch", "cancel", &id]);
+    }
+}
+
+#[test]
+fn watch_merge_failures_never_retry() {
+    let (env, _wt, _) = merge_fixture();
+    // `git spr merge` exits 1.
+    add_watch(&env, &MERGE_ARGS);
+    fs::write(env.root.join("spr_fail"), "").unwrap();
+    refused(&once(&env));
+    assert_eq!(wstate(&env, "W-1"), "needs_attention");
+    assert!(
+        wreason(&env, "W-1").contains("exited 1"),
+        "{}",
+        wreason(&env, "W-1")
+    );
+    assert!(wevents(&env, "W-1", "action")[0].contains("spr: boom"));
+    assert_eq!(spr_log(&env).lines().count(), 1);
+    ok(&once(&env));
+    assert_eq!(spr_log(&env).lines().count(), 1, "never retried");
+    env.sr(&["watch", "cancel", "W-1"]);
+
+    // It exits 0 but a PR is still open.
+    fs::remove_file(env.root.join("spr_fail")).unwrap();
+    fs::remove_file(env.root.join("spr_merges")).unwrap();
+    add_watch(&env, &MERGE_ARGS);
+    refused(&once(&env));
+    assert_eq!(wstate(&env, "W-2"), "needs_attention");
+    assert!(
+        wreason(&env, "W-2").contains("still OPEN"),
+        "{}",
+        wreason(&env, "W-2")
+    );
+    assert_eq!(spr_log(&env).lines().count(), 2);
+    ok(&once(&env));
+    assert_eq!(spr_log(&env).lines().count(), 2);
+    env.sr(&["watch", "cancel", "W-2"]);
+
+    // gh cannot reach the host.
+    add_watch(&env, &MERGE_ARGS);
+    fs::write(env.root.join("gh_exit"), "4").unwrap();
+    refused(&once(&env));
+    assert_eq!(wstate(&env, "W-3"), "needs_attention");
+    assert!(
+        wreason(&env, "W-3").contains("could not evaluate"),
+        "{}",
+        wreason(&env, "W-3")
+    );
+    ok(&once(&env));
+    assert_eq!(spr_log(&env).lines().count(), 2);
+}
+
+#[test]
+fn watch_calls_are_bounded() {
+    let (env, _wt, _) = merge_fixture();
+    add_watch(&env, &MERGE_ARGS);
+    fs::write(env.root.join("gh_sleep"), "30").unwrap();
+    let t = std::time::Instant::now();
+    let out = env.sr_in(
+        &env.repo,
+        &["watch", "--once"],
+        &[("SR_WATCH_CALL_MS", "500")],
+    );
+    assert!(!out.status.success());
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(wstate(&env, "W-1"), "needs_attention");
+    assert!(
+        wreason(&env, "W-1").contains("timed out"),
+        "{}",
+        wreason(&env, "W-1")
+    );
+    assert!(spr_log(&env).is_empty());
+}
+
+/// T-`n` with a commit per id, each id's spr PR `state` (#`first`, #`first`+1...).
+fn spr_task_n(env: &Env, n: u32, ids: &[&str], state: &str, first: u32) -> (PathBuf, Vec<String>) {
+    env.sr(&["task", "add", &format!("Spr {n}")]);
+    env.sr(&["task", "start", &format!("T-{n}")]);
+    let wt = wt_of(env, n);
+    for id in ids {
+        fs::write(wt.join(format!("{id}.txt")), "x\n").unwrap();
+        git(&wt, &["add", "."]);
+        git(
+            &wt,
+            &[
+                "commit",
+                "-q",
+                "-m",
+                &format!("feature {id}"),
+                "-m",
+                &format!("commit-id:{id}"),
+            ],
+        );
+    }
+    let shas: Vec<String> = git(&wt, &["rev-list", "--reverse", "origin/main..HEAD"])
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    for (i, (id, sha)) in ids.iter().zip(&shas).enumerate() {
+        spr_head(env, "main", id, vec![pr_json(first + i as u32, state, sha)]);
+    }
+    fs::write(env.root.join(format!("prs_sr_t-{n}.json")), "[]").unwrap();
+    (wt, shas)
+}
+
+#[test]
+fn watch_task_list_never_fires_timer_watches() {
+    let (env, _wt, _) = merge_fixture();
+    spr_task_n(&env, 2, &["ccccccc3"], "MERGED", 21);
+    env.set_workers(json!([
+        {"dispatchId": "ctx_fake1", "taskId": "task_fake1", "state": "succeeded", "liveness": "exited"},
+        {"dispatchId": "ctx_fake2", "taskId": "task_fake2", "state": "succeeded", "liveness": "exited"},
+    ]));
+    add_watch(&env, &MERGE_ARGS);
+    env.sr(&[
+        "watch", "add", "--when", "merged", "T-2", "--then", "notify",
+    ]);
+    let before_gh = fs::read_to_string(env.root.join("gh.log")).unwrap_or_default();
+    let sends_before = sends(&env).len();
+
+    ok(&env.sr_in(&env.repo, &["task", "list"], &[]));
+    ok(&env.sr_in(&env.repo, &["task", "show", "T-1"], &[]));
+    let _ = env.sr_in(&env.repo, &["task", "advance", "T-1"], &[]);
+    ok(&env.sr_detect(&["task", "list"], &[]));
+
+    let gh = fs::read_to_string(env.root.join("gh.log")).unwrap_or_default();
+    let new_gh: Vec<&str> = gh[before_gh.len()..].lines().collect();
+    assert!(
+        new_gh
+            .iter()
+            .all(|l| !l.starts_with("gh pr view") && !l.starts_with("gh pr checks")),
+        "{new_gh:?}"
+    );
+    assert!(spr_log(&env).is_empty());
+    assert_eq!(sends(&env).len(), sends_before);
+    assert_eq!(wstate(&env, "W-1"), "pending");
+    assert_eq!(wstate(&env, "W-2"), "pending");
+    let list = env.sr(&["task", "list"]);
+    assert!(list.contains("watch:W-1(merge,pending)"), "{list}");
+}
+
+#[test]
+fn watch_task_done_fires_start() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "First"]);
+    env.sr(&["task", "add", "Second"]);
+    add_watch(
+        &env,
+        &[
+            "--when", "done", "T-1", "--then", "start", "T-2", "--agent", "claude",
+        ],
+    );
+    assert!(!env.log().contains("worker-start"));
+
+    env.sr(&["task", "done", "T-1"]);
+    let starts: Vec<String> = env
+        .log()
+        .lines()
+        .filter(|l| l.contains("worker-start"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    assert!(
+        starts[0].contains(&format!("--worktree path:{}", wt_of(&env, 2).display())),
+        "{}",
+        starts[0]
+    );
+    assert!(starts[0].contains("--agent claude"), "{}", starts[0]);
+    assert_eq!(wstate(&env, "W-1"), "fired");
+    assert_eq!(events_of(&env, "T-2", "watch_fired").len(), 1);
+    assert!(wevents(&env, "W-1", "fired")[0].contains("started T-2"));
+    assert_eq!(sends(&env).len(), 1);
+}
+
+#[test]
+fn watch_auto_done_fires_start() {
+    let env = setup(true);
+    let wt = settled_task_as(&env, "pushed");
+    env.sr(&["task", "add", "Second"]);
+    add_watch(&env, &["--when", "done", "T-1", "--then", "start", "T-2"]);
+    env.push_branch(&wt);
+    let out = env.sr_detect(&["task", "list"], &[]);
+    ok(&out);
+    assert_eq!(env.task("T-1")["task"]["status"], "done");
+    assert_eq!(wstate(&env, "W-1"), "fired");
+    let starts: Vec<String> = env
+        .log()
+        .lines()
+        .filter(|l| l.contains("worker-start") && l.contains("t-2"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(starts.len(), 1, "{starts:?}");
+}
+
+#[test]
+fn watch_done_failures() {
+    // T-1 is canceled: nothing starts.
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "First"]);
+    env.sr(&["task", "add", "Second"]);
+    add_watch(&env, &["--when", "done", "T-1", "--then", "start", "T-2"]);
+    env.sr(&["task", "cancel", "T-1"]);
+    refused(&once(&env));
+    assert_eq!(wstate(&env, "W-1"), "needs_attention");
+    assert!(
+        wreason(&env, "W-1").contains("was canceled"),
+        "{}",
+        wreason(&env, "W-1")
+    );
+    assert!(!env.log().contains("worker-start"));
+
+    // T-2 was started by hand first.
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "First"]);
+    env.sr(&["task", "add", "Second"]);
+    add_watch(&env, &["--when", "done", "T-1", "--then", "start", "T-2"]);
+    env.sr(&["task", "start", "T-2"]);
+    let starts = |env: &Env| {
+        env.log()
+            .lines()
+            .filter(|l| l.contains("worker-start"))
+            .count()
+    };
+    assert_eq!(starts(&env), 1);
+    let out = env.sr_in(&env.repo, &["task", "done", "T-1"], &[]);
+    let text = ok(&out);
+    assert!(text.contains("T-1 done"), "{text}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("W-1 needs attention"));
+    assert_eq!(wstate(&env, "W-1"), "needs_attention");
+    assert_eq!(starts(&env), 1, "no second start");
+
+    // The start fails: closing the task still succeeds.
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "First"]);
+    env.sr(&["task", "add", "Second"]);
+    add_watch(&env, &["--when", "done", "T-1", "--then", "start", "T-2"]);
+    fs::write(env.root.join("fail_receipt"), FAILED_RECEIPT).unwrap();
+    fs::write(env.root.join("fail_start"), "").unwrap();
+    ok(&env.sr_in(&env.repo, &["task", "done", "T-1"], &[]));
+    assert_eq!(env.task("T-1")["task"]["status"], "done");
+    assert_eq!(wstate(&env, "W-1"), "needs_attention");
+    assert!(
+        wreason(&env, "W-1").contains("sr task start T-2"),
+        "{}",
+        wreason(&env, "W-1")
+    );
+
+    // The event was missed: the watch is added after T-1 closed, and the timer fires it.
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "First"]);
+    env.sr(&["task", "add", "Second"]);
+    env.sr(&["task", "done", "T-1"]);
+    let out = add_watch(&env, &["--when", "done", "T-1", "--then", "start", "T-2"]);
+    assert!(out.contains("already done"), "{out}");
+    assert!(!env.log().contains("worker-start"));
+    ok(&once(&env));
+    assert_eq!(wstate(&env, "W-1"), "fired");
+    assert!(env.log().contains("worker-start"));
+}
+
+/// T-1 (parent, one spr commit) and T-2 built after it. Origin's main gets the parent's change
+/// (a cherry-pick, or a conflicting edit), and the parent's PR is merged at its tip.
+fn rebase_fixture(conflict: bool) -> (Env, PathBuf, String, String) {
+    let env = setup(true);
+    give_identity(&env);
+    env.init_as("pr");
+    env.sr(&["task", "add", "Parent"]);
+    env.sr(&["task", "start", "T-1"]);
+    let wt1 = wt_of(&env, 1);
+    fs::write(wt1.join("shared.txt"), "parent\n").unwrap();
+    git(&wt1, &["add", "."]);
+    git(
+        &wt1,
+        &["commit", "-q", "-m", "parent", "-m", "commit-id:aaaaaaa1"],
+    );
+    let p0 = git(&wt1, &["rev-parse", "HEAD"]);
+    env.sr(&["task", "add", "Child"]);
+    env.sr(&["task", "start", "T-2", "--after", "T-1"]);
+    let wt2 = wt_of(&env, 2);
+    let file = if conflict { "shared.txt" } else { "child.txt" };
+    fs::write(wt2.join(file), "child\n").unwrap();
+    git(&wt2, &["add", "."]);
+    git(&wt2, &["commit", "-q", "-m", "child"]);
+    let c0 = git(&wt2, &["rev-parse", "HEAD"]);
+    env.set_workers(json!([
+        {"dispatchId": "ctx_fake1", "taskId": "task_fake1", "state": "succeeded", "liveness": "exited"},
+        {"dispatchId": "ctx_fake2", "taskId": "task_fake2", "state": "succeeded", "liveness": "exited"},
+    ]));
+    fs::write(env.root.join("prs_sr_t-1.json"), "[]").unwrap();
+    spr_head(&env, "main", "aaaaaaa1", vec![pr_json(11, "MERGED", &p0)]);
+    // The parent lands on origin's main.
+    if conflict {
+        fs::write(env.repo.join("shared.txt"), "different\n").unwrap();
+        git(&env.repo, &["add", "shared.txt"]);
+        git(&env.repo, &["commit", "-q", "-m", "landed differently"]);
+    } else {
+        fs::write(env.repo.join("other.txt"), "o\n").unwrap();
+        git(&env.repo, &["add", "other.txt"]);
+        git(&env.repo, &["commit", "-q", "-m", "other work"]);
+        git(&env.repo, &["cherry-pick", &p0]);
+    }
+    git(&env.repo, &["push", "-q", "origin", "main"]);
+    (env, wt2, p0, c0)
+}
+
+const REBASE: [&str; 6] = ["--when", "merged", "T-1", "--then", "rebase", "T-2"];
+
+#[test]
+fn watch_rebase_after_parent_merged() {
+    let (env, wt2, _p0, c0) = rebase_fixture(false);
+    add_watch(&env, &REBASE);
+    ok(&once(&env));
+    assert_eq!(
+        wstate(&env, "W-1"),
+        "fired",
+        "{} / {:?}",
+        wreason(&env, "W-1"),
+        wevents(&env, "W-1", "evaluated")
+    );
+    let main = git(&env.repo, &["rev-parse", "origin/main"]);
+    let own = git(&wt2, &["rev-list", &format!("{main}..sr/t-2")]);
+    assert_eq!(own.lines().count(), 1, "only the child's own commit: {own}");
+    assert_ne!(own, c0);
+    assert_eq!(git(&wt2, &["status", "--porcelain"]), "");
+    assert_eq!(
+        spr_log(&env),
+        format!("update --no-rebase | {}\n", wt2.display())
+    );
+    assert!(wevents(&env, "W-1", "fired")[0].contains("head_moved"));
+
+    // A conflict is aborted and leaves the child as it was.
+    let (env, wt2, _p0, c0) = rebase_fixture(true);
+    add_watch(&env, &REBASE);
+    refused(&once(&env));
+    assert_eq!(wstate(&env, "W-1"), "needs_attention");
+    assert!(
+        wreason(&env, "W-1").contains("rebase was aborted and"),
+        "{}",
+        wreason(&env, "W-1")
+    );
+    assert_eq!(git(&wt2, &["rev-parse", "HEAD"]), c0);
+    assert_eq!(git(&wt2, &["status", "--porcelain"]), "");
+    assert!(spr_log(&env).is_empty());
+
+    // A dirty child, and a child that moved after approval, are not rebased.
+    let (env, wt2, _p0, c0) = rebase_fixture(false);
+    add_watch(&env, &REBASE);
+    fs::write(wt2.join("scratch.txt"), "x\n").unwrap();
+    refused(&once(&env));
+    assert_eq!(wstate(&env, "W-1"), "needs_attention");
+    assert!(
+        wreason(&env, "W-1").contains("uncommitted"),
+        "{}",
+        wreason(&env, "W-1")
+    );
+    assert_eq!(git(&wt2, &["rev-parse", "HEAD"]), c0);
+
+    let (env, wt2, _p0, c0) = rebase_fixture(false);
+    add_watch(&env, &REBASE);
+    commit_in(&wt2, "more.txt");
+    refused(&once(&env));
+    assert!(
+        wreason(&env, "W-1").contains("moved: approved at"),
+        "{}",
+        wreason(&env, "W-1")
+    );
+    assert_ne!(git(&wt2, &["rev-parse", "HEAD"]), c0);
+    assert!(git(&wt2, &["log", "--format=%s", "origin/main..HEAD"]).contains("more.txt"));
+    assert!(spr_log(&env).is_empty());
+}
+
+#[test]
+fn watch_notify() {
+    let (env, _wt, _) = merge_fixture();
+    spr_task_n(&env, 2, &["ccccccc3"], "MERGED", 21);
+    env.set_workers(json!([
+        {"dispatchId": "ctx_fake1", "taskId": "task_fake1", "state": "succeeded", "liveness": "exited"},
+        {"dispatchId": "ctx_fake2", "taskId": "task_fake2", "state": "succeeded", "liveness": "exited"},
+    ]));
+    let out = env.sr(&[
+        "watch", "add", "--when", "merged", "T-2", "--then", "notify",
+    ]);
+    assert!(
+        out.starts_with("W-1"),
+        "no --confirm: it acts on nothing: {out}"
+    );
+    ok(&once(&env));
+    assert_eq!(wstate(&env, "W-1"), "fired");
+    let s = sends(&env);
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert!(s[0].contains("--to run:run_fake --type status"), "{}", s[0]);
+    assert!(s[0].contains(r#"--payload {"sr_watch":"W-1"}"#), "{}", s[0]);
+    ok(&once(&env));
+    assert_eq!(sends(&env).len(), 1, "no second send");
+
+    // A task bound to another run notifies that run.
+    db(&env)
+        .execute("UPDATE task SET orca_run_id = 'run_bound' WHERE id = 1", [])
+        .unwrap();
+    env.sr(&[
+        "watch", "add", "--when", "pr-ready", "T-1", "--then", "notify",
+    ]);
+    ok(&once(&env));
+    assert_eq!(wstate(&env, "W-2"), "fired");
+    assert!(
+        sends(&env)[1].contains("--to run:run_bound"),
+        "{:?}",
+        sends(&env)
+    );
+
+    // A failed send is needs_attention for a notify watch, and does not fail `sr task done`.
+    fs::write(env.root.join("send_fail"), "").unwrap();
+    env.sr(&["watch", "add", "--when", "done", "T-2", "--then", "notify"]);
+    ok(&env.sr_in(&env.repo, &["task", "done", "T-2"], &[]));
+    assert_eq!(wstate(&env, "W-3"), "needs_attention");
+    assert!(
+        wreason(&env, "W-3").contains("could not send"),
+        "{}",
+        wreason(&env, "W-3")
+    );
+    fs::remove_file(env.root.join("send_fail")).unwrap();
+
+    // sr's inbox ingest marks the message applied with no effect on any task.
+    env.set_inbox(
+        json!([{"id": "msg_w1", "run_id": "run_fake", "type": "status",
+        "from_handle": "run:run_fake", "to_handle": "run:run_fake", "subject": "sr W-1: fired",
+        "body": "x", "thread_id": "msg_w1", "created_at": "2026-12-01T10:00:00Z",
+        "payload": json!({"sr_watch": "W-1"}).to_string()}]),
+    );
+    let before = env.task("T-1")["events"].clone();
+    env.sr(&["task", "list"]);
+    let applied: i64 = db(&env)
+        .query_row(
+            "SELECT count(*) FROM orca_message_applied WHERE message_id = 'msg_w1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(applied, 1);
+    assert_eq!(env.task("T-1")["events"], before);
+}
+
+#[test]
+fn watch_claim_is_exclusive() {
+    let (env, _wt, _) = merge_fixture();
+    spr_task_n(&env, 2, &["ccccccc3"], "MERGED", 21);
+    env.set_workers(json!([
+        {"dispatchId": "ctx_fake1", "taskId": "task_fake1", "state": "succeeded", "liveness": "exited"},
+        {"dispatchId": "ctx_fake2", "taskId": "task_fake2", "state": "succeeded", "liveness": "exited"},
+    ]));
+    env.sr(&[
+        "watch", "add", "--when", "merged", "T-2", "--then", "notify",
+    ]);
+    db(&env)
+        .execute(
+            "UPDATE watch SET state = 'firing', claimed_pid = 1,
+                              claimed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+            [],
+        )
+        .unwrap();
+    ok(&once(&env));
+    assert_eq!(wstate(&env, "W-1"), "firing", "the claimant owns it");
+    assert!(sends(&env).is_empty());
+
+    db(&env)
+        .execute(
+            "UPDATE watch SET claimed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-2 hours')",
+            [],
+        )
+        .unwrap();
+    refused(&once(&env));
+    assert_eq!(wstate(&env, "W-1"), "needs_attention");
+    assert!(wreason(&env, "W-1").contains("watcher stopped during the action"));
+    let s = sends(&env);
+    assert_eq!(s.len(), 1, "only the needs-attention message: {s:?}");
+    assert!(
+        s[0].contains("needs attention"),
+        "a stale claim is never re-run: {}",
+        s[0]
+    );
+    ok(&once(&env));
+    assert_eq!(sends(&env).len(), 1);
+    let back = db(&env).execute("UPDATE watch SET state = 'pending'", []);
+    assert!(
+        back.is_err(),
+        "needs_attention returns to pending only through re-arm"
+    );
+}
+
+#[test]
+fn watch_heartbeat() {
+    let (env, _wt, _) = merge_fixture();
+    env.sr(&[
+        "watch", "add", "--when", "merged", "T-1", "--then", "notify",
+    ]);
+    let list = env.sr(&["task", "list"]);
+    assert!(
+        list.contains("run only from `sr watch --once`, which never ran"),
+        "{list}"
+    );
+    assert!(env.sr(&["watch", "list"]).contains("watcher never ran"));
+    ok(&once(&env));
+    let list = env.sr(&["task", "list"]);
+    assert!(!list.contains("sr watch --once"), "{list}");
+    assert!(
+        env.sr(&["watch", "list"]).contains("watcher last ran"),
+        "ran now"
+    );
+    db(&env)
+        .execute(
+            "UPDATE watch_heartbeat SET at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-11 minutes')",
+            [],
+        )
+        .unwrap();
+    assert!(env.sr(&["task", "list"]).contains("last ran 11m ago"));
+}
+
+#[test]
+fn watch_shown_in_list_and_ui() {
+    let (env, _wt, _) = merge_fixture();
+    env.sr(&[
+        "watch", "add", "--when", "merged", "T-1", "--then", "notify",
+    ]);
+    let list = env.sr(&["task", "list"]);
+    assert!(list.contains("watch:W-1(notify,pending)"), "{list}");
+    let rows: Value = serde_json::from_str(&env.sr(&["task", "list", "--json"])).unwrap();
+    let w = &rows[0]["watches"][0];
+    assert_eq!(w["id"], "W-1");
+    assert_eq!(w["action"], "notify");
+    assert_eq!(w["role"], "source");
+    assert_eq!(rows[0]["id"], "T-1", "existing fields are unchanged");
+
+    db(&env)
+        .execute(
+            "UPDATE watch SET state = 'needs_attention', reason = '<b>x</b> & <script>1</script>'",
+            [],
+        )
+        .unwrap();
+    let list = env.sr(&["task", "list"]);
+    assert!(
+        list.contains("W-1 needs you:") && list.contains("sr watch show W-1"),
+        "{list}"
+    );
+    let conn = db(&env);
+    let rows = sr::view::tasks(&conn, None).unwrap();
+    let panel = sr::watch::panel(&conn).unwrap();
+    let html =
+        sr::ui::render_with(rows, sr::ui::GroupBy::Repo, "tok", "now".into(), panel).unwrap();
+    assert!(html.contains("W-1") && html.contains("Watches"), "{html}");
+    assert!(
+        !html.contains("<b>x</b>") && !html.contains("<script>1"),
+        "unescaped: {html}"
+    );
+}
+
+// ---- base sync ----------------------------------------------------------------------------------
+
+fn sync_env() -> Env {
+    let env = setup(true);
+    env.init();
+    env.sr(&["repo", "set", "--sync-base", "on"]);
+    env
+}
+
+fn repo_show(env: &Env) -> String {
+    env.sr(&["repo", "show"])
+}
+
+#[test]
+fn sync_base_is_off_by_default() {
+    let env = setup(true);
+    env.init();
+    assert!(repo_show(&env).contains("sync base  off"));
+    let shown: Value = serde_json::from_str(&env.sr(&["repo", "show", "--json"])).unwrap();
+    assert_eq!(shown["sync_base"], false);
+    let local = git(&env.repo, &["rev-parse", "main"]);
+    let tracking = git(&env.repo, &["rev-parse", "origin/main"]);
+    advance_origin(&env, "main");
+    ok(&once(&env));
+    assert_eq!(git(&env.repo, &["rev-parse", "main"]), local);
+    assert_eq!(
+        git(&env.repo, &["rev-parse", "origin/main"]),
+        tracking,
+        "no fetch"
+    );
+    assert!(repo_show(&env).contains("sync base  off"));
+}
+
+#[test]
+fn sync_base_fast_forwards_a_base_nobody_has_checked_out() {
+    let env = sync_env();
+    git(&env.repo, &["checkout", "-q", "-b", "side"]);
+    let new = advance_origin(&env, "main");
+    ok(&once(&env));
+    assert_eq!(git(&env.repo, &["rev-parse", "main"]), new);
+    assert_eq!(git(&env.repo, &["rev-parse", "origin/main"]), new);
+    let shown = repo_show(&env);
+    assert!(
+        shown.contains("sync base  on; last fast-forwarded"),
+        "{shown}"
+    );
+    assert!(git(&env.repo, &["rev-list", "--merges", "main"]).is_empty());
+    let json: Value = serde_json::from_str(&env.sr(&["repo", "show", "--json"])).unwrap();
+    assert_eq!(json["sync_base"], true);
+    assert_eq!(json["sync_base_last"]["outcome"], "fast-forwarded");
+}
+
+#[test]
+fn sync_base_fast_forwards_a_clean_checked_out_base() {
+    let env = sync_env();
+    let new = advance_origin(&env, "main");
+    ok(&once(&env));
+    assert_eq!(git(&env.repo, &["rev-parse", "main"]), new);
+    let added = git(&env.repo, &["diff", "--name-only", "main~1", "main"]);
+    assert!(
+        env.repo.join(&added).is_file(),
+        "the checkout moved with it: {added}"
+    );
+    assert_eq!(git(&env.repo, &["status", "--porcelain"]), "");
+    assert!(git(&env.repo, &["rev-list", "--merges", "main"]).is_empty());
+    assert_eq!(
+        git(&env.repo, &["rev-parse", "main"]),
+        git(&env.repo, &["rev-parse", "origin/main"])
+    );
+    ok(&once(&env));
+    assert!(
+        repo_show(&env).contains("up-to-date"),
+        "{}",
+        repo_show(&env)
+    );
+}
+
+#[test]
+fn sync_base_skips_and_says_why() {
+    // Local commits of its own.
+    let env = sync_env();
+    fs::write(env.repo.join("mine.txt"), "m\n").unwrap();
+    git(&env.repo, &["add", "mine.txt"]);
+    git(&env.repo, &["commit", "-q", "-m", "mine"]);
+    let mine = git(&env.repo, &["rev-parse", "main"]);
+    ok(&once(&env));
+    assert_eq!(git(&env.repo, &["rev-parse", "main"]), mine);
+    assert!(
+        repo_show(&env).contains("local main has 1 commit(s) of its own"),
+        "{}",
+        repo_show(&env)
+    );
+
+    // Diverged.
+    advance_origin(&env, "main");
+    ok(&once(&env));
+    assert_eq!(git(&env.repo, &["rev-parse", "main"]), mine);
+    assert!(
+        repo_show(&env).contains("has diverged"),
+        "{}",
+        repo_show(&env)
+    );
+
+    // Checked out with changes.
+    let env = sync_env();
+    let before = git(&env.repo, &["rev-parse", "main"]);
+    advance_origin(&env, "main");
+    fs::write(env.repo.join("README"), "edited\n").unwrap();
+    ok(&once(&env));
+    assert_eq!(git(&env.repo, &["rev-parse", "main"]), before);
+    assert_eq!(
+        fs::read_to_string(env.repo.join("README")).unwrap(),
+        "edited\n"
+    );
+    assert!(
+        repo_show(&env).contains("with changes"),
+        "{}",
+        repo_show(&env)
+    );
+    let events: i64 = db(&env)
+        .query_row(
+            "SELECT count(*) FROM watch_event WHERE repo_id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(events >= 1);
+}
+
+#[test]
+fn sync_base_is_never_run_by_task_list() {
+    let env = sync_env();
+    let before = git(&env.repo, &["rev-parse", "main"]);
+    let tracking = git(&env.repo, &["rev-parse", "origin/main"]);
+    advance_origin(&env, "main");
+    ok(&env.sr_detect(&["task", "list"], &[]));
+    ok(&env.sr_in(&env.repo, &["task", "list", "--json"], &[]));
+    assert_eq!(git(&env.repo, &["rev-parse", "main"]), before);
+    assert_eq!(
+        git(&env.repo, &["rev-parse", "origin/main"]),
+        tracking,
+        "no fetch either"
+    );
+    assert!(
+        env.sr(&["task", "list"]).contains("sr watch --once"),
+        "the timer line"
+    );
+}
+
+#[test]
+fn watch_notify_needs_attention_is_sent() {
+    let (env, _wt, _) = merge_fixture();
+    env.sr(&[
+        "watch", "add", "--when", "merged", "T-1", "--then", "notify",
+    ]);
+    env.sr(&["task", "cancel", "T-1"]);
+    refused(&once(&env));
+    assert_eq!(wstate(&env, "W-1"), "needs_attention");
+    let s = sends(&env);
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert!(
+        s[0].contains("sr W-1: merged T-1 -> notify needs attention"),
+        "{}",
+        s[0]
+    );
+    assert!(s[0].contains(r#"--payload {"sr_watch":"W-1"}"#), "{}", s[0]);
 }

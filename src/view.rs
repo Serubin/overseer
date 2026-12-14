@@ -45,6 +45,8 @@ pub struct TaskRow {
     pub cleanup_hint: Option<String>,
     /// The stack the task belongs to, or that it carries; `None` for a task outside every stack.
     pub stack: Option<StackRef>,
+    /// Watches that read or act on the task: live ones, and those fired in the last 24 hours.
+    pub watches: Vec<crate::watch::WatchRef>,
 }
 
 /// A task's place in a stack, for `sr task list|show` and the UI.
@@ -159,6 +161,7 @@ pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut watches = crate::watch::refs_by_task(conn, workspace_id)?;
     base.into_iter()
         .map(
             |(id, title, kind, repo, workspace, worktree, branch, pr_url, run)| {
@@ -204,6 +207,7 @@ pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow
                     cleanup_eligible: None,
                     cleanup_hint: None,
                     stack: stack_ref(conn, id)?,
+                    watches: watches.remove(&id).unwrap_or_default(),
                 })
             },
         )

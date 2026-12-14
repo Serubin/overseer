@@ -22,6 +22,17 @@
   <button type="button" id="closed-toggle" class="toggle" aria-pressed="false" hidden>Show closed (0)</button>
   <span class="stamp">updated {{ generated_at }}</span>
 </header>
+{% if !watches.is_empty() %}
+<section class="watches">
+  <h2>Watches <span class="count">{{ watches.len() }}</span></h2>
+  <p class="heartbeat">{{ heartbeat }}</p>
+  <ul>
+  {% for w in watches %}
+    <li class="watch watch-{{ w.state }}"><span class="id">{{ w.id }}</span> {{ w.summary }} <span class="chip chip-watch chip-watch-{{ w.state }}">{{ w.state }}</span>{% if !w.reason.is_empty() %} <span class="why">{{ w.reason }}</span>{% endif %} <span class="where">{{ w.workspace }}</span></li>
+  {% endfor %}
+  </ul>
+</section>
+{% endif %}
 {% if groups.is_empty() %}
 <p class="empty">No tasks yet. Add one with <code>sr task add</code>.</p>
 {% endif %}
@@ -40,6 +51,7 @@
           {% if let Some(true) = t.cleanup_eligible %}<span class="chip chip-clean">clean up</span>{% endif %}</div>
         <div class="title">{{ t.title }}</div>
         {% match t.stage %}{% when Some with (s) %}<div class="chips"><span class="chip chip-stage chip-stage-{{ s }}">{{ t.stage_label.as_deref().unwrap_or("") }}</span></div>{% when None %}{% endmatch %}
+        {% if !t.watches.is_empty() %}<div class="chips">{% for w in t.watches %}<span class="chip chip-watch chip-watch-{{ w.state }}">{{ w.short() }}</span>{% endfor %}</div>{% endif %}
         {% if let Some(st) = t.stack %}<div class="chips"><span class="chip chip-stack">{{ st.chip() }}</span></div>{% endif %}
         {% if !t.waits.is_empty() %}<div class="chips">{% for w in t.waits %}<span class="chip chip-{{ w }}">{{ w }}</span>{% endfor %}</div>{% endif %}
         {% match t.last_worker %}{% when Some with (w) %}

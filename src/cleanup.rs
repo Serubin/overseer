@@ -18,7 +18,7 @@ use crate::status::AttemptFacts;
 use crate::{durable, git, lean, orca, store, trust};
 
 /// The repo state files that mean a git operation is still in progress in a worktree.
-const IN_PROGRESS: [&str; 6] = [
+pub(crate) const IN_PROGRESS: [&str; 6] = [
     "rebase-merge",
     "rebase-apply",
     "MERGE_HEAD",
@@ -2253,7 +2253,7 @@ fn remove_worktree(
 
 /// Why `full` is in use by a rebase or bisect in any worktree, which shows it as detached
 /// (`Keep`), or why that could not be ruled out (`Error`).
-fn branch_in_progress(repo: &Path, full: &str) -> Result<Option<Hold>> {
+pub(crate) fn branch_in_progress(repo: &Path, full: &str) -> Result<Option<Hold>> {
     let common = git::run(
         repo,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],

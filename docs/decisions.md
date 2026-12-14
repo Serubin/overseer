@@ -1425,3 +1425,72 @@ except to add a `Superseded by` line.
   layers of a canceled stack whose PRs did not merge, cleaning the layer refs of a canceled
   stack that never pushed, and accepting a layer that origin holds at a descendant or rewritten
   sha as pushed.
+
+## D-29: Watches: a condition, then one mechanical action, with the user's approval pinned
+
+- **Date:** 2026-12-11
+- **Decision:** Changes the README's "sr never starts a worker on its own" in exactly one
+  case (an approved `start` watch) and lets a task that D-13's automatic done closes trigger an
+  approved watch. Ingest still never starts a worker. A **watch** (`sr watch`, ids `W-n`) is
+  an sr record that waits for a condition on a task and then runs one fixed action; a
+  deterministic evaluator with no LLM checks it. Only these pairs exist: `pr-ready T-n` then
+  `merge` or `notify`; `done T-n` then `start T-m` or `notify`; `merged T-n` then `rebase T-m`
+  or `notify`. There are no user-defined commands.
+  - **Approval is the user's, and it is pinned.** `sr watch add` for `merge`, `start` or
+    `rebase` prints the exact action (command, directory, PRs with number, URL and head sha,
+    branch tips, start options) and a 12-hex digest of the canonical pin, and stores nothing.
+    `--confirm <digest>` re-resolves everything and stores the watch only if the digest still
+    matches. The pin is kept in an append-only approval row with the chat session id. Before
+    acting, sr checks the pin again: every PR head and the local tip for `merge`, the merged
+    PRs' heads and the child's tip for `rebase`, the task's status for `start`. Any difference
+    is `needs_attention`; only `sr watch re-arm`, with the new digest, returns it to pending.
+  - **`start` is the one case where sr starts a worker on its own:** the user approved that
+    start on a watch, and the `start` event names the watch and its approval. README's
+    sentence is rewritten to say so.
+  - **Where they run.** `done` watches fire in the command that records the task done
+    (`sr task done`, automatic detection, `sr task sweep --apply`, `sr doc approve`, a stack
+    push that closes members), as the coordinator only. `pr-ready`, `merged` and base sync run
+    only from `sr watch --once`, on a user timer; ordinary `sr` commands never evaluate them, so
+    `sr task list` stays free of GitHub calls. `sr watch --once` ingests Orca first and changes
+    nothing if it cannot, like `sr gc`.
+  - **One claim, no blind retry.** The evaluator moves a watch `pending -> firing` in an
+    immediate transaction before acting, so a timer run and `sr task done` never both act. After
+    the action it is `fired` or `needs_attention`, never `pending` again. A failed action or
+    evaluation, a call killed at its limit, a pin mismatch, a dirty or busy tree and an
+    impossible condition are all `needs_attention`. A `firing` watch whose watcher died is
+    `needs_attention`, not re-run.
+  - **The clean, idle tree.** `merge`, `rebase` and `git spr update` run only in a worktree sr
+    recorded, on its branch, with no changes, no git operation in progress, no live worker and no
+    process in it. A rebase conflict is aborted and checked.
+  - **Stacks.** Tasks in an sr stack are refused for `merge`, `rebase`, `pr-ready` and `merged`
+    (D-28: sr pushes and closes a stack itself); `done` watches on them are allowed.
+  - **Telling the coordinator** is an Orca `status` message to the source task's run, marked
+    with an `sr_watch` payload that sr's own ingest skips. No Claude Code hook is added.
+  - **Base sync.** `sr repo set --sync-base on`, off by default, makes `sr watch --once`
+    fast-forward the local base when `origin/<base>` moves: `update-ref` with a compare-and-swap
+    when no worktree has it checked out, `git merge --ff-only` in a clean checked-out one. It
+    skips, and records why, when the local base has commits of its own, has diverged, or is
+    checked out with changes. It never rebases, resets or makes a merge commit.
+- **Why:** The coordinator spent its turns polling for "approved and green", "T-5 is done" and
+  "the parent merged", then typing the one command that follows. Those steps are mechanical, but
+  a merge or a rebase changes shared state, so the user's approval has to name exactly what runs
+  and what it runs on, and a changed PR, tip or task has to stop it rather than ride on an old
+  approval.
+- **Trade-offs accepted:** Evaluation waits for the timer's period (README suggests two
+  minutes). A `start` runs in the command that closed the task, so it can lengthen that command;
+  Orca's `worker-start` is not bounded by `SR_WATCH_ACTION_MS`. A needs_attention watch needs a
+  human even when the cause was a flaky call. `merged` counts a merged PR or work that landed on
+  the trunk, as `sr task sweep` does.
+- **Threat model:** The user and workers share a uid (D-23), so sr cannot authenticate who runs
+  it. The guards stop role confusion and stale approvals, not a hostile same-uid process: a
+  worker cannot create, re-arm or cancel a watch or run the evaluator through sr, and a `done`
+  event recorded from a worker context leaves its watches to the timer. A worker that pushes to
+  a PR after approval makes the merge stop. Watch text (PR titles, reasons, gh output) is
+  untrusted: escaped on the status page and in messages, never put in a worker spec, and every
+  command is an argv, never a shell string. A same-uid process that forges git objects, rewrites
+  sr.db or fakes `gh` is out of scope, as in D-12.
+- **Out of scope:** Arbitrary commands as actions; any LLM in the watcher; evaluating timer
+  watches from ordinary commands; notifiers other than the Orca message; watches on stack
+  members; merging PRs not managed by `git spr`, or a merge of only a middle spr PR; rebasing
+  within one task's spr branch after its own lower PR merged; installing the timer; automatic
+  retries; starting a task bound to a chat's run.

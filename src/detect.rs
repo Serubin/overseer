@@ -39,12 +39,15 @@ impl Limits {
     }
 }
 
-/// Checks the workspace's candidate tasks and closes those that meet the rule. Never fails:
-/// errors are printed as warnings, and each probe's result is recorded on its task.
-pub fn run(conn: &mut Connection, orca: &Orca, ws_id: i64, exclude: Option<i64>) {
-    if let Err(e) = try_run(conn, orca, ws_id, exclude, &Limits::from_env()) {
+/// Checks the workspace's candidate tasks and closes those that meet the rule; returns the ids
+/// it closed. Never fails: errors are printed as warnings, and each probe's result is recorded
+/// on its task.
+pub fn run(conn: &mut Connection, orca: &Orca, ws_id: i64, exclude: Option<i64>) -> Vec<i64> {
+    let mut closed = Vec::new();
+    if let Err(e) = try_run(conn, orca, ws_id, exclude, &Limits::from_env(), &mut closed) {
         errln!("sr: warning: automatic done detection failed: {e:#}");
     }
+    closed
 }
 
 struct Repo {
@@ -68,6 +71,7 @@ fn try_run(
     ws_id: i64,
     exclude: Option<i64>,
     limits: &Limits,
+    closed: &mut Vec<i64>,
 ) -> Result<()> {
     if limits.max == 0 {
         return Ok(());
@@ -124,6 +128,7 @@ fn try_run(
         if let Verdict::Met(detail) = &verdict
             && let Some(validated) = close(conn, &repo, &c, detail, dw, gate.pr_url().as_deref())?
         {
+            closed.push(c.id);
             // Failed steps are already warned about; an automatic close never fails a command.
             let _ = cleanup::run_with(
                 conn,
