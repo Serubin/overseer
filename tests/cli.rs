@@ -7215,6 +7215,46 @@ fn findings_start_a_fresh_writer_when_none_is_running() {
 }
 
 #[test]
+fn doc_starts_print_the_hooks_line() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reviewed_doc(&env, &mut p);
+    let out = env.sr(&["task", "advance", "T-1"]);
+    assert!(out.contains("review round 1 of doc r1 started"), "{out}");
+    assert!(
+        out.contains("lean      on\n") && out.contains("hooks     on\n"),
+        "{out}"
+    );
+    p.live("ctx_fake2", "term_r1");
+    ok(&p.submit("review", "ctx_fake2", BLOCKING));
+    p.done("ctx_fake2", "succeeded", false);
+    p.done("ctx_fake1", "succeeded", false);
+
+    let out = env.sr(&["task", "advance", "T-1"]);
+    assert!(out.contains("sent to a fresh writer"), "{out}");
+    assert!(out.contains("hooks     on\n"), "{out}");
+    p.live("ctx_fake3", "term_w2");
+    ok(&doc_submit(&p, &write_doc(&env, "d2.md", DOC_MD2)));
+    p.ask("ctx_fake3", "Doc r2 is ready");
+
+    let out = env.sr(&["task", "advance", "T-1"]);
+    assert!(out.contains("review round 2 of doc r2 started"), "{out}");
+    assert!(out.contains("hooks     on\n"), "{out}");
+}
+
+#[test]
+fn a_doc_reviewer_start_says_when_hooks_are_off() {
+    let env = setup(true);
+    env.init();
+    env.sr(&["config", "set", "hooks.enabled", "false"]);
+    let mut p = Pipe::new(&env, "T-1");
+    reviewed_doc(&env, &mut p);
+    let out = env.sr(&["task", "advance", "T-1"]);
+    assert!(out.contains("review round 1 of doc r1 started"), "{out}");
+    assert!(out.contains("hooks     off\n"), "{out}");
+}
+
+#[test]
 fn a_failed_relay_still_records_the_approval_and_prints_the_retry() {
     let env = setup(true);
     doc_started(&env, &[]);

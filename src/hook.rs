@@ -400,6 +400,14 @@ fn decide(conn: &Connection, handle: &str, worktrees: &[PathBuf]) -> Result<Opti
             |r| r.get(0),
         )?)
     };
+    let sent_worker_done: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_event WHERE attempt_id = ?1 AND kind = 'worker_done')",
+        params![a.id],
+        |r| r.get(0),
+    )?;
+    if sent_worker_done {
+        return Ok(None);
+    }
     let handed_back = match kind {
         Kind::Reviewer | Kind::Validator => {
             exists("SELECT 1 FROM verdict WHERE attempt_id = ?1 AND task_id = ?2")?
@@ -407,16 +415,18 @@ fn decide(conn: &Connection, handle: &str, worktrees: &[PathBuf]) -> Result<Opti
         Kind::DocReviewer => {
             exists("SELECT 1 FROM doc_verdict WHERE attempt_id = ?1 AND task_id = ?2")?
         }
-        Kind::Planner | Kind::Builder => exists(
-            "SELECT 1 FROM plan p WHERE p.task_id = ?2 AND p.attempt_id = ?1
+        Kind::Planner | Kind::Builder => exists(&format!(
+            "{LINEAGE} SELECT 1 FROM plan p WHERE p.task_id = ?2
+               AND p.attempt_id IN (SELECT id FROM lineage)
                AND p.revision = (SELECT MAX(revision) FROM plan WHERE task_id = ?2)
-               AND NOT EXISTS (SELECT 1 FROM plan_decision d WHERE d.plan_id = p.id)",
-        )?,
-        Kind::DocWriter => exists(
-            "SELECT 1 FROM doc p WHERE p.task_id = ?2 AND p.attempt_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM plan_decision d WHERE d.plan_id = p.id)"
+        ))?,
+        Kind::DocWriter => exists(&format!(
+            "{LINEAGE} SELECT 1 FROM doc p WHERE p.task_id = ?2
+               AND p.attempt_id IN (SELECT id FROM lineage)
                AND p.revision = (SELECT MAX(revision) FROM doc WHERE task_id = ?2)
-               AND NOT EXISTS (SELECT 1 FROM doc_decision d WHERE d.doc_id = p.id)",
-        )?,
+               AND NOT EXISTS (SELECT 1 FROM doc_decision d WHERE d.doc_id = p.id)"
+        ))?,
     };
     if handed_back {
         return Ok(None);
@@ -425,28 +435,76 @@ fn decide(conn: &Connection, handle: &str, worktrees: &[PathBuf]) -> Result<Opti
     // approved plan or doc is only waiting for `worker_done`, a revised one needs a new submit.
     let own_decision = |sql: &str| -> Result<Option<String>> {
         Ok(conn
-            .query_row(sql, params![a.id, a.task_id], |r| r.get(0))
+            .query_row(&format!("{LINEAGE} {sql}"), params![a.id, a.task_id], |r| {
+                r.get(0)
+            })
             .optional()?)
     };
-    let submit_missing = match kind {
+    let missing = match kind {
+        Kind::Reviewer | Kind::DocReviewer | Kind::Validator => {
+            if verdict_rejected(conn, a.id)? {
+                Missing::Rejected
+            } else {
+                Missing::Submit
+            }
+        }
         Kind::Planner | Kind::Builder => own_decision(
             "SELECT d.decision FROM plan p JOIN plan_decision d ON d.plan_id = p.id
-             WHERE p.attempt_id = ?1 AND p.task_id = ?2
+             WHERE p.attempt_id IN (SELECT id FROM lineage) AND p.task_id = ?2
                AND p.revision = (SELECT MAX(revision) FROM plan WHERE task_id = ?2)",
-        )?,
+        )?
+        .map_or(kind != Kind::Builder, |d| d == "changes_requested")
+        .into(),
         Kind::DocWriter => own_decision(
             "SELECT d.decision FROM doc p JOIN doc_decision d ON d.doc_id = p.id
-             WHERE p.attempt_id = ?1 AND p.task_id = ?2
+             WHERE p.attempt_id IN (SELECT id FROM lineage) AND p.task_id = ?2
                AND p.revision = (SELECT MAX(revision) FROM doc WHERE task_id = ?2)",
-        )?,
-        _ => None,
-    }
-    .map_or(kind != Kind::Builder, |d| d == "changes_requested");
+        )?
+        .is_none_or(|d| d == "changes_requested")
+        .into(),
+    };
     Ok(Some(Block {
         task_id: a.task_id,
         attempt_id: a.id,
-        reason: reason(a, handle, kind, submit_missing),
+        reason: reason(a, handle, kind, missing),
     }))
+}
+
+/// The attempt and every attempt it retries, as a CTE named `lineage` over `?1`. `UNION`, so a
+/// malformed `retry_of` cycle ends.
+const LINEAGE: &str = "WITH RECURSIVE lineage(id) AS (
+    SELECT ?1
+    UNION SELECT a.retry_of FROM attempt a JOIN lineage l ON a.id = l.id
+    WHERE a.retry_of IS NOT NULL)";
+
+/// What the Stop hook says the attempt still owes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Missing {
+    /// The role's own submit: a verdict, plan or doc.
+    Submit,
+    /// `worker_done` with the outcome `succeeded`.
+    WorkerDone,
+    /// `worker_done` with the outcome `failed`: sr rejected the verdict, so the attempt is over.
+    Rejected,
+}
+
+impl From<bool> for Missing {
+    fn from(submit: bool) -> Missing {
+        if submit {
+            Missing::Submit
+        } else {
+            Missing::WorkerDone
+        }
+    }
+}
+
+/// Whether sr rejected a verdict from the attempt, which then cannot submit again.
+fn verdict_rejected(conn: &Connection, attempt_id: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_event WHERE attempt_id = ?1 AND kind = 'verdict_rejected')",
+        params![attempt_id],
+        |r| r.get(0),
+    )?)
 }
 
 /// An id safe to quote into the reason: DB and env values are data, so anything outside the
@@ -464,42 +522,54 @@ fn ident_with<'a>(v: &'a str, extra: &[u8], placeholder: &'a str) -> &'a str {
     if ok { v } else { placeholder }
 }
 
-/// The command that hands the attempt back, as the Stop hook names it. `submit_missing`: a
-/// planner, doc writer or builder still owes its plan or doc, not `worker_done`.
-fn hand_back(a: &Row, handle: &str, kind: Kind, submit_missing: bool) -> String {
+/// The command that hands the attempt back, as the Stop hook names it. `missing` says whether a
+/// planner, doc writer or builder still owes its plan or doc, and whether a rejected verdict
+/// leaves only `worker_done` with the outcome `failed`.
+fn hand_back(a: &Row, handle: &str, kind: Kind, missing: Missing) -> String {
     let dispatch = ident(&a.dispatch, "<dispatch id>");
     let from = ident(handle, "<your terminal handle>");
     let orca_task = a
         .orca_task
         .as_deref()
         .map_or("<task id>", |t| ident(t, "<task id>"));
-    let worker_done = format!(
-        "orca orchestration send --from {from} --type worker_done --subject \"<short status>\" \
-         --body \"<what you did, what you found, what is left>\" --task-id {orca_task} \
-         --dispatch-id {dispatch} --outcome succeeded"
-    );
+    let worker_done = |outcome: &str| {
+        format!(
+            "orca orchestration send --from {from} --type worker_done --subject \"<short status>\" \
+             --body \"<what you did, what you found, what is left>\" --task-id {orca_task} \
+             --dispatch-id {dispatch} --outcome {outcome}"
+        )
+    };
+    if missing == Missing::Rejected {
+        return worker_done("failed");
+    }
+    let submit = missing == Missing::Submit;
     match kind {
         Kind::Reviewer | Kind::DocReviewer => {
             format!("sr review submit --dispatch {dispatch} --file <report.json>")
         }
         Kind::Validator => format!("sr validate submit --dispatch {dispatch} --file <report.json>"),
-        Kind::Planner | Kind::Builder if submit_missing => format!(
+        Kind::Planner | Kind::Builder if submit => format!(
             "sr plan submit --file <path>, then orca orchestration ask --from {from} \
              --question \"<the plan is submitted; awaiting approval>\""
         ),
-        Kind::DocWriter if submit_missing => "sr doc submit <file>".to_owned(),
-        Kind::Planner | Kind::Builder | Kind::DocWriter => worker_done,
+        Kind::DocWriter if submit => "sr doc submit <file>".to_owned(),
+        Kind::Planner | Kind::Builder | Kind::DocWriter => worker_done("succeeded"),
     }
 }
 
-fn reason(a: &Row, handle: &str, kind: Kind, submit_missing: bool) -> String {
+fn reason(a: &Row, handle: &str, kind: Kind, missing: Missing) -> String {
     let dispatch = ident(&a.dispatch, "<dispatch id>");
     let from = ident(handle, "<your terminal handle>");
-    let missing = hand_back(a, handle, kind, submit_missing);
+    let command = hand_back(a, handle, kind, missing);
+    let state = if missing == Missing::Rejected {
+        "had its verdict rejected, so this attempt is over and cannot submit again"
+    } else {
+        "has not handed back to sr or Orca, so it cannot stop yet"
+    };
     format!(
-        "sr: T-{} ({}, dispatch {dispatch}) has not handed back to sr or Orca, so it cannot \
-         stop yet. Run: {missing}. If you are blocked, ask with `orca orchestration ask --from \
-         {from} --question \"<question>\"` or send an escalation, then stop.",
+        "sr: T-{} ({}, dispatch {dispatch}) {state}. Run: {command}. If you are blocked, ask \
+         with `orca orchestration ask --from {from} --question \"<question>\"` or send an \
+         escalation, then stop.",
         a.task_id,
         kind.name(),
     )
@@ -872,6 +942,218 @@ mod tests {
         assert!(blocked(&conn, &dir).is_some());
         plan(&conn, 1, a);
         assert_eq!(blocked(&conn, &dir), None);
+    }
+
+    fn reject_verdict(conn: &Connection, attempt: i64) {
+        store::add_event(conn, 1, Some(attempt), "verdict_rejected", "sr", None, None).unwrap();
+    }
+
+    fn worker_done_event(conn: &Connection, attempt: i64) {
+        store::add_event(conn, 1, Some(attempt), "worker_done", "orca", None, None).unwrap();
+    }
+
+    #[test]
+    fn a_rejected_verdict_names_worker_done() {
+        for (kind, role, submit) in [
+            ("build", "reviewer", "sr review submit"),
+            ("build", "validator", "sr validate submit"),
+            ("doc", "doc reviewer", "sr review submit"),
+        ] {
+            let (conn, dir) = seed(kind);
+            let doc_id = (role == "doc reviewer").then(|| {
+                let w = attempt(&conn, None, "builder", None);
+                let d = doc(&conn, 1, w);
+                conn.execute(
+                    "UPDATE attempt SET outcome = 'succeeded', terminal = 'term_w'",
+                    [],
+                )
+                .unwrap();
+                d
+            });
+            let a = attempt(
+                &conn,
+                Some(role.trim_start_matches("doc ")),
+                role.trim_start_matches("doc "),
+                doc_id,
+            );
+            assert!(reason_of(&conn, &dir).contains(submit), "{role}");
+            reject_verdict(&conn, a);
+            let r = reason_of(&conn, &dir);
+            assert!(
+                r.contains(WORKER_DONE) && r.contains("--outcome failed"),
+                "{role}: {r}"
+            );
+            assert!(
+                r.contains("verdict rejected") && r.contains(role),
+                "{role}: {r}"
+            );
+            assert!(!r.contains(submit), "{role}: {r}");
+            // The worker_done it is told to send ends the gate.
+            worker_done_event(&conn, a);
+            assert_eq!(blocked(&conn, &dir), None, "{role}");
+        }
+    }
+
+    #[test]
+    fn a_verdict_beats_a_later_rejection_for_the_gate() {
+        let (conn, dir) = seed("build");
+        let a = attempt(&conn, Some("validator"), "validator", None);
+        let p = plan(&conn, 1, a);
+        conn.execute(
+            "INSERT INTO verdict(task_id, attempt_id, role, plan_id, result, head_sha, body, event_id)
+             VALUES (1, ?1, 'validator', ?2, 'pass', 'h', '{}', ?3)",
+            params![a, p, event(&conn)],
+        )
+        .unwrap();
+        reject_verdict(&conn, a);
+        assert_eq!(blocked(&conn, &dir), None);
+    }
+
+    #[test]
+    fn worker_done_without_an_outcome_hands_back() {
+        let (conn, dir) = seed("build");
+        let a = attempt(&conn, None, "builder", None);
+        assert!(blocked(&conn, &dir).is_some());
+        worker_done_event(&conn, a);
+        let outcome: Option<String> = conn
+            .query_row("SELECT outcome FROM attempt WHERE id = ?1", [a], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(outcome, None);
+        assert_eq!(blocked(&conn, &dir), None);
+
+        let (conn, dir) = seed("build");
+        let a = attempt(&conn, Some("reviewer"), "reviewer", None);
+        assert!(blocked(&conn, &dir).is_some());
+        worker_done_event(&conn, a);
+        assert_eq!(blocked(&conn, &dir), None);
+
+        // Another attempt's worker_done does not count.
+        let (conn, dir) = seed("build");
+        let old = attempt(&conn, None, "planner", None);
+        conn.execute("UPDATE attempt SET outcome = 'failed' WHERE id = ?1", [old])
+            .unwrap();
+        worker_done_event(&conn, old);
+        conn.execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id, orca_task_id, config_role, terminal)
+             VALUES (1, 'ctx_new', 'task_b', 'builder', ?1)",
+            params![HANDLE],
+        )
+        .unwrap();
+        assert!(blocked(&conn, &dir).is_some());
+    }
+
+    #[test]
+    fn an_outcome_less_worker_done_from_ingest_allows_the_stop() {
+        let (conn, dir) = seed("build");
+        let a = attempt(&conn, None, "builder", None);
+        let cell = RefCell::new(Some(conn));
+        let top = dir.path().to_str().unwrap().to_owned();
+        let b = stop_with(
+            INPUT,
+            &env(),
+            &Deps {
+                hooks_enabled: &|| Ok(true),
+                open: &|| Ok(cell.borrow_mut().take()),
+                refresh: &|c| {
+                    worker_done_event(c, a);
+                    Ok(())
+                },
+                toplevel: &|_| Some(top.clone()),
+            },
+        )
+        .unwrap();
+        assert_eq!(b, None);
+    }
+
+    /// Attempt `id` retrying `retry_of`, on the test terminal and newest.
+    fn retry(conn: &Connection, id: i64, retry_of: Option<i64>, config_role: &str) {
+        conn.execute(
+            "INSERT INTO attempt(id, task_id, orca_dispatch_id, orca_task_id, retry_of, config_role,
+                                 terminal)
+             VALUES (?1, 1, ?2, 'task_r', ?3, ?4, ?5)",
+            params![id, format!("ctx_r{id}"), retry_of, config_role, HANDLE],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_retried_attempt_owns_its_earlier_revision() {
+        // Attempt 1 submitted r1 and failed; attempt 2 retries it.
+        let setup = || {
+            let (conn, dir) = seed("build");
+            let a = attempt(&conn, None, "planner", None);
+            let p = plan(&conn, 1, a);
+            conn.execute("UPDATE attempt SET outcome = 'failed' WHERE id = ?1", [a])
+                .unwrap();
+            retry(&conn, 2, Some(a), "planner");
+            (conn, dir, p)
+        };
+        let (conn, dir, p) = setup();
+        assert_eq!(blocked(&conn, &dir), None, "pending");
+        decide_plan(&conn, p, "approved");
+        let r = reason_of(&conn, &dir);
+        assert!(
+            r.contains(WORKER_DONE) && !r.contains("sr plan submit"),
+            "{r}"
+        );
+        let (conn, dir, p) = setup();
+        decide_plan(&conn, p, "changes_requested");
+        assert!(reason_of(&conn, &dir).contains(SUBMIT_PLAN));
+
+        // A fresh attempt, not a retry, is not credited with the earlier one's revision.
+        let (conn, dir) = seed("build");
+        let a = attempt(&conn, None, "planner", None);
+        plan(&conn, 1, a);
+        conn.execute("UPDATE attempt SET outcome = 'failed' WHERE id = ?1", [a])
+            .unwrap();
+        retry(&conn, 2, None, "planner");
+        assert!(reason_of(&conn, &dir).contains(SUBMIT_PLAN));
+
+        // A retry of a retry still finds r1.
+        let (conn, dir) = seed("build");
+        let a = attempt(&conn, None, "planner", None);
+        plan(&conn, 1, a);
+        conn.execute("UPDATE attempt SET outcome = 'failed' WHERE id = ?1", [a])
+            .unwrap();
+        retry(&conn, 2, Some(a), "planner");
+        conn.execute("UPDATE attempt SET outcome = 'failed' WHERE id = 2", [])
+            .unwrap();
+        retry(&conn, 3, Some(2), "planner");
+        assert_eq!(blocked(&conn, &dir), None);
+
+        // A plan-phase builder and a doc writer share the rule.
+        let (conn, dir) = seed("build");
+        let a = attempt(&conn, None, "builder", None);
+        plan(&conn, 1, a);
+        conn.execute("UPDATE attempt SET outcome = 'failed' WHERE id = ?1", [a])
+            .unwrap();
+        retry(&conn, 2, Some(a), "builder");
+        assert_eq!(blocked(&conn, &dir), None);
+        let (conn, dir) = seed("doc");
+        let a = attempt(&conn, None, "builder", None);
+        let d = doc(&conn, 1, a);
+        conn.execute("UPDATE attempt SET outcome = 'failed' WHERE id = ?1", [a])
+            .unwrap();
+        retry(&conn, 2, Some(a), "builder");
+        assert_eq!(blocked(&conn, &dir), None);
+        conn.execute(
+            "INSERT INTO doc_decision(doc_id, decision, note, actor, event_id)
+             VALUES (?1, 'changes_requested', 'n', 'u', ?2)",
+            params![d, event(&conn)],
+        )
+        .unwrap();
+        assert!(reason_of(&conn, &dir).contains("sr doc submit"));
+    }
+
+    #[test]
+    fn a_retry_cycle_ends() {
+        let (conn, dir) = seed("build");
+        conn.execute("PRAGMA foreign_keys = OFF", []).unwrap();
+        retry(&conn, 1, Some(2), "planner");
+        retry(&conn, 2, Some(1), "planner");
+        assert!(blocked(&conn, &dir).is_some());
     }
 
     #[test]
