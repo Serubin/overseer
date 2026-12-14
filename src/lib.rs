@@ -26,6 +26,7 @@ pub mod ingest;
 pub mod lean;
 pub mod orca;
 pub mod pipeline;
+pub mod plan_review;
 pub mod procs;
 pub mod push;
 pub mod reclaim;

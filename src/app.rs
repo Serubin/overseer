@@ -2064,29 +2064,35 @@ fn start_steps(
                     "",
                 )?
             } else if plan_only {
-                spec::render_planner(&spec::TaskInfo {
-                    house_rules: rules.as_deref(),
-                    task_ref: &task_ref,
-                    title: &t.title,
-                    kind: &t.kind,
-                    worktree: &worktree,
-                    branch: &branch,
-                    brief: &t.brief,
-                    target_dir,
-                    local_base: None,
-                })?
+                spec::render_planner(
+                    &spec::TaskInfo {
+                        house_rules: rules.as_deref(),
+                        task_ref: &task_ref,
+                        title: &t.title,
+                        kind: &t.kind,
+                        worktree: &worktree,
+                        branch: &branch,
+                        brief: &t.brief,
+                        target_dir,
+                        local_base: None,
+                    },
+                    None,
+                )?
             } else if pipeline {
-                spec::render_builder_plan(&spec::TaskInfo {
-                    house_rules: rules.as_deref(),
-                    task_ref: &task_ref,
-                    title: &t.title,
-                    kind: &t.kind,
-                    worktree: &worktree,
-                    branch: &branch,
-                    brief: &t.brief,
-                    target_dir,
-                    local_base: None,
-                })?
+                spec::render_builder_plan(
+                    &spec::TaskInfo {
+                        house_rules: rules.as_deref(),
+                        task_ref: &task_ref,
+                        title: &t.title,
+                        kind: &t.kind,
+                        worktree: &worktree,
+                        branch: &branch,
+                        brief: &t.brief,
+                        target_dir,
+                        local_base: None,
+                    },
+                    None,
+                )?
             } else {
                 spec::render(&spec::SpecInput {
                     house_rules: rules.as_deref(),
@@ -2432,6 +2438,7 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
         (false, false, Role::Reviewer) => "reviewer started",
         (false, false, Role::Validator) => "validator started",
         (false, false, Role::Adjudicator) => "adjudicator started",
+        (false, false, Role::PlanReviewer) => "plan reviewer started",
     };
     let detail = if failed {
         format!(

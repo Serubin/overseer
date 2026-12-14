@@ -178,11 +178,12 @@ exec git "${verb#git-}" "$origin"
 "#;
 
 /// A machine with sccache installed must not change unrelated tests.
-const BUILD_OFF: &str = "[build]\nsccache = false\n[adjudicate]\nenabled = false\n";
+const BUILD_OFF: &str =
+    "[build]\nsccache = false\n[adjudicate]\nenabled = false\n[plan_review]\nenabled = false\n";
 
 /// Adjudication is on by default (D-26); the older tests pin the D-19 flow with it off, and the
 /// adjudication tests turn it on with `adjudication_env`.
-const COMBINED_CONFIG: &str = "[planner]\nmodel = \"claude-sonnet-5-5\"\neffort = \"high\"\n[build]\nsccache = false\n[adjudicate]\nenabled = false\n";
+const COMBINED_CONFIG: &str = "[planner]\nmodel = \"claude-sonnet-5-5\"\neffort = \"high\"\n[build]\nsccache = false\n[adjudicate]\nenabled = false\n[plan_review]\nenabled = false\n";
 
 const GH_ORIGIN: &str = "https://github.example/acme/widgets.git";
 /// Where git fetches [`GH_ORIGIN`] from: an `insteadOf` rewrite to ssh, served by `git-ssh`.
@@ -9032,8 +9033,9 @@ fn auto_events(env: &Env, task: &str) -> Vec<String> {
 
 /// Writes the harness config with `lines` under `[build]`; sccache stays off unless given.
 fn build_config(env: &Env, lines: &[String]) {
-    let mut text =
-        String::from("[planner]\nmodel = \"claude-sonnet-5-5\"\neffort = \"high\"\n[build]\n");
+    let mut text = String::from(
+        "[planner]\nmodel = \"claude-sonnet-5-5\"\neffort = \"high\"\n[plan_review]\nenabled = false\n[build]\n",
+    );
     if !lines.iter().any(|l| l.starts_with("sccache ")) {
         text.push_str("sccache = false\n");
     }
@@ -20695,4 +20697,755 @@ fn watch_notify_needs_attention_is_sent() {
         s[0]
     );
     assert!(s[0].contains(r#"--payload {"sr_watch":"W-1"}"#), "{}", s[0]);
+}
+
+// ---- plan review before the user's approval (D-33) ----------------------------------------
+
+/// Plan review on (its default) with the planner and builder settings differing (the defaults).
+const REVIEW_SPLIT: &str = "[build]\nsccache = false\n[adjudicate]\nenabled = false\n";
+/// Plan review on, with one setting for planning, building and plan review alike.
+const REVIEW_COMBINED: &str = "[planner]\nmodel = \"claude-opus-5-5\"\neffort = \"high\"\n[builder]\nmodel = \"claude-opus-5-5\"\neffort = \"high\"\n[build]\nsccache = false\n[adjudicate]\nenabled = false\n";
+
+const PLAN_FAIL: &str = r#"{"result":"fail","findings":[{"severity":"blocker","area":"plan","location":"Design","summary":"PLAN-BLOCKER wrong assumption","detail":"it rests on a table that does not exist"},{"severity":"should_fix","area":"plan","location":"Scope","summary":"PLAN-SHOULD-FIX missing edge case"},{"severity":"minor","area":"plan","location":"-","summary":"PLAN-MINOR wording"},{"severity":"follow_up","area":"brief","location":"-","summary":"PLAN-FOLLOW-UP later"}]}"#;
+const PLAN_MD_R2: &str = "# Plan\n\nDo the thing, revised.\n\n## Scope\n\nIn: the thing and its edge case. Out: everything else.\n\n## VALIDATION\n\n1. `cargo test` passes.\n2. The CLI prints help.\n";
+
+fn review_env(config: &str) -> Env {
+    let env = setup(true);
+    fs::write(env.root.join("config.toml"), config).unwrap();
+    env.init();
+    env.sr(&[
+        "task",
+        "add",
+        "Build it",
+        "--kind",
+        "build",
+        "--brief",
+        "Build the thing.",
+    ]);
+    env
+}
+
+/// Submits `body` as the next revision of T-1 from its worktree; returns the full sha256.
+fn submit_plan(env: &Env, p: &Pipe, body: &str) -> String {
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, body).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    out.split("sha256 ").nth(1).unwrap()[..64].to_owned()
+}
+
+fn replies(env: &Env) -> Vec<String> {
+    env.log()
+        .split("orchestration reply")
+        .skip(1)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn plan_verdict_count(env: &Env) -> i64 {
+    let conn = rusqlite::Connection::open(&env.db).unwrap();
+    conn.query_row("SELECT count(*) FROM plan_verdict", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// Runs one plan review round on the latest revision: advance, the reviewer comes up, submits
+/// `report` and ends. Returns the reviewer's dispatch id.
+fn review_round(env: &Env, p: &mut Pipe, dispatch: &str, report: &str) {
+    env.sr(&["task", "advance", "T-1"]);
+    p.live(dispatch, "term_pr");
+    assert_eq!(p.stage(), "plan_reviewing");
+    ok(&p.submit("review", dispatch, report));
+    p.done(dispatch, "succeeded", false);
+}
+
+#[test]
+fn plan_review_passes_then_waits_for_plan_approval() {
+    let env = review_env(REVIEW_SPLIT);
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_p");
+    let sha = submit_plan(&env, &p, PLAN_MD);
+    let q = p.ask("ctx_fake1", "Plan r1 ready");
+
+    // The user is not asked yet: the plan has no passed review.
+    let t = env.task("T-1");
+    assert_eq!(t["pipeline"]["stage"], "awaiting_plan_review");
+    assert_eq!(t["task"]["status"], "review");
+    assert_eq!(t["task"]["needs_you"], 0);
+    assert!(
+        !t["task"]["waits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w == "plan_approval" || w == "user_input"),
+        "{t}"
+    );
+    assert!(
+        t["pipeline"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("sr task advance T-1"),
+        "{t}"
+    );
+    let e = refused(&env.sr_in(
+        &env.repo,
+        &["plan", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]],
+        &[],
+    ));
+    assert!(
+        e.contains("has a plan review that has not passed")
+            && e.contains("awaiting_plan_review")
+            && e.contains("--skip-review"),
+        "{e}"
+    );
+    let status = ok(&p.in_wt(&["plan", "status"]));
+    assert!(status.contains("plan review: pending"), "{status}");
+
+    // advance starts a fresh plan reviewer on the reviewer's setting.
+    let out = env.sr(&["task", "advance", "T-1"]);
+    assert!(
+        out.contains("plan review round 1 of r1 started (plan-reviewer on claude-opus-5-5 effort high): ctx_fake2"),
+        "{out}"
+    );
+    let s = starts(&env);
+    assert!(
+        s[1].contains("--model claude-opus-5-5 --effort high") && !s[1].contains("--keep-open"),
+        "{}",
+        s[1]
+    );
+    assert!(!s[1].contains("--terminal"), "{}", s[1]);
+    assert_eq!(attempt_config_role(&env, "ctx_fake2"), "plan-reviewer");
+    let spec = spec_of(&env, 2);
+    assert!(
+        spec.contains("Overseer plan reviewer for task T-1")
+            && spec.contains("<<<SR-BRIEF-")
+            && spec.contains("<<<SR-PLAN-")
+            && spec.contains("Do the thing.")
+            && spec.contains("Writing VALIDATION steps"),
+        "{spec}"
+    );
+    let constraints = spec.find("## Fixed constraints").unwrap();
+    assert!(constraints < spec.find("<<<SR-BRIEF-").unwrap());
+    p.live("ctx_fake2", "term_pr");
+    assert_eq!(p.stage(), "plan_reviewing");
+    assert_eq!(env.task("T-1")["task"]["status"], "review");
+
+    // A passing verdict opens the plan_approval wait, as submit did before review existed.
+    let out = ok(&p.submit("review", "ctx_fake2", CLEAN));
+    assert!(out.contains("plan review verdict recorded: pass"), "{out}");
+    p.done("ctx_fake2", "succeeded", false);
+    let t = env.task("T-1");
+    assert_eq!(t["pipeline"]["stage"], "plan_approval");
+    assert_eq!(t["task"]["status"], "waiting");
+    assert_eq!(t["task"]["needs_you"], 1);
+    assert!(
+        t["task"]["waits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w == "plan_approval"),
+        "{t}"
+    );
+    assert_eq!(
+        events_of(&env, "T-1", "plan_review_verdict"),
+        ["r1: pass: 0 blocker, 0 should_fix, 0 minor, 0 follow_up"]
+    );
+    let summary = env.sr(&["plan", "show", "T-1", "--summary"]);
+    assert!(
+        summary.contains("plan review passed in round 1"),
+        "{summary}"
+    );
+    let v: Value = serde_json::from_str(&env.sr(&["plan", "show", "T-1", "--json"])).unwrap();
+    assert_eq!(v["plan_review"]["state"], "passed");
+    assert_eq!(v["plan_review"]["rounds"], 1);
+    assert_eq!(v["plan_review"]["verdicts"][0]["result"], "pass");
+    assert!(ok(&p.in_wt(&["plan", "status"])).contains("plan review: passed"));
+
+    // Nothing was relayed to the author, and a passed review has nothing to skip.
+    assert!(replies(&env).is_empty());
+    let e = refused(&env.sr_in(
+        &env.repo,
+        &[
+            "plan",
+            "approve",
+            "T-1",
+            "--rev",
+            "1",
+            "--sha",
+            &sha[..12],
+            "--skip-review",
+        ],
+        &[],
+    ));
+    assert!(e.contains("already passed its plan review"), "{e}");
+    let out = env.sr(&["plan", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]]);
+    assert!(out.contains("answer to Q-1"), "{out}");
+    assert!(env.log().contains(&format!("orchestration reply --id {q}")));
+    assert!(events_of(&env, "T-1", "plan_review_skipped").is_empty());
+}
+
+#[test]
+fn plan_review_fail_sends_findings_and_re_reviews_the_delta() {
+    let env = review_env(REVIEW_SPLIT);
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_p");
+    let sha1 = submit_plan(&env, &p, PLAN_MD);
+    let q1 = p.ask("ctx_fake1", "Plan r1 ready");
+    review_round(&env, &mut p, "ctx_fake2", PLAN_FAIL);
+    assert_eq!(p.stage(), "plan_review_failed");
+    assert_eq!(env.task("T-1")["task"]["status"], "review");
+    assert_eq!(env.task("T-1")["task"]["needs_you"], 0);
+
+    // The findings go to the author's open question, delimited, blocking findings only.
+    let out = env.sr(&["task", "advance", "T-1"]);
+    assert!(
+        out.contains("sent to the author as the answer to Q-1"),
+        "{out}"
+    );
+    let sent = replies(&env);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let text = &sent[0];
+    assert!(text.contains(&format!("--id {q1}")), "{text}");
+    assert!(
+        text.contains(&format!(
+            "Plan revision 1 (sha256 {}) failed plan review",
+            &sha1[..12]
+        )) && text.contains("<<<SR-PLAN-FINDINGS-")
+            && text.contains("PLAN-BLOCKER")
+            && text.contains("PLAN-SHOULD-FIX")
+            && text.contains("passed plan review is not an approval"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("PLAN-MINOR") && !text.contains("PLAN-FOLLOW-UP"),
+        "{text}"
+    );
+    assert!(text.contains("2 blocker") || text.contains("1 blocker and 1 should_fix"));
+    assert_eq!(events_of(&env, "T-1", "plan_findings_sent").len(), 1);
+    assert_eq!(p.stage(), "planning", "the author is revising");
+    let status = ok(&p.in_wt(&["plan", "status"]));
+    assert!(
+        status.contains("plan review: failed in round 1, findings were sent to you"),
+        "{status}"
+    );
+    assert!(
+        !status.contains("PLAN-BLOCKER"),
+        "never findings text: {status}"
+    );
+
+    // The author resubmits; the re-review judges the delta without the brief.
+    submit_plan(&env, &p, PLAN_MD_R2);
+    p.ask("ctx_fake1", "Plan r2 ready");
+    assert_eq!(p.stage(), "awaiting_plan_review");
+    env.sr(&["task", "advance", "T-1"]);
+    let spec = spec_of(&env, 3);
+    assert!(
+        spec.contains("Overseer plan re-reviewer for task T-1")
+            && spec.contains("<<<SR-FINDINGS-")
+            && spec.contains("PLAN-BLOCKER")
+            && spec.contains("<<<SR-DIFF-")
+            && spec.contains("r1.md")
+            && spec.contains("+Do the thing, revised.")
+            && spec.contains("<<<SR-PLAN-"),
+        "{spec}"
+    );
+    assert!(
+        !spec.contains("Build the thing.") && !spec.contains("SR-BRIEF-"),
+        "a re-review never sees the brief"
+    );
+    p.live("ctx_fake3", "term_pr2");
+    ok(&p.submit("review", "ctx_fake3", CLEAN));
+    p.done("ctx_fake3", "succeeded", false);
+    assert_eq!(p.stage(), "plan_approval");
+
+    let summary = env.sr(&["plan", "show", "T-1", "--summary"]);
+    assert!(
+        summary.contains("plan review passed in round 2")
+            && summary.contains("PLAN-MINOR")
+            && summary.contains("PLAN-FOLLOW-UP")
+            && summary.contains("not re-checked by later rounds")
+            && !summary.contains("PLAN-BLOCKER"),
+        "{summary}"
+    );
+    let v: Value = serde_json::from_str(&env.sr(&["plan", "show", "T-1", "--json"])).unwrap();
+    assert_eq!(v["plan_review"]["rounds"], 2);
+    assert_eq!(v["plan_review"]["verdicts"].as_array().unwrap().len(), 2);
+    assert_eq!(v["plan_review"]["verdicts"][0]["counts"]["blocker"], 1);
+    assert_eq!(v["plan_review"]["findings"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn plan_review_round_limit_needs_attention() {
+    let env = review_env(REVIEW_SPLIT);
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_p");
+    submit_plan(&env, &p, PLAN_MD);
+    p.ask("ctx_fake1", "Plan r1 ready");
+    review_round(&env, &mut p, "ctx_fake2", PLAN_FAIL);
+    env.sr(&["task", "advance", "T-1"]);
+    submit_plan(&env, &p, PLAN_MD_R2);
+    p.ask("ctx_fake1", "Plan r2 ready");
+    review_round(&env, &mut p, "ctx_fake3", PLAN_FAIL);
+
+    // Two failed rounds is the default limit.
+    let t = env.task("T-1");
+    assert_eq!(t["pipeline"]["stage"], "stuck_plan_review_limit");
+    assert_eq!(t["task"]["status"], "needs_attention");
+    let history = t["pipeline"]["plan_review"].as_array().unwrap();
+    assert_eq!(history.len(), 2, "{t}");
+    assert_eq!(history[0]["rev"], 1);
+    assert_eq!(history[1]["rev"], 2);
+    assert!(
+        history[1]["findings"].as_array().unwrap().len() == 2
+            && history[1]["findings"][0]["summary"]
+                .as_str()
+                .unwrap()
+                .contains("PLAN-BLOCKER"),
+        "blocker and should_fix only: {t}"
+    );
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(
+        shown.contains("plan review round 1 of r1: fail")
+            && shown.contains("plan review round 2 of r2: fail")
+            && shown.contains("PLAN-SHOULD-FIX"),
+        "{shown}"
+    );
+    let e = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(
+        e.contains("plan review limit")
+            && e.contains("--allow-another-round")
+            && e.contains("--skip-review")
+            && e.contains("request-changes"),
+        "{e}"
+    );
+
+    // The user allows another round: the failed r2 findings go to the author again.
+    let out = env.sr(&["task", "advance", "T-1", "--allow-another-round"]);
+    assert!(out.contains("plan review findings of r2 sent"), "{out}");
+    assert_eq!(events_of(&env, "T-1", "round_limit_override").len(), 1);
+    assert_eq!(p.stage(), "planning");
+    submit_plan(
+        &env,
+        &p,
+        "# Plan\n\nThird.\n\n## Scope\n\nIn: x. Out: y.\n\n## VALIDATION\n\n1. `true` exits 0.\n",
+    );
+    p.ask("ctx_fake1", "Plan r3 ready");
+    assert_eq!(
+        p.stage(),
+        "awaiting_plan_review",
+        "the override reset the count"
+    );
+    let e = env.sr_err(&["task", "advance", "T-1", "--allow-another-round"]);
+    assert!(e.contains("only for a task at its round limit"), "{e}");
+}
+
+#[test]
+fn plan_review_can_be_skipped_by_config_or_per_approval() {
+    let env = review_env(REVIEW_COMBINED);
+    // Config off: the plan is not reviewed, and approval needs no flag.
+    fs::write(
+        env.root.join("config.toml"),
+        format!("{REVIEW_COMBINED}[plan_review]\nenabled = false\n"),
+    )
+    .unwrap();
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_b");
+    let plan_file = env.root.join("plan.md");
+    fs::write(&plan_file, PLAN_MD).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan_file.to_str().unwrap()]));
+    let sha = out.split("sha256 ").nth(1).unwrap()[..64].to_owned();
+    assert!(
+        out.contains("Now ask the coordinator for approval"),
+        "{out}"
+    );
+    assert!(!out.contains("plan review runs"), "{out}");
+    assert_eq!(p.stage(), "plan_approval");
+    let conn = rusqlite::Connection::open(&env.db).unwrap();
+    let required: i64 = conn
+        .query_row("SELECT review_required FROM plan", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(required, 0);
+    assert!(
+        events_of(&env, "T-1", "plan_submitted")[0].ends_with("plan review: off"),
+        "{:?}",
+        events_of(&env, "T-1", "plan_submitted")
+    );
+    let e = refused(&env.sr_in(
+        &env.repo,
+        &[
+            "plan",
+            "approve",
+            "T-1",
+            "--rev",
+            "1",
+            "--sha",
+            &sha[..12],
+            "--skip-review",
+        ],
+        &[],
+    ));
+    assert!(e.contains("plan review is off for T-1 plan r1"), "{e}");
+    assert!(ok(&p.in_wt(&["plan", "status"])).contains("plan review: off"));
+    env.sr(&["plan", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]]);
+    assert!(events_of(&env, "T-1", "plan_review_skipped").is_empty());
+
+    // Config on again, a second task: approval needs --skip-review while the review is pending.
+    fs::write(env.root.join("config.toml"), REVIEW_COMBINED).unwrap();
+    env.sr(&[
+        "task",
+        "add",
+        "Second",
+        "--kind",
+        "build",
+        "--brief",
+        "Second thing.",
+    ]);
+    let mut p2 = Pipe::new(&env, "T-2");
+    env.sr(&["task", "start", "T-2"]);
+    p2.live("ctx_fake2", "term_b2");
+    let f = env.root.join("plan2.md");
+    fs::write(&f, PLAN_MD).unwrap();
+    let out = ok(&env.sr_in(
+        &p2.wt,
+        &["plan", "submit", "--file", f.to_str().unwrap()],
+        &[],
+    ));
+    let sha2 = out.split("sha256 ").nth(1).unwrap()[..64].to_owned();
+    assert!(
+        out.contains("A plan review runs before the user sees r1"),
+        "{out}"
+    );
+    assert!(
+        events_of(&env, "T-2", "plan_submitted")[0].ends_with("plan review: on"),
+        "{:?}",
+        events_of(&env, "T-2", "plan_submitted")
+    );
+    p2.ask("ctx_fake2", "Plan r1 ready");
+    let approve = ["plan", "approve", "T-2", "--rev", "1", "--sha", &sha2[..12]];
+    assert!(refused(&env.sr_in(&env.repo, &approve, &[])).contains("--skip-review"));
+    let mut skip = approve.to_vec();
+    skip.push("--skip-review");
+    let out = env.sr(&skip);
+    assert!(out.contains("plan review skipped for r1"), "{out}");
+    let skipped = events_of(&env, "T-2", "plan_review_skipped");
+    assert_eq!(skipped.len(), 1);
+    assert!(
+        skipped[0].contains("r1") && skipped[0].contains("awaiting_plan_review"),
+        "{skipped:?}"
+    );
+    assert!(
+        events_of(&env, "T-2", "plan_approved")[0]
+            .contains("(plan review skipped by the coordinator)")
+    );
+    let summary = env.sr(&["plan", "show", "T-2", "--summary"]);
+    assert!(
+        summary.contains("plan review skipped by the coordinator"),
+        "{summary}"
+    );
+}
+
+#[test]
+fn plan_review_skip_and_verdicts_are_refused_from_a_worker() {
+    let env = review_env(REVIEW_COMBINED);
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_b");
+    let sha = submit_plan(&env, &p, PLAN_MD);
+    p.ask("ctx_fake1", "Plan r1 ready");
+    let approve = [
+        "plan",
+        "approve",
+        "T-1",
+        "--rev",
+        "1",
+        "--sha",
+        &sha[..12],
+        "--skip-review",
+    ];
+    // SR_TASK set, from the repo root, and from inside the task worktree.
+    let e = refused(&env.sr_in(&env.repo, &approve, &[("SR_TASK", "T-1")]));
+    assert!(
+        e.contains("refusing `plan approve`") && e.contains("SR_TASK=T-1"),
+        "{e}"
+    );
+    let e = refused(&p.in_wt(&approve));
+    assert!(e.contains("refusing `plan approve`"), "{e}");
+    assert!(events_of(&env, "T-1", "plan_approved").is_empty());
+    assert!(events_of(&env, "T-1", "plan_review_skipped").is_empty());
+
+    // A builder or planner dispatch cannot submit a plan verdict.
+    let e = refused(&p.submit("review", "ctx_fake1", CLEAN));
+    assert!(e.contains("is a builder, not a reviewer"), "{e}");
+    let e = refused(&p.submit("validate", "ctx_fake1", r#"{"steps":[]}"#));
+    assert!(e.contains("is a builder, not a validator"), "{e}");
+    assert_eq!(plan_verdict_count(&env), 0);
+
+    // A plan reviewer's dispatch cannot submit a validation, and a code review cannot be filed
+    // for the plan.
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_pr");
+    let e = refused(&p.submit("validate", "ctx_fake2", r#"{"steps":[]}"#));
+    assert!(e.contains("plan reviewer"), "{e}");
+    assert_eq!(plan_verdict_count(&env), 0);
+    // Its own verdict stands, and a second one is refused.
+    ok(&p.submit("review", "ctx_fake2", CLEAN));
+    assert_eq!(plan_verdict_count(&env), 1);
+    let e = refused(&p.submit("review", "ctx_fake2", CLEAN));
+    assert!(e.contains("already submitted its verdict"), "{e}");
+}
+
+#[test]
+fn plan_review_verdict_for_a_superseded_or_decided_revision_is_void() {
+    let env = review_env(REVIEW_COMBINED);
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_b");
+    submit_plan(&env, &p, PLAN_MD);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_pr");
+
+    // A new revision while r1's reviewer runs: its verdict is void.
+    let sha2 = submit_plan(&env, &p, PLAN_MD_R2);
+    let e = refused(&p.submit("review", "ctx_fake2", CLEAN));
+    assert!(
+        e.contains("plan changed since this review started (now r2); this verdict is void"),
+        "{e}"
+    );
+    assert_eq!(plan_verdict_count(&env), 0);
+    p.done("ctx_fake2", "succeeded", false);
+    assert_eq!(p.stage(), "awaiting_plan_review", "r2 has no verdict yet");
+
+    // The user approves r2 with --skip-review while its reviewer still runs.
+    p.ask("ctx_fake1", "Plan r2 ready");
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake3", "term_pr2");
+    let out = env.sr(&[
+        "plan",
+        "approve",
+        "T-1",
+        "--rev",
+        "2",
+        "--sha",
+        &sha2[..12],
+        "--skip-review",
+    ]);
+    assert!(out.contains("a plan reviewer is still running"), "{out}");
+    let e = refused(&p.submit("review", "ctx_fake3", CLEAN));
+    assert!(
+        e.contains("was already decided; this verdict is void"),
+        "{e}"
+    );
+    assert_eq!(plan_verdict_count(&env), 0);
+    assert_eq!(events_of(&env, "T-1", "plan_review_verdict").len(), 0);
+    // The stray reviewer never touches the build stages.
+    assert_eq!(p.stage(), "building");
+    p.done("ctx_fake3", "failed", false);
+    assert_eq!(p.stage(), "building");
+}
+
+#[test]
+fn combined_builder_plan_is_reviewed_before_it_builds() {
+    let env = review_env(REVIEW_COMBINED);
+    let mut p = Pipe::new(&env, "T-1");
+    let out = env.sr(&["task", "start", "T-1"]);
+    assert!(
+        out.contains("role      builder on claude-opus-5-5 effort high"),
+        "{out}"
+    );
+    p.live("ctx_fake1", "term_b");
+    submit_plan(&env, &p, PLAN_MD);
+    let q1 = p.ask("ctx_fake1", "Plan r1 ready");
+    review_round(&env, &mut p, "ctx_fake2", PLAN_FAIL);
+
+    // The reviewer is a fresh session even on the builder's own model and effort.
+    let s = starts(&env);
+    assert_eq!(s.len(), 2, "{s:?}");
+    assert!(
+        s[1].contains("--model claude-opus-5-5 --effort high")
+            && !s[1].contains("--terminal")
+            && !s[1].contains("--keep-open"),
+        "{}",
+        s[1]
+    );
+    assert_ne!(
+        attempt_config_role(&env, "ctx_fake2"),
+        attempt_config_role(&env, "ctx_fake1")
+    );
+
+    // Findings come back to the builder, which revises and asks again.
+    env.sr(&["task", "advance", "T-1"]);
+    assert_eq!(replies(&env).len(), 1);
+    assert!(replies(&env)[0].contains(&format!("--id {q1}")));
+    assert_eq!(p.stage(), "planning");
+    let sha2 = submit_plan(&env, &p, PLAN_MD_R2);
+    p.ask("ctx_fake1", "Plan r2 ready");
+    review_round(&env, &mut p, "ctx_fake3", CLEAN);
+    assert_eq!(p.stage(), "plan_approval");
+    assert_eq!(replies(&env).len(), 1, "a passed review relays nothing");
+    assert_eq!(starts(&env).len(), 3, "no builder started on a pass");
+
+    // Approval relays "build it" to the same builder; no second builder starts.
+    let out = env.sr(&["plan", "approve", "T-1", "--rev", "2", "--sha", &sha2[..12]]);
+    assert!(out.contains("relayed to the builder"), "{out}");
+    let sent = replies(&env);
+    assert_eq!(sent.len(), 2);
+    assert!(
+        sent[1].contains("approved by the user. Run \"sr plan status\" to confirm, then build it"),
+        "{}",
+        sent[1]
+    );
+    assert_eq!(starts(&env).len(), 3);
+    assert_eq!(p.stage(), "building");
+    assert!(ok(&p.in_wt(&["plan", "status"])).contains("approved"));
+}
+
+#[test]
+fn plan_review_findings_go_to_a_fresh_author_when_none_waits() {
+    let env = review_env(REVIEW_COMBINED);
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_b");
+    submit_plan(&env, &p, PLAN_MD);
+    // The author ended without asking: it is gone when the review fails.
+    p.done("ctx_fake1", "succeeded", false);
+    review_round(&env, &mut p, "ctx_fake2", PLAN_FAIL);
+    assert_eq!(p.stage(), "plan_review_failed");
+    let out = env.sr(&["task", "advance", "T-1"]);
+    assert!(out.contains("sent to a fresh author: ctx_fake3"), "{out}");
+    let s = starts(&env);
+    assert!(
+        s[2].contains("--keep-open"),
+        "combined builders stay open: {}",
+        s[2]
+    );
+    let spec = spec_of(&env, 3);
+    assert!(
+        spec.contains("Overseer builder for task T-1")
+            && spec.contains("## Plan review findings")
+            && spec.contains("<<<SR-PLAN-FINDINGS-")
+            && spec.contains("PLAN-BLOCKER")
+            && !spec.contains("PLAN-MINOR"),
+        "{spec}"
+    );
+    assert_eq!(p.stage(), "planning");
+    assert_eq!(events_of(&env, "T-1", "plan_findings_sent").len(), 1);
+
+    // A running author with no open question is waited for, not replaced.
+    let env2 = review_env(REVIEW_COMBINED);
+    let mut p2 = Pipe::new(&env2, "T-1");
+    env2.sr(&["task", "start", "T-1"]);
+    p2.live("ctx_fake1", "term_b");
+    submit_plan(&env2, &p2, PLAN_MD);
+    review_round(&env2, &mut p2, "ctx_fake2", PLAN_FAIL);
+    let e = env2.sr_err(&["task", "advance", "T-1"]);
+    assert!(
+        e.contains("has no open question about r1; wait for it to ask"),
+        "{e}"
+    );
+}
+
+#[test]
+fn plans_from_before_plan_review_need_no_review() {
+    let env = review_env(REVIEW_SPLIT);
+    env.sr(&["task", "start", "T-1"]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_p");
+    // A revision stored before the migration reads review_required = 0 whatever the config says.
+    let sha = "ab".repeat(32);
+    {
+        let conn = rusqlite::Connection::open(&env.db).unwrap();
+        conn.execute(
+            "INSERT INTO task_event(task_id, attempt_id, kind, actor, body)
+             VALUES (1, 1, 'plan_submitted', 'worker', 'r1 old')",
+            [],
+        )
+        .unwrap();
+        let ev = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO plan(task_id, revision, body, sha256, steps, attempt_id, event_id,
+                              review_required)
+             VALUES (1, 1, ?1, ?2, '[\"a\"]', 1, ?3, 0)",
+            rusqlite::params![PLAN_MD, sha, ev],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO wait(task_id, kind, reason, attempt_id, opened_event_id)
+             VALUES (1, 'plan_approval', 'plan r1', 1, ?1)",
+            [ev],
+        )
+        .unwrap();
+    }
+    assert_eq!(p.stage(), "plan_approval");
+    assert_eq!(env.task("T-1")["task"]["status"], "waiting");
+    let summary = env.sr(&["plan", "show", "T-1", "--summary"]);
+    assert!(summary.contains("plan review off"), "{summary}");
+    let e = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(
+        e.contains("nothing to advance") && !e.contains("plan review"),
+        "{e}"
+    );
+    env.sr(&["plan", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]]);
+    assert!(events_of(&env, "T-1", "plan_review_skipped").is_empty());
+    assert_eq!(plan_verdict_count(&env), 0);
+}
+
+#[test]
+fn plan_review_config_and_flags_are_listed() {
+    let env = setup(false);
+    fs::remove_file(env.root.join("config.toml")).unwrap();
+    let out = env.sr(&["config", "show"]);
+    for key in [
+        "plan-reviewer.model",
+        "plan-reviewer.effort",
+        "plan_review.enabled",
+        "plan_review.max_rounds",
+    ] {
+        assert!(out.contains(key), "{key}: {out}");
+    }
+    let help = env.sr(&["plan", "approve", "--help"]);
+    assert!(help.contains("--skip-review"), "{help}");
+    let help = env.sr(&["plan", "request-changes", "--help"]);
+    assert!(!help.contains("--skip-review"), "{help}");
+}
+
+#[test]
+fn plan_review_request_changes_before_the_review_passes_starts_a_new_cycle() {
+    let env = review_env(REVIEW_COMBINED);
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_b");
+    let sha1 = submit_plan(&env, &p, PLAN_MD);
+    p.ask("ctx_fake1", "Plan r1 ready");
+    review_round(&env, &mut p, "ctx_fake2", PLAN_FAIL);
+    assert_eq!(p.stage(), "plan_review_failed");
+
+    // The user asks for changes while the review is failed: allowed, and a decision ends the cycle.
+    let out = env.sr(&[
+        "plan",
+        "request-changes",
+        "T-1",
+        "--rev",
+        "1",
+        "--sha",
+        &sha1[..12],
+        "use another approach",
+    ]);
+    assert!(out.contains("plan r1 changes requested"), "{out}");
+    assert_eq!(p.stage(), "plan_changes");
+    submit_plan(&env, &p, PLAN_MD_R2);
+    p.ask("ctx_fake1", "Plan r2 ready");
+    assert_eq!(p.stage(), "awaiting_plan_review");
+    env.sr(&["task", "advance", "T-1"]);
+    let spec = spec_of(&env, 3);
+    assert!(
+        spec.contains("Overseer plan reviewer for task T-1") && spec.contains("Build the thing."),
+        "a new cycle starts with a full review: {spec}"
+    );
+    let v: Value = serde_json::from_str(&env.sr(&["plan", "show", "T-1", "--json"])).unwrap();
+    assert_eq!(v["plan_review"]["rounds"], 0);
+    let old: Value =
+        serde_json::from_str(&env.sr(&["plan", "show", "T-1", "--rev", "1", "--json"])).unwrap();
+    assert_eq!(old["plan_review"]["state"], "failed");
 }

@@ -673,8 +673,9 @@ pub(crate) fn pin_base(
 
 // ---- plan commands ------------------------------------------------------------------------
 
-/// Writes the next plan revision of `task_id` with its event and a fresh `plan_approval` wait;
-/// `describe` words the event. Returns the revision, the sha256 and the plan id.
+/// Writes the next plan revision of `task_id` with its event and, unless `review`, a fresh
+/// `plan_approval` wait; `describe` words the event. Returns the revision, the sha256 and the plan id.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_plan(
     tx: &Connection,
     task_id: i64,
@@ -682,6 +683,7 @@ pub(crate) fn insert_plan(
     steps: &[String],
     attempt: Option<i64>,
     actor: &str,
+    review: bool,
     describe: impl FnOnce(i64, &str) -> String,
 ) -> Result<(i64, String, i64)> {
     let sha = sha256::hex(body.as_bytes());
@@ -700,8 +702,9 @@ pub(crate) fn insert_plan(
         None,
     )?;
     tx.execute(
-        "INSERT INTO plan(task_id, revision, body, sha256, steps, attempt_id, event_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO plan(task_id, revision, body, sha256, steps, attempt_id, event_id,
+                          review_required)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             task_id,
             rev,
@@ -709,20 +712,23 @@ pub(crate) fn insert_plan(
             sha,
             serde_json::to_string(steps)?,
             attempt,
-            ev
+            ev,
+            review
         ],
     )?;
     let plan_id = tx.last_insert_rowid();
     close_approval_waits(tx, task_id, &format!("superseded by r{rev}"))?;
-    store::open_wait(
-        tx,
-        task_id,
-        "plan_approval",
-        &format!("plan r{rev}"),
-        attempt,
-        None,
-        "sr",
-    )?;
+    if !review {
+        store::open_wait(
+            tx,
+            task_id,
+            "plan_approval",
+            &format!("plan r{rev}"),
+            attempt,
+            None,
+            "sr",
+        )?;
+    }
     Ok((rev, sha, plan_id))
 }
 
@@ -746,6 +752,7 @@ pub fn plan_submit(ctx: &mut Ctx, file: &Path) -> Result<()> {
     let steps = pipeline::validation_steps(&body)?;
     pipeline::scope_section(&body)?;
     let sha = sha256::hex(body.as_bytes());
+    let review = config::pipeline_settings()?.plan_review;
     let builder: Option<i64> = {
         let facts = pipeline::load(&ctx.conn, id)?;
         facts
@@ -757,21 +764,40 @@ pub fn plan_submit(ctx: &mut Ctx, file: &Path) -> Result<()> {
     };
     let tx = ctx.conn.transaction()?;
     record_cross(&tx, id, "worker", cross)?;
-    let (rev, _, _) = insert_plan(&tx, id, &body, &steps, builder, "worker", |rev, sha| {
-        format!(
-            "r{rev} sha256 {}: {} validation steps",
-            &sha[..SHA_PREFIX_MIN],
-            steps.len()
-        )
-    })?;
+    let (rev, _, _) = insert_plan(
+        &tx,
+        id,
+        &body,
+        &steps,
+        builder,
+        "worker",
+        review,
+        |rev, sha| {
+            format!(
+                "r{rev} sha256 {}: {} validation steps; plan review: {}",
+                &sha[..SHA_PREFIX_MIN],
+                steps.len(),
+                if review { "on" } else { "off" }
+            )
+        },
+    )?;
     tx.commit()?;
     outln!("{} plan r{rev} sha256 {sha}", t.task_ref);
     outln!("{} validation steps", steps.len());
-    outln!(
-        "Now ask the coordinator for approval with `orca orchestration ask`, naming r{rev} and \
-         sha256 {}, and end your turn.",
-        &sha[..SHA_PREFIX_MIN]
-    );
+    if review {
+        outln!(
+            "A plan review runs before the user sees r{rev}. Ask the coordinator with `orca \
+             orchestration ask`, naming r{rev} and sha256 {}, and end your turn. The answer is \
+             either the user's decision or review findings to fix.",
+            &sha[..SHA_PREFIX_MIN]
+        );
+    } else {
+        outln!(
+            "Now ask the coordinator for approval with `orca orchestration ask`, naming r{rev} and \
+             sha256 {}, and end your turn.",
+            &sha[..SHA_PREFIX_MIN]
+        );
+    }
     Ok(())
 }
 
@@ -968,7 +994,19 @@ fn amend_refusal(t: &TaskRow, stage: Option<Stage>, plan: Option<&PlanRow>) -> O
             "there is no approved build to protect; change the plan with a normal revision \
              (`sr task show {r}` says what comes next)"
         ),
-        Some(Stage::StuckNoPlan | Stage::StuckRoundLimit | Stage::StuckNoVerdict) => {
+        Some(
+            Stage::AwaitingPlanReview
+            | Stage::PlanReviewing
+            | Stage::PlanReviewFailed
+            | Stage::PlanReviewIncomplete,
+        ) => "the plan revision is in plan review; there is no approved build to protect yet"
+            .to_owned(),
+        Some(
+            Stage::StuckNoPlan
+            | Stage::StuckRoundLimit
+            | Stage::StuckNoVerdict
+            | Stage::StuckPlanReviewLimit,
+        ) => {
             format!("the task is at its limit; the user answers that first (`sr task show {r}`)")
         }
         Some(Stage::Writing | Stage::DocApproval | Stage::DocChanges | Stage::StuckNoDoc) => {
@@ -1096,6 +1134,11 @@ pub fn plan_status(ctx: &mut Ctx, task: Option<&str>) -> Result<()> {
                 );
             }
             outln!("{}", decision_line(&p));
+            let facts = pipeline::load(&ctx.conn, id)?;
+            outln!(
+                "plan review: {}",
+                crate::plan_review::status_line(&ctx.conn, &t, &p, &facts)?
+            );
             if let Some(latest) = plan_row(&ctx.conn, id, None)?.filter(|l| l.declined) {
                 outln!(
                     "amendment r{} was declined: {}; r{} stays in force",
@@ -1134,8 +1177,11 @@ pub fn plan_show(
     })?;
     let latest = plan_row(&ctx.conn, id, None)?.map_or(p.revision, |l| l.revision);
     let diff = amendment_diff(&ctx.conn, id, &p)?;
+    let facts = pipeline::load(&ctx.conn, id)?;
+    let review = crate::plan_review::summary(&ctx.conn, &t, &p, &facts)?;
     if json {
         let mut v = serde_json::to_value(&p)?;
+        v["plan_review"] = serde_json::to_value(&review)?;
         v["task"] = Value::from(t.task_ref.clone());
         v["latest_revision"] = Value::from(latest);
         v["validation_diff"] = diff.as_ref().map_or(Value::Null, |(_, d)| diff_json(d));
@@ -1150,6 +1196,21 @@ pub fn plan_show(
     outln!("sha256    {}", p.sha256);
     outln!("submitted {}", p.submitted_at);
     outln!("decision  {}", decision_line(&p));
+    outln!("plan review {}", review.text);
+    if summary && !review.findings.is_empty() {
+        outln!("  remaining findings (not re-checked by later rounds):");
+        for f in &review.findings {
+            outln!(
+                "  round {} r{} [{}] {} {} - {}",
+                f.round,
+                f.rev,
+                f.severity,
+                f.area,
+                f.location,
+                f.summary
+            );
+        }
+    }
     if let Some((from, d)) = &diff {
         outln!("amends r{from} (VALIDATION only)");
         if p.declined {
@@ -1210,6 +1271,7 @@ pub fn plan_decide(
     note: Option<&str>,
     confirm: Option<&str>,
     handoff: Handoff,
+    skip_review: bool,
 ) -> Result<()> {
     ctx.ingest();
     let action = if approve {
@@ -1276,6 +1338,13 @@ pub fn plan_decide(
     if !approve && note.is_none() {
         bail!("say which changes the user wants");
     }
+    let review_facts = pipeline::load(&ctx.conn, id)?;
+    if approve
+        && let Some(why) =
+            crate::plan_review::approval_refusal(&ctx.conn, &t, &p, &review_facts, skip_review)?
+    {
+        bail!("{why}");
+    }
     let planner = is_planner(&ctx.conn, p.attempt_id)?;
     let amendment = p.amends.is_some();
     if approve && amendment && !handoff.is_empty() {
@@ -1318,9 +1387,17 @@ pub fn plan_decide(
             "plan request-changes"
         },
     );
+    if approve && skip_review {
+        crate::plan_review::record_skip(&tx, &t, &p, &review_facts)?;
+    }
+    let skipped = if approve && skip_review {
+        " (plan review skipped by the coordinator)"
+    } else {
+        ""
+    };
     let body = match note {
-        Some(n) => format!("r{rev} sha256 {short}: {n}"),
-        None => format!("r{rev} sha256 {short}"),
+        Some(n) => format!("r{rev} sha256 {short}{skipped}: {n}"),
+        None => format!("r{rev} sha256 {short}{skipped}"),
     };
     let ev = store::add_event(&tx, id, None, kind, "coordinator", Some(&body), None)?;
     tx.execute(
@@ -1344,6 +1421,16 @@ pub fn plan_decide(
     };
     tx.commit()?;
     outln!("{} plan r{rev} {}", t.task_ref, decision.replace('_', " "));
+    if skip_review {
+        outln!("plan review skipped for r{rev}; it is recorded as plan_review_skipped");
+    }
+    if review_facts
+        .attempts
+        .iter()
+        .any(|a| a.role == Role::PlanReviewer && a.facts.is_running())
+    {
+        outln!("a plan reviewer is still running; its verdict will be void");
+    }
     if amendment {
         return amendment_decided(ctx, &t, &p, kept);
     }
@@ -1628,7 +1715,10 @@ pub(crate) fn advance(
     let mut facts = pipeline::load(&ctx.conn, t.id)?;
     let mut stage = pipeline::derive_stage(&facts);
     if allow_another_round {
-        if !matches!(stage, Some(Stage::StuckRoundLimit | Stage::StuckNoVerdict)) {
+        if !matches!(
+            stage,
+            Some(Stage::StuckRoundLimit | Stage::StuckNoVerdict | Stage::StuckPlanReviewLimit)
+        ) {
             bail!(
                 "--allow-another-round is only for a task at its round limit; {} is at stage {}",
                 t.task_ref,
@@ -1673,6 +1763,21 @@ pub(crate) fn advance(
     }
     match stage {
         Stage::AwaitingBuild => start_builder(ctx, t, &facts, agent, None, ov).map(drop),
+        Stage::AwaitingPlanReview | Stage::PlanReviewIncomplete => {
+            crate::plan_review::start(ctx, t, &facts, agent, ov)
+        }
+        Stage::PlanReviewFailed => crate::plan_review::send_findings(ctx, t, &facts, agent, ov),
+        Stage::StuckPlanReviewLimit => bail!(
+            "{} is at its plan review limit ({}). Show the user the findings history (`sr task \
+             show {}`) and ask: `sr task advance {} --allow-another-round` for another round, \
+             `sr plan approve {} --rev <n> --sha <sha> --skip-review` to approve without it, or \
+             `sr plan request-changes`",
+            t.task_ref,
+            stage.label(),
+            t.task_ref,
+            t.task_ref,
+            t.task_ref
+        ),
         Stage::AwaitingReview | Stage::ReviewIncomplete => {
             start_reviewer(ctx, t, &facts, agent, ov)
         }
@@ -2009,7 +2114,7 @@ fn is_re_review(facts: &PipelineFacts) -> bool {
 }
 
 /// `ids` as the body of an SQL `IN (...)` list.
-fn id_list(ids: &[i64]) -> String {
+pub(crate) fn id_list(ids: &[i64]) -> String {
     ids.iter()
         .map(i64::to_string)
         .collect::<Vec<_>>()
@@ -2519,6 +2624,15 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
     )?;
     if is_doc {
         return crate::doc::verdict_submit(ctx, role, dispatch, file);
+    }
+    if Role::parse(arole.as_deref()) == Role::PlanReviewer {
+        if role != Role::Reviewer {
+            bail!(
+                "dispatch {dispatch} is a plan reviewer; it submits its verdict with `sr review \
+                 submit`"
+            );
+        }
+        return crate::plan_review::verdict_submit(ctx, dispatch, file);
     }
     let what = role_what(role);
     if Role::parse(arole.as_deref()) != role {
@@ -3754,6 +3868,9 @@ pub struct PipelineView {
     pub adjudication: Option<crate::adjudicate::AdjudicationView>,
     /// Every waived or fixed step on the plan chain in force, and those the user waived.
     pub waivers: Vec<crate::adjudicate::RulingView>,
+    /// The plan review rounds of the current cycle, while the plan waits on a review; the
+    /// findings are the reviewer's text, untrusted.
+    pub plan_review: Vec<crate::plan_review::HistoryRound>,
 }
 
 fn latest_verdict(conn: &Connection, task_id: i64, role: &str) -> Result<Option<VerdictView>> {
@@ -3946,10 +4063,18 @@ pub(crate) fn next_action(
         Stage::StuckNoPlan => format!(
             "the builder finished without a plan; `sr task start {r}` restarts it to write one"
         ),
+        Stage::StuckNoVerdict if facts.plans.last().is_some_and(|p| p.decision.is_none()) => {
+            crate::plan_review::next_action(t, stage)
+        }
         Stage::StuckRoundLimit | Stage::StuckNoVerdict => format!(
             "show the user the findings history and ask; `sr task advance {r} --allow-another-round` \
              if they want another round, else cancel"
         ),
+        Stage::AwaitingPlanReview
+        | Stage::PlanReviewing
+        | Stage::PlanReviewFailed
+        | Stage::PlanReviewIncomplete
+        | Stage::StuckPlanReviewLimit => crate::plan_review::next_action(t, stage),
         Stage::Writing | Stage::DocApproval | Stage::DocChanges | Stage::StuckNoDoc => {
             crate::doc::next_action(conn, t, stage)?
         }
@@ -4012,9 +4137,11 @@ pub fn pipeline_view(conn: &Connection, id: i64) -> Result<Option<PipelineView>>
         ),
     };
     let (adjudication, waivers) = crate::adjudicate::view(conn, id)?;
+    let plan_review = crate::plan_review::history(conn, &t, &facts, stage)?;
     Ok(Some(PipelineView {
         stage,
         next,
+        plan_review,
         adjudication,
         waivers,
         plan: plan_in_force(conn, id)?,
@@ -4046,6 +4173,7 @@ pub fn print_pipeline(v: &PipelineView) {
             decision_line(p)
         );
     }
+    crate::plan_review::print_history(&v.plan_review);
     for f in &v.suspect_steps {
         outln!(
             "suspect    step {} ({} {}, untrusted worker text): {}",
@@ -4663,6 +4791,7 @@ mod tests {
                 event_id: 2,
                 decision: Some((true, 3)),
                 amends: None,
+                review_required: false,
             }],
             attempts: vec![attempt(Role::Builder, None, 4)],
             ..Default::default()

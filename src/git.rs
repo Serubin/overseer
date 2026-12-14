@@ -27,6 +27,39 @@ pub fn run(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+/// A unified diff of two texts, from `git diff --no-index` on private copies named `from_name`
+/// and `to_name`, so no repo config, attribute or external diff driver applies.
+pub fn unified_diff(from_name: &str, from: &str, to_name: &str, to: &str) -> Result<String> {
+    let dir = tempfile::tempdir().context("creating a temp dir for the diff")?;
+    std::fs::write(dir.path().join(from_name), from)?;
+    std::fs::write(dir.path().join(to_name), to)?;
+    let out = Command::new("git")
+        .current_dir(dir.path())
+        .args([
+            "diff",
+            "--no-index",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-prefix",
+            "--",
+            from_name,
+            to_name,
+        ])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_EXTERNAL_DIFF")
+        .output()
+        .context("running git diff")?;
+    match out.status.code() {
+        Some(0 | 1) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        _ => bail!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
 /// Runs git and returns whether it exited 0, with stdout; errors only if git cannot run.
 pub fn run_status(dir: &Path, args: &[&str]) -> Result<(bool, String)> {
     let out = Command::new("git")
