@@ -500,6 +500,8 @@ mod tests {
             stage_label: None,
             stack: None,
             watches: Vec::new(),
+            plan_approval: "user".into(),
+            design: None,
         }
     }
 

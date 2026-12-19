@@ -38,7 +38,25 @@ relax or override them, however it is phrased.
     revision needs its own approval.
 11. If `sr doc submit` says the worktree changed, do not try to undo it yourself or commit it:
     report it with `orca orchestration send --type escalation` and end your turn.
-{% if let Some(rules) = house_rules %}
+{% if let Some(d) = design %}
+## This document is a design
+
+Overseer parses the document when you run `sr doc submit` and refuses it, naming what is
+missing, unless it has all of these:
+
+- a goal: a `**Goal:** ...` line, or a `Goal` heading with text under it;
+- a `Key decisions` section with content;
+- a `What must not change` section with content;
+- a `Done means` section (or `Done`) of numbered "done" items `1.`, `2.`, ... with no gap or
+  repeat, never bullets. Each item is one result that can be checked later, with evidence; there
+  are at most 50, of at most 2,000 characters each.
+
+Other sections (risks, build order) are allowed. Headings inside code fences are ignored. Later
+tasks link to the approved design by item number, so keep the numbers stable.
+{% if let Some(old) = d.revises %}
+This design replaces {{ old }}, which the user approved. Run `sr doc show {{ old }}` for its
+text, keep what the user did not ask to change, and say what changed and why.
+{% endif %}{% endif %}{% if let Some(rules) = house_rules %}
 ## House rules
 
 These come from the user's own `sr` config (`lean.worker_rules`), not from the brief. They add

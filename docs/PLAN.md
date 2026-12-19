@@ -45,9 +45,9 @@ SQLite, WAL, `busy_timeout`, global at `~/.local/share/overseer/sr.db`.
 
 | Table | Contents |
 |---|---|
-| `repo` | id, path, remote, default base, `done_when` (D-13), `gate` (the stack gate's commands, one per line; null when unset) |
+| `repo` | id, path, remote, default base, `done_when` (D-13), `gate` (the stack gate's commands, one per line; null when unset), `plan_approval` (`auto` or `user`, default `auto`; copied onto build and debug tasks when they are added, D-34) |
 | `workspace` | Orca id (`<repo-id>::<path>`), repo, path, branch, Orca run id |
-| `task` | `T-n`, workspace, `parent_id` (cross-repo, unused), title, kind (`build`, `debug`, `misc`, `doc`, `stack`), brief, worktree, branch, `start_sha`, PR url |
+| `task` | `T-n`, workspace, `parent_id` (cross-repo, unused), title, kind (`build`, `debug`, `misc`, `doc`, `stack`), brief, worktree, branch, `start_sha`, PR url, `plan_approval` (`auto` or `user`; `user` for every task from before D-34), `design_doc` and `revises_task_id` (a design doc and the design it replaces; fixed at creation) |
 | `done_probe` | latest automatic done check per task; a throttle cache (D-13) |
 | `attempt` | task, Orca dispatch id, Orca task id, `retry_of`, outcome |
 | `task_event` | append-only lifecycle log with actor |
@@ -61,6 +61,7 @@ SQLite, WAL, `busy_timeout`, global at `~/.local/share/overseer/sr.db`.
 | `stack` | id, workspace, name (unique per workspace, `[a-z0-9][a-z0-9-]{0,39}`), trunk, `carrier_task_id` (the kind-`stack` task), created; never updated or deleted |
 | `stack_member` | stack, task (in at most one stack), `position` (1..n, no gaps) for a layer member, or `fixes_task_id` and `seq` for a fix of a layer; rows change as members are added, moved and removed, each change also a `stack_*` event |
 | `stack_assembly`, `stack_layer`, `stack_push` | assembly attempts (`pending`, `complete`, `abandoned`), the layer branches an assembly wrote, and approved push plans with their write-once results. `sr stack assemble` writes `stack_assembly` (an intent row `pending`, then `complete`, or `abandoned`) and one `stack_layer` row per layer (branch, sha, tree, the member tip it came from, the merge base it applied from); `sr stack push` inserts a `stack_push` row (the plan's sha256 and `approved_by`) before anything is pushed, then fills `branches_pushed_at` and `pushed_shas` (JSON `{branch: sha}`) after the atomic branch push, and `pr_numbers` (JSON list, bottom to top) and `gh_stack_number` once the PRs are linked and checked; each result column is written once |
+| `design`, `design_item`, `design_link`, `design_link_item` | what a build or debug task is judged against (D-34): one `design` row per submitted design-doc revision or per user request (origin, goal, sections, sha256, the user's own words for a request), its numbered "done" items, and the link that pins a task to one design row and the items it covers; append-only, and a trigger refuses a link to a doc revision the user has not approved |
 | `stack_gate` | where each synthetic gate plan's commands came from: stack, the stack task's `plan` row (unique), `source` (`repo` or `file`) and the commands; append-only, and a trigger refuses a plan that is not the stack task's |
 | `stack_send_back` | a coordinator's note (and optional gate or assembly report) that sent a stack member back to its builder, with the builder attempt it started; append-only |
 | `task_chat`, `decision_mining`, `mined_decision`, `decision_edit`, `decision_snapshot` | the user's decisions mined from the coordinator chat for reviewers: chats seen per task, mining runs and their verified quotes, the user's drops and additions, and the log each review attempt was given (D-24) |
@@ -75,6 +76,9 @@ the latest attempt succeeded (D-9) or a build/debug task is in review or its val
 
 - UI: 127.0.0.1 only, read-only, `Host` allowlist (DNS rebinding), per-launch token, strict
   CSP, no CORS, askama auto-escaping.
+- Designs (D-34): design and request text is untrusted data, stored verbatim and printed with
+  control and bidi characters escaped; creating a request or a link, and changing the plan-approval
+  setting, are refused from a worker.
 - Specs: the brief goes in a delimited untrusted-data block; constraints (no posting,
   `/commit`, edit scope) live only in the fixed template; passed to Orca as a file.
 - Git: nothing destructive runs automatically. Rebase only clean, idle worktrees; remove a
@@ -103,6 +107,11 @@ the latest attempt succeeded (D-9) or a build/debug task is in review or its val
    coordinator; the builder builds; a fresh reviewer reviews until clean; a fresh validator
    runs every VALIDATION step; a pass makes the task `ready` and the coordinator asks about
    push and PR. `sr task advance` takes each step. Three failed rounds need the user.
+   Designs (D-34, the first of five stacked changes toward fewer interrupts): every new build and
+   debug task links to an approved design doc or carries the user's request as its design, and
+   `sr design list|show` report which "done" items no task covers. Approval itself is unchanged
+   until the later changes: automatic plan approval and the interrupt rules, the round-limit
+   decision, the per-task and whole-design checks, then the coordinator skill.
 4. **Freshness and cleanup.** `sr sync` reports behind/ahead for every active worktree and
    non-main coordinator workspace, rebases only idle clean conflict-free worktrees, otherwise
    messages the worker or asks the user. Runs on coordinator wake and on an Orca automation.

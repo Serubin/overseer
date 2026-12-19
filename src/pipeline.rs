@@ -1170,7 +1170,7 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
 
 // ---- plan text ----------------------------------------------------------------------------
 
-fn heading(line: &str) -> Option<(usize, &str)> {
+pub(crate) fn heading(line: &str) -> Option<(usize, &str)> {
     let t = line.trim_start_matches(' ');
     if line.len() - t.len() > 3 {
         return None;
@@ -1186,13 +1186,13 @@ fn heading(line: &str) -> Option<(usize, &str)> {
     Some((level, rest.trim().trim_end_matches('#').trim()))
 }
 
-fn is_fence(line: &str) -> bool {
+pub(crate) fn is_fence(line: &str) -> bool {
     let t = line.trim_start();
     t.starts_with("```") || t.starts_with("~~~")
 }
 
 /// `(indent, text after the marker)` for a `1.`, `1)`, `-`, `*` or `+` list item.
-fn list_item(line: &str) -> Option<(usize, &str)> {
+pub(crate) fn list_item(line: &str) -> Option<(usize, &str)> {
     let t = line.trim_start_matches(' ');
     let indent = line.len() - t.len();
     let digits = t.bytes().take_while(u8::is_ascii_digit).count();

@@ -1,0 +1,2055 @@
+//! Designs (D-34): every build and debug task is judged against an approved design doc or the
+//! user's own request. Parsing, storage, the `sr design` commands and the views live here.
+
+use std::fmt::Write as _;
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::app::{self, Ctx};
+use crate::pipeline::{collapse_ws, heading, is_fence, list_item};
+use crate::{sha256, store};
+
+pub const MAX_ITEMS: usize = 50;
+/// Characters per "done" item, doc goal or request goal.
+pub const MAX_TEXT_CHARS: usize = 2_000;
+pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
+const SHA_SHORT: usize = 12;
+const APPROVED: &str = "approved by the user";
+const NOT_APPROVED: &str = "from the user's request, not approved by the user";
+
+/// `s` with control and bidi-override characters escaped, so design text printed to a terminal
+/// cannot move the cursor or reorder what the user reads. Newlines and tabs stay.
+pub fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let hidden = matches!(
+            c,
+            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+        );
+        if (c.is_control() && c != '\n' && c != '\t') || hidden {
+            let _ = write!(out, "\\u{{{:04x}}}", c as u32);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn short(sha: &str) -> &str {
+    &sha[..sha.len().min(SHA_SHORT)]
+}
+
+fn chars(s: &str) -> usize {
+    s.chars().count()
+}
+
+// ---- parsing a design doc -----------------------------------------------------------------
+
+/// What a design doc must say, parsed out of its markdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parsed {
+    pub goal: String,
+    pub key_decisions: String,
+    pub must_not_change: String,
+    /// The "done" items, in order; item `n` is `items[n - 1]`.
+    pub items: Vec<String>,
+}
+
+impl Parsed {
+    fn sections(&self) -> Value {
+        json!({"key_decisions": self.key_decisions, "must_not_change": self.must_not_change})
+    }
+}
+
+enum Sec<'b, 'a> {
+    Missing,
+    Repeated(usize),
+    One(&'b [&'a str]),
+}
+
+struct Lines<'a> {
+    lines: Vec<&'a str>,
+    /// Whether line `i` is outside every code fence and is not a fence line itself.
+    outside: Vec<bool>,
+    /// `(line, level, normalized text)` of every heading outside a fence.
+    heads: Vec<(usize, usize, String)>,
+}
+
+fn normalize_heading(text: &str) -> String {
+    let t: String = text
+        .chars()
+        .filter(|c| !matches!(c, '*' | '_' | '`'))
+        .collect();
+    collapse_ws(t.trim().trim_end_matches(':')).to_lowercase()
+}
+
+impl<'a> Lines<'a> {
+    fn new(body: &'a str) -> Self {
+        let lines: Vec<&str> = body.lines().collect();
+        let mut fenced = false;
+        let mut outside = Vec::with_capacity(lines.len());
+        for l in &lines {
+            if is_fence(l) {
+                fenced = !fenced;
+                outside.push(false);
+            } else {
+                outside.push(!fenced);
+            }
+        }
+        let heads = lines
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| outside[*i])
+            .filter_map(|(i, l)| heading(l).map(|(lv, t)| (i, lv, normalize_heading(t))))
+            .collect();
+        Lines {
+            lines,
+            outside,
+            heads,
+        }
+    }
+
+    /// The lines under the heading at `heads[h]`, up to the next heading at its level or above.
+    fn under(&self, h: usize) -> &[&'a str] {
+        let (at, level, _) = &self.heads[h];
+        let end = self.heads[h + 1..]
+            .iter()
+            .find(|(_, lv, _)| lv <= level)
+            .map_or(self.lines.len(), |(i, _, _)| *i);
+        &self.lines[at + 1..end]
+    }
+
+    /// The one section named any of `names`.
+    fn section(&self, names: &[&str]) -> Sec<'_, 'a> {
+        let hits: Vec<usize> = (0..self.heads.len())
+            .filter(|i| names.contains(&self.heads[*i].2.as_str()))
+            .collect();
+        match hits.as_slice() {
+            [] => Sec::Missing,
+            [h] => Sec::One(self.under(*h)),
+            _ => Sec::Repeated(hits.len()),
+        }
+    }
+
+    /// The goal: the first `**Goal:**` line or `Goal` heading outside a fence.
+    fn goal(&self) -> Option<String> {
+        let by_heading = self
+            .heads
+            .iter()
+            .position(|(_, _, t)| t == "goal")
+            .map(|h| (self.heads[h].0, join(self.under(h))));
+        let by_line = (0..self.lines.len())
+            .filter(|i| self.outside[*i])
+            .find_map(|i| {
+                let t = self.lines[i].trim_start();
+                let rest = ["**goal:**", "**goal**:"].iter().find_map(|m| {
+                    t.get(..m.len())
+                        .filter(|p| p.eq_ignore_ascii_case(m))
+                        .map(|_| &t[m.len()..])
+                })?;
+                let mut text = rest.trim().to_owned();
+                for j in i + 1..self.lines.len() {
+                    let l = self.lines[j];
+                    if !self.outside[j] || l.trim().is_empty() || heading(l).is_some() {
+                        break;
+                    }
+                    text.push(' ');
+                    text.push_str(l.trim());
+                }
+                Some((i, collapse_ws(&text)))
+            });
+        match (by_heading, by_line) {
+            (Some(h), Some(l)) => Some(if h.0 < l.0 { h.1 } else { l.1 }),
+            (Some(h), None) => Some(h.1),
+            (None, Some(l)) => Some(l.1),
+            (None, None) => None,
+        }
+    }
+}
+
+fn join(lines: &[&str]) -> String {
+    collapse_ws(&lines.join(" "))
+}
+
+/// The numbered items of the Done section, and what is wrong with them.
+fn parse_items(lines: &[&str], problems: &mut Vec<String>) -> Vec<String> {
+    let mut items: Vec<(i64, String)> = Vec::new();
+    let mut bullets = 0;
+    let mut blank = false;
+    let mut open = false;
+    let mut fenced = false;
+    for l in lines {
+        if is_fence(l) {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            // Indented or not: dropped fenced text would let a changed item count as covered.
+            if open && !l.trim().is_empty() {
+                let (_, text) = items.last_mut().expect("an open item exists");
+                text.push(' ');
+                text.push_str(l.trim());
+            }
+            continue;
+        }
+        if l.trim().is_empty() {
+            blank = true;
+            continue;
+        }
+        let top = list_item(l).filter(|(indent, _)| *indent <= 2);
+        if let Some((indent, rest)) = top {
+            let t = l.trim_start();
+            if t.as_bytes()[0].is_ascii_digit() {
+                let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+                items.push((t[..digits].parse().unwrap_or(i64::MAX), rest.to_owned()));
+                open = true;
+                blank = false;
+                continue;
+            }
+            if indent <= 1 {
+                bullets += 1;
+                open = false;
+                blank = false;
+                continue;
+            }
+        }
+        let indented = l.starts_with([' ', '\t']);
+        if open && (!blank || indented) {
+            let (_, text) = items.last_mut().expect("an open item exists");
+            text.push(' ');
+            text.push_str(l.trim());
+        }
+        blank = false;
+    }
+    if bullets > 0 {
+        problems.push(
+            "the Done section lists bullets; number the items 1., 2., 3. so each can be cited"
+                .into(),
+        );
+    }
+    if items.is_empty() {
+        if bullets == 0 {
+            problems.push("the Done section has no numbered items".into());
+        }
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (k, (n, text)) in items.iter().enumerate() {
+        let want = k as i64 + 1;
+        let text = collapse_ws(text);
+        if *n != want {
+            problems.push(format!(
+                "done item {want} is numbered {n}: items run 1, 2, 3 ... with no gap or repeat"
+            ));
+            return Vec::new();
+        }
+        if text.is_empty() {
+            problems.push(format!("done item {want} is empty"));
+        } else if chars(&text) > MAX_TEXT_CHARS {
+            problems.push(format!(
+                "done item {want} is {} characters; the limit is {MAX_TEXT_CHARS}",
+                chars(&text)
+            ));
+        }
+        out.push(text);
+    }
+    if out.len() > MAX_ITEMS {
+        problems.push(format!(
+            "the Done section has {} items; the limit is {MAX_ITEMS}",
+            out.len()
+        ));
+    }
+    out
+}
+
+/// The text of the one section named any of `names`; a problem when it is absent, repeated or
+/// empty.
+fn text_section(
+    doc: &Lines<'_>,
+    names: &[&str],
+    label: &str,
+    problems: &mut Vec<String>,
+) -> Option<String> {
+    match doc.section(names) {
+        Sec::Missing => {
+            problems.push(format!("no `{label}` section"));
+            None
+        }
+        Sec::Repeated(n) => {
+            problems.push(format!("there are {n} `{label}` sections; keep one"));
+            None
+        }
+        Sec::One(lines) => {
+            let text = lines.join("\n").trim().to_owned();
+            if text.is_empty() {
+                problems.push(format!("the `{label}` section is empty"));
+            }
+            Some(text)
+        }
+    }
+}
+
+/// Parses a design doc, or says everything that is missing from it.
+pub fn parse(body: &str) -> Result<Parsed> {
+    let doc = Lines::new(body);
+    let mut problems = Vec::new();
+    let goal = match doc.goal() {
+        None => {
+            problems.push("no goal (a `**Goal:** ...` line or a `Goal` heading with text)".into());
+            String::new()
+        }
+        Some(g) if g.is_empty() => {
+            problems.push("the goal is empty".into());
+            g
+        }
+        Some(g) if chars(&g) > MAX_TEXT_CHARS => {
+            problems.push(format!(
+                "the goal is {} characters; the limit is {MAX_TEXT_CHARS}",
+                chars(&g)
+            ));
+            g
+        }
+        Some(g) => g,
+    };
+    let key_decisions = text_section(
+        &doc,
+        &["key decisions", "key decision"],
+        "Key decisions",
+        &mut problems,
+    );
+    let must_not_change = text_section(
+        &doc,
+        &["what must not change", "must not change"],
+        "What must not change",
+        &mut problems,
+    );
+    let items = match doc.section(&["done means", "done"]) {
+        Sec::One(lines) => parse_items(lines, &mut problems),
+        Sec::Missing => {
+            problems.push("no `Done means` section (or `Done`) with numbered items".into());
+            Vec::new()
+        }
+        Sec::Repeated(n) => {
+            problems.push(format!("there are {n} `Done means` sections; keep one"));
+            Vec::new()
+        }
+    };
+    if !problems.is_empty() {
+        bail!(
+            "this is not a design: {}. A design doc has a goal, `Key decisions`, `What must not \
+             change`, and `Done means` with items numbered 1 to n",
+            problems.join("; ")
+        );
+    }
+    Ok(Parsed {
+        goal,
+        key_decisions: key_decisions.unwrap_or_default(),
+        must_not_change: must_not_change.unwrap_or_default(),
+        items,
+    })
+}
+
+// ---- a request as a design ----------------------------------------------------------------
+
+/// The user's own request, with the goal and "done" items the coordinator derived from it.
+#[derive(Debug, Clone)]
+pub struct Request {
+    /// The user's words, as given.
+    pub text: String,
+    pub goal: String,
+    pub done: Vec<String>,
+}
+
+impl Request {
+    pub fn new(text: &str, goal: &str, done: &[String]) -> Result<Request> {
+        if text.trim().is_empty() {
+            bail!("the request is empty");
+        }
+        if text.len() > MAX_REQUEST_BYTES {
+            bail!(
+                "the request is {} bytes; the limit is {MAX_REQUEST_BYTES}",
+                text.len()
+            );
+        }
+        let goal = collapse_ws(goal);
+        if goal.is_empty() {
+            bail!("--goal is empty");
+        }
+        if chars(&goal) > MAX_TEXT_CHARS {
+            bail!(
+                "--goal is {} characters; the limit is {MAX_TEXT_CHARS}",
+                chars(&goal)
+            );
+        }
+        if done.is_empty() {
+            bail!("a request needs at least one --done item");
+        }
+        if done.len() > MAX_ITEMS {
+            bail!("{} --done items; the limit is {MAX_ITEMS}", done.len());
+        }
+        let mut items = Vec::new();
+        for (i, d) in done.iter().enumerate() {
+            let d = collapse_ws(d);
+            if d.is_empty() {
+                bail!("--done item {} is empty", i + 1);
+            }
+            if chars(&d) > MAX_TEXT_CHARS {
+                bail!(
+                    "--done item {} is {} characters; the limit is {MAX_TEXT_CHARS}",
+                    i + 1,
+                    chars(&d)
+                );
+            }
+            items.push(d);
+        }
+        if [text, goal.as_str()]
+            .into_iter()
+            .chain(items.iter().map(String::as_str))
+            .any(|s| s.contains('\0'))
+        {
+            bail!("the request, goal and items cannot hold a NUL character");
+        }
+        Ok(Request {
+            text: text.to_owned(),
+            goal,
+            done: items,
+        })
+    }
+
+    /// Fingerprint of the words, goal and items together.
+    pub fn sha256(&self) -> String {
+        let v = json!({"request": self.text, "goal": self.goal, "done": self.done});
+        sha256::hex(v.to_string().as_bytes())
+    }
+
+    /// What a worker reads: the request verbatim, the goal and the items, then any notes.
+    pub fn brief(&self, notes: &str) -> String {
+        let mut b = format!(
+            "## The user's request (verbatim)\n\n{}\n\n## Goal\n\n{}\n\n## Done items\n\n",
+            self.text.trim_end(),
+            self.goal
+        );
+        for (i, d) in self.done.iter().enumerate() {
+            let _ = writeln!(b, "{}. {d}", i + 1);
+        }
+        if !notes.trim().is_empty() {
+            let _ = write!(b, "\n## Coordinator's notes\n\n{}\n", notes.trim_end());
+        }
+        b
+    }
+}
+
+/// Reads a `--request-file` (`-` is stdin), refusing more than [`MAX_REQUEST_BYTES`] before it
+/// is all in memory.
+pub fn read_request(path: &std::path::Path) -> Result<String> {
+    use std::io::Read as _;
+    let mut src: Box<dyn std::io::Read> = if path.as_os_str() == "-" {
+        Box::new(std::io::stdin())
+    } else {
+        Box::new(std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?)
+    };
+    let mut buf = Vec::new();
+    src.by_ref()
+        .take(MAX_REQUEST_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .context("reading the request")?;
+    if buf.len() > MAX_REQUEST_BYTES {
+        bail!("the request is over {MAX_REQUEST_BYTES} bytes; the limit is {MAX_REQUEST_BYTES}");
+    }
+    String::from_utf8(buf).context("the request is not UTF-8 text")
+}
+
+// ---- adding a task ------------------------------------------------------------------------
+
+/// The design flags of `sr task add`.
+#[derive(Default)]
+pub struct AddDesign<'a> {
+    pub design_doc: bool,
+    pub revises: Option<&'a str>,
+    pub design: Option<&'a str>,
+    pub covers: &'a [i64],
+    pub request: Option<&'a str>,
+    pub goal: Option<&'a str>,
+    pub done: &'a [String],
+}
+
+impl AddDesign<'_> {
+    pub fn is_set(&self) -> bool {
+        self.design_doc
+            || self.revises.is_some()
+            || self.design.is_some()
+            || !self.covers.is_empty()
+            || self.request.is_some()
+            || self.goal.is_some()
+            || !self.done.is_empty()
+    }
+}
+
+/// What `task add` checked without reading the database.
+#[derive(Debug)]
+pub struct AddPlan {
+    /// The brief to store: the request's, with the coordinator's notes, or the given one.
+    pub brief: String,
+    pub design_doc: bool,
+    pub revises: Option<String>,
+    pub link: Option<(String, Vec<i64>)>,
+    pub request: Option<Request>,
+}
+
+pub const NEEDS_DESIGN: &str = "link an approved design doc with `--design T-n --covers 1,2` \
+    (and a brief saying what to build), or give the user's request with `--request <text>` \
+    (or `--request-file <path>`), `--goal <text>` and one or more `--done <item>`";
+
+pub fn plan_add(kind: &str, d: &AddDesign<'_>, brief: &str) -> Result<AddPlan> {
+    let pipeline = matches!(kind, "build" | "debug");
+    let wants_link = d.design.is_some() || !d.covers.is_empty();
+    let wants_request = d.request.is_some() || d.goal.is_some() || !d.done.is_empty();
+    if (d.design_doc || d.revises.is_some()) && kind != "doc" {
+        bail!("--design-doc and --revises are for doc tasks (--kind doc)");
+    }
+    if d.revises.is_some() && !d.design_doc {
+        bail!("--revises needs --design-doc: only a design doc can replace a design doc");
+    }
+    if (d.design_doc || d.revises.is_some()) && (wants_link || wants_request) {
+        bail!("a design doc is not itself linked to a design or a request");
+    }
+    if (wants_link || wants_request) && !pipeline {
+        bail!(
+            "--design, --covers and the request flags are for build and debug tasks; a {kind} \
+             task has no design to link"
+        );
+    }
+    if wants_link && wants_request {
+        bail!(
+            "--design and --request cannot be combined: a task links to an approved design doc \
+             or carries the user's request, not both"
+        );
+    }
+    let mut plan = AddPlan {
+        brief: brief.to_owned(),
+        design_doc: d.design_doc,
+        revises: d.revises.map(str::to_owned),
+        link: None,
+        request: None,
+    };
+    if let Some(design) = d.design {
+        if d.covers.is_empty() {
+            bail!("--design needs --covers: the numbers of the done items this task covers");
+        }
+        if brief.trim().is_empty() {
+            bail!(
+                "a task linked with --design needs a brief (--brief or --brief-file): workers \
+                 are not given the design itself yet, so the brief must say what to build and \
+                 which done items it covers"
+            );
+        }
+        plan.link = Some((design.to_owned(), d.covers.to_vec()));
+    } else if !d.covers.is_empty() {
+        bail!("--covers needs --design");
+    }
+    if wants_request {
+        let (Some(text), Some(goal)) = (d.request, d.goal) else {
+            bail!("a request needs --request (or --request-file), --goal and at least one --done");
+        };
+        let req = Request::new(text, goal, d.done)?;
+        plan.brief = req.brief(brief);
+        plan.request = Some(req);
+    }
+    if pipeline && plan.link.is_none() && plan.request.is_none() {
+        bail!("a {kind} task needs a design: {NEEDS_DESIGN}");
+    }
+    Ok(plan)
+}
+
+/// What the database said about the flags of a task being added.
+pub struct Resolved {
+    pub revises: Option<i64>,
+    pub link: Option<(DesignRow, Vec<i64>)>,
+}
+
+fn repo_of_workspace(conn: &Connection, ws: i64) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT repo_id FROM workspace WHERE id = ?1",
+        params![ws],
+        |r| r.get(0),
+    )?)
+}
+
+/// Checks the flags against the database, inside the transaction that adds the task.
+pub fn resolve(conn: &Connection, ws: i64, plan: &AddPlan) -> Result<Resolved> {
+    let repo = repo_of_workspace(conn, ws)?;
+    let revises = plan
+        .revises
+        .as_deref()
+        .map(|r| resolve_revises(conn, repo, r))
+        .transpose()?;
+    let link = plan
+        .link
+        .as_ref()
+        .map(|(design, covers)| resolve_link(conn, repo, design, covers))
+        .transpose()?;
+    Ok(Resolved { revises, link })
+}
+
+fn task_facts(conn: &Connection, id: i64) -> Result<Option<(bool, i64)>> {
+    Ok(conn
+        .query_row(
+            "SELECT t.design_doc, w.repo_id FROM task t JOIN workspace w ON w.id = t.workspace_id
+             WHERE t.id = ?1",
+            params![id],
+            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()?)
+}
+
+fn resolve_revises(conn: &Connection, repo: i64, name: &str) -> Result<i64> {
+    let id = store::parse_task_id(name)?;
+    let Some((design_doc, target_repo)) = task_facts(conn, id)? else {
+        bail!("no such task {name}");
+    };
+    if !design_doc {
+        bail!("{name} is not a design doc (`sr task add --kind doc --design-doc`)");
+    }
+    if target_repo != repo {
+        bail!("{name} is in another repo; a design is revised in its own repo");
+    }
+    if closed_kind(conn, id)?.as_deref() == Some("canceled") {
+        bail!("{name} was canceled, so there is no design to replace");
+    }
+    if approved_design(conn, id)?.is_none() {
+        bail!(
+            "{name} has no approved revision to replace; ask its writer for a new revision \
+             instead"
+        );
+    }
+    if let Some(child) = children(conn, id)?.first() {
+        let approved = approved_design(conn, *child)?.is_some();
+        if approved {
+            let head = replacement(conn, id)?.unwrap_or(*child);
+            bail!("{name} is already replaced by T-{head}; revise T-{head}, the newest design");
+        }
+        bail!("T-{child} is already revising {name}; one open task revises a design at a time");
+    }
+    Ok(id)
+}
+
+fn resolve_link(
+    conn: &Connection,
+    repo: i64,
+    name: &str,
+    covers: &[i64],
+) -> Result<(DesignRow, Vec<i64>)> {
+    let id = store::parse_task_id(name)?;
+    let Some((design_doc, target_repo)) = task_facts(conn, id)? else {
+        bail!("no such task {name}");
+    };
+    if !design_doc {
+        bail!("{name} is not a design doc: make one with `sr task add --kind doc --design-doc`");
+    }
+    if target_repo != repo {
+        bail!("{name} is in another repo; a task links only to a design of its own repo");
+    }
+    if closed_kind(conn, id)?.as_deref() == Some("canceled") {
+        bail!("{name} was canceled; link to an approved design (`sr design list`)");
+    }
+    let Some(design) = approved_design(conn, id)? else {
+        bail!(
+            "{name} has no approved revision yet (`sr design show {name}`); link a task after \
+             the user approves it"
+        );
+    };
+    if let Some(newer) = replacement(conn, id)? {
+        bail!("{name} is replaced by T-{newer}: link to T-{newer}");
+    }
+    let items = items_of(conn, design.id)?;
+    let mut seen = Vec::new();
+    for n in covers {
+        if *n < 1 || !items.iter().any(|(m, _)| m == n) {
+            bail!(
+                "{name} has no done item {n}; its items are 1 to {}",
+                items.len()
+            );
+        }
+        if seen.contains(n) {
+            bail!("--covers names item {n} twice");
+        }
+        seen.push(*n);
+    }
+    Ok((design, seen))
+}
+
+struct NewDesign<'a> {
+    origin: &'a str,
+    task: i64,
+    doc_id: Option<i64>,
+    source: Option<&'a str>,
+    goal: &'a str,
+    sections: Value,
+    sha: &'a str,
+    items: &'a [String],
+}
+
+fn insert_design(conn: &Connection, d: &NewDesign<'_>) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO design(origin, task_id, doc_id, source, goal, sections, sha256)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            d.origin,
+            d.task,
+            d.doc_id,
+            d.source,
+            d.goal,
+            d.sections.to_string(),
+            d.sha
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    for (i, text) in d.items.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO design_item(design_id, n, text) VALUES (?1, ?2, ?3)",
+            params![id, i as i64 + 1, text],
+        )?;
+    }
+    Ok(id)
+}
+
+fn insert_link(conn: &Connection, task: i64, design: i64, covers: &[i64], ev: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO design_link(task_id, design_id, event_id) VALUES (?1, ?2, ?3)",
+        params![task, design, ev],
+    )?;
+    let link = conn.last_insert_rowid();
+    for n in covers {
+        conn.execute(
+            "INSERT INTO design_link_item(link_id, design_id, n) VALUES (?1, ?2, ?3)",
+            params![link, design, n],
+        )?;
+    }
+    Ok(())
+}
+
+fn join_numbers(n: &[i64]) -> String {
+    n.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")
+}
+
+/// Writes the design rows of a task just inserted as `task`, in the adding transaction.
+pub fn write_add(conn: &Connection, task: i64, plan: &AddPlan, resolved: &Resolved) -> Result<()> {
+    if let Some(req) = &plan.request {
+        let sha = req.sha256();
+        let design = insert_design(
+            conn,
+            &NewDesign {
+                origin: "request",
+                task,
+                doc_id: None,
+                source: Some(&req.text),
+                goal: &req.goal,
+                sections: json!({}),
+                sha: &sha,
+                items: &req.done,
+            },
+        )?;
+        let covers: Vec<i64> = (1..=req.done.len() as i64).collect();
+        let ev = store::add_event(
+            conn,
+            task,
+            None,
+            "design_linked",
+            "coordinator",
+            Some(&format!(
+                "the user's request (not approved by the user), sha256 {}, covers items {}",
+                short(&sha),
+                join_numbers(&covers)
+            )),
+            None,
+        )?;
+        insert_link(conn, task, design, &covers, ev)?;
+    }
+    if let Some((design, covers)) = &resolved.link {
+        let ev = store::add_event(
+            conn,
+            task,
+            None,
+            "design_linked",
+            "coordinator",
+            Some(&format!(
+                "T-{} r{} sha256 {}, covers items {}",
+                design.task_id,
+                design.revision.unwrap_or(0),
+                short(&design.sha256),
+                join_numbers(covers)
+            )),
+            None,
+        )?;
+        insert_link(conn, task, design.id, covers, ev)?;
+    }
+    Ok(())
+}
+
+/// After `task add`: what the task was linked to, so the coordinator can show the user.
+pub fn print_added(conn: &Connection, task: i64) -> Result<()> {
+    if let Some(d) = task_design(conn, task)? {
+        for line in d.lines(true) {
+            outln!("{line}");
+        }
+    } else if let Some(v) = design_doc_view(conn, task)? {
+        outln!(
+            "design doc{}",
+            v.revises
+                .map_or_else(String::new, |r| format!(", revises {r}"))
+        );
+    }
+    Ok(())
+}
+
+// ---- a design doc revision ----------------------------------------------------------------
+
+/// For `sr doc submit`: the parse of `body` when `task` is a design doc, `None` for any other
+/// doc. A body that is not a design is refused before anything is stored.
+pub fn check_doc(conn: &Connection, task: i64, body: &str) -> Result<Option<Parsed>> {
+    let design_doc: bool = conn.query_row(
+        "SELECT design_doc FROM task WHERE id = ?1",
+        params![task],
+        |r| r.get(0),
+    )?;
+    design_doc.then(|| parse(body)).transpose()
+}
+
+/// Stores the parse of the doc revision `doc_id`, in the transaction that stores the revision.
+pub fn record_doc(conn: &Connection, task: i64, doc_id: i64, sha: &str, p: &Parsed) -> Result<()> {
+    insert_design(
+        conn,
+        &NewDesign {
+            origin: "doc",
+            task,
+            doc_id: Some(doc_id),
+            source: None,
+            goal: &p.goal,
+            sections: p.sections(),
+            sha,
+            items: &p.items,
+        },
+    )?;
+    Ok(())
+}
+
+/// For a doc writer's spec: `None` for an ordinary doc, else the design it replaces, if any.
+pub fn writer_info(conn: &Connection, task: i64) -> Result<Option<Option<String>>> {
+    let (design_doc, revises): (bool, Option<i64>) = conn.query_row(
+        "SELECT design_doc, revises_task_id FROM task WHERE id = ?1",
+        params![task],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(design_doc.then(|| revises.map(|r| format!("T-{r}"))))
+}
+
+// ---- reading designs ----------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct DesignRow {
+    pub id: i64,
+    pub origin: String,
+    pub task_id: i64,
+    pub source: Option<String>,
+    pub goal: String,
+    pub sha256: String,
+    /// The doc revision, for a design doc.
+    pub revision: Option<i64>,
+    pub approved: bool,
+}
+
+const DESIGN_COLS: &str = "d.id, d.origin, d.task_id, d.source, d.goal, d.sha256, doc.revision,
+    EXISTS (SELECT 1 FROM doc_decision x WHERE x.doc_id = d.doc_id AND x.decision = 'approved')";
+
+fn design_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<DesignRow> {
+    Ok(DesignRow {
+        id: r.get(0)?,
+        origin: r.get(1)?,
+        task_id: r.get(2)?,
+        source: r.get(3)?,
+        goal: r.get(4)?,
+        sha256: r.get(5)?,
+        revision: r.get(6)?,
+        approved: r.get(7)?,
+    })
+}
+
+fn design_by_id(conn: &Connection, id: i64) -> Result<DesignRow> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT {DESIGN_COLS} FROM design d LEFT JOIN doc ON doc.id = d.doc_id WHERE d.id = ?1"
+        ),
+        params![id],
+        design_from,
+    )?)
+}
+
+/// The design doc task's approved revision. Approval closes a doc task, so there is at most one.
+fn approved_design(conn: &Connection, task: i64) -> Result<Option<DesignRow>> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {DESIGN_COLS} FROM design d JOIN doc ON doc.id = d.doc_id
+                 WHERE d.task_id = ?1 AND d.origin = 'doc'
+                   AND EXISTS (SELECT 1 FROM doc_decision x
+                               WHERE x.doc_id = d.doc_id AND x.decision = 'approved')
+                 ORDER BY d.id DESC LIMIT 1"
+            ),
+            params![task],
+            design_from,
+        )
+        .optional()?)
+}
+
+/// The latest design a doc task submitted, approved or not.
+fn latest_design(conn: &Connection, task: i64) -> Result<Option<DesignRow>> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {DESIGN_COLS} FROM design d LEFT JOIN doc ON doc.id = d.doc_id
+                 WHERE d.task_id = ?1 ORDER BY d.id DESC LIMIT 1"
+            ),
+            params![task],
+            design_from,
+        )
+        .optional()?)
+}
+
+fn items_of(conn: &Connection, design: i64) -> Result<Vec<(i64, String)>> {
+    Ok(conn
+        .prepare("SELECT n, text FROM design_item WHERE design_id = ?1 ORDER BY n")?
+        .query_map(params![design], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn closed_kind(conn: &Connection, task: i64) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT kind FROM task_event WHERE task_id = ?1 AND kind IN ('done', 'canceled')
+             ORDER BY id DESC LIMIT 1",
+            params![task],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Tasks that revise `task` and were not canceled, oldest first.
+fn children(conn: &Connection, task: i64) -> Result<Vec<i64>> {
+    let all: Vec<i64> = conn
+        .prepare("SELECT id FROM task WHERE revises_task_id = ?1 ORDER BY id")?
+        .query_map(params![task], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut live = Vec::new();
+    for c in all {
+        if closed_kind(conn, c)?.as_deref() != Some("canceled") {
+            live.push(c);
+        }
+    }
+    Ok(live)
+}
+
+/// The newest approved design that replaces `task`, if any.
+fn replacement(conn: &Connection, task: i64) -> Result<Option<i64>> {
+    let mut found = None;
+    let mut cur = task;
+    loop {
+        let mut next = None;
+        for c in children(conn, cur)? {
+            if approved_design(conn, c)?.is_some() {
+                next = Some(c);
+                break;
+            }
+        }
+        match next {
+            Some(c) => {
+                found = Some(c);
+                cur = c;
+            }
+            None => return Ok(found),
+        }
+    }
+}
+
+/// The chain `task` belongs to, oldest first: designs that replace one another, canceled
+/// revisions left out.
+fn chain(conn: &Connection, task: i64) -> Result<Vec<i64>> {
+    let mut root = task;
+    while let Some(up) = conn
+        .query_row(
+            "SELECT revises_task_id FROM task WHERE id = ?1",
+            params![root],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+        .flatten()
+    {
+        root = up;
+    }
+    let mut out = vec![root];
+    while let Some(next) = children(conn, *out.last().expect("non-empty"))?.first() {
+        out.push(*next);
+    }
+    Ok(out)
+}
+
+/// One task linked to a design of a chain.
+#[derive(Debug, Clone, Serialize)]
+pub struct LinkedTask {
+    pub task: String,
+    pub title: String,
+    pub kind: String,
+    pub status: String,
+    /// The design task and revision it was linked to.
+    pub design: String,
+    pub revision: Option<i64>,
+    pub covers: Vec<i64>,
+    /// A newer approved revision of its design exists.
+    pub outdated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ItemCover {
+    pub n: i64,
+    pub text: String,
+    /// Tasks that cover it, canceled ones left out.
+    pub covered_by: Vec<String>,
+}
+
+fn linked_tasks(conn: &Connection, design: &DesignRow) -> Result<Vec<(LinkedTask, bool)>> {
+    let links: Vec<(i64, i64)> = conn
+        .prepare("SELECT id, task_id FROM design_link WHERE design_id = ?1 ORDER BY id")?
+        .query_map(params![design.id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for (link, task) in links {
+        let covers: Vec<i64> = conn
+            .prepare("SELECT n FROM design_link_item WHERE link_id = ?1 ORDER BY n")?
+            .query_map(params![link], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let (title, kind): (String, String) = conn.query_row(
+            "SELECT title, kind FROM task WHERE id = ?1",
+            params![task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let st = crate::status::task_status(conn, task)?;
+        let outdated = design.origin == "doc" && replacement(conn, design.task_id)?.is_some();
+        out.push((
+            LinkedTask {
+                task: format!("T-{task}"),
+                title,
+                kind,
+                status: st.as_str().to_owned(),
+                design: format!("T-{}", design.task_id),
+                revision: design.revision,
+                covers,
+                outdated,
+            },
+            st == crate::status::Status::Canceled,
+        ));
+    }
+    Ok(out)
+}
+
+/// The items of the approved design of `head` with the tasks that cover each, and every task
+/// linked to `head` or to an older design of its chain. A canceled task covers nothing; a task
+/// on an older design covers an item only when the item's text is the same apart from
+/// whitespace.
+pub fn coverage(conn: &Connection, head: i64) -> Result<(Vec<ItemCover>, Vec<LinkedTask>)> {
+    let Some(design) = approved_design(conn, head)? else {
+        let items = match latest_design(conn, head)? {
+            Some(d) => items_of(conn, d.id)?,
+            None => Vec::new(),
+        };
+        let items = items
+            .into_iter()
+            .map(|(n, text)| ItemCover {
+                n,
+                text,
+                covered_by: Vec::new(),
+            })
+            .collect();
+        return Ok((items, Vec::new()));
+    };
+    let mut items: Vec<ItemCover> = items_of(conn, design.id)?
+        .into_iter()
+        .map(|(n, text)| ItemCover {
+            n,
+            text,
+            covered_by: Vec::new(),
+        })
+        .collect();
+    let mut tasks = Vec::new();
+    for entry in chain(conn, head)? {
+        let Some(d) = approved_design(conn, entry)? else {
+            continue;
+        };
+        let old_items = items_of(conn, d.id)?;
+        for (lt, canceled) in linked_tasks(conn, &d)? {
+            if !canceled {
+                for n in &lt.covers {
+                    let text = old_items
+                        .iter()
+                        .find(|(m, _)| m == n)
+                        .map(|(_, t)| collapse_ws(t));
+                    for item in &mut items {
+                        let same = if entry == head {
+                            item.n == *n
+                        } else {
+                            text.as_deref() == Some(collapse_ws(&item.text).as_str())
+                        };
+                        if same && !item.covered_by.contains(&lt.task) {
+                            item.covered_by.push(lt.task.clone());
+                        }
+                    }
+                }
+            }
+            tasks.push(lt);
+        }
+        if entry == head {
+            break;
+        }
+    }
+    Ok((items, tasks))
+}
+
+// ---- a task's design ----------------------------------------------------------------------
+
+/// The newer approved design that replaces the one a task is linked to.
+#[derive(Debug, Clone, Serialize)]
+pub struct Newer {
+    pub design: String,
+    pub revision: Option<i64>,
+    pub sha256: String,
+}
+
+/// A task's link, for `sr task show`.
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskDesign {
+    /// `doc` or `request`.
+    pub origin: String,
+    /// The design doc task, or the task itself for a request.
+    pub design: String,
+    pub revision: Option<i64>,
+    pub sha256: String,
+    pub approval: String,
+    pub goal: String,
+    /// The user's own words, for a request.
+    pub request: Option<String>,
+    pub covers: Vec<i64>,
+    pub items: Vec<TaskItem>,
+    pub outdated: bool,
+    pub newer: Option<Newer>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskItem {
+    pub n: i64,
+    pub text: String,
+    pub covered: bool,
+}
+
+/// A task's link in a row of `sr task list`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DesignRef {
+    pub design: String,
+    pub origin: String,
+    pub revision: Option<i64>,
+    pub sha256: String,
+    pub outdated: bool,
+    pub newer: Option<String>,
+}
+
+fn link_of(conn: &Connection, task: i64) -> Result<Option<(i64, DesignRow)>> {
+    let Some((link, design)) = conn
+        .query_row(
+            "SELECT id, design_id FROM design_link WHERE task_id = ?1 ORDER BY id DESC LIMIT 1",
+            params![task],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((link, design_by_id(conn, design)?)))
+}
+
+fn newer_of(conn: &Connection, d: &DesignRow) -> Result<Option<Newer>> {
+    if d.origin != "doc" {
+        return Ok(None);
+    }
+    let Some(t) = replacement(conn, d.task_id)? else {
+        return Ok(None);
+    };
+    let n = approved_design(conn, t)?.context("replacement lost its design")?;
+    Ok(Some(Newer {
+        design: format!("T-{t}"),
+        revision: n.revision,
+        sha256: n.sha256,
+    }))
+}
+
+fn approval_of(d: &DesignRow) -> &'static str {
+    if d.origin == "request" {
+        NOT_APPROVED
+    } else {
+        APPROVED
+    }
+}
+
+pub fn task_design(conn: &Connection, task: i64) -> Result<Option<TaskDesign>> {
+    let Some((link, d)) = link_of(conn, task)? else {
+        return Ok(None);
+    };
+    let covers: Vec<i64> = conn
+        .prepare("SELECT n FROM design_link_item WHERE link_id = ?1 ORDER BY n")?
+        .query_map(params![link], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let items = items_of(conn, d.id)?
+        .into_iter()
+        .map(|(n, text)| TaskItem {
+            covered: covers.contains(&n),
+            n,
+            text,
+        })
+        .collect();
+    let newer = newer_of(conn, &d)?;
+    Ok(Some(TaskDesign {
+        origin: d.origin.clone(),
+        design: format!("T-{}", d.task_id),
+        revision: d.revision,
+        sha256: d.sha256.clone(),
+        approval: approval_of(&d).to_owned(),
+        goal: d.goal.clone(),
+        request: d.source.clone(),
+        covers,
+        items,
+        outdated: newer.is_some(),
+        newer,
+    }))
+}
+
+pub fn design_ref(conn: &Connection, task: i64) -> Result<Option<DesignRef>> {
+    let Some((_, d)) = link_of(conn, task)? else {
+        return Ok(None);
+    };
+    let newer = newer_of(conn, &d)?;
+    Ok(Some(DesignRef {
+        design: format!("T-{}", d.task_id),
+        origin: d.origin,
+        revision: d.revision,
+        sha256: d.sha256,
+        outdated: newer.is_some(),
+        newer: newer.map(|n| n.design),
+    }))
+}
+
+impl TaskDesign {
+    /// The lines `sr task show` prints; the request's own words only when `full`.
+    pub fn lines(&self, full: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        let at = match (&self.origin[..], self.revision) {
+            ("doc", Some(r)) => format!("{} r{r} sha256 {}", self.design, short(&self.sha256)),
+            _ => format!("request sha256 {}", short(&self.sha256)),
+        };
+        out.push(format!("design     {at} ({})", self.approval));
+        out.push(format!("goal       {}", escape(&self.goal)));
+        if let Some(n) = &self.newer {
+            out.push(format!(
+                "newer      {} r{} sha256 {} replaces this design; this task is on the old one",
+                n.design,
+                n.revision.unwrap_or(0),
+                short(&n.sha256)
+            ));
+        }
+        if self.origin == "request" {
+            out.push("covers     every item of the request".into());
+        } else {
+            out.push(format!("covers     items {}", join_numbers(&self.covers)));
+        }
+        for i in &self.items {
+            let mark = if i.covered { "*" } else { " " };
+            out.push(format!("  {mark}{}. {}", i.n, escape(&i.text)));
+        }
+        if full && let Some(r) = &self.request {
+            out.push("the user's words:".into());
+            for l in escape(r.trim_end()).lines() {
+                out.push(format!("  | {l}"));
+            }
+        }
+        out
+    }
+}
+
+/// What a design doc task shows: the chain it is in.
+#[derive(Debug, Clone, Serialize)]
+pub struct DesignDocView {
+    pub revises: Option<String>,
+    pub replaced_by: Option<String>,
+    pub approved_revision: Option<i64>,
+    pub sha256: Option<String>,
+}
+
+pub fn design_doc_view(conn: &Connection, task: i64) -> Result<Option<DesignDocView>> {
+    let Some((true, _)) = task_facts(conn, task)? else {
+        return Ok(None);
+    };
+    let revises: Option<i64> = conn.query_row(
+        "SELECT revises_task_id FROM task WHERE id = ?1",
+        params![task],
+        |r| r.get(0),
+    )?;
+    let approved = approved_design(conn, task)?;
+    Ok(Some(DesignDocView {
+        revises: revises.map(|r| format!("T-{r}")),
+        replaced_by: replacement(conn, task)?.map(|r| format!("T-{r}")),
+        approved_revision: approved.as_ref().and_then(|d| d.revision),
+        sha256: approved.map(|d| d.sha256),
+    }))
+}
+
+// ---- sr design list | show ----------------------------------------------------------------
+
+#[derive(Serialize)]
+struct ChainEntry {
+    task: String,
+    version: usize,
+    status: String,
+    revision: Option<i64>,
+    sha256: Option<String>,
+}
+
+#[derive(Serialize)]
+struct DesignShow {
+    task: String,
+    title: String,
+    origin: String,
+    status: String,
+    revision: Option<i64>,
+    sha256: Option<String>,
+    approval: String,
+    goal: Option<String>,
+    request: Option<String>,
+    chain: Vec<ChainEntry>,
+    replaced_by: Option<String>,
+    items: Vec<ItemCover>,
+    tasks: Vec<LinkedTask>,
+    uncovered: Vec<i64>,
+}
+
+fn show_view(conn: &Connection, id: i64) -> Result<DesignShow> {
+    let (title, kind, design_doc): (String, String, bool) = conn.query_row(
+        "SELECT title, kind, design_doc FROM task WHERE id = ?1",
+        params![id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let status = crate::status::task_status(conn, id)?.as_str().to_owned();
+    if design_doc {
+        let chain_ids = chain(conn, id)?;
+        let mut chain_view = Vec::new();
+        for (i, t) in chain_ids.iter().enumerate() {
+            let a = approved_design(conn, *t)?;
+            chain_view.push(ChainEntry {
+                task: format!("T-{t}"),
+                version: i + 1,
+                status: crate::status::task_status(conn, *t)?.as_str().to_owned(),
+                revision: a.as_ref().and_then(|d| d.revision),
+                sha256: a.map(|d| d.sha256),
+            });
+        }
+        let approved = approved_design(conn, id)?;
+        let latest = approved.clone().or(latest_design(conn, id)?);
+        let (items, tasks) = coverage(conn, id)?;
+        let uncovered = if approved.is_some() {
+            items
+                .iter()
+                .filter(|i| i.covered_by.is_empty())
+                .map(|i| i.n)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        return Ok(DesignShow {
+            task: format!("T-{id}"),
+            title,
+            origin: "doc".into(),
+            status,
+            revision: approved.as_ref().and_then(|d| d.revision),
+            sha256: approved.as_ref().map(|d| d.sha256.clone()),
+            approval: if approved.is_some() {
+                APPROVED.into()
+            } else {
+                "not approved yet".into()
+            },
+            goal: latest.map(|d| d.goal),
+            request: None,
+            chain: chain_view,
+            replaced_by: replacement(conn, id)?.map(|t| format!("T-{t}")),
+            items,
+            tasks,
+            uncovered,
+        });
+    }
+    let Some((_, d)) = link_of(conn, id)?.filter(|(_, d)| d.origin == "request") else {
+        bail!(
+            "T-{id} is a {kind} task with no request design; `sr design show` takes a design doc \
+             task or a task added with --request"
+        );
+    };
+    let items: Vec<ItemCover> = items_of(conn, d.id)?
+        .into_iter()
+        .map(|(n, text)| ItemCover {
+            n,
+            text,
+            covered_by: vec![format!("T-{id}")],
+        })
+        .collect();
+    let lt = linked_tasks(conn, &d)?;
+    Ok(DesignShow {
+        task: format!("T-{id}"),
+        title,
+        origin: "request".into(),
+        status,
+        revision: None,
+        sha256: Some(d.sha256),
+        approval: NOT_APPROVED.into(),
+        goal: Some(d.goal),
+        request: d.source,
+        chain: Vec::new(),
+        replaced_by: None,
+        items,
+        tasks: lt.into_iter().map(|(t, _)| t).collect(),
+        uncovered: Vec::new(),
+    })
+}
+
+pub fn show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
+    ctx.sync(None);
+    let id = store::parse_task_id(task)?;
+    app::require_task(&ctx.conn, id)?;
+    let v = show_view(&ctx.conn, id)?;
+    if json {
+        outln!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    let at = match (&v.sha256, v.revision) {
+        (Some(s), Some(r)) => format!("r{r} sha256 {}", short(s)),
+        (Some(s), None) => format!("sha256 {}", short(s)),
+        _ => "no approved revision".into(),
+    };
+    outln!(
+        "{}  {}  [{}] {}",
+        v.task,
+        v.status,
+        v.origin,
+        escape(&v.title)
+    );
+    outln!("design     {at} ({})", v.approval);
+    if let Some(g) = &v.goal {
+        outln!("goal       {}", escape(g));
+    }
+    if let Some(t) = &v.replaced_by {
+        outln!("replaced   by {t}; link new tasks to it");
+    }
+    if v.chain.len() > 1 {
+        outln!("chain:");
+        for c in &v.chain {
+            let rev = c
+                .revision
+                .map_or_else(|| "not approved".to_owned(), |r| format!("r{r}"));
+            outln!("  v{} {} {} ({rev})", c.version, c.task, c.status);
+        }
+    }
+    outln!("done items:");
+    for i in &v.items {
+        let by = if i.covered_by.is_empty() {
+            "NOT COVERED".to_owned()
+        } else {
+            format!("covered by {}", i.covered_by.join(", "))
+        };
+        outln!("  {}. {}  [{by}]", i.n, escape(&i.text));
+    }
+    if v.tasks.is_empty() {
+        outln!("tasks: none");
+    } else {
+        outln!("tasks:");
+        for t in &v.tasks {
+            let old = if t.outdated { "  design:old" } else { "" };
+            outln!(
+                "  {:<6} {:<12} {:<6} covers {} of {}{}{old}  {}",
+                t.task,
+                t.status,
+                t.kind,
+                join_numbers(&t.covers),
+                t.design,
+                t.revision.map_or_else(String::new, |r| format!(" r{r}")),
+                escape(&t.title)
+            );
+        }
+    }
+    if v.sha256.is_some() && v.origin == "doc" {
+        if v.uncovered.is_empty() {
+            outln!("uncovered: none");
+        } else {
+            outln!("uncovered: items {}", join_numbers(&v.uncovered));
+        }
+    }
+    if let Some(r) = &v.request {
+        outln!("the user's words:");
+        for l in escape(r.trim_end()).lines() {
+            outln!("  | {l}");
+        }
+    }
+    Ok(())
+}
+
+pub fn list(ctx: &mut Ctx, all: bool, json: bool, workspace: Option<&str>) -> Result<()> {
+    ctx.sync(None);
+    let ws = if all {
+        None
+    } else {
+        Some(app::resolve_workspace(&ctx.conn, workspace)?)
+    };
+    let ids: Vec<i64> = ctx
+        .conn
+        .prepare(
+            "SELECT id FROM task WHERE design_doc = 1 AND (?1 IS NULL OR workspace_id = ?1)
+             ORDER BY id",
+        )?
+        .query_map(params![ws], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut views = Vec::new();
+    for id in ids {
+        views.push(show_view(&ctx.conn, id)?);
+    }
+    if json {
+        outln!("{}", serde_json::to_string_pretty(&views)?);
+        return Ok(());
+    }
+    if views.is_empty() {
+        outln!("no designs; `sr task add --kind doc --design-doc` makes one");
+        return Ok(());
+    }
+    outln!(
+        "{:<6} {:<12} {:<22} {:<6} {:<10} TITLE",
+        "ID",
+        "STATUS",
+        "REVISION",
+        "TASKS",
+        "UNCOVERED"
+    );
+    for v in views {
+        let rev = match (&v.sha256, v.revision) {
+            (Some(s), Some(r)) => format!("r{r} {}", short(s)),
+            _ => "-".into(),
+        };
+        let live = v.tasks.iter().filter(|t| t.status != "canceled").count();
+        let uncovered = if v.sha256.is_some() {
+            v.uncovered.len().to_string()
+        } else {
+            "-".into()
+        };
+        let by = v
+            .replaced_by
+            .as_ref()
+            .map_or_else(String::new, |t| format!("  replaced by {t}"));
+        outln!(
+            "{:<6} {:<12} {:<22} {:<6} {:<10} {}{by}",
+            v.task,
+            v.status,
+            rev,
+            live,
+            uncovered,
+            escape(&v.title)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const APPROVED_DESIGN: &str = "# Design: fewer interrupts\n\n**Goal:** you approve the \
+        design and check results.\n\n## Key decisions\n- **Design record:** goal and items.\n\n\
+        ## What must not change\n- Pushes still need your yes.\n\n## Build order\n1. Records.\n\
+        2. Approval.\n\n## Done means\n1. A task with a passing plan review reaches its check.\n\
+        2. Tests cover each rule.\n3. A plan that contradicts the design is not approved.\n\n\
+        ## Risks\n- An agent can miss it.\n";
+
+    fn refused(body: &str) -> String {
+        format!("{:#}", parse(body).unwrap_err())
+    }
+
+    #[test]
+    fn the_approved_design_shape_parses() {
+        let p = parse(APPROVED_DESIGN).unwrap();
+        assert_eq!(p.goal, "you approve the design and check results.");
+        assert_eq!(p.items.len(), 3);
+        assert_eq!(p.items[1], "Tests cover each rule.");
+        assert!(p.key_decisions.contains("Design record"));
+        assert!(p.must_not_change.contains("Pushes"));
+    }
+
+    #[test]
+    fn a_goal_heading_and_done_alone_are_accepted() {
+        let body = "## Goal\n\nShip it\nsafely.\n\n## Key decisions\nA\n\n### Sub\nmore\n\n\
+            ## What must not change\nB\n\n## Done\n1) one\n2) two\n   continued\n";
+        let p = parse(body).unwrap();
+        assert_eq!(p.goal, "Ship it safely.");
+        assert_eq!(p.items, ["one", "two continued"]);
+        assert!(
+            p.key_decisions.contains("### Sub"),
+            "a subsection stays in it"
+        );
+    }
+
+    #[test]
+    fn every_missing_part_is_named() {
+        let e = refused("# A doc\n\nSome prose.\n");
+        for want in [
+            "no goal",
+            "Key decisions",
+            "What must not change",
+            "Done means",
+        ] {
+            assert!(e.contains(want), "{want}: {e}");
+        }
+        let e = refused(&APPROVED_DESIGN.replace(
+            "## Key decisions\n- **Design record:** goal and items.\n",
+            "## Key decisions\n",
+        ));
+        assert!(e.contains("`Key decisions` section is empty"), "{e}");
+    }
+
+    #[test]
+    fn done_items_need_numbers_without_gaps_or_repeats() {
+        let with = |done: &str| {
+            APPROVED_DESIGN
+                .split("## Done means")
+                .next()
+                .unwrap()
+                .to_owned()
+                + "## Done means\n"
+                + done
+        };
+        assert!(refused(&with("1. a\n3. c\n")).contains("item 2 is numbered 3"));
+        assert!(refused(&with("1. a\n1. b\n")).contains("item 2 is numbered 1"));
+        assert!(refused(&with("2. a\n")).contains("item 1 is numbered 2"));
+        assert!(refused(&with("- a\n- b\n")).contains("bullets"));
+        assert!(refused(&with("Nothing here\n")).contains("no numbered items"));
+        assert!(refused(&with("1.\n2. b\n")).contains("item 1 is empty"));
+    }
+
+    #[test]
+    fn headings_inside_code_fences_are_ignored() {
+        let body = "**Goal:** g\n\n```\n## Key decisions\nfake\n```\n## What must not change\nx\n\
+            ## Done means\n1. a\n";
+        let e = refused(body);
+        assert!(e.contains("no `Key decisions` section"), "{e}");
+        let fenced_items = APPROVED_DESIGN.replace(
+            "3. A plan that contradicts the design is not approved.\n",
+            "```\n3. not an item\n```\n3. A plan that contradicts the design is not approved.\n",
+        );
+        assert_eq!(parse(&fenced_items).unwrap().items.len(), 3);
+    }
+
+    #[test]
+    fn fenced_text_under_an_item_stays_in_the_item() {
+        let with = |cmd: &str| {
+            let head = APPROVED_DESIGN.split("## Done means").next().unwrap();
+            format!(
+                "{head}## Done means\n1. Running this prints ok:\n   ```\n   {cmd}\n   ## not a heading\n   2. not an item\n   ```\n2. two\n"
+            )
+        };
+        let old = parse(&with("sr x --old")).unwrap();
+        assert_eq!(old.items.len(), 2);
+        assert!(old.items[0].contains("sr x --old"), "{:?}", old.items);
+        assert!(old.items[0].contains("## not a heading"));
+        assert_ne!(old.items, parse(&with("sr x --new")).unwrap().items);
+    }
+
+    #[test]
+    fn an_unindented_fence_after_an_item_stays_in_the_item() {
+        for (gap, after, want) in [
+            ("", "", "run sr x --old"),
+            ("\n", "", "run sr x --old"),
+            ("", "and see ok\n", "run sr x --old and see ok"),
+        ] {
+            let body = format!("1. run\n{gap}```\nsr x --old\n```\n{after}2. two\n");
+            let mut problems = Vec::new();
+            let items = parse_items(&body.lines().collect::<Vec<_>>(), &mut problems);
+            assert!(problems.is_empty(), "{problems:?}");
+            assert_eq!(items, [want, "two"], "{body:?}");
+        }
+    }
+
+    #[test]
+    fn a_changed_fenced_command_leaves_the_item_uncovered() {
+        let s = Seed::new();
+        let design = |cmd: &str, revises: Option<i64>| {
+            let body = format!("1. Running this prints ok:\n   ```\n   {cmd}\n   ```\n");
+            let item = parse_items(&body.lines().collect::<Vec<_>>(), &mut Vec::new());
+            let refs: Vec<&str> = item.iter().map(String::as_str).collect();
+            s.design(revises, &refs)
+        };
+        let old = design("sr x --old", None);
+        let a = s.build(old, &[1]);
+        let new = design("sr x --new", Some(old));
+        let (items, _) = coverage(&s.conn, new).unwrap();
+        assert!(items[0].covered_by.is_empty(), "{items:?}");
+        let same = design("sr x --old", Some(new));
+        let (items, _) = coverage(&s.conn, same).unwrap();
+        assert_eq!(items[0].covered_by.len(), 1, "{items:?} {a}");
+    }
+
+    #[test]
+    fn crlf_and_limits_are_handled() {
+        let crlf = APPROVED_DESIGN.replace('\n', "\r\n");
+        assert_eq!(parse(&crlf).unwrap(), parse(APPROVED_DESIGN).unwrap());
+        let long = "x".repeat(MAX_TEXT_CHARS + 1);
+        let body = APPROVED_DESIGN.replace("2. Tests cover each rule.", &format!("2. {long}"));
+        assert!(refused(&body).contains("done item 2 is 2001 characters"));
+        let many: String = (1..=MAX_ITEMS + 1)
+            .map(|n| format!("{n}. item\n"))
+            .collect();
+        let body = APPROVED_DESIGN
+            .split("## Done means")
+            .next()
+            .unwrap()
+            .to_owned()
+            + "## Done means\n"
+            + &many;
+        assert!(refused(&body).contains("limit is 50"));
+        let body = APPROVED_DESIGN.replace("you approve the design", &long);
+        assert!(refused(&body).contains("the goal is 2020 characters"));
+    }
+
+    #[test]
+    fn a_repeated_section_is_refused() {
+        let body = format!("{APPROVED_DESIGN}\n## Key decisions\nagain\n");
+        assert!(refused(&body).contains("2 `Key decisions` sections"));
+    }
+
+    #[test]
+    fn a_request_is_checked_and_briefed() {
+        let r = Request::new(
+            "Please\nfix the parser.\n",
+            " Fix   the parser ",
+            &["It parses".into(), " Tests pass ".into()],
+        )
+        .unwrap();
+        assert_eq!(r.goal, "Fix the parser");
+        let brief = r.brief("");
+        assert!(brief.starts_with("## The user's request (verbatim)\n\nPlease\nfix the parser.\n\n## Goal\n\nFix the parser\n\n## Done items\n\n1. It parses\n2. Tests pass\n"));
+        assert!(!brief.contains("Coordinator's notes"));
+        assert!(
+            r.brief("Look at x.rs")
+                .ends_with("## Coordinator's notes\n\nLook at x.rs\n")
+        );
+        for (text, goal, done, want) in [
+            ("", "g", vec!["a".to_owned()], "request is empty"),
+            ("t", " ", vec!["a".to_owned()], "--goal is empty"),
+            ("t", "g", vec![], "at least one --done"),
+            ("t", "g", vec![" ".to_owned()], "--done item 1 is empty"),
+            ("t\0", "g", vec!["a".to_owned()], "NUL"),
+        ] {
+            let e = Request::new(text, goal, &done).unwrap_err().to_string();
+            assert!(e.contains(want), "{want}: {e}");
+        }
+        let big = "a".repeat(MAX_REQUEST_BYTES + 1);
+        assert!(Request::new(&big, "g", &["a".to_owned()]).is_err());
+        assert_ne!(
+            r.sha256(),
+            Request::new("other", "g", &["a".to_owned()])
+                .unwrap()
+                .sha256()
+        );
+    }
+
+    #[test]
+    fn printed_text_has_its_control_characters_escaped() {
+        assert_eq!(
+            escape("a\u{1b}[2Jb\r\nc\td\u{202e}"),
+            "a\\u{001b}[2Jb\\u{000d}\nc\td\\u{202e}"
+        );
+        assert_eq!(escape("plain ünï"), "plain ünï");
+    }
+
+    #[test]
+    fn add_flags_are_checked_before_the_database() {
+        let none = AddDesign::default();
+        let e = plan_add("build", &none, "b").err().unwrap().to_string();
+        assert!(e.contains("--design") && e.contains("--request"), "{e}");
+        assert!(plan_add("misc", &none, "b").is_ok());
+        let covers = [1];
+        let link = AddDesign {
+            design: Some("T-5"),
+            covers: &covers,
+            ..Default::default()
+        };
+        assert!(
+            plan_add("build", &link, "")
+                .unwrap_err()
+                .to_string()
+                .contains("needs a brief")
+        );
+        assert!(plan_add("misc", &link, "b").is_err());
+        assert!(plan_add("build", &link, "b").is_ok());
+        let both = AddDesign {
+            request: Some("r"),
+            goal: Some("g"),
+            done: &["a".to_owned()],
+            design: Some("T-5"),
+            covers: &covers,
+            ..Default::default()
+        };
+        assert!(
+            plan_add("build", &both, "b")
+                .unwrap_err()
+                .to_string()
+                .contains("cannot be combined")
+        );
+        let revises = AddDesign {
+            revises: Some("T-5"),
+            ..Default::default()
+        };
+        assert!(
+            plan_add("doc", &revises, "")
+                .unwrap_err()
+                .to_string()
+                .contains("--design-doc")
+        );
+        let doc = AddDesign {
+            design_doc: true,
+            ..Default::default()
+        };
+        assert!(plan_add("build", &doc, "").is_err());
+        assert!(plan_add("doc", &doc, "").is_ok());
+    }
+
+    /// A repo with one workspace, design doc tasks and build tasks, for the coverage tests.
+    struct Seed {
+        conn: Connection,
+    }
+
+    impl Seed {
+        fn new() -> Self {
+            let conn = crate::db::open_memory().unwrap();
+            conn.execute_batch(
+                "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
+                 INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');",
+            )
+            .unwrap();
+            Seed { conn }
+        }
+
+        fn task(&self, kind: &str, doc: bool, revises: Option<i64>) -> i64 {
+            self.conn
+                .execute(
+                    "INSERT INTO task(workspace_id, title, kind, design_doc, revises_task_id)
+                     VALUES (1, 't', ?1, ?2, ?3)",
+                    params![kind, doc, revises],
+                )
+                .unwrap();
+            self.conn.last_insert_rowid()
+        }
+
+        fn event(&self, task: i64, kind: &str) -> i64 {
+            store::add_event(&self.conn, task, None, kind, "test", None, None).unwrap()
+        }
+
+        /// A design doc task with one approved revision of `items`.
+        fn design(&self, revises: Option<i64>, items: &[&str]) -> i64 {
+            let t = self.task("doc", true, revises);
+            let ev = self.event(t, "doc_submitted");
+            self.conn
+                .execute(
+                    "INSERT INTO doc(task_id, revision, body, sha256, event_id)
+                     VALUES (?1, 1, 'b', ?2, ?3)",
+                    params![t, format!("{t:064x}"), ev],
+                )
+                .unwrap();
+            let doc = self.conn.last_insert_rowid();
+            let items: Vec<String> = items.iter().map(|s| (*s).to_owned()).collect();
+            record_doc(
+                &self.conn,
+                t,
+                doc,
+                &format!("{t:064x}"),
+                &Parsed {
+                    goal: "g".into(),
+                    key_decisions: "k".into(),
+                    must_not_change: "m".into(),
+                    items,
+                },
+            )
+            .unwrap();
+            self.approve(t, doc);
+            t
+        }
+
+        fn approve(&self, task: i64, doc: i64) {
+            let ev = self.event(task, "doc_approved");
+            self.conn
+                .execute(
+                    "INSERT INTO doc_decision(doc_id, decision, actor, event_id)
+                     VALUES (?1, 'approved', 'coordinator', ?2)",
+                    params![doc, ev],
+                )
+                .unwrap();
+            self.event(task, "done");
+        }
+
+        fn build(&self, design: i64, covers: &[i64]) -> i64 {
+            let t = self.task("build", false, None);
+            let d = approved_design(&self.conn, design).unwrap().unwrap();
+            let ev = self.event(t, "design_linked");
+            insert_link(&self.conn, t, d.id, covers, ev).unwrap();
+            t
+        }
+    }
+
+    #[test]
+    fn coverage_lists_the_items_no_task_covers() {
+        let s = Seed::new();
+        let d = s.design(None, &["one", "two", "three"]);
+        let a = s.build(d, &[1, 3]);
+        let (items, tasks) = coverage(&s.conn, d).unwrap();
+        assert_eq!(items[0].covered_by, [format!("T-{a}")]);
+        assert!(items[1].covered_by.is_empty());
+        assert_eq!(items[2].covered_by, [format!("T-{a}")]);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].covers, [1, 3]);
+    }
+
+    #[test]
+    fn a_canceled_task_covers_nothing() {
+        let s = Seed::new();
+        let d = s.design(None, &["one", "two"]);
+        let a = s.build(d, &[1, 2]);
+        s.event(a, "canceled");
+        let (items, tasks) = coverage(&s.conn, d).unwrap();
+        assert!(items.iter().all(|i| i.covered_by.is_empty()));
+        assert_eq!(tasks[0].status, "canceled");
+    }
+
+    #[test]
+    fn a_task_on_an_older_revision_covers_only_an_identical_item() {
+        let s = Seed::new();
+        let old = s.design(None, &["alpha", "beta", "gamma"]);
+        let a = s.build(old, &[1, 2]);
+        let new = s.design(Some(old), &["Alpha", "beta  ", "delta", "gamma"]);
+        let (items, tasks) = coverage(&s.conn, new).unwrap();
+        // Whitespace differences count as identical; a changed case or a new item does not.
+        assert!(items[0].covered_by.is_empty(), "case changed");
+        assert_eq!(items[1].covered_by, [format!("T-{a}")]);
+        assert!(items[2].covered_by.is_empty());
+        assert!(tasks[0].outdated, "the old link is shown as outdated");
+        assert_eq!(
+            task_design(&s.conn, a)
+                .unwrap()
+                .unwrap()
+                .newer
+                .unwrap()
+                .design,
+            format!("T-{new}")
+        );
+        let r = design_ref(&s.conn, a).unwrap().unwrap();
+        assert!(r.outdated);
+        assert_eq!(r.newer, Some(format!("T-{new}")));
+    }
+
+    #[test]
+    fn a_link_resolves_only_to_the_newest_approved_design() {
+        let s = Seed::new();
+        let old = s.design(None, &["one"]);
+        let new = s.design(Some(old), &["one"]);
+        let e = resolve_link(&s.conn, 1, &format!("T-{old}"), &[1])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains(&format!("replaced by T-{new}")), "{e}");
+        let (d, covers) = resolve_link(&s.conn, 1, &format!("T-{new}"), &[1]).unwrap();
+        assert_eq!((d.task_id, covers), (new, vec![1]));
+        for (covers, want) in [
+            (vec![2], "no done item 2"),
+            (vec![0], "no done item 0"),
+            (vec![1, 1], "twice"),
+        ] {
+            let e = resolve_link(&s.conn, 1, &format!("T-{new}"), &covers)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(e.contains(want), "{e}");
+        }
+        let build = s.task("build", false, None);
+        let e = resolve_link(&s.conn, 1, &format!("T-{build}"), &[1])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("not a design doc"), "{e}");
+    }
+
+    #[test]
+    fn an_open_or_unapproved_design_cannot_be_linked_or_revised_twice() {
+        let s = Seed::new();
+        let open = s.task("doc", true, None);
+        let e = resolve_link(&s.conn, 1, &format!("T-{open}"), &[1])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("no approved revision"), "{e}");
+        let e = resolve_revises(&s.conn, 1, &format!("T-{open}"))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("no approved revision"), "{e}");
+        let d = s.design(None, &["one"]);
+        assert_eq!(resolve_revises(&s.conn, 1, &format!("T-{d}")).unwrap(), d);
+        let rev = s.task("doc", true, Some(d));
+        let e = resolve_revises(&s.conn, 1, &format!("T-{d}"))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains(&format!("T-{rev} is already revising")), "{e}");
+        s.event(rev, "canceled");
+        assert_eq!(resolve_revises(&s.conn, 1, &format!("T-{d}")).unwrap(), d);
+    }
+
+    #[test]
+    fn a_link_to_an_unapproved_revision_is_refused_by_the_database() {
+        let s = Seed::new();
+        let t = s.task("doc", true, None);
+        let ev = s.event(t, "doc_submitted");
+        s.conn
+            .execute(
+                "INSERT INTO doc(task_id, revision, body, sha256, event_id) VALUES (?1, 1, 'b', 'a', ?2)",
+                params![t, ev],
+            )
+            .unwrap();
+        let doc = s.conn.last_insert_rowid();
+        record_doc(
+            &s.conn,
+            t,
+            doc,
+            "a",
+            &Parsed {
+                goal: "g".into(),
+                key_decisions: "k".into(),
+                must_not_change: "m".into(),
+                items: vec!["one".into()],
+            },
+        )
+        .unwrap();
+        let build = s.task("build", false, None);
+        let ev = s.event(build, "design_linked");
+        let design = latest_design(&s.conn, t).unwrap().unwrap();
+        let err = insert_link(&s.conn, build, design.id, &[1], ev)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be approved"), "{err}");
+    }
+}

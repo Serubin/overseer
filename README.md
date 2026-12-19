@@ -166,23 +166,29 @@ can only use `merged`. To change the rule later without rerunning init:
 sr repo set --done-when merged
 sr repo set --gate "mise run check" --gate "cargo test --locked"   # the stack gate, in order
 sr repo set --clear-gate
-sr repo show                 # path, origin, base, done-when, gate, sync base; --json
+sr repo show                 # path, origin, base, done-when, gate, sync base, plan approval; --json
 sr repo set --sync-base on   # fast-forward the local base from origin; off by default
+sr repo set --plan-approval user   # tasks added from now on keep per-task plan approval
 ```
 
-At least one of `--done-when`, `--gate`, `--clear-gate` and `--sync-base` is required. `--gate` and
-`--clear-gate` are refused from a worker: the gate runs repo commands with your permissions (see
-[The gate](#the-gate)).
+At least one of `--done-when`, `--gate`, `--clear-gate`, `--sync-base` and `--plan-approval` is
+required. `--gate` and `--clear-gate` are refused from a worker: the gate runs repo commands with
+your permissions (see [The gate](#the-gate)). `--plan-approval auto|user` (default `auto`) is
+refused from a worker too; see [Designs](#designs).
 
 ### Add a task
 
 ```sh
-sr task add "Short imperative title" --kind build --brief-file brief.md
-sr task add "Short imperative title" --brief "One-paragraph brief"
+sr task add "Short imperative title" --kind build --design T-5 --covers 1,3 --brief-file brief.md
+sr task add "Short imperative title" --kind build --request-file request.md \
+    --goal "..." --done "..." --done "..."
+sr task add "Short imperative title" --brief "One-paragraph brief"      # a misc task
 ```
 
 It prints the new task id, `T-n`. `--kind` is `build`, `debug`, `misc` (default `misc`) or `doc`
-(see [Doc tasks](#doc-tasks); `--review` is for those only).
+(see [Doc tasks](#doc-tasks); `--review` is for those only). A build or debug task needs a
+design: `--design` and `--covers`, or the user's request (see [Designs](#designs)); without one
+the add is refused and the error names the flags.
 `--brief-file -` reads the brief from stdin. Write a brief a worker can finish without you:
 the goal, what done looks like, what not to touch, and whether to commit. The brief goes into
 the worker spec as untrusted data; the worker's fixed constraints come from
@@ -887,6 +893,53 @@ There is no review by default: spec review rounds were the worst thrash. `--revi
 the writer, and later reviews are re-reviews of the delta between revisions (`sr doc diff`),
 up to `pipeline.max_failed_rounds`. Once a revision passes, no more reviews run. Approving a
 `--review` task whose review has not passed needs `--skip-review`, which the event records.
+
+### Designs
+
+Every new build and debug task is judged against a design (D-34): an approved design doc, or the
+user's own request. This change links tasks to designs and shows what is covered; every plan still
+waits for the user until the later changes that read the link land.
+
+```sh
+sr task add "The design" --kind doc --design-doc --brief-file brief.md   # a design doc
+sr task add "The design, v2" --kind doc --design-doc --revises T-5 ...   # replaces T-5
+sr task add "Part one" --kind build --design T-5 --covers 1,3 --brief "..."
+sr task add "One-off" --kind build --request "Fix the typo in the header" \
+    --goal "The header has no typo" --done "The header reads correctly" --done "A test covers it"
+sr design list               # this workspace's design docs; --all, --json
+sr design show T-5           # revision, sha256, chain, linked tasks, uncovered items; --json
+```
+
+**Design doc.** `--design-doc` makes a doc task (see [Doc tasks](#doc-tasks)) whose every
+revision `sr doc submit` parses and refuses, naming what is missing, unless it has a goal (a
+`**Goal:**` line or a `Goal` heading), `Key decisions`, `What must not change` and `Done means`
+(or `Done`) with items numbered 1 to n and no gap or repeat. Other sections are allowed and
+headings inside code fences are ignored. It holds at most 50 items of 2,000 characters. Approval
+closes a doc task, so a changed design is a new doc task with `--revises T-n`; only the newest
+design of a chain can be revised, by one open task at a time.
+
+**Links.** `--design T-n --covers 1,3` pins the task to the approved revision, its sha256 and the
+items it covers, and needs a non-empty brief, because workers are not given the design itself
+yet. It is refused when the design is unapproved, canceled, replaced (the error names the
+replacement), not a design doc or in another repo, or when an item number is missing, repeated or
+unknown. A refused add leaves no task behind. Nothing moves a task to a newer revision: `sr task
+list` marks an open task on an older one `design:old`, and `sr task show` names the newer
+revision. A task from before designs prints `design: none (added before designs)`.
+
+**Requests.** `--request <text>` or `--request-file <path>` (`-` reads stdin), `--goal` and one or
+more `--done` store the user's own words, the goal and the items as the task's design. It is
+printed as `from the user's request, not approved by the user`, covers every item and starts
+without waiting for anyone. sr writes the brief the worker reads: the request verbatim, then the
+goal and the numbered items, then any `--brief` under `Coordinator's notes`. sr cannot prove the
+text is the user's wording, so `sr task show` prints it in full. The request is at most 64 KiB.
+
+`sr design show` lists each "done" item with the tasks that cover it and the items no task covers.
+A canceled task covers nothing; a task on an older revision covers an item of the newest only when
+its text is the same apart from whitespace. Design and request text is untrusted: it is printed
+with control characters escaped. Creating a link or a request, `--design-doc` and `repo set
+--plan-approval` are refused from a worker. `repo set --plan-approval auto|user` (default `auto`)
+is copied onto a build or debug task when it is added and cannot change after that; every task
+from before designs is `user`.
 
 ### The user's decisions in review
 

@@ -371,9 +371,16 @@ struct PlanFindings<'a> {
     findings_nonce: &'a str,
 }
 
+/// What a design doc's writer is told about the document it writes (D-34).
+pub struct DesignDocInfo<'a> {
+    /// The approved design (`T-n`) this document replaces.
+    pub revises: Option<&'a str>,
+}
+
 #[derive(Template)]
 #[template(path = "doc_writer.md", escape = "none")]
 struct DocWriter<'a> {
+    design: Option<&'a DesignDocInfo<'a>>,
     house_rules: Option<&'a str>,
     task_ref: &'a str,
     title: &'a str,
@@ -424,10 +431,15 @@ pub struct DocInfo<'a> {
 
 /// The doc writer's spec; `findings` (a failed review's blocking findings) is empty for a
 /// first or user-requested revision.
-pub fn render_doc_writer(t: &TaskInfo<'_>, findings: &str) -> Result<String> {
+pub fn render_doc_writer(
+    t: &TaskInfo<'_>,
+    findings: &str,
+    design: Option<&DesignDocInfo<'_>>,
+) -> Result<String> {
     let [brief_nonce, findings_nonce] = nonces::<2>(&[t.brief, findings])?;
     let title = one_line(t.title);
     Ok(DocWriter {
+        design,
         house_rules: t.house_rules,
         task_ref: t.task_ref,
         title: &title,
@@ -1741,7 +1753,7 @@ mod tests {
                 "adjudicator",
                 render_adjudicator(&t, &adjudicator_info(&p), &pin()).unwrap(),
             ),
-            ("doc_writer", render_doc_writer(&t, "f").unwrap()),
+            ("doc_writer", render_doc_writer(&t, "f", None).unwrap()),
             ("doc_reviewer", render_doc_reviewer(&t, &d, 1).unwrap()),
             (
                 "doc_re_reviewer",

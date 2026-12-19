@@ -78,6 +78,10 @@ enum Cmd {
     /// merged.
     #[command(subcommand)]
     Doc(DocCmd),
+    /// Designs: the approved design docs and user requests that build and debug tasks are
+    /// judged against, with the tasks linked to each and the "done" items no task covers.
+    #[command(subcommand)]
+    Design(DesignCmd),
     /// Reviewer workers: submit a review verdict.
     #[command(subcommand)]
     Review(ReviewCmd),
@@ -298,7 +302,7 @@ enum RepoCmd {
         clap::ArgGroup::new("setting")
             .required(true)
             .multiple(true)
-            .args(["done_when", "gate", "clear_gate", "sync_base"])
+            .args(["done_when", "gate", "clear_gate", "sync_base", "plan_approval"])
     ))]
     Set {
         /// When a task's work is done; pushed and pr need an origin remote.
@@ -316,6 +320,11 @@ enum RepoCmd {
         /// own, a diverged base, or a checked-out base with changes. Refused from a worker.
         #[arg(long, value_enum, value_name = "on|off")]
         sync_base: Option<OnOff>,
+        /// Who approves the plan of tasks added from now on (default auto): the user, or the
+        /// plan reviewer once that ships. Fixed when a task is added; every plan still waits
+        /// for the user for now. Refused from a worker.
+        #[arg(long, value_enum, value_name = "auto|user")]
+        plan_approval: Option<PlanApprovalArg>,
         /// Workspace path or Orca id [env: SR_WORKSPACE]
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
@@ -327,6 +336,23 @@ enum RepoCmd {
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PlanApprovalArg {
+    /// A plan that passes its review and the design check is approved by sr, not the user.
+    Auto,
+    /// Every plan waits for the user.
+    User,
+}
+
+impl PlanApprovalArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            PlanApprovalArg::Auto => "auto",
+            PlanApprovalArg::User => "user",
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -658,6 +684,29 @@ enum DecisionsCmd {
 }
 
 #[derive(Subcommand)]
+enum DesignCmd {
+    /// List the workspace's design docs with their approved revision, linked tasks and the
+    /// number of "done" items no task covers.
+    List {
+        /// Design docs of every workspace.
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
+    },
+    /// Show a design doc task (or a task added with --request): its revision and sha, the
+    /// chain of replacements, each "done" item with the tasks covering it, and the items no
+    /// task covers.
+    Show {
+        task: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum DocCmd {
     /// Worker: store a new revision of this task's doc (task from SR_TASK or the worktree) and
     /// mirror it to <data dir>/docs/<repo>/T-<n>-<slug>.md. Refused when the worktree carries
@@ -894,6 +943,33 @@ enum TaskCmd {
         /// Add the task as the top member of this existing stack (see `sr stack add`).
         #[arg(long, value_name = "NAME")]
         stack: Option<String>,
+        /// Doc tasks only: the document is a design (a goal, key decisions, what must not
+        /// change, and numbered "done" items), checked when it is submitted.
+        #[arg(long)]
+        design_doc: bool,
+        /// With --design-doc: the approved design (T-n) this one replaces.
+        #[arg(long, value_name = "TASK", requires = "design_doc")]
+        revises: Option<String>,
+        /// Build and debug tasks: the approved design doc (T-n) the task is judged against.
+        /// Needs --covers and a brief.
+        #[arg(long, value_name = "TASK", requires = "covers")]
+        design: Option<String>,
+        /// With --design: the numbers of the design's "done" items this task covers, e.g. 1,3.
+        #[arg(long, value_delimiter = ',', value_name = "N,...", requires = "design")]
+        covers: Vec<i64>,
+        /// Build and debug tasks: the user's request, in their words, as the design. Needs
+        /// --goal and --done. Refused from a worker.
+        #[arg(long, value_name = "TEXT", conflicts_with_all = ["request_file", "design"])]
+        request: Option<String>,
+        /// Like --request, read from a file, or `-` for stdin.
+        #[arg(long, value_name = "PATH", conflicts_with = "design")]
+        request_file: Option<PathBuf>,
+        /// With --request: the goal, in one or two sentences.
+        #[arg(long, value_name = "TEXT")]
+        goal: Option<String>,
+        /// With --request: one "done" item the result is checked against; repeat for each.
+        #[arg(long, value_name = "ITEM")]
+        done: Vec<String>,
         /// Workspace path or Orca id [env: SR_WORKSPACE]
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
@@ -1085,6 +1161,7 @@ impl Cmd {
                 | PlanCmd::RequestChanges { .. } => true,
                 PlanCmd::Status { .. } | PlanCmd::Show { .. } => false,
             },
+            Cmd::Design(_) => false,
             Cmd::Decisions(d) => !matches!(d, DecisionsCmd::Show { .. }),
             Cmd::Doc(d) => match d {
                 DocCmd::Submit { .. } | DocCmd::Approve { .. } | DocCmd::RequestChanges { .. } => {
@@ -1151,6 +1228,7 @@ fn run(cli: Cli) -> Result<()> {
                 gate,
                 clear_gate,
                 sync_base,
+                plan_approval,
                 workspace,
             } => app::repo_set(
                 &mut ctx,
@@ -1160,6 +1238,7 @@ fn run(cli: Cli) -> Result<()> {
                     gate,
                     clear_gate,
                     sync_base: sync_base.map(|s| matches!(s, OnOff::On)),
+                    plan_approval: plan_approval.map(PlanApprovalArg::as_str),
                 },
             ),
             RepoCmd::Show { json, workspace } => {
@@ -1175,8 +1254,30 @@ fn run(cli: Cli) -> Result<()> {
                 review,
                 local_bind,
                 stack,
+                design_doc,
+                revises,
+                design,
+                covers,
+                request,
+                request_file,
+                goal,
+                done,
                 workspace,
             } => {
+                if brief_file.as_deref().is_some_and(|p| p.as_os_str() == "-")
+                    && request_file
+                        .as_deref()
+                        .is_some_and(|p| p.as_os_str() == "-")
+                {
+                    anyhow::bail!(
+                        "--brief-file - and --request-file - both read stdin; use a file for one"
+                    );
+                }
+                let request = match (request, request_file) {
+                    (Some(r), _) => Some(r),
+                    (None, Some(p)) => Some(sr::design::read_request(&p)?),
+                    (None, None) => None,
+                };
                 let brief = app::read_brief(brief, brief_file)?;
                 app::task_add(
                     &mut ctx,
@@ -1188,6 +1289,15 @@ fn run(cli: Cli) -> Result<()> {
                         review,
                         local_bind,
                         stack: stack.as_deref(),
+                        design: sr::design::AddDesign {
+                            design_doc,
+                            revises: revises.as_deref(),
+                            design: design.as_deref(),
+                            covers: &covers,
+                            request: request.as_deref(),
+                            goal: goal.as_deref(),
+                            done: &done,
+                        },
                     },
                 )
             }
@@ -1488,6 +1598,14 @@ fn run(cli: Cli) -> Result<()> {
                 &reason,
                 confirm_workspace.as_deref(),
             ),
+        },
+        Cmd::Design(d) => match d {
+            DesignCmd::List {
+                all,
+                json,
+                workspace,
+            } => sr::design::list(&mut ctx, all, json, workspace.as_deref()),
+            DesignCmd::Show { task, json } => sr::design::show(&mut ctx, &task, json),
         },
         Cmd::Doc(d) => match d {
             DocCmd::Submit { file } => doc::submit(&mut ctx, &file),

@@ -316,12 +316,77 @@ fn setup(with_remote: bool) -> Env {
     }
 }
 
+/// Build and debug tasks need a design (D-34). A test that adds one without naming a design gets
+/// a request of its own, so it adds tasks the way it always did; `sr_in` then drops the design
+/// lines `task add` prints, so the output is what it was.
+fn with_request(args: &[&str]) -> Option<Vec<String>> {
+    if args.len() < 3 || args[0] != "task" || args[1] != "add" {
+        return None;
+    }
+    let kind = args.windows(2).find(|w| w[0] == "--kind").map(|w| w[1])?;
+    if !matches!(kind, "build" | "debug")
+        || args
+            .iter()
+            .any(|a| matches!(*a, "--design" | "--request" | "--request-file"))
+    {
+        return None;
+    }
+    let mut v: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    for a in [
+        "--request",
+        "Harness request: do the task.",
+        "--goal",
+        "Do the task.",
+        "--done",
+        "The task is done.",
+    ] {
+        v.push(a.to_owned());
+    }
+    Some(v)
+}
+
 impl Env {
     fn sr_in(&self, dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
-        self.cmd_in(dir, args, extra_env).output().unwrap()
+        let mut out = self.cmd_in(dir, args, extra_env).output().unwrap();
+        if with_request(args).is_some() && out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let kept: Vec<&str> = text
+                .lines()
+                .filter(|l| {
+                    ![
+                        "design ",
+                        "goal ",
+                        "covers ",
+                        "  *",
+                        "  ",
+                        "the user's words:",
+                    ]
+                    .iter()
+                    .any(|p| l.starts_with(p))
+                })
+                .collect();
+            out.stdout = format!("{}\n", kept.join("\n")).into_bytes();
+        }
+        out
     }
 
     fn cmd_in(&self, dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Command {
+        match with_request(args) {
+            Some(v) => {
+                let args: Vec<&str> = v.iter().map(String::as_str).collect();
+                self.cmd_plain(dir, &args, extra_env)
+            }
+            None => self.cmd_plain(dir, args, extra_env),
+        }
+    }
+
+    /// `sr` run exactly as given, with no request added to a build or debug `task add`.
+    fn sr_plain_err(&self, args: &[&str]) -> String {
+        let out = self.cmd_plain(&self.repo, args, &[]).output().unwrap();
+        refused(&out)
+    }
+
+    fn cmd_plain(&self, dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_sr"));
         cmd.current_dir(dir)
             .args(args)
@@ -21448,4 +21513,1033 @@ fn plan_review_request_changes_before_the_review_passes_starts_a_new_cycle() {
     let old: Value =
         serde_json::from_str(&env.sr(&["plan", "show", "T-1", "--rev", "1", "--json"])).unwrap();
     assert_eq!(old["plan_review"]["state"], "failed");
+}
+
+// ---- designs: every build and debug task links to a design or a request (D-34) ------------
+
+const DESIGN_MD: &str = "# Design: the thing\n\n**Goal:** ship the thing safely.\n\n## Key decisions\n- Use the thing.\n\n## What must not change\n- Pushes still need the user.\n\n## Done means\n1. First result with evidence.\n2. Second result with evidence.\n3. Third result with evidence.\n";
+/// DESIGN_MD with item 2 reworded and a fourth item.
+const DESIGN_V2_MD: &str = "# Design: the thing, again\n\n**Goal:** ship the thing safely.\n\n## Key decisions\n- Use the thing.\n\n## What must not change\n- Pushes still need the user.\n\n## Done means\n1. First result   with evidence.\n2. Second result, reworded.\n3. Third result with evidence.\n4. A new result.\n";
+
+/// Adds a design doc task, runs its writer's submit of `body`, and has the user approve r1.
+/// Returns the task ref.
+fn approved_design(env: &Env, body: &str, extra: &[&str]) -> String {
+    let mut args = vec![
+        "task",
+        "add",
+        "A design",
+        "--kind",
+        "doc",
+        "--design-doc",
+        "--brief",
+        "Write the design.",
+    ];
+    args.extend_from_slice(extra);
+    let id = env.sr(&args).lines().next().unwrap().trim().to_owned();
+    env.sr(&["task", "start", &id]);
+    let n = starts(env).len();
+    let mut p = Pipe::new(env, &id);
+    p.live(&format!("ctx_fake{n}"), "term_w");
+    let file = write_doc(env, &format!("design-{}.md", &id[2..]), body);
+    let sha = sha_of(&ok(&doc_submit(&p, &file)));
+    env.sr(&["doc", "approve", &id, "--rev", "1", "--sha", &sha[..12]]);
+    id
+}
+
+fn all_tasks(env: &Env) -> i64 {
+    db(env)
+        .query_row("SELECT count(*) FROM task", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn count_rows(env: &Env, table: &str) -> i64 {
+    db(env)
+        .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+fn build_on(env: &Env, design: &str, covers: &str) -> String {
+    let out = env.sr(&[
+        "task",
+        "add",
+        "Build some of it",
+        "--kind",
+        "build",
+        "--design",
+        design,
+        "--covers",
+        covers,
+        "--brief",
+        "Build what the items say.",
+    ]);
+    out.lines().next().unwrap().trim().to_owned()
+}
+
+#[test]
+fn design_submit_refuses_a_malformed_design() {
+    let env = setup(true);
+    env.init();
+    env.sr(&[
+        "task",
+        "add",
+        "A design",
+        "--kind",
+        "doc",
+        "--design-doc",
+        "--brief",
+        "Write it.",
+    ]);
+    env.sr(&["task", "start", "T-1"]);
+    let spec = fs::read_to_string(env.root.join("spec1.md")).unwrap();
+    assert!(spec.contains("This document is a design"), "{spec}");
+    assert!(spec.contains("`Done means` section"), "{spec}");
+    assert!(
+        !spec.contains("sr doc show T-"),
+        "no revision, nothing to read"
+    );
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_w");
+
+    let with_done = |done: &str| {
+        let head = DESIGN_MD.split("## Done means").next().unwrap();
+        format!("{head}## Done means\n{done}")
+    };
+    let long_item = format!("1. {}\n", "x".repeat(2001));
+    let too_many: String = (1..=51).map(|n| format!("{n}. item\n")).collect();
+    let cases: Vec<(String, &str)> = vec![
+        ("# A doc\n\nJust prose.\n".into(), "no goal"),
+        ("# A doc\n\nJust prose.\n".into(), "`Key decisions`"),
+        ("# A doc\n\nJust prose.\n".into(), "`Done means`"),
+        (with_done("- one\n- two\n"), "bullets"),
+        (with_done("1. one\n3. three\n"), "item 2 is numbered 3"),
+        (with_done("1. one\n1. again\n"), "item 2 is numbered 1"),
+        (with_done("2. two\n"), "item 1 is numbered 2"),
+        (with_done(&long_item), "done item 1 is 2001 characters"),
+        (with_done(&too_many), "limit is 50"),
+        (
+            DESIGN_MD.replace("## Key decisions\n- Use the thing.\n", "## Key decisions\n"),
+            "`Key decisions` section is empty",
+        ),
+        (
+            format!(
+                "**Goal:** g\n\n```\n{}```\n",
+                DESIGN_MD.replace("**Goal:** ship the thing safely.\n", "")
+            ),
+            "no `Key decisions` section",
+        ),
+    ];
+    for (i, (body, want)) in cases.iter().enumerate() {
+        let f = write_doc(&env, &format!("bad{i}.md"), body);
+        let err = refused(&doc_submit(&p, &f));
+        assert!(err.contains(want), "case {i} wants {want}: {err}");
+        assert!(err.contains("this is not a design"), "case {i}: {err}");
+    }
+    assert_eq!(
+        count_rows(&env, "doc"),
+        0,
+        "a refused design stores nothing"
+    );
+    assert_eq!(count_rows(&env, "design"), 0);
+    assert!(db_events(&env, "doc_submitted").is_empty());
+
+    // CRLF line endings and the other accepted shapes parse the same.
+    let crlf = write_doc(&env, "crlf.md", &DESIGN_MD.replace('\n', "\r\n"));
+    let out = ok(&doc_submit(&p, &crlf));
+    assert!(out.contains("T-1 doc r1 sha256 "), "{out}");
+    assert_eq!(count_rows(&env, "design"), 1);
+    assert_eq!(count_rows(&env, "design_item"), 3);
+    let goal: String = db(&env)
+        .query_row("SELECT goal FROM design", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(goal, "ship the thing safely.");
+
+    // An ordinary doc stays free-form, and the flags belong to doc tasks.
+    env.sr(&[
+        "task",
+        "add",
+        "Plain",
+        "--kind",
+        "doc",
+        "--brief",
+        "Write it.",
+    ]);
+    env.sr(&["task", "start", "T-2"]);
+    let mut q = Pipe::new(&env, "T-2");
+    q.live("ctx_fake2", "term_w2");
+    ok(&doc_submit(&q, &write_doc(&env, "plain.md", DOC_MD)));
+    assert_eq!(
+        count_rows(&env, "design"),
+        1,
+        "no design row for an ordinary doc"
+    );
+    let err = env.sr_plain_err(&["task", "add", "x", "--kind", "build", "--design-doc"]);
+    assert!(err.contains("for doc tasks"), "{err}");
+    let err = env.sr_plain_err(&["task", "add", "x", "--kind", "doc", "--revises", "T-1"]);
+    assert!(err.contains("--design-doc"), "{err}");
+}
+
+#[test]
+fn design_link_pins_the_approved_revision_and_sha() {
+    let env = setup(true);
+    env.init();
+    let design = approved_design(&env, DESIGN_MD, &[]);
+    assert_eq!(design, "T-1");
+
+    let out = env.sr(&[
+        "task",
+        "add",
+        "Build it",
+        "--kind",
+        "build",
+        "--design",
+        "T-1",
+        "--covers",
+        "1,3",
+        "--brief",
+        "Build items 1 and 3.",
+    ]);
+    let sha = sr::sha256::hex(DESIGN_MD.as_bytes());
+    assert_eq!(out.lines().next().unwrap(), "T-2");
+    assert!(
+        out.contains(&format!(
+            "design     T-1 r1 sha256 {} (approved by the user)",
+            &sha[..12]
+        )),
+        "{out}"
+    );
+    assert!(out.contains("covers     items 1, 3"), "{out}");
+
+    let t = env.task("T-2");
+    assert_eq!(t["design"]["origin"], "doc");
+    assert_eq!(t["design"]["design"], "T-1");
+    assert_eq!(t["design"]["revision"], 1);
+    assert_eq!(t["design"]["sha256"], sha);
+    assert_eq!(t["design"]["covers"], json!([1, 3]));
+    assert_eq!(t["design"]["goal"], "ship the thing safely.");
+    assert_eq!(t["design"]["outdated"], false);
+    assert_eq!(
+        t["brief"], "Build items 1 and 3.",
+        "a linked task keeps its own brief"
+    );
+    assert_eq!(t["task"]["plan_approval"], "auto");
+    let shown = env.sr(&["task", "show", "T-2"]);
+    assert!(shown.contains("approved by the user"), "{shown}");
+    assert!(
+        shown.contains("  *1. First result with evidence."),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("   2. Second result with evidence."),
+        "{shown}"
+    );
+
+    let conn = db(&env);
+    let pinned: (i64, String) = conn
+        .query_row(
+            "SELECT d.id, d.sha256 FROM design_link l JOIN design d ON d.id = l.design_id
+             WHERE l.task_id = 2",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(pinned.1, sha);
+    let items: Vec<i64> = conn
+        .prepare("SELECT n FROM design_link_item ORDER BY n")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(items, [1, 3]);
+    assert_eq!(db_events(&env, "design_linked").len(), 1);
+    for sql in [
+        "UPDATE design_link SET design_id = design_id",
+        "DELETE FROM design_link_item",
+    ] {
+        let err = conn.execute(sql, []).unwrap_err().to_string();
+        assert!(err.contains("append-only"), "{sql}: {err}");
+    }
+    // A debug task links the same way, and a design has many tasks.
+    env.sr(&[
+        "task",
+        "add",
+        "Fix it",
+        "--kind",
+        "debug",
+        "--design",
+        "T-1",
+        "--covers",
+        "2",
+        "--brief",
+        "Fix item 2.",
+    ]);
+    assert_eq!(count_rows(&env, "design_link"), 2);
+}
+
+#[test]
+fn design_link_refusals_add_no_task() {
+    let env = setup(true);
+    env.init();
+    approved_design(&env, DESIGN_MD, &[]); // T-1
+    env.sr(&["task", "add", "Plain doc", "--kind", "doc", "--brief", "x"]); // T-2
+    env.sr(&[
+        "task",
+        "add",
+        "Open design",
+        "--kind",
+        "doc",
+        "--design-doc",
+        "--brief",
+        "x",
+    ]); // T-3
+    env.sr(&[
+        "task",
+        "add",
+        "A build",
+        "--kind",
+        "build",
+        "--request",
+        "r",
+        "--goal",
+        "g",
+        "--done",
+        "d",
+    ]); // T-4
+    env.sr(&[
+        "task",
+        "add",
+        "Canceled design",
+        "--kind",
+        "doc",
+        "--design-doc",
+        "--brief",
+        "x",
+    ]); // T-5
+    env.sr(&["task", "cancel", "T-5"]);
+    {
+        let conn = db(&env);
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/other', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('y::/other', 2, '/other');
+             INSERT INTO task(workspace_id, title, kind, design_doc) VALUES (2, 'Elsewhere', 'doc', 1);",
+        )
+        .unwrap();
+    }
+    let elsewhere = format!("T-{}", all_tasks(&env));
+
+    let brief = ["--brief", "b"];
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (
+            vec!["--design", "T-2", "--covers", "1"],
+            "T-2 is not a design doc",
+        ),
+        (
+            vec!["--design", "T-3", "--covers", "1"],
+            "T-3 has no approved revision yet",
+        ),
+        (
+            vec!["--design", "T-4", "--covers", "1"],
+            "T-4 is not a design doc",
+        ),
+        (vec!["--design", "T-5", "--covers", "1"], "T-5 was canceled"),
+        (vec!["--design", "T-9", "--covers", "1"], "no such task T-9"),
+        (
+            vec!["--design", &elsewhere, "--covers", "1"],
+            "is in another repo",
+        ),
+        (
+            vec!["--design", "T-1", "--covers", "4"],
+            "T-1 has no done item 4; its items are 1 to 3",
+        ),
+        (vec!["--design", "T-1", "--covers", "0"], "no done item 0"),
+        (
+            vec!["--design", "T-1", "--covers", "1,2,1"],
+            "names item 1 twice",
+        ),
+        (vec!["--design", "T-1", "--covers", "1,x"], "invalid value"),
+        (vec!["--design", "T-1"], "--covers"),
+        (vec!["--covers", "1"], "--design"),
+        (
+            vec!["--design", "T-1", "--covers", "1", "--request", "r"],
+            "cannot be used with",
+        ),
+    ];
+    for (flags, want) in cases {
+        let (tasks, links) = (all_tasks(&env), count_rows(&env, "design_link"));
+        let mut args = vec!["task", "add", "Refused", "--kind", "build"];
+        args.extend(&brief);
+        args.extend(&flags);
+        let err = env.sr_plain_err(&args);
+        assert!(err.contains(want), "{flags:?} wants {want}: {err}");
+        assert_eq!(all_tasks(&env), tasks, "{flags:?} left a task behind");
+        assert_eq!(count_rows(&env, "design_link"), links, "{flags:?}");
+    }
+    // A misc task cannot link at all.
+    let err = env.sr_plain_err(&[
+        "task", "add", "m", "--kind", "misc", "--design", "T-1", "--covers", "1",
+    ]);
+    assert!(err.contains("for build and debug tasks"), "{err}");
+
+    // A replaced design names its replacement.
+    let v2 = approved_design(&env, DESIGN_V2_MD, &["--revises", "T-1"]);
+    let tasks = all_tasks(&env);
+    let err = env.sr_plain_err(&[
+        "task", "add", "Late", "--kind", "build", "--design", "T-1", "--covers", "1", "--brief",
+        "b",
+    ]);
+    assert!(
+        err.contains(&format!("T-1 is replaced by {v2}: link to {v2}")),
+        "{err}"
+    );
+    assert_eq!(all_tasks(&env), tasks);
+}
+
+#[test]
+fn design_show_lists_tasks_and_uncovered_items() {
+    let env = setup(true);
+    env.init();
+    approved_design(&env, DESIGN_MD, &[]);
+    let a = build_on(&env, "T-1", "1,3");
+    let b = build_on(&env, "T-1", "3");
+
+    let shown = env.sr(&["design", "show", "T-1"]);
+    assert!(shown.contains("approved by the user"), "{shown}");
+    assert!(
+        shown.contains("2. Second result with evidence.  [NOT COVERED]"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!(
+            "3. Third result with evidence.  [covered by {a}, {b}]"
+        )),
+        "{shown}"
+    );
+    assert!(shown.contains("uncovered: items 2"), "{shown}");
+    let v: Value = serde_json::from_str(&env.sr(&["design", "show", "T-1", "--json"])).unwrap();
+    assert_eq!(v["uncovered"], json!([2]));
+    assert_eq!(v["items"][2]["covered_by"], json!([a, b]));
+    assert_eq!(v["tasks"].as_array().unwrap().len(), 2);
+    assert_eq!(v["revision"], 1);
+    assert_eq!(v["sha256"], sr::sha256::hex(DESIGN_MD.as_bytes()));
+
+    // A canceled task covers nothing.
+    env.sr(&["task", "cancel", &a]);
+    let v: Value = serde_json::from_str(&env.sr(&["design", "show", "T-1", "--json"])).unwrap();
+    assert_eq!(v["uncovered"], json!([1, 2]));
+    assert_eq!(v["items"][2]["covered_by"], json!([b]));
+    assert_eq!(v["tasks"][0]["status"], "canceled");
+
+    let list = env.sr(&["design", "list"]);
+    assert!(list.contains("T-1") && list.contains("r1"), "{list}");
+    let rows: Value = serde_json::from_str(&env.sr(&["design", "list", "--json"])).unwrap();
+    assert_eq!(rows[0]["uncovered"], json!([1, 2]));
+
+    let err = env.sr_err(&["design", "show", &b]);
+    assert!(err.contains("no request design"), "{err}");
+    assert!(
+        env.sr_err(&["design", "show", "T-99"])
+            .contains("no such task")
+    );
+    let err = env.sr_err(&["design", "show", "5"]);
+    assert!(err.contains("not a task id"), "{err}");
+}
+
+#[test]
+fn design_revision_marks_open_tasks_as_old() {
+    let env = setup(true);
+    env.init();
+    approved_design(&env, DESIGN_MD, &[]); // T-1
+    let a = build_on(&env, "T-1", "1,2"); // T-2
+    let b = build_on(&env, "T-1", "3"); // T-3
+    let list = env.sr(&["task", "list"]);
+    assert!(!list.contains("design:old"), "{list}");
+
+    let v2 = approved_design(&env, DESIGN_V2_MD, &["--revises", "T-1"]); // T-4
+    assert_eq!(v2, "T-4");
+    let spec = fs::read_to_string(env.root.join(format!("spec{}.md", starts(&env).len()))).unwrap();
+    assert!(spec.contains("This design replaces T-1"), "{spec}");
+    assert!(spec.contains("sr doc show T-1"), "{spec}");
+
+    let list = env.sr(&["task", "list"]);
+    for t in [&a, &b] {
+        let row = list.lines().find(|l| l.starts_with(t.as_str())).unwrap();
+        assert!(row.contains("design:old"), "{row}");
+    }
+    let rows: Value = serde_json::from_str(&env.sr(&["task", "list", "--json"])).unwrap();
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == a.as_str())
+        .unwrap();
+    assert_eq!(row["design"]["outdated"], true);
+    assert_eq!(row["design"]["newer"], "T-4");
+
+    let shown = env.sr(&["task", "show", &a]);
+    assert!(shown.contains("newer      T-4 r1"), "{shown}");
+    assert!(shown.contains("on the old one"), "{shown}");
+    let t = env.task(&a);
+    assert_eq!(t["design"]["outdated"], true);
+    assert_eq!(t["design"]["newer"]["design"], "T-4");
+    assert_eq!(
+        t["design"]["sha256"],
+        sr::sha256::hex(DESIGN_MD.as_bytes()),
+        "still pinned to r1"
+    );
+
+    // Items worded the same apart from whitespace stay covered; the rest are listed.
+    let v: Value = serde_json::from_str(&env.sr(&["design", "show", "T-4", "--json"])).unwrap();
+    assert_eq!(v["uncovered"], json!([2, 4]));
+    assert_eq!(v["items"][0]["covered_by"], json!([a]));
+    assert_eq!(v["items"][2]["covered_by"], json!([b]));
+    assert_eq!(v["chain"].as_array().unwrap().len(), 2);
+    assert_eq!(v["tasks"][0]["outdated"], true);
+    let old = env.sr(&["design", "show", "T-1"]);
+    assert!(old.contains("replaced   by T-4"), "{old}");
+
+    // Only the newest design takes new links or a revision, and one open task revises at a time.
+    let err = env.sr_plain_err(&[
+        "task",
+        "add",
+        "x",
+        "--kind",
+        "doc",
+        "--design-doc",
+        "--revises",
+        "T-1",
+    ]);
+    assert!(err.contains("already replaced by T-4; revise T-4"), "{err}");
+    env.sr(&[
+        "task",
+        "add",
+        "v3",
+        "--kind",
+        "doc",
+        "--design-doc",
+        "--revises",
+        "T-4",
+        "--brief",
+        "x",
+    ]);
+    let err = env.sr_plain_err(&[
+        "task",
+        "add",
+        "x",
+        "--kind",
+        "doc",
+        "--design-doc",
+        "--revises",
+        "T-4",
+    ]);
+    assert!(err.contains("T-5 is already revising T-4"), "{err}");
+
+    // A closed task is not shown as old.
+    env.sr(&["task", "cancel", &b]);
+    let list = env.sr(&["task", "list"]);
+    let row = list.lines().find(|l| l.starts_with(b.as_str())).unwrap();
+    assert!(!row.contains("design:old"), "{row}");
+}
+
+#[test]
+fn design_request_is_stored_verbatim_and_not_approved() {
+    let env = setup(true);
+    env.init();
+    let words = "Fix the parser.\r\nKeep \u{1b}[31mred\u{1b}[0m out of it.\n\nThanks!\n";
+    let file = env.root.join("request.md");
+    fs::write(&file, words).unwrap();
+    let out = env.sr(&[
+        "task",
+        "add",
+        "Parser",
+        "--kind",
+        "build",
+        "--request-file",
+        file.to_str().unwrap(),
+        "--goal",
+        "Fix   the parser",
+        "--done",
+        "It parses",
+        "--done",
+        "Tests pass",
+    ]);
+    assert_eq!(out.lines().next().unwrap(), "T-1");
+    assert!(
+        out.contains("from the user's request, not approved by the user"),
+        "{out}"
+    );
+    assert!(out.contains("goal       Fix the parser"), "{out}");
+    assert!(
+        out.contains("1. It parses") && out.contains("2. Tests pass"),
+        "{out}"
+    );
+    assert!(
+        !out.contains('\u{1b}'),
+        "control characters are escaped: {out:?}"
+    );
+
+    let conn = db(&env);
+    let (origin, source, goal): (String, String, String) = conn
+        .query_row("SELECT origin, source, goal FROM design", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!(
+        (origin.as_str(), source.as_str(), goal.as_str()),
+        ("request", words, "Fix the parser")
+    );
+    assert_eq!(count_rows(&env, "doc_decision"), 0, "no approval exists");
+    let covered: i64 = conn
+        .query_row("SELECT count(*) FROM design_link_item", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(covered, 2, "the task covers every item");
+
+    let t = env.task("T-1");
+    assert_eq!(t["design"]["origin"], "request");
+    assert_eq!(t["design"]["request"], words);
+    assert_eq!(
+        t["design"]["approval"],
+        "from the user's request, not approved by the user"
+    );
+    assert_eq!(t["design"]["revision"], Value::Null);
+    assert!(
+        t["brief"]
+            .as_str()
+            .unwrap()
+            .starts_with("## The user's request (verbatim)\n\nFix the parser.\r\n")
+    );
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(shown.contains("\\u{001b}[31mred"), "{shown}");
+    assert!(!shown.contains('\u{1b}'), "{shown:?}");
+    assert!(shown.contains("  | Thanks!"), "{shown}");
+    let d = env.sr(&["design", "show", "T-1"]);
+    assert!(
+        d.contains("from the user's request, not approved by the user"),
+        "{d}"
+    );
+    assert!(!d.contains("NOT COVERED"), "{d}");
+
+    // Limits: an empty or oversized request, no --done, a repeated flag clash.
+    for (args, want) in [
+        (
+            vec!["--request", " ", "--goal", "g", "--done", "d"],
+            "request is empty",
+        ),
+        (
+            vec!["--request", "r", "--goal", " ", "--done", "d"],
+            "--goal is empty",
+        ),
+        (vec!["--request", "r", "--goal", "g"], "at least one --done"),
+        (vec!["--request", "r", "--done", "d"], "needs --request"),
+        (vec!["--goal", "g", "--done", "d"], "needs --request"),
+    ] {
+        let tasks = all_tasks(&env);
+        let mut a = vec!["task", "add", "x", "--kind", "build"];
+        a.extend(&args);
+        let err = env.sr_plain_err(&a);
+        assert!(err.contains(want), "{args:?}: {err}");
+        assert_eq!(all_tasks(&env), tasks);
+    }
+    let big = "a".repeat(64 * 1024 + 1);
+    let err = env.sr_plain_err(&[
+        "task",
+        "add",
+        "x",
+        "--kind",
+        "build",
+        "--request",
+        &big,
+        "--goal",
+        "g",
+        "--done",
+        "d",
+    ]);
+    assert!(err.contains("the limit is 65536"), "{err}");
+    let huge = env.root.join("huge.md");
+    fs::write(&huge, "a".repeat(64 * 1024 + 1)).unwrap();
+    let err = env.sr_plain_err(&[
+        "task",
+        "add",
+        "x",
+        "--kind",
+        "build",
+        "--request-file",
+        huge.to_str().unwrap(),
+        "--goal",
+        "g",
+        "--done",
+        "d",
+    ]);
+    assert!(err.contains("the limit is 65536"), "{err}");
+    let long = "a".repeat(2001);
+    let err = env.sr_plain_err(&[
+        "task",
+        "add",
+        "x",
+        "--kind",
+        "build",
+        "--request",
+        "r",
+        "--goal",
+        "g",
+        "--done",
+        &long,
+    ]);
+    assert!(err.contains("the limit is 2000"), "{err}");
+    let mut many = vec![
+        "task",
+        "add",
+        "x",
+        "--kind",
+        "build",
+        "--request",
+        "r",
+        "--goal",
+        "g",
+    ];
+    for _ in 0..51 {
+        many.extend(["--done", "d"]);
+    }
+    assert!(env.sr_plain_err(&many).contains("the limit is 50"));
+    assert_eq!(all_tasks(&env), 1);
+}
+
+#[test]
+fn design_request_task_starts_without_approval() {
+    let env = setup(true);
+    env.init();
+    env.sr(&[
+        "task",
+        "add",
+        "Quick fix",
+        "--kind",
+        "build",
+        "--request",
+        "Please fix the typo.",
+        "--goal",
+        "The typo is gone",
+        "--done",
+        "No typo remains",
+    ]);
+    let out = env.sr(&["task", "start", "T-1"]);
+    assert!(out.contains("ctx_fake1"), "{out}");
+    let t = env.task("T-1");
+    assert_eq!(t["task"]["needs_you"], 0, "{t}");
+    assert_eq!(t["task"]["status"], "in_progress");
+    let waits = t["task"]["waits"].as_array().unwrap();
+    assert!(waits.is_empty(), "{waits:?}");
+    assert_eq!(t["attempts"].as_array().unwrap().len(), 1);
+    assert_eq!(t["design"]["origin"], "request");
+    assert_eq!(count_rows(&env, "question"), 0);
+}
+
+#[test]
+fn design_request_reaches_the_worker_spec() {
+    let env = setup(true);
+    env.init();
+    let add = |title: &str, extra: &[&str]| {
+        let mut a = vec![
+            "task",
+            "add",
+            title,
+            "--kind",
+            "build",
+            "--request",
+            "Make the parser accept tabs.",
+            "--goal",
+            "Tabs parse",
+            "--done",
+            "A tab-indented file parses",
+            "--done",
+            "A test covers it",
+        ];
+        a.extend_from_slice(extra);
+        env.sr(&a);
+    };
+    add("No notes", &[]);
+    env.sr(&["task", "start", "T-1"]);
+    let spec = fs::read_to_string(env.root.join("spec1.md")).unwrap();
+    let block = spec.split("<<<SR-BRIEF-").nth(1).expect("a brief block");
+    for want in [
+        "Make the parser accept tabs.",
+        "## Goal\n\nTabs parse",
+        "1. A tab-indented file parses",
+        "2. A test covers it",
+    ] {
+        assert!(block.contains(want), "{want}: {spec}");
+    }
+    assert!(!block.contains("Coordinator's notes"), "{spec}");
+    assert!(spec.find("## Fixed constraints").unwrap() < spec.find("<<<SR-BRIEF-").unwrap());
+
+    add("With notes", &["--brief", "Start in lexer.rs."]);
+    env.sr(&["task", "start", "T-2"]);
+    let spec = fs::read_to_string(env.root.join("spec2.md")).unwrap();
+    let block = spec.split("<<<SR-BRIEF-").nth(1).unwrap();
+    assert!(block.contains("Make the parser accept tabs."), "{spec}");
+    assert!(block.contains("1. A tab-indented file parses"), "{spec}");
+    let notes = block
+        .find("## Coordinator's notes\n\nStart in lexer.rs.")
+        .expect("notes follow");
+    assert!(
+        notes > block.find("## Done items").unwrap(),
+        "notes follow the request"
+    );
+    let t = env.task("T-2");
+    assert!(
+        t["brief"]
+            .as_str()
+            .unwrap()
+            .ends_with("## Coordinator's notes\n\nStart in lexer.rs.\n")
+    );
+}
+
+#[test]
+fn design_link_without_a_brief_is_refused() {
+    let env = setup(true);
+    env.init();
+    approved_design(&env, DESIGN_MD, &[]);
+    let tasks = all_tasks(&env);
+    for brief in [None, Some("   \n")] {
+        let mut args = vec![
+            "task", "add", "x", "--kind", "build", "--design", "T-1", "--covers", "1",
+        ];
+        if let Some(b) = brief {
+            args.extend(["--brief", b]);
+        }
+        let err = env.sr_plain_err(&args);
+        assert!(
+            err.contains("needs a brief") && err.contains("not given the design itself"),
+            "{err}"
+        );
+    }
+    assert_eq!(all_tasks(&env), tasks);
+    assert_eq!(count_rows(&env, "design_link"), 0);
+}
+
+#[test]
+fn design_is_required_for_build_and_debug_tasks() {
+    let env = setup(true);
+    env.init();
+    for kind in ["build", "debug"] {
+        let err = env.sr_plain_err(&["task", "add", "x", "--kind", kind, "--brief", "b"]);
+        assert!(
+            err.contains(&format!("a {kind} task needs a design")),
+            "{err}"
+        );
+        assert!(
+            err.contains("--design") && err.contains("--request") && err.contains("--done"),
+            "{err}"
+        );
+    }
+    // It holds where the repo keeps per-task plan approval too.
+    env.sr(&["repo", "set", "--plan-approval", "user"]);
+    let err = env.sr_plain_err(&["task", "add", "x", "--kind", "build"]);
+    assert!(err.contains("needs a design"), "{err}");
+    assert_eq!(all_tasks(&env), 0);
+    // Misc tasks are unchanged and cannot link; docs need nothing.
+    env.sr(&["task", "add", "Chore", "--kind", "misc"]);
+    env.sr(&["task", "add", "Spec", "--kind", "doc", "--brief", "x"]);
+    let t = env.task("T-1");
+    assert!(t["design"].is_null());
+    assert_eq!(t["task"]["plan_approval"], "user");
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(!shown.contains("design"), "{shown}");
+    let err = env.sr_plain_err(&[
+        "task",
+        "add",
+        "x",
+        "--kind",
+        "misc",
+        "--request",
+        "r",
+        "--goal",
+        "g",
+        "--done",
+        "d",
+    ]);
+    assert!(err.contains("for build and debug tasks"), "{err}");
+    // A task from before designs says so.
+    db(&env)
+        .execute(
+            "INSERT INTO task(workspace_id, title, kind, legacy) VALUES (1, 'Old', 'build', 1)",
+            [],
+        )
+        .unwrap();
+    let shown = env.sr(&["task", "show", "T-3"]);
+    assert!(
+        shown.contains("design     none (added before designs)"),
+        "{shown}"
+    );
+    assert!(env.task("T-3")["design"].is_null());
+}
+
+#[test]
+fn design_commands_are_refused_from_a_worker() {
+    let env = setup(true);
+    env.init();
+    approved_design(&env, DESIGN_MD, &[]); // T-1
+    env.sr(&[
+        "task",
+        "add",
+        "A build",
+        "--kind",
+        "build",
+        "--request",
+        "r",
+        "--goal",
+        "g",
+        "--done",
+        "d",
+    ]); // T-2
+    env.sr(&["task", "start", "T-2"]);
+    let wt = env.repo.join(".claude/worktrees/t-2");
+    let before = all_tasks(&env);
+    let cmds: Vec<Vec<&str>> = vec![
+        vec![
+            "task",
+            "add",
+            "x",
+            "--kind",
+            "build",
+            "--request",
+            "r",
+            "--goal",
+            "g",
+            "--done",
+            "d",
+        ],
+        vec![
+            "task", "add", "x", "--kind", "build", "--design", "T-1", "--covers", "1", "--brief",
+            "b",
+        ],
+        vec!["task", "add", "x", "--kind", "doc", "--design-doc"],
+        vec!["repo", "set", "--plan-approval", "user"],
+    ];
+    for args in &cmds {
+        let from_wt = refused(&env.sr_in(&wt, args, &[]));
+        assert!(
+            from_wt.contains("refusing") && from_wt.contains("is the worktree of T-2"),
+            "{args:?}: {from_wt}"
+        );
+        let with_env = refused(&env.sr_in(&env.repo, args, &[("SR_TASK", "T-2")]));
+        assert!(
+            with_env.contains("refusing") && with_env.contains("SR_TASK=T-2 is set"),
+            "{args:?}: {with_env}"
+        );
+    }
+    assert_eq!(all_tasks(&env), before, "no task was added");
+    let repo: Value = serde_json::from_str(&env.sr(&["repo", "show", "--json"])).unwrap();
+    assert_eq!(repo["plan_approval"], "auto", "the setting did not change");
+}
+
+#[test]
+fn design_plan_approval_setting_applies_to_later_tasks() {
+    let env = setup(true);
+    env.init();
+    let shown = env.sr(&["repo", "show"]);
+    assert!(
+        shown.contains("plan approval auto; applies to tasks added later; every plan still waits for the user for now"),
+        "{shown}"
+    );
+    let repo: Value = serde_json::from_str(&env.sr(&["repo", "show", "--json"])).unwrap();
+    assert_eq!(repo["plan_approval"], "auto");
+    let request = |title: &str| {
+        env.sr(&[
+            "task",
+            "add",
+            title,
+            "--kind",
+            "build",
+            "--request",
+            "r",
+            "--goal",
+            "g",
+            "--done",
+            "d",
+        ]);
+    };
+    request("Before"); // T-1
+    let out = env.sr(&["repo", "set", "--plan-approval", "user"]);
+    assert!(out.contains("plan approval auto -> user"), "{out}");
+    assert!(
+        out.contains("every plan still waits for the user for now"),
+        "{out}"
+    );
+    request("After"); // T-2
+    env.sr(&["task", "add", "Chore", "--kind", "misc"]); // T-3
+    env.sr(&["repo", "set", "--plan-approval", "auto"]);
+    env.sr(&["task", "add", "Spec", "--kind", "doc", "--brief", "x"]); // T-4
+    assert_eq!(
+        env.task("T-1")["task"]["plan_approval"],
+        "auto",
+        "an earlier task keeps its flow"
+    );
+    assert_eq!(env.task("T-2")["task"]["plan_approval"], "user");
+    assert_eq!(
+        env.task("T-3")["task"]["plan_approval"],
+        "user",
+        "only build and debug tasks copy it"
+    );
+    assert_eq!(env.task("T-4")["task"]["plan_approval"], "user");
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(
+        shown.contains("plan approval auto (every plan still waits for the user for now)"),
+        "{shown}"
+    );
+    let err = db(&env)
+        .execute("UPDATE task SET plan_approval = 'user' WHERE id = 1", [])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("fixed at creation"), "{err}");
+    assert!(
+        env.sr_err(&["repo", "set", "--plan-approval", "maybe"])
+            .contains("possible values")
+    );
+    let help = env.sr(&["repo", "set", "--help"]);
+    assert!(help.contains("--plan-approval"), "{help}");
+}
+
+#[test]
+fn design_auto_tasks_still_wait_for_the_users_plan_approval() {
+    let env = setup(true);
+    env.init();
+    env.sr(&[
+        "task",
+        "add",
+        "Auto flow",
+        "--kind",
+        "build",
+        "--request",
+        "Build the thing.",
+        "--goal",
+        "The thing exists",
+        "--done",
+        "It exists",
+    ]);
+    assert_eq!(env.task("T-1")["task"]["plan_approval"], "auto");
+    env.sr(&["task", "start", "T-1"]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_p");
+    let sha = submit_plan(&env, &p, PLAN_MD);
+    p.ask("ctx_fake1", "Plan r1 ready");
+
+    let t = env.task("T-1");
+    assert_eq!(t["pipeline"]["stage"], "plan_approval", "{t}");
+    assert_eq!(t["task"]["status"], "waiting");
+    assert_eq!(t["task"]["needs_you"], 1);
+    assert!(
+        t["task"]["waits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w == "plan_approval")
+    );
+    assert_eq!(count_rows(&env, "plan_decision"), 0, "sr approved nothing");
+    // A worker cannot approve, and only the coordinator's command moves it on.
+    let denied = refused(&p.in_wt(&["plan", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]]));
+    assert!(denied.contains("refusing"), "{denied}");
+    env.sr(&["plan", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]]);
+    let decided: String = db(&env)
+        .query_row("SELECT actor FROM plan_decision", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(decided, "coordinator");
 }
