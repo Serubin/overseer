@@ -390,7 +390,11 @@ fn decide(conn: &Connection, handle: &str, worktrees: &[PathBuf]) -> Result<Opti
         params![a.id],
         |r| r.get(0),
     )?;
-    if asked {
+    // Waiting on an interrupt, or on the relay of an approval, outlasts its question.
+    if asked
+        || crate::interrupt::raised_and_open(conn, a.id)?
+        || crate::relay::owed_approval(conn, a.id)?
+    {
         return Ok(None);
     }
     let exists = |sql: &str| -> Result<bool> {

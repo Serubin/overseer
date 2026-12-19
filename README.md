@@ -173,8 +173,8 @@ sr repo set --plan-approval user   # tasks added from now on keep per-task plan 
 
 At least one of `--done-when`, `--gate`, `--clear-gate`, `--sync-base` and `--plan-approval` is
 required. `--gate` and `--clear-gate` are refused from a worker: the gate runs repo commands with
-your permissions (see [The gate](#the-gate)). `--plan-approval auto|user` (default `auto`) is
-refused from a worker too; see [Designs](#designs).
+your permissions (see [The gate](#the-gate)). `--plan-approval auto|user` (default `auto`, which
+lets a passing plan review approve, D-35) is refused from a worker too; see [Designs](#designs).
 
 ### Add a task
 
@@ -331,11 +331,23 @@ state change goes through `sr`.
    `waiting` on `plan_approval` as before, and `sr plan show T-1 --summary` carries a `plan
    review` line (`passed in round 2`, `failed, round 2 of 2`, `pending (stage)`, `skipped by
    the coordinator`, `off`) and the remaining `minor` and `follow_up` findings by round, which
-   the coordinator shows with the plan. A passed review is not an approval. The reviewer runs
+   the coordinator shows with the plan. On a `user` task a passed review is not an approval; on an
+   `auto` task it can be (see **Automatic approval** below). The reviewer runs
    on the `plan-reviewer` setting for the first review and every re-review; plans stored
    before plan review existed are never reviewed, and neither are `sr plan amend-validation`
    amendments. A builder that plans and builds waits on its own question while the plan is
    reviewed and builds only once the user's approval is relayed.
+   **Automatic approval and interrupts (D-35).** On a task whose plan approval is `auto`, a
+   passing plan review approves the plan unless a rule applies: the work cannot be done inside
+   the design, it touches credentials or security boundaries, it takes a hard-to-undo action, or
+   it needs something only you have. The approval is recorded as the reviewer's, never as yours,
+   and `sr task advance T-1` starts the build. If a rule applies, the task stops at stage
+   `interrupted` and says which and why; `sr plan approve` or `request-changes` answers a plan
+   review's interrupt, and `sr interrupt answer I-n "text"` answers one a worker raised with
+   `sr interrupt raise`. Workers record smaller choices with `sr assume`, and `sr task show`
+   lists them with every automatic approval and interrupt. Tasks already started when this
+   shipped use `user`.
+
 2. **Approve.** The coordinator shows the user a summary (`sr plan show T-1 --summary`: the
    revision, sha256, the plan review and every VALIDATION step), and the full text on request,
    then records the user's decision:

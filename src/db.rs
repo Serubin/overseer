@@ -31,6 +31,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0020_watch.sql"),
     include_str!("migrations/0021_plan_review.sql"),
     include_str!("migrations/0022_design.sql"),
+    include_str!("migrations/0023_auto_approval.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -1733,6 +1734,19 @@ mod tests {
         format!("{:?} {:?}", f.stage, crate::status::derive(&f))
     }
 
+    /// Stages as today's code reads an older database: with empty stand-ins for 0023's tables.
+    fn stages_before_0023(conn: &Connection, tasks: i64) -> Vec<String> {
+        conn.execute_batch(
+            "CREATE TEMP TABLE interrupt(id, task_id);
+             CREATE TEMP TABLE interrupt_answer(interrupt_id);",
+        )
+        .unwrap();
+        let stages = (1..=tasks).map(|t| stage_of(conn, t)).collect();
+        conn.execute_batch("DROP TABLE temp.interrupt; DROP TABLE temp.interrupt_answer;")
+            .unwrap();
+        stages
+    }
+
     #[test]
     fn migration_0022_keeps_every_task_stage_and_marks_them_user() {
         let conn = open_memory_at(21).unwrap();
@@ -1784,7 +1798,7 @@ mod tests {
 
         let task_columns = column_names(&conn, "task");
         let repo_columns = column_names(&conn, "repo");
-        let stages: Vec<String> = (1..=8).map(|t| stage_of(&conn, t)).collect();
+        let stages: Vec<String> = stages_before_0023(&conn, 8);
         let tasks = dump(&conn, "task", &task_columns);
         let repos = dump(&conn, "repo", &repo_columns);
         let distinct: std::collections::BTreeSet<&String> = stages.iter().collect();
@@ -1926,6 +1940,117 @@ mod tests {
             &conn,
             "INSERT INTO repo(path, default_base, plan_approval) VALUES ('/q', 'main', 'maybe')",
             "CHECK",
+        );
+    }
+
+    /// A version 22 database: an unstarted task, one planning, one with a plan reviewer running,
+    /// one built and one done, all `auto`.
+    fn seed_0022() -> Connection {
+        let conn = open_memory_at(22).unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');
+             INSERT INTO task(workspace_id, title, kind, plan_approval)
+               VALUES (1, 'unstarted', 'build', 'auto');
+             INSERT INTO task(workspace_id, title, kind, plan_approval, worktree)
+               VALUES (1, 'planning', 'build', 'auto', '/r/w2');
+             INSERT INTO task(workspace_id, title, kind, plan_approval, worktree)
+               VALUES (1, 'reviewing', 'build', 'auto', '/r/w3');
+             INSERT INTO task(workspace_id, title, kind, plan_approval, worktree)
+               VALUES (1, 'building', 'debug', 'auto', '/r/w4');
+             INSERT INTO task(workspace_id, title, kind, plan_approval, worktree)
+               VALUES (1, 'done', 'build', 'auto', '/r/w5');
+             INSERT INTO task_event(task_id, kind, actor) VALUES (5, 'done', 'test');
+             INSERT INTO attempt(task_id, orca_dispatch_id, role, orca_state, liveness)
+               VALUES (2, 'ctx_p', 'builder', 'ready', 'live');",
+        )
+        .unwrap();
+        for task in [3, 4] {
+            let ev = crate::store::add_event(&conn, task, None, "plan_submitted", "t", None, None)
+                .unwrap();
+            conn.execute(
+                "INSERT INTO plan(task_id, revision, body, sha256, steps, event_id, review_required)
+                 VALUES (?1, 1, 'p', 'abc', '[]', ?2, 1)",
+                rusqlite::params![task, ev],
+            )
+            .unwrap();
+            let plan = conn.last_insert_rowid();
+            if task == 3 {
+                conn.execute(
+                    "INSERT INTO attempt(task_id, orca_dispatch_id, role, plan_id, orca_state,
+                                         liveness)
+                     VALUES (3, 'ctx_pr', 'plan_reviewer', ?1, 'ready', 'live')",
+                    [plan],
+                )
+                .unwrap();
+            } else {
+                conn.execute(
+                    "INSERT INTO plan_decision(plan_id, decision, actor, event_id)
+                     VALUES (?1, 'approved', 'coordinator', ?2)",
+                    rusqlite::params![plan, ev],
+                )
+                .unwrap();
+            }
+        }
+        conn
+    }
+
+    #[test]
+    fn migration_0023_moves_started_auto_tasks_to_user_and_keeps_stages() {
+        let conn = seed_0022();
+        let stages = stages_before_0023(&conn, 5);
+        migrate_for_test(&conn).unwrap();
+        let after: Vec<String> = (1..=5).map(|t| stage_of(&conn, t)).collect();
+        assert_eq!(after, stages);
+        let flows: Vec<String> = conn
+            .prepare("SELECT plan_approval FROM task ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(flows, ["auto", "user", "user", "user", "auto"]);
+        let logged: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM task_event WHERE kind = 'plan_approval_kept'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(logged, 3);
+        refuses(
+            &conn,
+            "UPDATE task SET plan_approval = 'auto' WHERE id = 2",
+            "fixed at creation",
+        );
+    }
+
+    #[test]
+    fn migration_0023_tables_refuse_updates_and_deletes() {
+        let conn = seed_0022();
+        migrate_for_test(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO wait(task_id, kind, reason, opened_event_id)
+               VALUES (1, 'user_input', 'I-1', 1);
+             INSERT INTO interrupt(id, task_id, rule, why, raised_by, wait_id, event_id)
+               VALUES (1, 1, 'design', 'w', 'sr', last_insert_rowid(), 1);
+             INSERT INTO interrupt_answer(interrupt_id, answer, actor, event_id)
+               VALUES (1, 'a', 'coordinator', 1);",
+        )
+        .unwrap();
+        for sql in [
+            "UPDATE interrupt SET why = 'x'",
+            "DELETE FROM interrupt",
+            "UPDATE interrupt_answer SET answer = 'x'",
+            "DELETE FROM interrupt_answer",
+        ] {
+            refuses(&conn, sql, "append-only");
+        }
+        refuses(
+            &conn,
+            "INSERT INTO interrupt(task_id, rule, why, raised_by, wait_id, event_id)
+             VALUES (1, 'money', 'w', 'sr', 1, 1)",
+            "CHECK constraint",
         );
     }
 }

@@ -143,6 +143,8 @@ pub struct TaskFacts {
     pub stage: Option<Stage>,
     /// A stack task whose stack has a complete assembly: `assembling` then waits on a member.
     pub assembled: bool,
+    /// The plan is approved and its author not yet told: only `sr task advance` moves it.
+    pub relay_pending: bool,
 }
 
 pub fn derive(f: &TaskFacts) -> Status {
@@ -168,6 +170,9 @@ pub fn derive(f: &TaskFacts) -> Status {
     {
         return Status::NeedsAttention;
     }
+    if f.stage == Some(Stage::Interrupted) {
+        return Status::Waiting;
+    }
     if running.is_empty()
         && f.attempts
             .last()
@@ -180,6 +185,9 @@ pub fn derive(f: &TaskFacts) -> Status {
         || f.stage == Some(Stage::Pushed)
     {
         return Status::Waiting;
+    }
+    if f.relay_pending && f.stage == Some(Stage::AwaitingBuild) {
+        return Status::Todo;
     }
     // The author waits on its own plan question while the plan is reviewed: not the user's.
     if f.stage.is_some_and(Stage::is_plan_review) {
@@ -254,6 +262,7 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let mut assembled = false;
+    let mut relay_pending = false;
     let (attempts, stage) = if kind == "doc" {
         let f = crate::doc::load(conn, task_id)?;
         let stage = match terminal {
@@ -268,6 +277,7 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
             None => pipeline::derive_stage(&p),
         };
         assembled = p.stack.as_ref().is_some_and(|s| s.assembly.is_some());
+        relay_pending = terminal.is_none() && p.relay_pending();
         (p.attempts.into_iter().map(|a| a.facts).collect(), stage)
     } else {
         let mut stmt = conn.prepare_cached(
@@ -289,7 +299,12 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         (attempts, None)
     };
-    if stage.is_some_and(Stage::is_plan_review)
+    // As is its question while a plan review's interrupt stands for the same decision.
+    let interrupted_plan = stage == Some(Stage::Interrupted)
+        && crate::interrupt::open_of(conn, task_id)?
+            .iter()
+            .any(|i| i.plan_id.is_some());
+    if (stage.is_some_and(Stage::is_plan_review) || relay_pending || interrupted_plan)
         && let Some(qid) = crate::plan_review::open_plan_question_id(conn, task_id)?
     {
         // The wait of the plan's open question; any other open wait stays.
@@ -315,6 +330,7 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
         attempts,
         stage,
         assembled,
+        relay_pending,
     })
 }
 

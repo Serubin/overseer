@@ -16,9 +16,11 @@ use crate::app::{
     require_task, resolve_task,
 };
 use crate::config::{self, ConfigRole, Overrides};
+use crate::interrupt;
 use crate::pipeline::{
     self, MAX_PLAN_BYTES, PipelineFacts, ReviewReport, Role, Stage, StepOutcome, ValidationReport,
 };
+use crate::relay::{self, Delivery};
 use crate::stack;
 use crate::status::{self, Status};
 use crate::{git, lean, sha256, spec, store, worker};
@@ -161,6 +163,9 @@ pub struct PlanRow {
     pub amends_id: Option<i64>,
     /// An amendment the user declined: its parent stays in force.
     pub declined: bool,
+    /// The plan reviewer whose pass approved this revision or one it amends (D-35).
+    #[serde(skip)]
+    pub auto_by: Option<String>,
 }
 
 impl PlanRow {
@@ -175,6 +180,7 @@ impl PlanRow {
             rev: self.revision,
             sha: &self.sha256,
             body: &self.body,
+            auto_by: self.auto_by.as_deref(),
         }
     }
 }
@@ -236,11 +242,25 @@ fn plan_query(
                     amends: r.get(13)?,
                     amends_id,
                     declined,
+                    auto_by: None,
                 })
             },
         )
         .optional()?;
-    Ok(row)
+    let Some(mut row) = row else { return Ok(None) };
+    row.auto_by = conn
+        .query_row(
+            "WITH RECURSIVE chain(id, amends) AS (
+                 SELECT id, amends FROM plan WHERE id = ?1
+                 UNION ALL SELECT p.id, p.amends FROM plan p JOIN chain c ON p.id = c.amends)
+             SELECT d.actor FROM chain c JOIN plan_decision d ON d.plan_id = c.id
+             WHERE d.actor LIKE 'plan-reviewer:%' LIMIT 1",
+            params![row.id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|a| interrupt::reviewer_of(&a).map(str::to_owned));
+    Ok(Some(row))
 }
 
 /// The revision in force, which must be approved.
@@ -785,10 +805,15 @@ pub fn plan_submit(ctx: &mut Ctx, file: &Path) -> Result<()> {
     outln!("{} plan r{rev} sha256 {sha}", t.task_ref);
     outln!("{} validation steps", steps.len());
     if review {
+        let answer = if interrupt::is_auto(&ctx.conn, t.id)? {
+            "an automatic approval, the user's decision or review findings to fix"
+        } else {
+            "either the user's decision or review findings to fix"
+        };
         outln!(
             "A plan review runs before the user sees r{rev}. Ask the coordinator with `orca \
              orchestration ask`, naming r{rev} and sha256 {}, and end your turn. The answer is \
-             either the user's decision or review findings to fix.",
+             {answer}.",
             &sha[..SHA_PREFIX_MIN]
         );
     } else {
@@ -979,6 +1004,9 @@ fn amend_refusal(t: &TaskRow, stage: Option<Stage>, plan: Option<&PlanRow>) -> O
              validation_failed or step_invalid"
                 .to_owned()
         }
+        Some(Stage::Interrupted) => {
+            format!("an interrupt waits for the user; answer it first (`sr task show {r}`)")
+        }
         Some(Stage::Ready | Stage::AwaitingAssembly) => "a passed gate is not reopened".to_owned(),
         Some(Stage::PlanApproval) => match plan {
             Some(p) if p.amends.is_some() => format!(
@@ -1101,6 +1129,11 @@ fn diff_json(d: &pipeline::ValidationDiff) -> Value {
 pub(crate) fn decision_text(d: Option<&Decision>) -> String {
     match d {
         None => "awaiting the user's approval".to_owned(),
+        Some(d) if interrupt::reviewer_of(&d.actor).is_some() => format!(
+            "approved automatically by plan review {}, not by the user (at {})",
+            interrupt::reviewer_of(&d.actor).unwrap_or_default(),
+            d.decided_at
+        ),
         Some(d) if d.decision == "approved" => {
             format!("approved (recorded by {} at {})", d.actor, d.decided_at)
         }
@@ -1362,14 +1395,31 @@ pub fn plan_decide(
         );
     }
     handoff.overrides.validate()?;
+    let open_interrupts = interrupt::open_of(&ctx.conn, id)?;
+    let (from_review, from_workers): (Vec<_>, Vec<_>) = open_interrupts
+        .into_iter()
+        .partition(|i| i.plan_id.is_some());
+    if approve && !from_workers.is_empty() {
+        bail!(
+            "{} has interrupts the user has not answered ({}); answer each with `sr interrupt \
+             answer I-n` first",
+            t.task_ref,
+            interrupt::names(&from_workers)
+        );
+    }
+    // The findings of a review that also raised an interrupt go back with the changes.
+    let findings = if !approve && !from_review.is_empty() {
+        crate::plan_review::failed_findings(&ctx.conn, &t, &p)?
+    } else {
+        None
+    };
     if approve && planner {
         crate::bind::guard_task(ctx, &t)?;
     }
     let open_question = open_plan_question(&ctx.conn, &p)?;
-    let reply_run = match &open_question {
-        Some((_, msg)) => crate::bind::checked_reply_run(ctx, &t, p.attempt_id, msg)?,
-        None => None,
-    };
+    if let Some((_, msg)) = &open_question {
+        crate::bind::checked_reply_run(ctx, &t, p.attempt_id, msg)?;
+    }
     let short = &p.sha256[..SHA_PREFIX_MIN];
     let (kind, decision) = if approve {
         ("plan_approved", "approved")
@@ -1414,6 +1464,13 @@ pub fn plan_decide(
     for w in open {
         store::close_wait(&tx, w, &format!("r{rev} {decision}"), "coordinator")?;
     }
+    for i in &from_review {
+        let answer = match note {
+            Some(n) => format!("plan r{rev} {}: {n}", decision.replace('_', " ")),
+            None => format!("plan r{rev} {}", decision.replace('_', " ")),
+        };
+        interrupt::record_answer(&tx, i, &answer, "coordinator")?;
+    }
     let kept = if approve && amendment {
         Some(amendment_review_kept(&tx, &t)?)
     } else {
@@ -1453,61 +1510,81 @@ pub fn plan_decide(
             note.unwrap_or("")
         )
     };
+    let text = match findings {
+        Some(f) => format!("{text}\n\n{f}"),
+        None => text,
+    };
     let mut relayed = true;
-    match open_question {
-        Some((qid, msg)) => {
-            let mut cmd = vec![
-                "orchestration",
-                "reply",
-                "--id",
-                msg.as_str(),
-                "--body",
-                text.as_str(),
-                "--json",
-            ];
-            if let Some(r) = reply_run.as_deref() {
-                cmd.extend(["--run", r]);
-            }
-            match ctx.orca.run(&cmd) {
-                Ok(_) => {
-                    store::record_answer(&ctx.conn, qid, &text, "coordinator")?;
-                    outln!("relayed to the builder as the answer to Q-{qid}");
-                }
-                Err(e) if approve && planner => {
-                    relayed = false;
-                    errln!(
-                        "sr: warning: the decision is recorded, but relaying it to the planner \
-                         failed, so the builder was not started: {e:#}\nRelay it with: sr answer \
-                         Q-{qid} {}\nthen start the build with: sr task advance {}",
-                        shell_quote(&text),
-                        t.task_ref
-                    );
-                }
-                Err(e) => {
-                    errln!(
-                        "sr: warning: the decision is recorded, but relaying it to the builder \
-                         failed: {e:#}\nRelay it with: sr answer Q-{qid} {}",
-                        shell_quote(&text)
-                    );
-                }
+    let sent = if t.kind == "stack" {
+        Ok(Delivery::NotRunning)
+    } else {
+        relay::deliver(
+            ctx,
+            &t,
+            p.attempt_id,
+            p.event_id,
+            &format!(
+                "sr: {} plan r{rev} {}",
+                t.task_ref,
+                decision.replace('_', " ")
+            ),
+            &text,
+        )
+    };
+    let not_running = matches!(sent, Ok(Delivery::NotRunning));
+    match sent {
+        Ok(Delivery::Answered(qid)) => outln!("relayed to the builder as the answer to Q-{qid}"),
+        Ok(Delivery::NotRunning) => {}
+        Ok(d) => outln!("{}", d.describe()),
+        Err(e) => {
+            // A failed change request keeps its text, for `advance` to resend.
+            let why = format!("r{rev}: relaying the approval failed: {e:#}");
+            let (failed, body) = if approve {
+                relayed = !planner;
+                ("plan_relay_failed", why.as_str())
+            } else {
+                ("plan_changes_relay_failed", text.as_str())
+            };
+            store::add_event(&ctx.conn, id, None, failed, "sr", Some(body), None)?;
+            match &open_question {
+                Some((qid, _)) if approve && planner => errln!(
+                    "sr: warning: the decision is recorded, but relaying it to the planner \
+                     failed, so the builder was not started: {e:#}\nRelay it with: sr answer \
+                     Q-{qid} {}\nthen start the build with: sr task advance {}",
+                    shell_quote(&text),
+                    t.task_ref
+                ),
+                Some((qid, _)) => errln!(
+                    "sr: warning: the decision is recorded, but relaying it to the builder \
+                     failed: {e:#}\nRelay it with: sr answer Q-{qid} {}",
+                    shell_quote(&text)
+                ),
+                None => errln!(
+                    "sr: warning: the decision is recorded, but relaying it failed: {e:#}\n\
+                     Rerun `sr task advance {}` to relay it.",
+                    t.task_ref
+                ),
             }
         }
-        None if approve && planner => {}
-        None if t.kind == "stack" && approve => {
+    }
+    match not_running {
+        false => {}
+        true if approve && planner => {}
+        true if t.kind == "stack" && approve => {
             outln!("`sr task advance {}` starts the gate", t.task_ref)
         }
-        None if t.kind == "stack" => {
+        true if t.kind == "stack" => {
             let name = stack::of_carrier(&ctx.conn, id)?.map_or_else(|| "?".to_owned(), |s| s.name);
             outln!(
                 "change the gate (`sr repo set --gate` or `sr stack assemble {name} --gate-file \
                  PATH`) and rerun `sr stack assemble {name}`, which writes the next revision"
             )
         }
-        None if approve => outln!(
+        true if approve => outln!(
             "No builder is waiting on this plan; `sr task advance {}` starts the build.",
             t.task_ref
         ),
-        None => outln!(
+        true => outln!(
             "No builder is waiting on this plan; `sr task start {}` restarts the builder to revise it.",
             t.task_ref
         ),
@@ -1611,7 +1688,51 @@ fn amendment_decided(
 
 /// The builder's open question asked after it submitted `p`, while it still runs.
 fn open_plan_question(conn: &Connection, p: &PlanRow) -> Result<Option<(i64, String)>> {
-    open_question_after(conn, p.attempt_id, p.event_id)
+    open_first_question_after(conn, p.attempt_id, p.event_id)
+}
+
+/// The first question `attempt` asked after event `after`, while it still runs: its id, Orca
+/// message id and whether it is open. Later ones are about something else.
+pub(crate) fn first_question_after(
+    conn: &Connection,
+    attempt: Option<i64>,
+    after: i64,
+) -> Result<Option<(i64, String, bool)>> {
+    let Some(aid) = attempt else {
+        return Ok(None);
+    };
+    let running = conn
+        .query_row(
+            "SELECT outcome, orca_state, liveness FROM attempt WHERE id = ?1",
+            params![aid],
+            |r| status::AttemptFacts::from_columns(r, 0),
+        )?
+        .is_running();
+    if !running {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT q.id, q.orca_message_id, q.answer IS NULL FROM question q
+             WHERE q.attempt_id = ?1 AND q.kind = 'question' AND q.orca_message_id IS NOT NULL
+               AND EXISTS (SELECT 1 FROM task_event e WHERE e.attempt_id = q.attempt_id
+                           AND e.kind = 'question' AND e.orca_message_id = q.orca_message_id
+                           AND e.id > ?2)
+             ORDER BY q.id LIMIT 1",
+            params![aid, after],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?)
+}
+
+pub(crate) fn open_first_question_after(
+    conn: &Connection,
+    attempt: Option<i64>,
+    after: i64,
+) -> Result<Option<(i64, String)>> {
+    Ok(first_question_after(conn, attempt, after)?
+        .filter(|(_, _, open)| *open)
+        .map(|(qid, msg, _)| (qid, msg)))
 }
 
 /// The open question `attempt` asked after event `after`, while it still runs, with its Orca
@@ -1748,6 +1869,9 @@ pub(crate) fn advance(
             t.task_ref
         );
     };
+    if stage == Stage::Interrupted {
+        bail!("{}", interrupt_next(&ctx.conn, t)?);
+    }
     let st = status::task_status(&ctx.conn, t.id)?;
     if st == Status::Waiting
         && !matches!(
@@ -1762,7 +1886,15 @@ pub(crate) fn advance(
         );
     }
     match stage {
-        Stage::AwaitingBuild => start_builder(ctx, t, &facts, agent, None, ov).map(drop),
+        Stage::AwaitingBuild => {
+            if facts.relay_pending() && relay_approval(ctx, t)? {
+                return Ok(());
+            }
+            start_builder(ctx, t, &facts, agent, None, ov).map(drop)
+        }
+        Stage::PlanChanges if relay::owed_changes(&ctx.conn, t.id)?.is_some() => {
+            resend_changes(ctx, t)
+        }
         Stage::AwaitingPlanReview | Stage::PlanReviewIncomplete => {
             crate::plan_review::start(ctx, t, &facts, agent, ov)
         }
@@ -1882,6 +2014,131 @@ pub(crate) fn advance(
     }
 }
 
+/// Tells the plan's author its plan is approved; `true` when it builds it in its own session.
+fn relay_approval(ctx: &mut Ctx, t: &TaskRow) -> Result<bool> {
+    let plan = approved_plan(&ctx.conn, t.id)?;
+    let planner = is_planner(&ctx.conn, plan.attempt_id)?;
+    let who = match &plan.auto_by {
+        Some(d) => format!("approved automatically by plan review {d}, not by the user"),
+        None => "approved by the user".to_owned(),
+    };
+    let head = format!(
+        "Plan revision {} (sha256 {}) {who}.",
+        plan.revision,
+        &plan.sha256[..SHA_PREFIX_MIN]
+    );
+    let text = if planner {
+        format!(
+            "{head} Your planning task is complete: change nothing, send worker_done with \
+             --outcome succeeded now. sr starts a separate builder for the build."
+        )
+    } else {
+        format!("{head} Run \"sr plan status\" to confirm, then build it.")
+    };
+    let sent = relay::deliver(
+        ctx,
+        t,
+        plan.attempt_id,
+        plan.event_id,
+        &format!("sr: {} plan r{} approved", t.task_ref, plan.revision),
+        &text,
+    )
+    .with_context(|| {
+        format!(
+            "the approval could not be relayed and nothing is recorded as sent; rerun `sr task \
+             advance {}`",
+            t.task_ref
+        )
+    })?;
+    if matches!(sent, Delivery::NotRunning) {
+        return Ok(false);
+    }
+    store::add_event(
+        &ctx.conn,
+        t.id,
+        plan.attempt_id,
+        "plan_approval_relayed",
+        "sr",
+        Some(&format!("r{}: {}", plan.revision, sent.describe())),
+        None,
+    )?;
+    outln!(
+        "{} plan r{} approval {}",
+        t.task_ref,
+        plan.revision,
+        sent.describe()
+    );
+    Ok(!planner)
+}
+
+/// Sends the author the changes the user asked for, after their relay failed.
+fn resend_changes(ctx: &mut Ctx, t: &TaskRow) -> Result<()> {
+    let owed =
+        relay::owed_changes(&ctx.conn, t.id)?.context("no requested changes wait to be sent")?;
+    let sent = relay::deliver(
+        ctx,
+        t,
+        owed.attempt,
+        owed.after,
+        &format!("sr: {} plan r{} changes requested", t.task_ref, owed.rev),
+        &owed.text,
+    )
+    .with_context(|| {
+        format!(
+            "the changes could not be relayed and nothing is recorded as sent; rerun `sr task \
+             advance {}`",
+            t.task_ref
+        )
+    })?;
+    if matches!(sent, Delivery::NotRunning) {
+        bail!(
+            "the author has ended; `sr task start {}` restarts the builder to revise the plan",
+            t.task_ref
+        );
+    }
+    store::add_event(
+        &ctx.conn,
+        t.id,
+        owed.attempt,
+        "plan_changes_relayed",
+        "sr",
+        Some(&format!("r{}: {}", owed.rev, sent.describe())),
+        None,
+    )?;
+    outln!(
+        "{} plan r{} changes {}",
+        t.task_ref,
+        owed.rev,
+        sent.describe()
+    );
+    Ok(())
+}
+
+/// What the user must do about the task's open interrupts, naming each rule and why.
+pub(crate) fn interrupt_next(conn: &Connection, t: &TaskRow) -> Result<String> {
+    let r = &t.task_ref;
+    let open = interrupt::open_of(conn, t.id)?;
+    let mut out = format!("{r} waits for the user on an interrupt:");
+    for i in &open {
+        out.push_str(&format!(
+            "\n  I-{} {}: {}",
+            i.id,
+            i.rule,
+            crate::design::escape(&i.why)
+        ));
+    }
+    if open.iter().any(|i| i.plan_id.is_some()) {
+        out.push_str(&format!(
+            "\nShow the user `sr plan show {r}`, then `sr plan approve` (with --skip-review if \
+             the review failed) or `sr plan request-changes` answers the plan review's interrupts."
+        ));
+    }
+    if open.iter().any(|i| i.plan_id.is_none()) {
+        out.push_str("\nAsk the user, then `sr interrupt answer I-n \"<answer>\"`.");
+    }
+    Ok(out)
+}
+
 fn open_wait_kinds(conn: &Connection, id: i64) -> Result<Vec<String>> {
     Ok(conn
         .prepare("SELECT kind FROM wait WHERE task_id = ?1 AND closed_at IS NULL ORDER BY id")?
@@ -1975,6 +2232,14 @@ pub(crate) fn start_builder(
             spec::render_builder_followup(&info, &plan.info(), &source, &text)?
         }
     };
+    let spec_text = spec::with_interrupts(
+        &ctx.conn,
+        t.id,
+        spec_text,
+        spec::Audience::Maker,
+        false,
+        None,
+    )?;
     let path = spec_path(ctx, t, &spec_text)?;
     let title = match follow_up {
         None => format!("{}: build r{}", t.task_ref, plan.revision),
@@ -2276,6 +2541,12 @@ fn start_reviewer(
         }
         None => spec::render_reviewer(&info, &plan.info(), round, &base, &head, &pin, &log)?,
     };
+    let audience = if last_reviewed.is_some() {
+        spec::Audience::Checker
+    } else {
+        spec::Audience::Maker
+    };
+    let spec_text = spec::with_interrupts(&ctx.conn, t.id, spec_text, audience, false, None)?;
     let path = spec_path(ctx, t, &spec_text)?;
     let started = app::dispatch_worker(
         ctx,
@@ -2370,6 +2641,14 @@ fn start_validator(
         &plan.steps,
         &head,
         &pin,
+    )?;
+    let spec_text = spec::with_interrupts(
+        &ctx.conn,
+        t.id,
+        spec_text,
+        spec::Audience::Checker,
+        false,
+        None,
     )?;
     let path = spec_path(ctx, t, &spec_text)?;
     let started = app::dispatch_worker(
@@ -2665,6 +2944,7 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
             .as_ref()
             .map(|l| l.entries.iter().map(|e| e.key.clone()).collect());
         pipeline::check_decision_rows(&r, keys.as_deref())?;
+        pipeline::check_plan_rows(&r, None)?;
         let decisions = match &log {
             Some(l) if !l.entries.is_empty() => r.decisions_line(),
             Some(l) => format!(
@@ -3962,10 +4242,17 @@ pub(crate) fn next_action(
                 &p.sha256[..SHA_PREFIX_MIN]
             )
         }
+        Stage::PlanChanges if relay::owed_changes(conn, t.id)?.is_some() => {
+            format!("`sr task advance {r}` resends the requested changes to the plan's author")
+        }
         Stage::PlanChanges if builder_running => "the builder is revising its plan".to_owned(),
         Stage::PlanChanges => {
             format!("`sr task start {r}` restarts the builder to revise its plan")
         }
+        Stage::Interrupted => interrupt_next(conn, t)?,
+        Stage::AwaitingBuild if facts.relay_pending() => format!(
+            "`sr task advance {r}` tells the plan's author about the approval and starts the build"
+        ),
         Stage::AwaitingBuild => format!("`sr task advance {r}` starts the build"),
         Stage::Building => "the builder is building".to_owned(),
         Stage::AwaitingReview => format!(
@@ -4792,6 +5079,7 @@ mod tests {
                 decision: Some((true, 3)),
                 amends: None,
                 review_required: false,
+                auto: false,
             }],
             attempts: vec![attempt(Role::Builder, None, 4)],
             ..Default::default()

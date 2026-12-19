@@ -277,6 +277,15 @@ fn apply_message(conn: &Connection, m: &Msg) -> Result<bool> {
         }
     }
 
+    // Orca reports a worker that stopped without reporting; one sr knows is waiting is fine.
+    if m.kind == "escalation"
+        && m.payload_str("stopReason") == Some("finished")
+        && crate::relay::rightly_waiting(conn, attempt_id)?
+    {
+        ev("worker_idle", m.subject.as_deref())?;
+        return Ok(true);
+    }
+
     match m.kind.as_str() {
         "question" | "escalation" => {
             let text = m

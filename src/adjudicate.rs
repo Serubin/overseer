@@ -1161,6 +1161,7 @@ pub(crate) fn start(
             rev: plan.revision,
             sha: &plan.sha256,
             body: &plan.body,
+            auto_by: plan.auto_by.as_deref(),
         },
         gate_dispatch: &gate.dispatch,
         head_sha: &gate.head_sha,

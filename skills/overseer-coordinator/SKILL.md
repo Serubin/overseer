@@ -301,6 +301,14 @@ edit code. Workers never push and never approve their own plan.
    any remaining `minor` and `follow_up` findings that `sr plan show T-3 --summary` prints
    (later rounds did not re-check them). A passed review is not the user's approval.
 
+   **Automatic approval (plan approval `auto`).** A passing review with no interrupt rule
+   approves the plan itself: `sr task show T-3` then says stage `awaiting_build` (status `todo`).
+   Run `sr task advance T-3`, which tells the author and starts the build; show no plan and ask
+   nothing. Tell the user it was approved by plan review, not by them. At stage `interrupted`,
+   show the user each rule and reason from `sr task show T-3` and ask. A plan review's interrupt
+   is answered by `sr plan approve` or `sr plan request-changes`; a worker's by
+   `sr interrupt answer I-n "<the user's answer>"`. Never answer one yourself.
+
    **Relay the plan approval.** Run `sr plan show T-3` and show the user a short summary of
    the plan: its design, its risks, its Scope, the plan review (verdict, rounds, remaining
    findings) and the VALIDATION steps listed in full, with

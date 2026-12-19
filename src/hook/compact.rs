@@ -129,9 +129,20 @@ pub fn context_main(conn: &Connection, dispatch: &str) -> Result<()> {
 /// retries, submitted.
 enum Own {
     None,
-    Pending { rev: i64, sha: String },
-    Approved { rev: i64, sha: String },
-    Changes { rev: i64, note: Option<String> },
+    Pending {
+        rev: i64,
+        sha: String,
+    },
+    Approved {
+        rev: i64,
+        sha: String,
+        /// How it was approved, when not by the user.
+        note: String,
+    },
+    Changes {
+        rev: i64,
+        note: Option<String>,
+    },
 }
 
 fn own_state(conn: &Connection, a: &Row, doc: bool) -> Result<Own> {
@@ -155,9 +166,38 @@ fn own_state(conn: &Connection, a: &Row, doc: bool) -> Result<Own> {
     Ok(match row {
         None => Own::None,
         Some((rev, sha, None, _)) => Own::Pending { rev, sha },
-        Some((rev, sha, Some(d), _)) if d == "approved" => Own::Approved { rev, sha },
+        Some((rev, sha, Some(d), _)) if d == "approved" => Own::Approved {
+            rev,
+            sha,
+            note: if doc {
+                String::new()
+            } else {
+                auto_note(conn, a)?
+            },
+        },
         Some((rev, _, Some(_), note)) => Own::Changes { rev, note },
     })
+}
+
+/// The words after `approved` for an automatic approval of the attempt's latest plan.
+fn auto_note(conn: &Connection, a: &Row) -> Result<String> {
+    let actor: Option<String> = conn
+        .query_row(
+            "SELECT d.actor FROM plan p JOIN plan_decision d ON d.plan_id = p.id
+             WHERE p.task_id = ?1 ORDER BY p.revision DESC LIMIT 1",
+            params![a.task_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(actor
+        .as_deref()
+        .and_then(crate::interrupt::reviewer_of)
+        .map_or_else(String::new, |d| {
+            format!(
+                " automatically by plan review {}, not by the user",
+                ident(d, "<dispatch id>")
+            )
+        }))
 }
 
 /// `plan_id` and the revisions it amends.
@@ -233,8 +273,8 @@ fn own_line(label: &str, own: &Own) -> String {
             "{label}: r{rev} (sha256 {}) awaiting the user's decision.",
             object_id(sha)
         ),
-        Own::Approved { rev, sha } => format!(
-            "{label}: r{rev} (sha256 {}) approved: send worker_done.",
+        Own::Approved { rev, sha, note } => format!(
+            "{label}: r{rev} (sha256 {}) approved{note}: send worker_done.",
             object_id(sha)
         ),
         Own::Changes { rev, .. } => {
@@ -320,6 +360,17 @@ fn build(conn: &Connection, t: &Tied, cap: Option<usize>) -> Result<Context> {
                 .unwrap_or_else(|| "Approved plan: not recorded.".to_owned()),
             None => "Approved plan: not recorded.".to_owned(),
         },
+    };
+
+    // Still owed the approval: the worker waits for sr's message rather than finishing.
+    let owed = crate::relay::owed_approval(conn, a.id)?;
+    let plan_line = if owed {
+        format!(
+            "{} Do not finish yet: end your turn and wait for sr's message.",
+            plan_line.replace(": send worker_done.", ".")
+        )
+    } else {
+        plan_line
     };
 
     let mut lines = vec![
