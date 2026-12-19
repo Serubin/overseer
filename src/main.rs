@@ -339,9 +339,9 @@ enum RepoCmd {
         /// own, a diverged base, or a checked-out base with changes. Refused from a worker.
         #[arg(long, value_enum, value_name = "on|off")]
         sync_base: Option<OnOff>,
-        /// Who approves the plan of tasks added from now on (default auto): the user, or the
-        /// plan reviewer once that ships. Fixed when a task is added; every plan still waits
-        /// for the user for now. Refused from a worker.
+        /// Who approves the plan of tasks added from now on: the user, or (auto, the default)
+        /// a passing plan review unless an interrupt rule applies. Fixed when a task is added.
+        /// Refused from a worker.
         #[arg(long, value_enum, value_name = "auto|user")]
         plan_approval: Option<PlanApprovalArg>,
         /// Workspace path or Orca id [env: SR_WORKSPACE]
