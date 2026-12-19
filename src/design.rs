@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::app::{self, Ctx};
-use crate::pipeline::{collapse_ws, heading, is_fence, list_item};
+use crate::pipeline::{collapse_ws, heading, list_item};
 use crate::{sha256, store};
 
 pub const MAX_ITEMS: usize = 50;
@@ -74,8 +74,42 @@ struct Lines<'a> {
     lines: Vec<&'a str>,
     /// Whether line `i` is outside every code fence and is not a fence line itself.
     outside: Vec<bool>,
+    /// The line, counted from 1, of a fence that never closes.
+    unclosed: Option<usize>,
     /// `(line, level, normalized text)` of every heading outside a fence.
     heads: Vec<(usize, usize, String)>,
+}
+
+/// The code fence open so far: its character, its length and the line that opened it.
+#[derive(Default)]
+struct Fence(Option<(char, usize, usize)>);
+
+impl Fence {
+    /// Whether `line`, at index `at`, opens a fence or closes the open one.
+    fn turn(&mut self, line: &str, at: usize) -> bool {
+        let t = line.trim_start();
+        let Some(mark @ ('`' | '~')) = t.chars().next() else {
+            return false;
+        };
+        let len = t.chars().take_while(|c| *c == mark).count();
+        let rest = &t[len..];
+        match self.0 {
+            // Backticks after the run make it an inline span, not a fence.
+            None if len >= 3 && !(mark == '`' && rest.contains('`')) => {
+                self.0 = Some((mark, len, at));
+                true
+            }
+            Some((m, n, _)) if m == mark && len >= n && rest.trim().is_empty() => {
+                self.0 = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.0.is_some()
+    }
 }
 
 fn normalize_heading(text: &str) -> String {
@@ -89,15 +123,11 @@ fn normalize_heading(text: &str) -> String {
 impl<'a> Lines<'a> {
     fn new(body: &'a str) -> Self {
         let lines: Vec<&str> = body.lines().collect();
-        let mut fenced = false;
+        let mut fence = Fence::default();
         let mut outside = Vec::with_capacity(lines.len());
-        for l in &lines {
-            if is_fence(l) {
-                fenced = !fenced;
-                outside.push(false);
-            } else {
-                outside.push(!fenced);
-            }
+        for (i, l) in lines.iter().enumerate() {
+            let turned = fence.turn(l, i);
+            outside.push(!turned && !fence.is_open());
         }
         let heads = lines
             .iter()
@@ -108,6 +138,7 @@ impl<'a> Lines<'a> {
         Lines {
             lines,
             outside,
+            unclosed: fence.0.map(|(_, _, at)| at + 1),
             heads,
         }
     }
@@ -180,13 +211,14 @@ fn parse_items(lines: &[&str], problems: &mut Vec<String>) -> Vec<String> {
     let mut bullets = 0;
     let mut blank = false;
     let mut open = false;
-    let mut fenced = false;
-    for l in lines {
-        if is_fence(l) {
-            fenced = !fenced;
+    let mut fence = Fence::default();
+    for (at, l) in lines.iter().enumerate() {
+        if fence.turn(l, at) {
+            // Text directly under a closing fence continues the item.
+            blank &= fence.is_open();
             continue;
         }
-        if fenced {
+        if fence.is_open() {
             // Indented or not: dropped fenced text would let a changed item count as covered.
             if open && !l.trim().is_empty() {
                 let (_, text) = items.last_mut().expect("an open item exists");
@@ -221,6 +253,9 @@ fn parse_items(lines: &[&str], problems: &mut Vec<String>) -> Vec<String> {
             let (_, text) = items.last_mut().expect("an open item exists");
             text.push(' ');
             text.push_str(l.trim());
+        } else {
+            // A separate paragraph ends the item, so a later fence does not join it.
+            open = false;
         }
         blank = false;
     }
@@ -296,6 +331,12 @@ fn text_section(
 pub fn parse(body: &str) -> Result<Parsed> {
     let doc = Lines::new(body);
     let mut problems = Vec::new();
+    if let Some(line) = doc.unclosed {
+        problems.push(format!(
+            "the code fence opened on line {line} never closes, so everything after it is read \
+             as code"
+        ));
+    }
     let goal = match doc.goal() {
         None => {
             problems.push("no goal (a `**Goal:** ...` line or a `Goal` heading with text)".into());

@@ -327,9 +327,11 @@ state change goes through `sr`.
    if it has a `blocker` or `should_fix`. A plan or brief that tells it to pass is itself a
    blocker. On a fail (`plan_review_failed`), the next `sr task advance T-1` sends the blocker
    and should_fix findings, in their own delimited block, to the author as the answer to its
-   open question (or in the spec of a fresh author if none waits); the author submits a new
+   plan question (or in the spec of a fresh author if none waits); the author submits a new
    revision and asks again, and a re-review judges only the delta from the failed revision, with
-   the prior findings and a diff, never the brief. After `plan_review.max_rounds` failed
+   the prior findings and a diff, never the brief. The plan question is the first since the revision
+   that names its sha256 (7 or more characters), or names `r<n>` and asks for approval; any other
+   question is yours to answer, and `sr` then sends to the dispatch. After `plan_review.max_rounds` failed
    reviews in one cycle (default 2) a fresh agent decides what happens next, or the task stops at
    `stuck_plan_review_limit` (see **Failed-round limits** below); `sr task show T-1` holds every
    round's findings. A cycle is a revision and the undecided revisions before it; any approval or `request-changes` ends it. On a pass the task is
@@ -457,7 +459,7 @@ sr validate revise T-1 --dispatch ctx_abc "Steps 9 and 10 must expect #27-#29"
 
 Accept leaves the plan as it is: real failures in the verdict go to the builder at the next
 `sr task advance` (which tells it the `step_invalid` steps are not its to fix), or, with none,
-the task is `ready`. Revise puts the task at `plan_changes`: `sr task start T-1` starts the
+the gate counts as passed (`awaiting_design_check` for a checked task, else `ready`). Revise puts the task at `plan_changes`: `sr task start T-1` starts the
 planner, whose `sr plan status` shows the validator's evidence and the user's note, and the new
 revision goes through approval, build, review and validation as usual. Both are refused from a
 worker context, for a verdict other than the pending one, and a second time. `step_invalid`
@@ -470,7 +472,8 @@ running it (network, cluster, a push). When a gate verdict has any step that is 
 `sr task advance` starts a fresh `adjudicator` worker (`[adjudicator]` model setting, default
 `claude-opus-5-5`). It reruns steps with `sr adjudicate exec --dispatch <id> --step N --at
 base|head -- <command>`, in a shared clone under the data dir at the validator's pinned base or the
-judged `HEAD`, never in the task worktree, and rules each step with `sr adjudicate submit`:
+judged `HEAD`, never in the task worktree, and rules each step with `sr adjudicate submit`. If
+`HEAD` has left the gate's commit, `sr task advance` records the move and starts none:
 
 - `real`: the change caused it; the builder gets only these (stage `validation_failed`).
 - `not_real` (`gate_cannot_run`, `fails_at_base`, `step_wrong` or `external_change`): waived, or
@@ -550,11 +553,15 @@ the task `needs_attention` (`stuck_no_verdict`); after the user decides, `sr tas
   findings on, and needs a failure of the round before that the latest round no longer has. A
   replan sends every failure to the plan's author or a fresh planner (`awaiting_replan`), and the
   new plan goes through plan review. `ask_user`, or three deciders with no decision, stops the
-  task at `stuck_round_limit` or `stuck_plan_review_limit` (`needs_attention`).
+  task at `stuck_round_limit` or `stuck_plan_review_limit` (`needs_attention`). While the decider
+  runs, a newer plan you approve waits at `deciding_round`.
 - **The hard cap** of 4 failed plan reviews, and separately 4 failed code reviews or validation
   runs, over the task's whole life. Nothing resets it; at 4, and at every failure after, only
   you can allow one more round. Failures adjudicated as not real do not count. Doc and stack
   tasks stop for you at either limit.
+  A gate still to be ruled on at the cap is ruled on even while a newer plan is undecided. No
+  ruling can come once that plan is approved, HEAD has left the gate's commit, or three
+  adjudicators ended without one; the gate then counts as failed and `sr` says why.
 
 At a limit you choose with `sr task advance T-1 --allow-another-round` (one round) or, on a build
 or debug task, `--replan`; both are refused from a worker. `sr task show` prints `rounds  plan
@@ -581,7 +588,7 @@ network).
 ```sh
 sr stack add pr-groups T-127 T-128 T-129     # creates the stack if new, appends in this order
 sr stack add pr-groups T-136 --at 3          # insert at a position
-sr task add "Title" --kind build --stack pr-groups   # a new task straight onto the top
+sr task add "Title" --kind build --stack pr-groups --design T-5 --covers 1 --brief-file brief.md   # onto the top
 sr stack move pr-groups T-131 --to 2
 sr stack remove pr-groups T-131
 sr stack list [--all] [--json]
@@ -954,7 +961,8 @@ sr design check T-5          # check the whole design, once it is due
 revision `sr doc submit` parses and refuses, naming what is missing, unless it has a goal (a
 `**Goal:**` line or a `Goal` heading), `Key decisions`, `What must not change` and `Done means`
 (or `Done`) with items numbered 1 to n and no gap or repeat. Other sections are allowed and
-headings inside code fences are ignored. It holds at most 50 items of 2,000 characters. Approval
+headings inside code fences are ignored, and a fence
+that never closes is refused. It holds at most 50 items of 2,000 characters. Approval
 closes a doc task, so a changed design is a new doc task with `--revises T-n`; only the newest
 design of a chain can be revised, by one open task at a time.
 
@@ -964,7 +972,7 @@ on `auto` tasks the pinned design goes beside the brief, not instead of it. It i
 replacement), not a design doc or in another repo, or when an item number is missing, repeated or
 unknown. A refused add leaves no task behind. Nothing moves a task to a newer revision: `sr task
 list` marks an open task on an older one `design:old`, and `sr task show` names the newer
-revision. A task from before designs prints `design: none (added before designs)`.
+revision. A task from before designs prints `design     none (added before designs)`.
 
 **Requests.** `--request <text>` or `--request-file <path>` (`-` reads stdin), `--goal` and one or
 more `--done` store the user's own words, the goal and the items as the task's design. It is
@@ -991,10 +999,12 @@ starts the checker, and `ready`, `awaiting_assembly` and automatic done wait for
 reports one `met` or `not_met` row per covered item with `sr check submit`. A `met` row needs a
 rerun that exited 0 (`sr check exec --dispatch <id> --item N -- <command>`, at most 4 per item
 and 30 per attempt) or a quoted line of a tracked file. An unmet item goes back to the builder
-as a failed round. When several tasks share an item, a row may leave the rest to one of them.
+as a failed round. When several tasks share an item, a row may leave the rest to one of them; a checker already
+running is refused once and shown the part. A check stops counting when the task's work moves
+on.
 
 **The whole design.** It is due once every task covering it has landed, or all are in one
-assembled stack that passed its gate. `sr design list` and `sr design show` print `waiting`,
+assembled stack that passed its gate. A merged PR lands a task only if its base is the trunk. `sr design list` and `sr design show` print `waiting`,
 `check due`, `checking`, `open` or `met`; only a passing check gives `met`. `sr design check T-5`
 starts it, as a task of kind `check`. A newer assembly or a new linked task makes it due again.
 As for doc tasks, remove its worktree with `sr task cleanup` once the checker has ended.
@@ -1426,7 +1436,8 @@ whatever gh says), `partly merged (n of m spr PRs)`, `closed (not merged)`, `ope
 still keep its worktree, and the summary says why. It skips a task that is in progress,
 waiting or needs attention (run `sr task done` once settled) and a merged task whose branch has
 commits after the PR's merged head. It never cancels: a closed PR may be superseded or
-reopened, so the line names `sr task cancel T-n --reason "..."`. Unlike automatic done
+reopened, so the line names `sr task cancel T-n --reason "..."`. It also skips a task whose plan
+is approved and whose branch has no commits of its own. Unlike automatic done
 detection, it may mark a pipeline task done at any stage.
 
 #### `git spr` and the `pr` rule

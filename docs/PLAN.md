@@ -125,6 +125,8 @@ the latest attempt succeeded (D-9) or a build/debug task is in review or its val
    after the gate, then the whole design with `sr design check`; only that closes a design.
    Coordinator skill (D-38, the fifth): the coordinator speaks to the user for a design, an
    interrupt, a task's check and the whole-design check, and advances everything else silently.
+   Leftovers (D-39): a landing needs a PR based on the trunk, `sr` answers only a question that
+   names the plan, and a ruling or decision still to come holds a newer plan where it matters.
 4. **Freshness and cleanup.** `sr sync` reports behind/ahead for every active worktree and
    non-main coordinator workspace, rebases only idle clean conflict-free worktrees, otherwise
    messages the worker or asks the user. Runs on coordinator wake and on an Orca automation.

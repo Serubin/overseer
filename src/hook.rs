@@ -579,7 +579,7 @@ fn hand_back(a: &Row, handle: &str, kind: Kind, missing: Missing) -> String {
         }
         Kind::Planner | Kind::Builder if submit => format!(
             "sr plan submit --file <path>, then orca orchestration ask --from {from} \
-             --question \"<the plan is submitted; awaiting approval>\""
+             --question \"<plan r<n> (sha256 <sha>) is submitted; approve it?>\""
         ),
         Kind::DocWriter if submit => "sr doc submit <file>".to_owned(),
         Kind::Planner | Kind::Builder | Kind::DocWriter => worker_done("succeeded"),

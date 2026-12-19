@@ -399,7 +399,7 @@ fn repo_of_workspace(conn: &Connection, ws: i64) -> Result<RepoRow> {
     )?)
 }
 
-/// Said wherever the setting is shown: it is recorded now and acts in a later change.
+/// Said wherever the setting is shown: a task copies it when added and keeps it.
 const PLAN_APPROVAL_NOTE: &str = "applies to tasks added later";
 
 /// `sr repo set`: changes only settings, with no Orca calls. Everything is checked before
@@ -1069,7 +1069,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     let design = crate::design::task_design(&ctx.conn, id)?;
     let design_doc = crate::design::design_doc_view(&ctx.conn, id)?;
     let attempts = view::attempts(&ctx.conn, id)?;
-    let decided = crate::interrupt::decided(&ctx.conn, id)?;
+    let mut decided = crate::interrupt::decided(&ctx.conn, id)?;
     let check = crate::check::recorded_for(&ctx.conn, id)?;
     let usage_total = view::usage_total(&attempts);
     let (_, target) = task_title_and_workspace(&ctx.conn, id)?;
@@ -1180,6 +1180,10 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
                 ""
             }
         );
+    }
+    // The check report below prints its deviations and choices.
+    if check.is_some() {
+        decided.retain(|d| !matches!(d.kind, "deviation" | "choice"));
     }
     crate::interrupt::print_decided(&decided);
     if let Some(c) = &check {

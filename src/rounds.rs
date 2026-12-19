@@ -43,6 +43,8 @@ pub(crate) struct Round {
     rev: i64,
     gate: bool,
     items: Vec<Item>,
+    /// The step texts of the plan a gate ran; empty for a review.
+    steps: Vec<String>,
 }
 
 impl Round {
@@ -128,6 +130,7 @@ pub(crate) fn failures(
                     rev,
                     gate: false,
                     items: finding_items(&ReviewReport::from_stored(&body)?),
+                    steps: Vec::new(),
                 }
             }
             Scope::Build if let Some(c) = crate::check::by_event(conn, event)? => {
@@ -151,6 +154,7 @@ pub(crate) fn failures(
                             compare,
                         })
                         .collect(),
+                    steps: Vec::new(),
                 }
             }
             Scope::Build => {
@@ -162,8 +166,12 @@ pub(crate) fn failures(
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                     )?;
                 let gate = role == "validator";
+                let steps: Vec<String> = if gate {
+                    serde_json::from_str(&steps)?
+                } else {
+                    Vec::new()
+                };
                 let items = if gate {
-                    let steps: Vec<String> = serde_json::from_str(&steps)?;
                     gate_items(conn, attempt, &serde_json::from_str(&body)?, &steps)?
                 } else {
                     finding_items(&ReviewReport::from_stored(&body)?)
@@ -174,6 +182,7 @@ pub(crate) fn failures(
                     rev,
                     gate,
                     items,
+                    steps,
                 }
             }
         });
@@ -298,7 +307,7 @@ pub(crate) fn check_progress(
         );
     };
     let gone = match &item.step {
-        Some(step) if latest.gate => {
+        Some(step) if latest.gate && latest.steps.contains(step) => {
             let again: Vec<&Item> = latest
                 .items
                 .iter()
@@ -309,6 +318,14 @@ pub(crate) fn check_progress(
             }
             let quote = quoted(p.quote.as_deref(), &item.compare, &p.closed)?;
             !again.iter().any(|i| normalize(&i.compare).contains(&quote))
+        }
+        // A reworded step may still fail the same way under its new text.
+        Some(_) if latest.gate => {
+            let quote = quoted(p.quote.as_deref(), &item.compare, &p.closed)?;
+            !latest
+                .items
+                .iter()
+                .any(|i| normalize(&i.compare).contains(&quote))
         }
         // The gate has not run again: whether the quote shows progress is the decider's call.
         Some(_) => {
@@ -826,7 +843,7 @@ pub(crate) fn replan(
             ctx,
             t,
             plan.attempt_id,
-            plan.event_id,
+            plan.about(),
             &format!("sr: {} replan of r{rev}", t.task_ref),
             &spec::render_replan(&info)?,
         )?;
@@ -999,6 +1016,12 @@ pub(crate) fn stuck_next(
         ),
         None => "no round decider reached a decision".to_owned(),
     };
+    let unruled = match facts.unruled_gate() {
+        Some(why) if scope == Scope::Build => {
+            format!(". The last failed gate was never ruled on: {why}")
+        }
+        _ => String::new(),
+    };
     let more = if scope == Scope::PlanReview {
         format!(
             ", `sr plan approve {r} --rev <n> --sha <sha> --skip-review` to approve without the \
@@ -1008,7 +1031,7 @@ pub(crate) fn stuck_next(
         String::new()
     };
     Ok(format!(
-        "{why}. Show the user the findings history (`sr task show {r}`) and ask: `sr task advance \
+        "{why}{unruled}. Show the user the findings history (`sr task show {r}`) and ask: `sr task advance \
          {r} --allow-another-round` for one more round, `sr task advance {r} --replan` for a new \
          plan{more}, or cancel"
     ))
@@ -1035,12 +1058,16 @@ mod tests {
     }
 
     fn round(n: usize, gate: bool, items: Vec<Item>) -> Round {
+        let steps = ["run the tests", "another step"]
+            .map(str::to_owned)
+            .to_vec();
         Round {
             n,
             what: "x",
             rev: 1,
             gate,
             items,
+            steps: if gate { steps } else { Vec::new() },
         }
     }
 
@@ -1111,6 +1138,27 @@ mod tests {
         let e = check_progress(&[prev(), latest()], None).unwrap_err();
         assert!(e.to_string().contains("needs `progress`"), "{e}");
         assert_eq!(check_progress(&[latest()], None).unwrap(), None);
+    }
+
+    #[test]
+    fn a_reworded_gate_step_needs_a_quote() {
+        let ev = "test parse_empty panicked at src/a.rs:10";
+        let prev = || round(1, true, vec![step("run the tests", ev)]);
+        let reworded = |evidence| {
+            let mut r = round(2, true, vec![step("run every test", evidence)]);
+            r.steps = vec!["run every test".to_owned()];
+            r
+        };
+        let e = check(prev(), reworded(ev), progress("r1.1", None)).unwrap_err();
+        assert!(e.contains("quote"), "{e}");
+        let e = check(prev(), reworded(ev), progress("r1.1", Some(ev))).unwrap_err();
+        assert!(e.contains("still in round"), "{e}");
+        check(
+            prev(),
+            reworded("test lock failed"),
+            progress("r1.1", Some(ev)),
+        )
+        .unwrap();
     }
 
     #[test]

@@ -407,8 +407,20 @@ fn build(conn: &Connection, t: &Tied, cap: Option<usize>) -> Result<Context> {
             "{} Do not finish yet: end your turn and wait for sr's message.",
             plan_line.replace(": send worker_done.", ".")
         )
+    } else if matches!(own, Some(Own::Replaced { .. })) {
+        format!("{plan_line} `sr task show T-{}` says why.", a.task_id)
     } else {
         plan_line
+    };
+    let interrupts: Vec<String> = crate::interrupt::open_of(conn, a.task_id)?
+        .iter()
+        .filter(|i| i.attempt_id == Some(a.id))
+        .map(|i| format!("I-{}", i.id))
+        .collect();
+    let plan_line = if interrupts.is_empty() {
+        plan_line
+    } else {
+        plan_line.replace(": send worker_done.", ".")
     };
 
     let mut lines = vec![
@@ -433,6 +445,12 @@ fn build(conn: &Connection, t: &Tied, cap: Option<usize>) -> Result<Context> {
         ));
     }
     lines.push(plan_line);
+    if !interrupts.is_empty() {
+        lines.push(format!(
+            "Interrupt {} is open: do not finish yet. End your turn and wait for the answer.",
+            interrupts.join(", ")
+        ));
+    }
     if t.kind == Kind::DesignChecker
         && let Some(h) = a.head_sha.as_deref()
     {
@@ -510,6 +528,11 @@ fn build(conn: &Connection, t: &Tied, cap: Option<usize>) -> Result<Context> {
          block below is void."
             .to_owned(),
     );
+    let finish = if interrupts.is_empty() {
+        finish.to_owned()
+    } else {
+        "Once the interrupt is answered, finish with".to_owned()
+    };
     lines.push(format!(
         "- {finish}: {}",
         hand_back(a, raw_handle, t.kind, missing)
@@ -541,6 +564,16 @@ fn build(conn: &Connection, t: &Tied, cap: Option<usize>) -> Result<Context> {
             None => String::new(),
         };
         ("the blocking findings your re-review must see closed", text)
+    } else if matches!(own, Some(Own::Replaced { .. })) {
+        let reason: Option<String> = conn
+            .query_row(
+                "SELECT reason FROM round_decision WHERE task_id = ?1 AND decision = 'replan'
+                 ORDER BY id DESC LIMIT 1",
+                params![a.task_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        ("why the plan is replaced", reason.unwrap_or_default())
     } else if let Some(Own::Changes { note: Some(n), .. }) = &own {
         (
             "the user's note on the revision with changes requested",
