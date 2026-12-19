@@ -130,6 +130,29 @@ pub(crate) fn failures(
                     items: finding_items(&ReviewReport::from_stored(&body)?),
                 }
             }
+            Scope::Build if let Some(c) = crate::check::by_event(conn, event)? => {
+                let rev: i64 = conn.query_row(
+                    "SELECT p.revision FROM attempt a JOIN plan p ON p.id = a.plan_id
+                     JOIN design_check c ON c.attempt_id = a.id WHERE c.id = ?1",
+                    params![c.id],
+                    |r| r.get(0),
+                )?;
+                Round {
+                    n,
+                    what: "design check",
+                    rev,
+                    gate: false,
+                    items: c
+                        .unmet_items(conn)?
+                        .into_iter()
+                        .map(|(show, compare)| Item {
+                            step: None,
+                            show,
+                            compare,
+                        })
+                        .collect(),
+                }
+            }
             Scope::Build => {
                 let (attempt, role, body, rev, steps): (i64, String, String, i64, String) = conn
                     .query_row(

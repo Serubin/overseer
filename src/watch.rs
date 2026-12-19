@@ -526,7 +526,7 @@ fn build_pin(conn: &Connection, ws: i64, spec: &Spec, lim: &Limits) -> Result<Pi
             if let Some(why) = stack_of(conn, spec.source, &src.kind)? {
                 return Err(refuse_stacked(&why, spec.cond, spec.source));
             }
-            if matches!(src.kind.as_str(), "doc" | "stack") {
+            if matches!(src.kind.as_str(), "doc" | "stack" | "check") {
                 bail!(
                     "T-{} is a {} task, which has no PR to watch",
                     spec.source,
@@ -711,7 +711,7 @@ fn rebase_pin(
     if let Some(why) = stack_of(conn, t, &tf.kind)? {
         return Err(refuse_stacked(&why, spec.cond, spec.source));
     }
-    if matches!(tf.kind.as_str(), "doc" | "stack") {
+    if matches!(tf.kind.as_str(), "doc" | "stack" | "check") {
         bail!("T-{t} is a {} task; there is nothing to rebase", tf.kind);
     }
     if matches!(tf.status, Status::Done | Status::Canceled) {

@@ -33,7 +33,7 @@ pub fn uses_pipeline(kind: &str, legacy: bool) -> bool {
 /// Whether the task has a derived stage: the pipeline tasks, and a stack task, whose stages
 /// come from its gate rather than from a builder.
 pub fn has_stage(kind: &str, legacy: bool) -> bool {
-    uses_pipeline(kind, legacy) || kind == "stack"
+    uses_pipeline(kind, legacy) || matches!(kind, "stack" | "check")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -49,6 +49,8 @@ pub enum Role {
     PlanReviewer,
     /// Picks retry, replan or ask the user at the failed-round limit (D-36).
     RoundDecider,
+    /// Judges a task's, or a whole design's, result against the design (D-37).
+    DesignChecker,
 }
 
 impl Role {
@@ -60,6 +62,7 @@ impl Role {
             Role::Adjudicator => "adjudicator",
             Role::PlanReviewer => "plan_reviewer",
             Role::RoundDecider => "round_decider",
+            Role::DesignChecker => "design_checker",
         }
     }
 
@@ -71,6 +74,7 @@ impl Role {
             Some("adjudicator") => Role::Adjudicator,
             Some("plan_reviewer") => Role::PlanReviewer,
             Some("round_decider") => Role::RoundDecider,
+            Some("design_checker") => Role::DesignChecker,
             _ => Role::Builder,
         }
     }
@@ -99,6 +103,13 @@ pub enum Stage {
     AwaitingAdjudication,
     Adjudicating,
     AdjudicationIncomplete,
+    /// Passed the gate and waits for its check against the design (D-37).
+    AwaitingDesignCheck,
+    DesignChecking,
+    /// The check found a "done" item not met: the builder fixes it as a failed round.
+    DesignCheckFailed,
+    /// The last design checker ended without a report.
+    DesignCheckIncomplete,
     Ready,
     /// Passed the gate as a member of an open stack: it waits for the stack to be assembled
     /// and pushed, so nobody is asked about push.
@@ -164,6 +175,10 @@ impl Stage {
             Stage::AwaitingAdjudication => "awaiting_adjudication",
             Stage::Adjudicating => "adjudicating",
             Stage::AdjudicationIncomplete => "adjudication_incomplete",
+            Stage::AwaitingDesignCheck => "awaiting_design_check",
+            Stage::DesignChecking => "design_checking",
+            Stage::DesignCheckFailed => "design_check_failed",
+            Stage::DesignCheckIncomplete => "design_check_incomplete",
             Stage::Ready => "ready",
             Stage::AwaitingAssembly => "awaiting_assembly",
             Stage::StuckNoPlan => "stuck_no_plan",
@@ -214,6 +229,10 @@ impl Stage {
             Stage::AwaitingAdjudication => "awaiting adjudication",
             Stage::Adjudicating => "adjudicating",
             Stage::AdjudicationIncomplete => "adjudication incomplete",
+            Stage::AwaitingDesignCheck => "awaiting design check",
+            Stage::DesignChecking => "design checking",
+            Stage::DesignCheckFailed => "design check failed",
+            Stage::DesignCheckIncomplete => "design check incomplete",
             Stage::Ready => "ready",
             Stage::AwaitingAssembly => "awaiting assembly",
             Stage::StuckNoPlan => "no plan",
@@ -247,6 +266,17 @@ impl Stage {
     /// Whether the gate passed at the current HEAD: `Ready`, or its stacked form.
     pub fn passed_gate(self) -> bool {
         matches!(self, Stage::Ready | Stage::AwaitingAssembly)
+    }
+
+    /// The stages between a passed gate and the end of the design check.
+    pub fn is_design_check(self) -> bool {
+        matches!(
+            self,
+            Stage::AwaitingDesignCheck
+                | Stage::DesignChecking
+                | Stage::DesignCheckFailed
+                | Stage::DesignCheckIncomplete
+        )
     }
 
     pub fn is_stuck(self) -> bool {
@@ -304,6 +334,9 @@ impl Stage {
                 | Stage::AwaitingRoundDecision
                 | Stage::RoundDecisionIncomplete
                 | Stage::AwaitingReplan
+                | Stage::AwaitingDesignCheck
+                | Stage::DesignCheckFailed
+                | Stage::DesignCheckIncomplete
         )
     }
 }
@@ -563,6 +596,14 @@ impl VerdictFacts {
     }
 }
 
+/// A design checker's report, as stage derivation reads it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckFacts {
+    pub met: bool,
+    pub plan_id: Option<i64>,
+    pub event_id: i64,
+}
+
 /// A plan reviewer's verdict, as stage derivation reads it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlanVerdictFacts {
@@ -585,6 +626,8 @@ pub struct RoleAttempt {
     pub adjudication: Option<AdjudicationFacts>,
     /// A plan reviewer's verdict on a revision.
     pub plan_verdict: Option<PlanVerdictFacts>,
+    /// A design checker's report.
+    pub check: Option<CheckFacts>,
     /// A planner: it writes the plan and never builds it.
     pub plan_only: bool,
     /// The approved revision the attempt started on; `None` for builders from before the pipeline.
@@ -619,6 +662,10 @@ pub struct PipelineFacts {
     pub rules: RoundRules,
     /// Round decisions, oldest first.
     pub decisions: Vec<RoundDecisionFacts>,
+    /// The result is checked against the design before `ready` (D-37).
+    pub design_check: bool,
+    /// A `check` task: it only carries a whole-design check.
+    pub check_task: bool,
 }
 
 /// The latest complete assembly of a stack.
@@ -664,6 +711,8 @@ impl Default for PipelineFacts {
             relayed: Vec::new(),
             rules: RoundRules::Legacy,
             decisions: Vec::new(),
+            design_check: false,
+            check_task: false,
         }
     }
 }
@@ -671,7 +720,23 @@ impl Default for PipelineFacts {
 impl RoleAttempt {
     /// Whether the attempt ended with what its role produces: a verdict, or a ruling.
     fn concluded(&self) -> bool {
-        self.verdict.is_some() || self.adjudication.is_some() || self.plan_verdict.is_some()
+        self.verdict.is_some()
+            || self.adjudication.is_some()
+            || self.plan_verdict.is_some()
+            || self.check.is_some()
+    }
+
+    /// The event of a counted failure of the build: a failed verdict, or an unmet check.
+    fn build_failure(&self) -> Option<i64> {
+        match self.role {
+            Role::Reviewer | Role::Validator => self
+                .verdict
+                .as_ref()
+                .filter(|v| v.counts_for_life())
+                .map(|v| v.event_id),
+            Role::DesignChecker => self.check.filter(|c| !c.met).map(|c| c.event_id),
+            _ => None,
+        }
     }
 
     /// A gate attempt whose adjudication found a real failure: it stays in force after an
@@ -727,8 +792,10 @@ impl PipelineFacts {
     /// Whether `a` is a validator attempt that ended on a revision of `plan`'s chain other than
     /// `plan`: its verdict judged steps that are no longer in force.
     fn superseded_gate(&self, a: &RoleAttempt, plan: &PlanFacts) -> bool {
-        matches!(a.role, Role::Validator | Role::Adjudicator)
-            && !a.facts.is_running()
+        matches!(
+            a.role,
+            Role::Validator | Role::Adjudicator | Role::DesignChecker
+        ) && !a.facts.is_running()
             && a.plan_id
                 .is_some_and(|id| id != plan.id && self.chain(plan).iter().any(|p| p.id == id))
             && !a.keeps_real_failure()
@@ -747,10 +814,7 @@ impl PipelineFacts {
             Scope::Build => self
                 .attempts
                 .iter()
-                .filter(|a| matches!(a.role, Role::Reviewer | Role::Validator))
-                .filter_map(|a| a.verdict.as_ref())
-                .filter(|v| v.counts_for_life())
-                .map(|v| v.event_id)
+                .filter_map(RoleAttempt::build_failure)
                 .collect(),
         };
         out.sort_unstable();
@@ -928,7 +992,14 @@ impl PipelineFacts {
             })
             .filter(|v| v.counts_as_failed_round() && v.event_id > since)
             .count();
-        reviews + gates
+        let checks = self
+            .attempts
+            .iter()
+            .filter_map(|a| a.check)
+            .filter(|c| !c.met && c.plan_id.is_some_and(|id| chain.contains(&id)))
+            .filter(|c| c.event_id > since)
+            .count();
+        reviews + gates + checks
     }
 
     /// Reviewer and validator attempts at the end of the timeline that ended without a verdict.
@@ -1087,7 +1158,10 @@ impl PipelineFacts {
     /// The gate verdict at the end of `build`: its last validator attempt, when only
     /// adjudicators follow it and it ended with a verdict.
     fn trailing_gate<'a>(build: &[&'a RoleAttempt]) -> Option<(&'a RoleAttempt, &'a VerdictFacts)> {
-        let gate = build.iter().rev().find(|a| a.role != Role::Adjudicator)?;
+        let gate = build
+            .iter()
+            .rev()
+            .find(|a| !matches!(a.role, Role::Adjudicator | Role::DesignChecker))?;
         if gate.role != Role::Validator || gate.facts.is_running() {
             return None;
         }
@@ -1101,7 +1175,27 @@ impl PipelineFacts {
         } else if self.moved_after(v.event_id) {
             Stage::AwaitingReview
         } else {
-            Stage::Ready
+            self.checked_stage(v.event_id)
+        }
+    }
+
+    /// Where a task whose gate passed at event `gate` stands on its design check.
+    fn checked_stage(&self, gate: i64) -> Stage {
+        if !self.design_check {
+            return Stage::Ready;
+        }
+        let last = self
+            .attempts
+            .iter()
+            .rfind(|a| a.role == Role::DesignChecker && a.start_event > gate);
+        match last {
+            None => Stage::AwaitingDesignCheck,
+            Some(a) if a.facts.is_running() => Stage::DesignChecking,
+            Some(a) => match a.check {
+                Some(c) if c.met => Stage::Ready,
+                Some(_) => Stage::DesignCheckFailed,
+                None => Stage::DesignCheckIncomplete,
+            },
         }
     }
 }
@@ -1110,12 +1204,30 @@ pub fn derive_stage(p: &PipelineFacts) -> Option<Stage> {
     if p.interrupted {
         return Some(Stage::Interrupted);
     }
+    if p.check_task {
+        return Some(derive_check_stage(p));
+    }
     if let Some(s) = &p.stack {
         return derive_stack_stage(p, s);
     }
     match derive_unstacked_stage(p) {
         Some(Stage::Ready) if p.stacked => Some(Stage::AwaitingAssembly),
         other => other,
+    }
+}
+
+/// The stage of an open check task: its checker, or how many ended without a report.
+fn derive_check_stage(p: &PipelineFacts) -> Stage {
+    if p.attempts.iter().any(|a| a.facts.is_running()) {
+        return Stage::DesignChecking;
+    }
+    if p.trailing_no_verdict() >= MAX_NO_VERDICT {
+        return Stage::StuckNoVerdict;
+    }
+    if p.attempts.is_empty() {
+        Stage::AwaitingDesignCheck
+    } else {
+        Stage::DesignCheckIncomplete
     }
 }
 
@@ -1304,6 +1416,7 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
             Role::Reviewer => Stage::Reviewing,
             Role::Validator => Stage::Validating,
             Role::Adjudicator => Stage::Adjudicating,
+            Role::DesignChecker => Stage::DesignChecking,
             // build_attempts never holds a plan reviewer or a round decider.
             Role::PlanReviewer => Stage::PlanReviewing,
             Role::RoundDecider => Stage::DecidingRound,
@@ -1343,6 +1456,10 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
             }
         }
         Role::Adjudicator => Stage::AdjudicationIncomplete,
+        Role::DesignChecker => match PipelineFacts::trailing_gate(&build) {
+            Some((_, v)) => p.gate_stage(v),
+            None => Stage::ValidationIncomplete,
+        },
         Role::PlanReviewer | Role::RoundDecider => return None,
     })
 }
@@ -1371,10 +1488,10 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let settings = crate::config::pipeline_settings()?;
-    let (is_stack, rules): (bool, String) = conn.query_row(
-        "SELECT kind = 'stack', round_rules FROM task WHERE id = ?1",
+    let (is_stack, rules, design_check, check_task): (bool, String, bool, bool) = conn.query_row(
+        "SELECT kind = 'stack', round_rules, result_check, kind = 'check' FROM task WHERE id = ?1",
         params![task_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     let mut stmt = conn.prepare_cached(
         "SELECT a.id, a.role, a.outcome, a.orca_state, a.liveness, a.attention,
@@ -1387,8 +1504,9 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 j.event_id,
                 k.id, k.real_count, k.unsure_count, k.waived_count, k.fixed_count, k.signal_ok,
                 k.event_id, a.head_sha,
-                pv.result, pv.plan_id, pv.event_id
+                pv.result, pv.plan_id, pv.event_id, c.result, c.event_id
          FROM attempt a LEFT JOIN verdict v ON v.attempt_id = a.id
+              LEFT JOIN design_check c ON c.attempt_id = a.id
               LEFT JOIN plan_verdict pv ON pv.attempt_id = a.id
               LEFT JOIN verdict_decision d ON d.verdict_id = v.id
               LEFT JOIN adjudication j ON j.verdict_id = v.id
@@ -1476,6 +1594,17 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                     }),
                     _ => None,
                 },
+                check: match (
+                    r.get::<_, Option<String>>(37)?,
+                    r.get::<_, Option<i64>>(38)?,
+                ) {
+                    (Some(res), Some(event_id)) => Some(CheckFacts {
+                        met: res == "met",
+                        plan_id: r.get(16)?,
+                        event_id,
+                    }),
+                    _ => None,
+                },
                 plan_only,
                 plan_id: r.get(16)?,
                 head_sha: r.get(33)?,
@@ -1521,6 +1650,8 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
             .collect::<rusqlite::Result<Vec<i64>>>()?)
     };
     Ok(PipelineFacts {
+        design_check,
+        check_task,
         rules: RoundRules::parse(&rules),
         decisions: load_decisions(conn, task_id)?,
         interrupted: crate::interrupt::any_open(conn, task_id)?,
@@ -3020,6 +3151,7 @@ mod tests {
             plan_id: None,
             head_sha: None,
             plan_verdict: None,
+            check: None,
         }
     }
 
@@ -3041,6 +3173,7 @@ mod tests {
             plan_id: None,
             head_sha: None,
             plan_verdict: None,
+            check: None,
         }
     }
 

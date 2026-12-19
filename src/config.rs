@@ -33,10 +33,13 @@ pub enum ConfigRole {
     /// Picks retry, replan or ask the user at the failed-round limit (D-36).
     #[serde(rename = "round-decider")]
     RoundDecider,
+    /// Checks a result against its design, per task and for the whole design (D-37).
+    #[serde(rename = "design-checker")]
+    DesignChecker,
 }
 
 impl ConfigRole {
-    pub const ALL: [ConfigRole; 8] = [
+    pub const ALL: [ConfigRole; 9] = [
         ConfigRole::Planner,
         ConfigRole::Builder,
         ConfigRole::Reviewer,
@@ -45,6 +48,7 @@ impl ConfigRole {
         ConfigRole::Adjudicator,
         ConfigRole::PlanReviewer,
         ConfigRole::RoundDecider,
+        ConfigRole::DesignChecker,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -57,6 +61,7 @@ impl ConfigRole {
             ConfigRole::Adjudicator => "adjudicator",
             ConfigRole::PlanReviewer => "plan-reviewer",
             ConfigRole::RoundDecider => "round-decider",
+            ConfigRole::DesignChecker => "design-checker",
         }
     }
 
@@ -75,6 +80,7 @@ impl ConfigRole {
             // Replaced by the effective reviewer value in `load_with_home`.
             ConfigRole::PlanReviewer => ("claude-opus-5-5", "high"),
             ConfigRole::RoundDecider => ("claude-opus-5-5", "high"),
+            ConfigRole::DesignChecker => ("claude-opus-5-5", "high"),
         }
     }
 }
@@ -1902,6 +1908,7 @@ mod tests {
             ("adjudicator", "claude-opus-5-5", "high"),
             ("plan-reviewer", "claude-opus-5-5", "high"),
             ("round-decider", "claude-opus-5-5", "high"),
+            ("design-checker", "claude-opus-5-5", "high"),
         ];
         for (role, model, effort) in want {
             let s = c.role(ConfigRole::parse(role).unwrap());
@@ -1909,13 +1916,13 @@ mod tests {
             assert_eq!(s.source_label(), "default");
         }
         let e = c.entries();
-        assert_eq!(e.len(), 44);
+        assert_eq!(e.len(), 46);
         assert!(e.iter().all(|e| e.source == Source::Default));
-        assert_eq!(e[16].key, "coordinator.subagent_model");
-        assert_eq!(e[16].value, "claude-sonnet-5-5");
-        assert_eq!(e[17].value, "claude-opus-5-5");
-        assert_eq!(e[18].key, "pipeline.max_failed_rounds");
-        assert_eq!(e[18].value, "2");
+        assert_eq!(e[18].key, "coordinator.subagent_model");
+        assert_eq!(e[18].value, "claude-sonnet-5-5");
+        assert_eq!(e[19].value, "claude-opus-5-5");
+        assert_eq!(e[20].key, "pipeline.max_failed_rounds");
+        assert_eq!(e[20].value, "2");
         let adj: Vec<_> = e
             .iter()
             .filter(|e| e.key.starts_with("adjudicate."))

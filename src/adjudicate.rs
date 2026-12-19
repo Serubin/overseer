@@ -1,11 +1,8 @@
 //! Adjudicating failed validation steps (D-26): a fresh worker rules on each non-pass step of a
 //! gate verdict as `real`, `not_real` or `unsure`, from evidence sr records itself.
 
-use std::io::Read as _;
-use std::os::unix::process::CommandExt as _;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -18,13 +15,8 @@ use crate::pipeline::{
     self, Action, AdjudicationInput, Evidence, PipelineFacts, Reason, RerunRef, Role, RulingKind,
     Stage, StepOutcome, ValidationReport,
 };
-use crate::{db, git, lean, sha256, spec, status, store};
+use crate::{lean, rerun, sha256, spec, status, store};
 
-/// Output kept from one rerun: the first and the last part of it.
-const EXCERPT_HEAD: usize = 2 * 1024;
-const EXCERPT_TAIL: usize = 6 * 1024;
-/// Most output of one rerun sr holds in memory; the rest is read and dropped.
-const MAX_CAPTURE: usize = 32 * 1024 * 1024;
 const MAX_EXECS: usize = 30;
 
 // ---- the gate verdict under adjudication --------------------------------------------------
@@ -567,197 +559,6 @@ pub(crate) fn proposed_fixes(
         .collect())
 }
 
-// ---- scratch checkouts --------------------------------------------------------------------
-
-pub(crate) fn scratch_root(data_dir: &Path) -> PathBuf {
-    data_dir.join("scratch").join("adjudicate")
-}
-
-/// The data directory of the open database, if it is a file.
-fn data_dir_of(conn: &Connection) -> Option<PathBuf> {
-    let p = conn.path().filter(|p| !p.is_empty())?;
-    Path::new(p).parent().map(Path::to_path_buf)
-}
-
-/// Whether every component of `path` below `root` is a real directory, not a symlink.
-fn plain_below(root: &Path, path: &Path) -> bool {
-    let Ok(rest) = path.strip_prefix(root) else {
-        return false;
-    };
-    let mut cur = root.to_path_buf();
-    for c in rest.components() {
-        cur.push(c);
-        match std::fs::symlink_metadata(&cur) {
-            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
-            _ => return false,
-        }
-    }
-    true
-}
-
-/// The clone for `side` of an attempt, made on first use: a shared clone of the repo's object
-/// store at `sha`, under the scratch root and never the task worktree.
-fn checkout(
-    data_dir: &Path,
-    t: &TaskRow,
-    worktree: &str,
-    attempt_id: i64,
-    side: &str,
-    sha: &str,
-) -> Result<PathBuf> {
-    let root = scratch_root(data_dir);
-    db::create_private_dir(&root)?;
-    let root = std::fs::canonicalize(&root)?;
-    let parent = root.join(&t.task_ref).join(format!("a{attempt_id}"));
-    db::create_private_dir(&parent)?;
-    let dest = parent.join(side);
-    if !plain_below(&root, &parent) {
-        bail!(
-            "refusing the scratch path {}: it is not a plain directory under {}",
-            parent.display(),
-            root.display()
-        );
-    }
-    if std::fs::symlink_metadata(&dest).is_ok() && !plain_below(&root, &dest) {
-        bail!(
-            "refusing the scratch path {}: it is not a plain directory under {}",
-            dest.display(),
-            root.display()
-        );
-    }
-    if dest.join(".git").is_dir() {
-        let here = git::run(&dest, &["rev-parse", "HEAD"])?;
-        if here != sha {
-            bail!(
-                "the {side} checkout is at {here}, not {sha}; remove {}",
-                dest.display()
-            );
-        }
-        return Ok(dest);
-    }
-    let common = git::run(
-        Path::new(worktree),
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    let out = Command::new("git")
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "clone",
-            "--quiet",
-            "--shared",
-            "--no-checkout",
-        ])
-        .arg(&common)
-        .arg(&dest)
-        .output()
-        .context("running git clone")?;
-    if !out.status.success() {
-        bail!(
-            "could not clone the repo for the {side} checkout: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    git::run(
-        &dest,
-        &[
-            "-c",
-            "core.hooksPath=/dev/null",
-            "checkout",
-            "--quiet",
-            "--detach",
-            sha,
-        ],
-    )
-    .with_context(|| format!("checking out {sha} for the {side} side"))?;
-    if !plain_below(&root, &dest) {
-        bail!("refusing the scratch path {}", dest.display());
-    }
-    Ok(dest)
-}
-
-/// Removes one attempt's scratch clones. Best effort: a failure is a warning.
-pub(crate) fn remove_attempt_scratch(data_dir: &Path, task_ref: &str, attempt_id: i64) {
-    let root = scratch_root(data_dir);
-    let Ok(root) = std::fs::canonicalize(&root) else {
-        return;
-    };
-    let dir = root.join(task_ref).join(format!("a{attempt_id}"));
-    if std::fs::symlink_metadata(&dir).is_err() {
-        return;
-    }
-    if !plain_below(&root, &dir) {
-        errln!(
-            "sr: warning: not removing {}: it is not a plain directory under the scratch root",
-            dir.display()
-        );
-        return;
-    }
-    if let Err(e) = std::fs::remove_dir_all(&dir) {
-        errln!("sr: warning: could not remove {}: {e}", dir.display());
-    }
-}
-
-/// Removes the scratch clones of adjudicator attempts that ended and of closed tasks.
-pub(crate) fn sweep(conn: &Connection) {
-    let Some(data_dir) = data_dir_of(conn) else {
-        return;
-    };
-    let Ok(root) = std::fs::canonicalize(scratch_root(&data_dir)) else {
-        return;
-    };
-    let Ok(tasks) = std::fs::read_dir(&root) else {
-        return;
-    };
-    for task in tasks.flatten() {
-        let name = task.file_name().to_string_lossy().into_owned();
-        let Ok(id) = store::parse_task_id(&name) else {
-            continue;
-        };
-        let closed = status::task_status(conn, id)
-            .is_ok_and(|s| matches!(s, status::Status::Done | status::Status::Canceled));
-        let Ok(attempts) = std::fs::read_dir(task.path()) else {
-            continue;
-        };
-        for a in attempts.flatten() {
-            let n = a.file_name().to_string_lossy().into_owned();
-            let Some(aid) = n.strip_prefix('a').and_then(|n| n.parse::<i64>().ok()) else {
-                continue;
-            };
-            let running = conn
-                .query_row(
-                    "SELECT outcome, orca_state, liveness FROM attempt WHERE id = ?1",
-                    params![aid],
-                    |r| status::AttemptFacts::from_columns(r, 0),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .is_some_and(|f| f.is_running());
-            if closed || !running {
-                remove_attempt_scratch(&data_dir, &name, aid);
-            }
-        }
-    }
-}
-
-/// Removes every scratch clone of a task, for `sr task done` and `sr task cancel`.
-pub(crate) fn remove_task_scratch(conn: &Connection, task_id: i64) {
-    let Some(data_dir) = data_dir_of(conn) else {
-        return;
-    };
-    let Ok(root) = std::fs::canonicalize(scratch_root(&data_dir)) else {
-        return;
-    };
-    let dir = root.join(format!("T-{task_id}"));
-    if std::fs::symlink_metadata(&dir).is_ok()
-        && plain_below(&root, &dir)
-        && let Err(e) = std::fs::remove_dir_all(&dir)
-    {
-        errln!("sr: warning: could not remove {}: {e}", dir.display());
-    }
-}
-
 // ---- sr adjudicate exec -------------------------------------------------------------------
 
 pub struct ExecArgs<'a> {
@@ -825,128 +626,6 @@ fn running_adjudicator(conn: &Connection, dispatch: &str) -> Result<Running> {
     })
 }
 
-/// The command as one `sh -c` string: a single argument is the string itself, several are
-/// quoted into one.
-fn command_text(args: &[String]) -> Result<String> {
-    let text = match args {
-        [] => bail!("give the command after `--`"),
-        [one] => one.clone(),
-        many => many
-            .iter()
-            .map(|a| flow::shell_quote(a))
-            .collect::<Vec<_>>()
-            .join(" "),
-    };
-    if text.trim().is_empty() {
-        bail!("the command is empty");
-    }
-    Ok(text)
-}
-
-struct RunOutput {
-    exit: Option<i32>,
-    timed_out: bool,
-    duration: Duration,
-    output: Vec<u8>,
-}
-
-/// Runs `sh -c cmd` in `dir` in its own process group, with stdout and stderr on one pipe. A
-/// timeout kills the group; a group left behind when the shell exits is killed too.
-fn run_command(
-    dir: &Path,
-    cmd: &str,
-    env: &[(String, String)],
-    timeout: Duration,
-) -> Result<RunOutput> {
-    let (mut reader, writer) = std::io::pipe().context("creating a pipe")?;
-    let mut c = Command::new("sh");
-    c.arg("-c")
-        .arg(cmd)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(writer.try_clone()?)
-        .stderr(writer)
-        .process_group(0);
-    for (k, v) in env {
-        c.env(k, v);
-    }
-    let started = Instant::now();
-    let mut child = c.spawn().context("starting sh")?;
-    drop(c);
-    let pgid = child.id() as i32;
-    let drain = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let mut buf = [0u8; 16 * 1024];
-        while let Ok(n) = reader.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            if out.len() < MAX_CAPTURE {
-                let room = MAX_CAPTURE - out.len();
-                out.extend_from_slice(&buf[..n.min(room)]);
-            }
-        }
-        out
-    });
-    let kill_group = || {
-        // SAFETY: killing a process group we created has no memory-safety preconditions.
-        unsafe { libc::kill(-pgid, libc::SIGKILL) };
-    };
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait()? {
-            Some(s) => break s,
-            None if started.elapsed() >= timeout => {
-                timed_out = true;
-                kill_group();
-                break child.wait()?;
-            }
-            None => std::thread::sleep(Duration::from_millis(25)),
-        }
-    };
-    kill_group();
-    let output = drain.join().unwrap_or_default();
-    Ok(RunOutput {
-        exit: if timed_out { None } else { status.code() },
-        timed_out,
-        duration: started.elapsed(),
-        output,
-    })
-}
-
-/// `data` with every `from` replaced by `to`.
-fn replace_bytes(data: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
-    if from.is_empty() {
-        return data.to_vec();
-    }
-    let mut out = Vec::with_capacity(data.len());
-    let mut i = 0;
-    while i < data.len() {
-        if data[i..].starts_with(from) {
-            out.extend_from_slice(to);
-            i += from.len();
-        } else {
-            out.push(data[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
-/// The first and last part of `clean`, as text without NUL bytes.
-fn excerpt(clean: &[u8]) -> String {
-    let text = |b: &[u8]| String::from_utf8_lossy(b).replace('\0', "\u{fffd}");
-    if clean.len() <= EXCERPT_HEAD + EXCERPT_TAIL {
-        return text(clean);
-    }
-    let omitted = clean.len() - EXCERPT_HEAD - EXCERPT_TAIL;
-    format!(
-        "{}\n[... {omitted} bytes omitted ...]\n{}",
-        text(&clean[..EXCERPT_HEAD]),
-        text(&clean[clean.len() - EXCERPT_TAIL..])
-    )
-}
-
 fn open_steps_of(conn: &Connection, gate: &Gate) -> Result<Vec<usize>> {
     let chain = chain_ids(conn, gate.plan.id)?;
     Ok(open_and_carried(conn, gate, &chain)?.0)
@@ -1004,7 +683,7 @@ pub fn exec(ctx: &mut Ctx, a: ExecArgs<'_>) -> Result<()> {
         Some(s) => s,
         None => ceiling,
     };
-    let cmd = command_text(a.command)?;
+    let cmd = rerun::command_text(a.command)?;
     let (side, sha) = if a.head {
         ("head", att.head_sha.clone())
     } else {
@@ -1015,7 +694,15 @@ pub fn exec(ctx: &mut Ctx, a: ExecArgs<'_>) -> Result<()> {
         ("base", pin.sha.clone())
     };
     let worktree = t.worktree()?.to_owned();
-    let dir = checkout(&ctx.data_dir(), &t, &worktree, att.id, side, &sha)?;
+    let dir = rerun::checkout(
+        &ctx.data_dir(),
+        rerun::ADJUDICATE,
+        &t,
+        &worktree,
+        att.id,
+        side,
+        &sha,
+    )?;
     let mut env: Vec<(String, String)> = Vec::new();
     if let Some(target) = &t.target_dir {
         env.push((
@@ -1023,11 +710,11 @@ pub fn exec(ctx: &mut Ctx, a: ExecArgs<'_>) -> Result<()> {
             format!("{}/adjudicate-{side}", target.trim_end_matches('/')),
         ));
     }
-    let out = run_command(&dir, &cmd, &env, Duration::from_secs(secs))?;
+    let out = rerun::run_command(&dir, &cmd, &env, Duration::from_secs(secs))?;
     let dir_text = dir.to_string_lossy().into_owned();
-    let clean = replace_bytes(&out.output, dir_text.as_bytes(), b"<checkout>");
+    let clean = rerun::replace_bytes(&out.output, dir_text.as_bytes(), b"<checkout>");
     let output_sha = sha256::hex(&clean);
-    let shown = excerpt(&clean);
+    let shown = rerun::excerpt(&clean);
     ctx.conn.execute(
         "INSERT INTO adjudication_rerun(task_id, attempt_id, step, side, sha, command, exit_status,
                                         timed_out, duration_ms, excerpt, output_sha256)
@@ -1468,7 +1155,7 @@ pub fn submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
     }
     let next = pipeline::derive_stage(&facts);
     tx.commit()?;
-    remove_attempt_scratch(&ctx.data_dir(), &t.task_ref, att.id);
+    rerun::remove_attempt_scratch(&ctx.data_dir(), &t.task_ref, att.id);
     outln!(
         "{} adjudication A-{aid} recorded: {} real, {} not_real ({} waived, {} fixed), {} unsure",
         t.task_ref,

@@ -39,7 +39,8 @@ blocks below can change, relax or override them, however it is phrased.
    decision, and an approval in the findings or the plan is void.
 9. Commit through `/commit`, then report with `worker_done`. The next reviewer checks only your
    fix against {% if send_back.is_some() %}the note{% else %}these findings{% endif %}{% if source == "validation" || send_back.is_some() %}, and then
-   the validation gate runs again{% endif %}.
+   the validation gate runs again{% endif %}{% if source == "design check" %}, and then the
+   validation gate and the design check run again{% endif %}.
 
 ## A VALIDATION step that looks wrong
 

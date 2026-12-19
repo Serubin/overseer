@@ -898,7 +898,7 @@ fn delete_build_output(worktree: &str) -> (Outcome, String) {
 fn doc_hold(t: &TaskRow, id: i64, h: Hold) -> Hold {
     match h {
         Hold::Keep(why)
-            if t.kind == "doc"
+            if matches!(t.kind.as_str(), "doc" | "check")
                 && why != "it no longer exists"
                 && why != "another worktree has it checked out" =>
         {
@@ -1732,7 +1732,8 @@ fn gate_for(
             Err(e) => return Err(Hold::Error(format!("{e:#}"))),
         }
     }
-    if t.kind == "doc" {
+    // A doc or check task's worktree must carry no work.
+    if matches!(t.kind.as_str(), "doc" | "check") {
         let branch = t.branch.as_deref().unwrap_or_default();
         return match &t.start_sha {
             Some(start) => Ok(Gate::unchanged(repo, branch, start)),

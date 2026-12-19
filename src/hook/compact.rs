@@ -238,6 +238,21 @@ fn fix_verdict(conn: &Connection, a: &Row, plan_id: i64) -> Result<Option<(i64, 
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
+    // An unmet design check after that verdict is what the round answers.
+    let unmet: Option<i64> = conn
+        .query_row(
+            "SELECT attempt_id FROM design_check
+             WHERE task_id = ?1 AND attempt_id < ?2 AND scope = 'task' AND result = 'unmet'
+             ORDER BY id DESC LIMIT 1",
+            params![a.task_id, a.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(check) = unmet
+        && newest.as_ref().is_none_or(|(id, _, _)| check > *id)
+    {
+        return Ok(Some((check, "design_checker".to_owned())));
+    }
     Ok(newest.and_then(|(id, role, result)| (result == "fail").then_some((id, role))))
 }
 
@@ -329,10 +344,10 @@ fn build(conn: &Connection, t: &Tied, cap: Option<usize>) -> Result<Context> {
 
     let mut role = t.kind.name().to_owned();
     if let Some((_, r)) = &fix {
-        let what = if r == "reviewer" {
-            "review"
-        } else {
-            "validation"
+        let what = match r.as_str() {
+            "reviewer" => "review",
+            "design_checker" => "design check",
+            _ => "validation",
         };
         role.push_str(&format!(", fix round for {what} findings"));
     }
@@ -365,6 +380,9 @@ fn build(conn: &Connection, t: &Tied, cap: Option<usize>) -> Result<Context> {
                 .unwrap_or_else(|| "Plan under decision: not recorded.".to_owned()),
             None => "Plan under decision: not recorded.".to_owned(),
         },
+        (None, Kind::DesignChecker) if a.plan_id.is_none() => {
+            "Plan: none; this checks a whole design.".to_owned()
+        }
         (None, Kind::Builder) if !t.pipeline => {
             "Plan: none; this task does not use the plan pipeline.".to_owned()
         }
@@ -415,6 +433,11 @@ fn build(conn: &Connection, t: &Tied, cap: Option<usize>) -> Result<Context> {
         ));
     }
     lines.push(plan_line);
+    if t.kind == Kind::DesignChecker
+        && let Some(h) = a.head_sha.as_deref()
+    {
+        lines.push(format!("Checking HEAD {}", object_id(h)));
+    }
     if matches!(t.kind, Kind::Reviewer | Kind::Validator) {
         if let Some(sha) = a.base_pin_sha.as_deref() {
             let refname = a
@@ -449,7 +472,14 @@ fn build(conn: &Connection, t: &Tied, cap: Option<usize>) -> Result<Context> {
             Missing::WorkerDone,
             "Once the user approves it, finish with",
         ),
-        (None, Kind::Reviewer | Kind::DocReviewer | Kind::Validator | Kind::RoundDecider) => {
+        (
+            None,
+            Kind::Reviewer
+            | Kind::DocReviewer
+            | Kind::Validator
+            | Kind::RoundDecider
+            | Kind::DesignChecker,
+        ) => {
             if verdict_rejected(conn, a.id)? {
                 (
                     Missing::Rejected,
@@ -486,7 +516,18 @@ fn build(conn: &Connection, t: &Tied, cap: Option<usize>) -> Result<Context> {
     ));
     let head = lines.join("\n");
 
-    let (what, body) = if let Some((verdict, _)) = &fix {
+    let (what, body) = if let Some((_, r)) = &fix
+        && r == "design_checker"
+    {
+        let check = crate::check::latest(conn, a.task_id, "task")?;
+        (
+            "the unmet design items your fix round was sent",
+            match check {
+                Some(c) => c.unmet_text(conn)?,
+                None => String::new(),
+            },
+        )
+    } else if let Some((verdict, _)) = &fix {
         (
             "the open findings your fix round was sent",
             flow::findings_text(conn, *verdict, false)?,

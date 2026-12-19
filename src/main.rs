@@ -83,6 +83,10 @@ enum Cmd {
     /// judged against, with the tasks linked to each and the "done" items no task covers.
     #[command(subcommand)]
     Design(DesignCmd),
+    /// Design checker workers: rerun a command and submit the check of a result against its
+    /// design (D-37); anyone: read a recorded check.
+    #[command(subcommand)]
+    Check(CheckCmd),
     /// Reviewer workers: submit a review verdict.
     #[command(subcommand)]
     Review(ReviewCmd),
@@ -491,6 +495,10 @@ enum StackCmd {
         /// At least 12 hex characters of the push plan's sha256.
         #[arg(long, value_name = "HEX")]
         sha: String,
+        /// Push although a design this stack completes has no passing check, recording the
+        /// user's words.
+        #[arg(long, value_name = "WORDS")]
+        despite_design_check: Option<String>,
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
@@ -714,6 +722,58 @@ enum DesignCmd {
     /// Show a design doc task (or a task added with --request): its revision and sha, the
     /// chain of replacements, each "done" item with the tasks covering it, and the items no
     /// task covers.
+    Show {
+        task: String,
+        #[arg(long)]
+        json: bool,
+        /// Record the user's word that a done task's work is on the trunk, when sr cannot see
+        /// it. Refused from a worker.
+        #[arg(long, value_name = "T-n")]
+        confirm_landed: Option<String>,
+    },
+    /// Coordinator: start a fresh checker on a whole design, once every task that covers it has
+    /// landed or is in one assembled stack that passed its gate. Refused from a worker.
+    Check {
+        task: String,
+        #[arg(long, default_value = "claude")]
+        agent: String,
+        /// Model for the checker instead of design-checker.model.
+        #[arg(long)]
+        model: Option<String>,
+        /// Effort for the checker instead of design-checker.effort.
+        #[arg(long)]
+        effort: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CheckCmd {
+    /// Design checker: run a command in a throwaway clone at the commit under check. At most 4
+    /// per item and 30 per attempt.
+    Exec {
+        /// Your dispatch id, from the Orca preamble.
+        #[arg(long)]
+        dispatch: String,
+        /// The "done" item the rerun is evidence for.
+        #[arg(long)]
+        item: i64,
+        /// Seconds, at most adjudicate.rerun_timeout_secs.
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// The command: one string run by `sh -c`, or words that are quoted.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Design checker: submit the report, one row per item with evidence.
+    Submit {
+        /// Your dispatch id, from the Orca preamble.
+        #[arg(long)]
+        dispatch: String,
+        /// The JSON report, or `-` for stdin.
+        #[arg(long, value_name = "PATH")]
+        file: PathBuf,
+    },
+    /// Print the newest recorded check of a task, a `check` task or a design.
     Show {
         task: String,
         #[arg(long)]
@@ -1227,7 +1287,12 @@ impl Cmd {
                 | PlanCmd::RequestChanges { .. } => true,
                 PlanCmd::Status { .. } | PlanCmd::Show { .. } => false,
             },
-            Cmd::Design(_) => false,
+            Cmd::Design(d) => match d {
+                DesignCmd::Check { .. } => true,
+                DesignCmd::Show { confirm_landed, .. } => confirm_landed.is_some(),
+                DesignCmd::List { .. } => false,
+            },
+            Cmd::Check(c) => !matches!(c, CheckCmd::Show { .. }),
             Cmd::Decisions(d) => !matches!(d, DecisionsCmd::Show { .. }),
             Cmd::Doc(d) => match d {
                 DocCmd::Submit { .. } | DocCmd::Approve { .. } | DocCmd::RequestChanges { .. } => {
@@ -1547,8 +1612,15 @@ fn run(cli: Cli) -> Result<()> {
             StackCmd::Push {
                 name,
                 sha,
+                despite_design_check,
                 workspace,
-            } => sr::push::push_cmd(&mut ctx, &name, &sha, workspace.as_deref()),
+            } => sr::push::push_cmd(
+                &mut ctx,
+                &name,
+                &sha,
+                workspace.as_deref(),
+                despite_design_check.as_deref(),
+            ),
             StackCmd::Show {
                 name,
                 json,
@@ -1674,7 +1746,35 @@ fn run(cli: Cli) -> Result<()> {
                 json,
                 workspace,
             } => sr::design::list(&mut ctx, all, json, workspace.as_deref()),
-            DesignCmd::Show { task, json } => sr::design::show(&mut ctx, &task, json),
+            DesignCmd::Show {
+                task,
+                json,
+                confirm_landed,
+            } => sr::design::show(&mut ctx, &task, json, confirm_landed.as_deref()),
+            DesignCmd::Check {
+                task,
+                agent,
+                model,
+                effort,
+            } => sr::check::design_check(&mut ctx, &task, &agent, &Overrides { model, effort }),
+        },
+        Cmd::Check(c) => match c {
+            CheckCmd::Exec {
+                dispatch,
+                item,
+                timeout,
+                command,
+            } => sr::check::exec(
+                &mut ctx,
+                sr::check::ExecArgs {
+                    dispatch: &dispatch,
+                    item,
+                    timeout,
+                    command: &command,
+                },
+            ),
+            CheckCmd::Submit { dispatch, file } => sr::check::submit(&mut ctx, &dispatch, &file),
+            CheckCmd::Show { task, json } => sr::check::show(&mut ctx, &task, json),
         },
         Cmd::Doc(d) => match d {
             DocCmd::Submit { file } => doc::submit(&mut ctx, &file),

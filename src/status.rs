@@ -217,7 +217,11 @@ pub fn derive(f: &TaskFacts) -> Status {
             | Stage::AdjudicationIncomplete
             | Stage::AwaitingGate
             | Stage::Gating
-            | Stage::GateIncomplete,
+            | Stage::GateIncomplete
+            | Stage::AwaitingDesignCheck
+            | Stage::DesignChecking
+            | Stage::DesignCheckFailed
+            | Stage::DesignCheckIncomplete,
         ) => return Status::Review,
         _ => {}
     }

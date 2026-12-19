@@ -42,7 +42,7 @@ pub fn run(ctx: &mut Ctx, apply: bool, confirm: Option<&str>) -> Result<()> {
         let (Some(branch), true) = (
             row.branch.clone(),
             !matches!(row.status, Status::Done | Status::Canceled)
-                && !matches!(row.kind.as_str(), "doc" | "stack"),
+                && !matches!(row.kind.as_str(), "doc" | "stack" | "check"),
         ) else {
             continue;
         };

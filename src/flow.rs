@@ -57,6 +57,8 @@ pub(crate) struct TaskRow {
     pub start_sha: Option<String>,
     /// The Rust target directory sr recorded for the task, if any.
     pub target_dir: Option<String>,
+    /// The result is checked against the design before `ready` (D-37).
+    pub result_check: bool,
 }
 
 pub(crate) fn load_task(conn: &Connection, id: i64) -> Result<TaskRow> {
@@ -64,7 +66,7 @@ pub(crate) fn load_task(conn: &Connection, id: i64) -> Result<TaskRow> {
         "SELECT t.title, t.kind, t.brief, t.worktree, t.branch,
                 coalesce(t.orca_run_id, w.orca_run_id), r.remote,
                 t.legacy, t.review, coalesce(t.base, r.default_base), w.orca_run_id,
-                t.target_dir, t.base_kind, t.base_task_id, t.start_sha
+                t.target_dir, t.base_kind, t.base_task_id, t.start_sha, t.result_check
          FROM task t JOIN workspace w ON w.id = t.workspace_id JOIN repo r ON r.id = w.repo_id
          WHERE t.id = ?1",
         params![id],
@@ -87,6 +89,7 @@ pub(crate) fn load_task(conn: &Connection, id: i64) -> Result<TaskRow> {
                 base_kind: r.get(12)?,
                 base_task_id: r.get(13)?,
                 start_sha: r.get(14)?,
+                result_check: r.get(15)?,
             })
         },
     )?)
@@ -1009,7 +1012,14 @@ fn amend_refusal(t: &TaskRow, stage: Option<Stage>, plan: Option<&PlanRow>) -> O
         Some(Stage::Interrupted) => {
             format!("an interrupt waits for the user; answer it first (`sr task show {r}`)")
         }
-        Some(Stage::Ready | Stage::AwaitingAssembly) => "a passed gate is not reopened".to_owned(),
+        Some(
+            Stage::Ready
+            | Stage::AwaitingAssembly
+            | Stage::AwaitingDesignCheck
+            | Stage::DesignChecking
+            | Stage::DesignCheckFailed
+            | Stage::DesignCheckIncomplete,
+        ) => "a passed gate is not reopened".to_owned(),
         Some(Stage::PlanApproval) => match plan {
             Some(p) if p.amends.is_some() => format!(
                 "amendment r{} is waiting for the user's decision; decide it first with \
@@ -1824,7 +1834,7 @@ pub fn task_advance(ctx: &mut Ctx, task: &str, args: AdvanceArgs<'_>) -> Result<
         },
     )?;
     let t = load_task(&ctx.conn, id)?;
-    if t.kind != "doc" {
+    if t.kind != "doc" && t.kind != "check" {
         require_gated(&t)?;
     }
     require_open(&ctx.conn, &t)?;
@@ -1887,6 +1897,16 @@ pub(crate) fn advance(
     despite_suspect: bool,
     ov: &Overrides,
 ) -> Result<()> {
+    if t.kind == "check"
+        && let Some(head) = crate::check::void_check(&mut ctx.conn, t.id)?
+    {
+        outln!(
+            "{}: the stack was assembled again, so this check is void and canceled; run \
+             `sr design check T-{head}` again",
+            t.task_ref
+        );
+        return Ok(());
+    }
     let mut facts = pipeline::load(&ctx.conn, t.id)?;
     let mut stage = pipeline::derive_stage(&facts);
     if let Some(allowed) = allowed {
@@ -2037,6 +2057,25 @@ pub(crate) fn advance(
         Stage::ValidationFailed => {
             start_builder(ctx, t, &facts, agent, Some(&FollowUp::Validation), ov).map(drop)
         }
+        Stage::AwaitingDesignCheck | Stage::DesignCheckIncomplete => {
+            if let Some(moved) = check_ready_head(&ctx.conn, t.id)? {
+                outln!(
+                    "{}: {moved}; run `sr task advance {}` again to review it",
+                    t.task_ref,
+                    t.task_ref
+                );
+                return Ok(());
+            }
+            if t.kind == "check" {
+                // Also the retry after a worktree that could not be set up.
+                crate::check::ensure_check_worktree(ctx, t.id)?;
+                return crate::check::start_checker(ctx, &load_task(&ctx.conn, t.id)?, agent, ov);
+            }
+            crate::check::start_checker(ctx, t, agent, ov)
+        }
+        Stage::DesignCheckFailed => {
+            start_builder(ctx, t, &facts, agent, Some(&FollowUp::DesignCheck), ov).map(drop)
+        }
         Stage::Ready if t.kind == "stack" => crate::gate::print_ready(ctx, t),
         Stage::Ready => {
             match check_ready_head(&ctx.conn, t.id)? {
@@ -2051,6 +2090,9 @@ pub(crate) fn advance(
                         t.task_ref
                     );
                     for l in crate::adjudicate::ready_lines(&ctx.conn, t.id) {
+                        outln!("{l}");
+                    }
+                    for l in crate::check::report_lines(&ctx.conn, t.id)? {
                         outln!("{l}");
                     }
                 }
@@ -2076,6 +2118,9 @@ pub(crate) fn advance(
                         m.stack.name
                     );
                     for l in crate::adjudicate::ready_lines(&ctx.conn, t.id) {
+                        outln!("{l}");
+                    }
+                    for l in crate::check::report_lines(&ctx.conn, t.id)? {
                         outln!("{l}");
                     }
                 }
@@ -2243,6 +2288,8 @@ pub(crate) enum FollowUp<'a> {
     Review,
     /// The latest failed validation.
     Validation,
+    /// The "done" items the latest design check found unmet.
+    DesignCheck,
     /// A coordinator's note from `sr stack send-back`, and any gate or assembly report with it.
     SendBack {
         stack: &'a str,
@@ -2293,6 +2340,17 @@ pub(crate) fn start_builder(
             },
             note,
         )?,
+        Some(FollowUp::DesignCheck) => {
+            let text = crate::check::latest(&ctx.conn, t.id, "task")?
+                .context("no design check to send")?
+                .unmet_text(&ctx.conn)?;
+            spec::render_builder_followup(
+                &info,
+                &plan.info(),
+                &spec::FollowUpSource::DesignCheck,
+                &text,
+            )?
+        }
         Some(f) => {
             let validation = matches!(f, FollowUp::Validation);
             let want = if validation {
@@ -2328,6 +2386,7 @@ pub(crate) fn start_builder(
         None => format!("{}: build r{}", t.task_ref, plan.revision),
         Some(FollowUp::Review) => format!("{}: fix review findings", t.task_ref),
         Some(FollowUp::Validation) => format!("{}: fix validation failures", t.task_ref),
+        Some(FollowUp::DesignCheck) => format!("{}: fix unmet design items", t.task_ref),
         Some(FollowUp::SendBack { .. }) => format!("{}: fix stack send-back", t.task_ref),
     };
     let last: Option<(String, Option<String>, Option<String>)> = ctx
@@ -2414,7 +2473,7 @@ pub(crate) fn start_builder(
         }
         None => app::dispatch_worker(ctx, &d)?,
     };
-    if let Some(f @ (FollowUp::Review | FollowUp::Validation)) = follow_up {
+    if let Some(f @ (FollowUp::Review | FollowUp::Validation | FollowUp::DesignCheck)) = follow_up {
         store::add_event(
             &ctx.conn,
             t.id,
@@ -2423,10 +2482,10 @@ pub(crate) fn start_builder(
             "sr",
             Some(&format!(
                 "{} findings sent to {} via {how}",
-                if matches!(f, FollowUp::Validation) {
-                    "validation"
-                } else {
-                    "review"
+                match f {
+                    FollowUp::Validation => "validation",
+                    FollowUp::DesignCheck => "design check",
+                    _ => "review",
                 },
                 started.dispatch_id
             )),
@@ -2440,6 +2499,7 @@ pub(crate) fn start_builder(
             None => format!("build of plan r{} started", plan.revision),
             Some(FollowUp::Review) => "review findings sent to the builder".to_owned(),
             Some(FollowUp::Validation) => "validation results sent to the builder".to_owned(),
+            Some(FollowUp::DesignCheck) => "unmet design items sent to the builder".to_owned(),
             Some(FollowUp::SendBack { stack, .. }) =>
                 format!("sent back to the builder from stack {stack}"),
         },
@@ -2516,6 +2576,27 @@ pub(crate) fn prior_findings_text(
             out.push_str(&findings_text(conn, attempt, true)?);
             out.push('\n');
         }
+    }
+    // An unmet design check after the last review is part of what the fix must close.
+    let unmet: bool = conn.query_row(
+        &format!(
+            "SELECT EXISTS (
+                 SELECT 1 FROM design_check c
+                 WHERE c.task_id = ?1 AND c.scope = 'task' AND c.result = 'unmet'
+                   AND c.id = (SELECT max(id) FROM design_check
+                               WHERE task_id = ?1 AND scope = 'task')
+                   AND c.event_id > coalesce(
+                     (SELECT max(event_id) FROM verdict
+                      WHERE task_id = ?1 AND plan_id IN ({chain}) AND role = 'reviewer'), 0))"
+        ),
+        params![task_id],
+        |r| r.get(0),
+    )?;
+    if unmet && let Some(c) = crate::check::latest(conn, task_id, "task")? {
+        out.push_str(&format!(
+            "The design check found these unmet:\n{}\n\n",
+            c.unmet_text(conn)?
+        ));
     }
     // A stack send-back after the last review is part of what the fix must close.
     let mut stmt = conn.prepare(&format!(
@@ -2907,7 +2988,11 @@ pub(crate) fn check_ready_head(conn: &Connection, id: i64) -> Result<Option<Stri
 /// `awaiting_assembly`.
 pub(crate) fn validated_head(conn: &Connection, id: i64) -> Result<Option<String>> {
     let facts = pipeline::load(conn, id)?;
-    if facts.stack.is_some() || !pipeline::derive_stage(&facts).is_some_and(Stage::passed_gate) {
+    let stage = pipeline::derive_stage(&facts);
+    if facts.stack.is_some()
+        || facts.check_task
+        || !stage.is_some_and(|s| s.passed_gate() || s.is_design_check())
+    {
         return Ok(None);
     }
     // The gate verdict, which an adjudicator's attempt may follow.
@@ -4407,6 +4492,15 @@ pub(crate) fn next_action(
         Stage::Adjudicating => "the adjudicator is ruling on the failed steps".to_owned(),
         Stage::AdjudicationIncomplete => format!(
             "the last adjudicator ended without rulings; `sr task advance {r}` starts a fresh one"
+        ),
+        Stage::AwaitingDesignCheck => format!("`sr task advance {r}` starts the design checker"),
+        Stage::DesignChecking => "the design checker is judging the result".to_owned(),
+        Stage::DesignCheckFailed => {
+            format!("`sr task advance {r}` sends the unmet design items to the builder")
+        }
+        Stage::DesignCheckIncomplete => format!(
+            "the last design checker ended without a report; `sr task advance {r}` starts a \
+             fresh one"
         ),
         Stage::Ready => {
             let waived = crate::adjudicate::waived_steps(conn, t.id)?;
