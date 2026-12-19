@@ -246,6 +246,7 @@ enum Kind {
     Reviewer,
     DocReviewer,
     Validator,
+    RoundDecider,
     Planner,
     DocWriter,
     Builder,
@@ -257,6 +258,7 @@ impl Kind {
             Kind::Reviewer => "reviewer",
             Kind::DocReviewer => "doc reviewer",
             Kind::Validator => "validator",
+            Kind::RoundDecider => "round decider",
             Kind::Planner => "planner",
             Kind::DocWriter => "doc writer",
             Kind::Builder => "builder",
@@ -347,6 +349,7 @@ fn tie(conn: &Connection, a: Row) -> Result<Tied> {
         (Some("reviewer"), Some(_)) => Kind::DocReviewer,
         (Some("reviewer"), None) => Kind::Reviewer,
         (Some("validator"), _) => Kind::Validator,
+        (Some("round_decider"), _) => Kind::RoundDecider,
         _ if task_kind == "doc" => Kind::DocWriter,
         _ if a.config_role.as_deref() == Some("planner") => Kind::Planner,
         _ => Kind::Builder,
@@ -416,6 +419,9 @@ fn decide(conn: &Connection, handle: &str, worktrees: &[PathBuf]) -> Result<Opti
         Kind::Reviewer | Kind::Validator => {
             exists("SELECT 1 FROM verdict WHERE attempt_id = ?1 AND task_id = ?2")?
         }
+        Kind::RoundDecider => {
+            exists("SELECT 1 FROM round_decision WHERE attempt_id = ?1 AND task_id = ?2")?
+        }
         Kind::DocReviewer => {
             exists("SELECT 1 FROM doc_verdict WHERE attempt_id = ?1 AND task_id = ?2")?
         }
@@ -435,8 +441,8 @@ fn decide(conn: &Connection, handle: &str, worktrees: &[PathBuf]) -> Result<Opti
     if handed_back {
         return Ok(None);
     }
-    // The user's decision on this attempt's own latest revision picks the missing command: an
-    // approved plan or doc is only waiting for `worker_done`, a revised one needs a new submit.
+    // The decision on this attempt's own latest revision picks the missing command: an approved
+    // plan or doc only waits for `worker_done`, a revised or replaced one needs a new submit.
     let own_decision = |sql: &str| -> Result<Option<String>> {
         Ok(conn
             .query_row(&format!("{LINEAGE} {sql}"), params![a.id, a.task_id], |r| {
@@ -444,8 +450,9 @@ fn decide(conn: &Connection, handle: &str, worktrees: &[PathBuf]) -> Result<Opti
             })
             .optional()?)
     };
+    let replaced = crate::relay::approval_replaced(conn, a.task_id)?;
     let missing = match kind {
-        Kind::Reviewer | Kind::DocReviewer | Kind::Validator => {
+        Kind::Reviewer | Kind::DocReviewer | Kind::Validator | Kind::RoundDecider => {
             if verdict_rejected(conn, a.id)? {
                 Missing::Rejected
             } else {
@@ -457,7 +464,9 @@ fn decide(conn: &Connection, handle: &str, worktrees: &[PathBuf]) -> Result<Opti
              WHERE p.attempt_id IN (SELECT id FROM lineage) AND p.task_id = ?2
                AND p.revision = (SELECT MAX(revision) FROM plan WHERE task_id = ?2)",
         )?
-        .map_or(kind != Kind::Builder, |d| d == "changes_requested")
+        .map_or(kind != Kind::Builder, |d| {
+            d == "changes_requested" || replaced
+        })
         .into(),
         Kind::DocWriter => own_decision(
             "SELECT d.decision FROM doc p JOIN doc_decision d ON d.doc_id = p.id
@@ -552,6 +561,9 @@ fn hand_back(a: &Row, handle: &str, kind: Kind, missing: Missing) -> String {
             format!("sr review submit --dispatch {dispatch} --file <report.json>")
         }
         Kind::Validator => format!("sr validate submit --dispatch {dispatch} --file <report.json>"),
+        Kind::RoundDecider => {
+            format!("sr round decide --dispatch {dispatch} --file <decision.json>")
+        }
         Kind::Planner | Kind::Builder if submit => format!(
             "sr plan submit --file <path>, then orca orchestration ask --from {from} \
              --question \"<the plan is submitted; awaiting approval>\""
@@ -703,6 +715,59 @@ mod tests {
         )
         .unwrap();
         assert_eq!(blocked(&conn, &dir), None);
+    }
+
+    #[test]
+    fn round_decider_needs_a_decision() {
+        let (conn, dir) = seed("build");
+        let a = attempt(&conn, Some("round_decider"), "round-decider", None);
+        let r = reason_of(&conn, &dir);
+        assert!(
+            r.contains("round decider")
+                && r.contains("sr round decide --dispatch ctx_round_decider --file"),
+            "{r}"
+        );
+        let ev = event(&conn);
+        conn.execute(
+            "INSERT INTO round_decision(task_id, scope, decision, decided_by, actor, attempt_id,
+                                        failure_event_id, lifetime_count, reason, event_id)
+             VALUES (1, 'build', 'replan', 'agent', 'x', ?1, ?2, 2, 'r', ?2)",
+            params![a, ev],
+        )
+        .unwrap();
+        assert_eq!(blocked(&conn, &dir), None);
+    }
+
+    #[test]
+    fn a_replaced_approval_is_no_longer_owed() {
+        for (actor, findings_first) in [("plan-reviewer:ctx_r", true), ("coordinator", false)] {
+            let (conn, dir) = seed("build");
+            let a = attempt(&conn, None, "planner", None);
+            let p = plan(&conn, 1, a);
+            let findings = || {
+                store::add_event(&conn, 1, None, "plan_findings_sent", "sr", None, None).unwrap()
+            };
+            let approve = || {
+                conn.execute(
+                    "INSERT INTO plan_decision(plan_id, decision, actor, event_id)
+                     VALUES (?1, 'approved', ?2, ?3)",
+                    params![p, actor, event(&conn)],
+                )
+                .unwrap()
+            };
+            // An automatic approval is replaced even by findings sent before it.
+            if findings_first {
+                findings();
+                approve();
+            } else {
+                approve();
+                store::add_event(&conn, 1, None, "plan_relay_failed", "sr", None, None).unwrap();
+                assert_eq!(blocked(&conn, &dir), None, "{actor}: owed");
+                findings();
+            }
+            let r = reason_of(&conn, &dir);
+            assert!(r.contains("sr plan submit"), "{actor}: {r}");
+        }
     }
 
     #[test]

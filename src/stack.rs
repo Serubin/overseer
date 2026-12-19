@@ -584,7 +584,8 @@ pub fn add(ctx: &mut Ctx, a: AddArgs) -> Result<()> {
         (None, None) => {
             let title = format!("Stack {}", a.name);
             tx.execute(
-                "INSERT INTO task(workspace_id, title, kind, brief) VALUES (?1, ?2, 'stack', '')",
+                "INSERT INTO task(workspace_id, title, kind, brief, round_rules)
+                 VALUES (?1, ?2, 'stack', '', 'cap')",
                 params![w.ws, title],
             )?;
             let carrier = tx.last_insert_rowid();

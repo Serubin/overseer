@@ -871,8 +871,10 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
     };
     tx.execute(
         "INSERT INTO task(workspace_id, title, kind, brief, review, plan_approval, design_doc,
-                          revises_task_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                          revises_task_id, round_rules)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                 CASE WHEN ?3 IN ('build', 'debug') THEN 'agent'
+                      WHEN ?3 = 'doc' THEN 'cap' ELSE 'legacy' END)",
         params![
             ws,
             title.trim(),
@@ -1933,7 +1935,7 @@ fn start_task(ctx: &mut Ctx, task: &str, args: StartArgs, acting: Option<i64>) -
                 record_cross(&ctx.conn, id, "coordinator", cross)?;
                 crate::decisions::record_chat(&ctx.conn, id, "task start");
                 let t = flow::load_task(&ctx.conn, id)?;
-                return flow::advance(ctx, &t, &args.agent, false, false, &args.overrides);
+                return flow::advance(ctx, &t, &args.agent, None, false, &args.overrides);
             }
             Stage::PlanChanges | Stage::StuckNoPlan | Stage::DocChanges | Stage::StuckNoDoc
                 if !status::load_facts(&ctx.conn, id)?
@@ -2085,7 +2087,8 @@ fn start_steps(
         .query_row(
             "SELECT id, orca_dispatch_id, orca_task_id, outcome, orca_state, liveness, config_role,
                     orca_run_id
-             FROM attempt WHERE task_id = ?1 ORDER BY id DESC LIMIT 1",
+             FROM attempt WHERE task_id = ?1 AND coalesce(role, '') <> 'round_decider'
+             ORDER BY id DESC LIMIT 1",
             params![id],
             |r| {
                 Ok((
@@ -2128,6 +2131,18 @@ fn start_steps(
     };
     let pipeline = pipeline::uses_pipeline(&t.kind, t.legacy);
     let doc = t.kind == "doc";
+    // A replan still waiting for its plan goes into the new author's spec.
+    let replan = if pipeline {
+        let facts = pipeline::load(&ctx.conn, id)?;
+        crate::rounds::replan_block(&ctx.conn, id, &facts)?
+    } else {
+        None
+    };
+    // The old spec of a retry would miss it.
+    let (retry, retry_role) = match replan {
+        Some(_) => (None, None),
+        None => (retry, retry_role),
+    };
 
     *stage = "config";
     let cfg = config::load()?;
@@ -2159,6 +2174,12 @@ fn start_steps(
                 crate::reclaim::TargetUse::Off(_) => None,
             };
             let target_dir = target_dir.as_deref();
+            let replan_info = replan.as_ref().map(|(rev, sha, block)| spec::ReplanInfo {
+                rev: *rev,
+                sha,
+                block,
+            });
+            let author = replan_info.as_ref().map(spec::AuthorBlock::Replan);
             let design = crate::design::writer_info(&ctx.conn, id)?;
             let spec = if doc {
                 spec::render_doc_writer(
@@ -2194,7 +2215,7 @@ fn start_steps(
                         target_dir,
                         local_base: None,
                     },
-                    None,
+                    author.as_ref(),
                 )?
             } else if pipeline {
                 spec::render_builder_plan(
@@ -2209,7 +2230,7 @@ fn start_steps(
                         target_dir,
                         local_base: None,
                     },
-                    None,
+                    author.as_ref(),
                 )?
             } else {
                 spec::render(&spec::SpecInput {
@@ -2263,6 +2284,11 @@ fn start_steps(
         },
     )?;
     outln!("{task_ref} {}", started.what);
+    if let Some((rev, _, _)) = &replan {
+        let t = flow::load_task(&ctx.conn, id)?;
+        let how = format!("sent to a fresh author {}", started.dispatch_id);
+        crate::rounds::record_sent(&ctx.conn, &t, Some(started.attempt_id), *rev, &how)?;
+    }
     outln!(
         "role      {} on {} effort {} ({})",
         setting.role,
@@ -2562,6 +2588,7 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
         (false, false, Role::Validator) => "validator started",
         (false, false, Role::Adjudicator) => "adjudicator started",
         (false, false, Role::PlanReviewer) => "plan reviewer started",
+        (false, false, Role::RoundDecider) => "round decider started",
     };
     let detail = if failed {
         format!(

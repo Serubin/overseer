@@ -32,6 +32,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0021_plan_review.sql"),
     include_str!("migrations/0022_design.sql"),
     include_str!("migrations/0023_auto_approval.sql"),
+    include_str!("migrations/0024_round_decision.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -1734,16 +1735,22 @@ mod tests {
         format!("{:?} {:?}", f.stage, crate::status::derive(&f))
     }
 
-    /// Stages as today's code reads an older database: with empty stand-ins for 0023's tables.
+    /// Stages as today's code reads an older database: with empty stand-ins for later schema.
     fn stages_before_0023(conn: &Connection, tasks: i64) -> Vec<String> {
         conn.execute_batch(
             "CREATE TEMP TABLE interrupt(id, task_id);
-             CREATE TEMP TABLE interrupt_answer(interrupt_id);",
+             CREATE TEMP TABLE interrupt_answer(interrupt_id);
+             CREATE TEMP TABLE round_decision(id, task_id, scope, decision, decided_by,
+                                              failure_event_id, event_id);
+             ALTER TABLE task ADD COLUMN round_rules TEXT NOT NULL DEFAULT 'legacy';",
         )
         .unwrap();
         let stages = (1..=tasks).map(|t| stage_of(conn, t)).collect();
-        conn.execute_batch("DROP TABLE temp.interrupt; DROP TABLE temp.interrupt_answer;")
-            .unwrap();
+        conn.execute_batch(
+            "DROP TABLE temp.interrupt; DROP TABLE temp.interrupt_answer;
+             DROP TABLE temp.round_decision; ALTER TABLE task DROP COLUMN round_rules;",
+        )
+        .unwrap();
         stages
     }
 
@@ -1945,6 +1952,90 @@ mod tests {
 
     /// A version 22 database: an unstarted task, one planning, one with a plan reviewer running,
     /// one built and one done, all `auto`.
+    #[test]
+    fn migration_0024_upgrades_a_live_database() {
+        let conn = seed_0022();
+        apply(&conn, 23, MIGRATIONS[22]).unwrap();
+        let schema = attempt_schema(&conn);
+        let columns = attempt_columns(&conn);
+        let rows = attempt_rows(&conn);
+
+        apply(&conn, 24, MIGRATIONS[23]).unwrap();
+        assert_eq!(attempt_schema(&conn), schema, "triggers and indexes");
+        assert_eq!(attempt_columns(&conn), columns, "columns");
+        assert_eq!(attempt_rows(&conn), rows, "rows");
+        let rules: Vec<String> = conn
+            .prepare("SELECT round_rules FROM task ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rules,
+            ["agent", "legacy", "legacy", "legacy", "legacy"],
+            "only the task that had not started"
+        );
+        refuses(
+            &conn,
+            "UPDATE task SET round_rules = 'agent' WHERE id = 2",
+            "fixed at creation",
+        );
+        for (kind, rules, want) in [
+            ("doc", "agent", "only a build or debug task"),
+            ("build", "cap", "only a doc or stack task"),
+        ] {
+            refuses(
+                &conn,
+                &format!(
+                    "INSERT INTO task(workspace_id, title, kind, plan_approval, round_rules)
+                     VALUES (1, 't', '{kind}', 'auto', '{rules}')"
+                ),
+                want,
+            );
+        }
+
+        conn.execute_batch(
+            "INSERT INTO attempt(task_id, orca_dispatch_id, role, config_role)
+               VALUES (1, 'ctx_d', 'round_decider', 'round-decider');",
+        )
+        .unwrap();
+        let decider = conn.last_insert_rowid();
+        let ev = crate::store::add_event(&conn, 1, None, "round_decided", "t", None, None).unwrap();
+        let insert = |attempt: i64, by: &str, count: i64| {
+            format!(
+                "INSERT INTO round_decision(task_id, scope, decision, decided_by, actor,
+                                            attempt_id, failure_event_id, lifetime_count, reason,
+                                            event_id)
+                 VALUES (1, 'build', 'retry', '{by}', 'a', {attempt}, {ev}, {count}, 'r', {ev})"
+            )
+        };
+        refuses(
+            &conn,
+            &insert(1, "agent", 2),
+            "names a round_decider attempt",
+        );
+        refuses(&conn, &insert(decider, "agent", 4), "CHECK");
+        refuses(&conn, &insert(decider, "user", 2), "CHECK");
+        conn.execute(&insert(decider, "agent", 2), []).unwrap();
+        refuses(&conn, &insert(decider, "agent", 2), "UNIQUE");
+        for sql in [
+            "UPDATE round_decision SET decision = 'replan'",
+            "DELETE FROM round_decision",
+            "DELETE FROM attempt",
+        ] {
+            refuses(&conn, sql, "append-only");
+        }
+        let broken: Vec<String> = conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(broken.is_empty(), "{broken:?}");
+    }
+
     fn seed_0022() -> Connection {
         let conn = open_memory_at(22).unwrap();
         conn.execute_batch(

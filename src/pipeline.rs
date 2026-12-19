@@ -11,6 +11,9 @@ use crate::status::AttemptFacts;
 
 /// Consecutive reviewer or validator attempts that end without a verdict before the same.
 pub const MAX_NO_VERDICT: usize = 3;
+/// Failed plan reviews, and separately failed code reviews and gates, a task may have over its
+/// life before only the user can allow more (D-36).
+pub const HARD_ROUND_CAP: usize = 4;
 pub const MAX_STEPS: usize = 50;
 pub const MAX_PLAN_BYTES: usize = 256 * 1024;
 pub const MAX_REPORT_BYTES: usize = 64 * 1024;
@@ -44,6 +47,8 @@ pub enum Role {
     Adjudicator,
     /// Reviews a plan revision before the user sees it (D-33).
     PlanReviewer,
+    /// Picks retry, replan or ask the user at the failed-round limit (D-36).
+    RoundDecider,
 }
 
 impl Role {
@@ -54,6 +59,7 @@ impl Role {
             Role::Validator => "validator",
             Role::Adjudicator => "adjudicator",
             Role::PlanReviewer => "plan_reviewer",
+            Role::RoundDecider => "round_decider",
         }
     }
 
@@ -64,6 +70,7 @@ impl Role {
             Some("validator") => Role::Validator,
             Some("adjudicator") => Role::Adjudicator,
             Some("plan_reviewer") => Role::PlanReviewer,
+            Some("round_decider") => Role::RoundDecider,
             _ => Role::Builder,
         }
     }
@@ -129,6 +136,12 @@ pub enum Stage {
     PlanReviewFailed,
     PlanReviewIncomplete,
     StuckPlanReviewLimit,
+    /// The failed-round limit waits for a round decider (D-36).
+    AwaitingRoundDecision,
+    DecidingRound,
+    RoundDecisionIncomplete,
+    /// A replan was decided and no author has been told yet.
+    AwaitingReplan,
 }
 
 impl Stage {
@@ -174,6 +187,10 @@ impl Stage {
             Stage::PlanReviewFailed => "plan_review_failed",
             Stage::PlanReviewIncomplete => "plan_review_incomplete",
             Stage::StuckPlanReviewLimit => "stuck_plan_review_limit",
+            Stage::AwaitingRoundDecision => "awaiting_round_decision",
+            Stage::DecidingRound => "deciding_round",
+            Stage::RoundDecisionIncomplete => "round_decision_incomplete",
+            Stage::AwaitingReplan => "awaiting_replan",
         }
     }
 
@@ -220,6 +237,10 @@ impl Stage {
             Stage::PlanReviewFailed => "plan review failed",
             Stage::PlanReviewIncomplete => "plan review incomplete",
             Stage::StuckPlanReviewLimit => "plan review limit",
+            Stage::AwaitingRoundDecision => "round decision",
+            Stage::DecidingRound => "deciding round",
+            Stage::RoundDecisionIncomplete => "round decision incomplete",
+            Stage::AwaitingReplan => "awaiting replan",
         }
     }
 
@@ -251,6 +272,17 @@ impl Stage {
         )
     }
 
+    /// The stages of an agent's round decision and replan, which the user is not asked about.
+    pub fn is_round_decision(self) -> bool {
+        matches!(
+            self,
+            Stage::AwaitingRoundDecision
+                | Stage::DecidingRound
+                | Stage::RoundDecisionIncomplete
+                | Stage::AwaitingReplan
+        )
+    }
+
     /// Stages `sr task advance` acts on.
     pub fn is_actionable(self) -> bool {
         matches!(
@@ -269,8 +301,106 @@ impl Stage {
                 | Stage::AdjudicationIncomplete
                 | Stage::AwaitingGate
                 | Stage::GateIncomplete
+                | Stage::AwaitingRoundDecision
+                | Stage::RoundDecisionIncomplete
+                | Stage::AwaitingReplan
         )
     }
+}
+
+/// Which round flow a task runs under, fixed at creation (D-36).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoundRules {
+    /// The soft limit only, which an allowed round resets.
+    #[default]
+    Legacy,
+    /// As `Legacy`, under the hard cap: doc and stack tasks.
+    Cap,
+    /// The round decider and the hard cap: build and debug tasks.
+    Agent,
+}
+
+impl RoundRules {
+    pub fn parse(s: &str) -> RoundRules {
+        match s {
+            "cap" => RoundRules::Cap,
+            "agent" => RoundRules::Agent,
+            _ => RoundRules::Legacy,
+        }
+    }
+}
+
+/// The two counts of a task's failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    PlanReview,
+    /// Failed code reviews and gates; on a doc task, failed doc reviews.
+    Build,
+}
+
+impl Scope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scope::PlanReview => "plan_review",
+            Scope::Build => "build",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Scope> {
+        match s {
+            "plan_review" => Some(Scope::PlanReview),
+            "build" => Some(Scope::Build),
+            _ => None,
+        }
+    }
+
+    /// The stage that leaves the limit to the user.
+    pub fn stuck(self) -> Stage {
+        match self {
+            Scope::PlanReview => Stage::StuckPlanReviewLimit,
+            Scope::Build => Stage::StuckRoundLimit,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoundChoice {
+    Retry,
+    Replan,
+    AskUser,
+}
+
+impl RoundChoice {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RoundChoice::Retry => "retry",
+            RoundChoice::Replan => "replan",
+            RoundChoice::AskUser => "ask_user",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<RoundChoice> {
+        match s {
+            "retry" => Some(RoundChoice::Retry),
+            "replan" => Some(RoundChoice::Replan),
+            "ask_user" => Some(RoundChoice::AskUser),
+            _ => None,
+        }
+    }
+}
+
+/// A `round_decision` row, as stage derivation reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoundDecisionFacts {
+    pub scope: Scope,
+    pub choice: RoundChoice,
+    pub by_user: bool,
+    /// The verdict event of the failure it answers.
+    pub failure: i64,
+    pub event_id: i64,
 }
 
 impl fmt::Display for Stage {
@@ -399,6 +529,15 @@ impl VerdictFacts {
                     && self.decision == Some(StepInvalidDecision::Accepted)))
     }
 
+    /// Whether it counts toward the hard cap. Reads stored rows only, never the adjudication
+    /// setting: a failed gate counts until a ruling says otherwise.
+    pub fn counts_for_life(&self) -> bool {
+        if let Some(a) = &self.adjudication {
+            return a.real > 0 || self.user_real > 0;
+        }
+        !self.pass && self.failed_steps.is_none_or(|n| n > 0)
+    }
+
     /// Whether the gate counts as passed: it passed, the user accepted it with nothing real
     /// left, or its adjudication waived everything with enough real signal.
     fn settles_ready(&self) -> bool {
@@ -477,6 +616,9 @@ pub struct PipelineFacts {
     /// `plan_relay_failed` and `plan_approval_relayed` events.
     pub relay_failed: Vec<i64>,
     pub relayed: Vec<i64>,
+    pub rules: RoundRules,
+    /// Round decisions, oldest first.
+    pub decisions: Vec<RoundDecisionFacts>,
 }
 
 /// The latest complete assembly of a stack.
@@ -520,6 +662,8 @@ impl Default for PipelineFacts {
             interrupted: false,
             relay_failed: Vec::new(),
             relayed: Vec::new(),
+            rules: RoundRules::Legacy,
+            decisions: Vec::new(),
         }
     }
 }
@@ -590,13 +734,145 @@ impl PipelineFacts {
             && !a.keeps_real_failure()
     }
 
+    /// The verdict events of every counted failure of `scope` over the task's life, oldest first.
+    pub fn failures(&self, scope: Scope) -> Vec<i64> {
+        let mut out: Vec<i64> = match scope {
+            Scope::PlanReview => self
+                .attempts
+                .iter()
+                .filter_map(|a| a.plan_verdict.as_ref())
+                .filter(|v| !v.pass)
+                .map(|v| v.event_id)
+                .collect(),
+            Scope::Build => self
+                .attempts
+                .iter()
+                .filter(|a| matches!(a.role, Role::Reviewer | Role::Validator))
+                .filter_map(|a| a.verdict.as_ref())
+                .filter(|v| v.counts_for_life())
+                .map(|v| v.event_id)
+                .collect(),
+        };
+        out.sort_unstable();
+        out
+    }
+
+    /// The decision in force on the failure with verdict event `failure`.
+    pub fn answer(&self, scope: Scope, failure: i64) -> Option<&RoundDecisionFacts> {
+        self.decisions
+            .iter()
+            .rfind(|d| d.scope == scope && d.failure == failure)
+            // A plan decision ends the review cycle, and with it a question asked there.
+            .filter(|d| {
+                d.choice != RoundChoice::AskUser
+                    || scope != Scope::PlanReview
+                    || !self.plan_decided_since(failure)
+            })
+    }
+
+    pub(crate) fn plan_decided_since(&self, event: i64) -> bool {
+        self.plans
+            .iter()
+            .any(|p| p.decision.is_some_and(|(_, at)| at > event))
+    }
+
+    /// Whether the hard cap holds `scope` for the user: 4 or more failures, the newest not
+    /// answered by a retry or a replan.
+    pub fn capped(&self, scope: Scope) -> bool {
+        if self.rules == RoundRules::Legacy {
+            return false;
+        }
+        let failures = self.failures(scope);
+        failures.len() >= HARD_ROUND_CAP
+            && failures.last().is_some_and(|f| {
+                self.answer(scope, *f)
+                    .is_none_or(|d| d.choice == RoundChoice::AskUser)
+            })
+    }
+
+    /// The replan of `scope` that no new plan has answered yet.
+    pub fn pending_replan(&self, scope: Scope) -> Option<&RoundDecisionFacts> {
+        let newest = *self.failures(scope).last()?;
+        let d = self.answer(scope, newest)?;
+        (d.choice == RoundChoice::Replan && !self.new_plan_since(d.event_id)).then_some(d)
+    }
+
+    /// Whether a revision that is not an amendment was submitted, or approved by the user, after
+    /// event `event`.
+    fn new_plan_since(&self, event: i64) -> bool {
+        self.plans.iter().any(|p| {
+            let approved = !p.auto && matches!(p.decision, Some((true, at)) if at > event);
+            p.amends.is_none() && (p.event_id > event || approved)
+        })
+    }
+
+    /// The stage the round limit holds `scope` at, if it does. `soft` is whether the
+    /// configured limit is reached.
+    fn round_limit(&self, scope: Scope, soft: bool) -> Option<Stage> {
+        match self.rules {
+            RoundRules::Legacy => soft.then(|| scope.stuck()),
+            RoundRules::Cap => (soft || self.capped(scope)).then(|| scope.stuck()),
+            RoundRules::Agent => {
+                let failures = self.failures(scope);
+                let newest = *failures.last()?;
+                match self.answer(scope, newest).map(|d| d.choice) {
+                    Some(RoundChoice::Retry) => None,
+                    Some(RoundChoice::Replan) => self
+                        .pending_replan(scope)
+                        .map(|d| self.replan_stage(d.event_id)),
+                    Some(RoundChoice::AskUser) => Some(scope.stuck()),
+                    None if failures.len() >= HARD_ROUND_CAP => Some(scope.stuck()),
+                    None => soft.then(|| self.decider_stage(scope, newest)),
+                }
+            }
+        }
+    }
+
+    /// Where a replan decided at event `decided` stands.
+    fn replan_stage(&self, decided: i64) -> Stage {
+        let authors = || self.attempts.iter().filter(|a| a.role == Role::Builder);
+        // An author merely alive, waiting on its plan question, has not been told.
+        if self.findings_sent.iter().any(|e| *e > decided)
+            && authors().any(|a| a.facts.is_running())
+        {
+            return Stage::Planning;
+        }
+        let ended = authors()
+            .filter(|a| a.start_event > decided && !a.facts.is_running())
+            .count();
+        if ended >= MAX_NO_VERDICT {
+            Stage::StuckNoPlan
+        } else {
+            Stage::AwaitingReplan
+        }
+    }
+
+    /// Where the decision on the unanswered failure `failure` stands.
+    fn decider_stage(&self, scope: Scope, failure: i64) -> Stage {
+        let deciders = || {
+            self.attempts
+                .iter()
+                .filter(|a| a.role == Role::RoundDecider)
+        };
+        if deciders().any(|a| a.facts.is_running()) {
+            return Stage::DecidingRound;
+        }
+        match deciders().filter(|a| a.start_event > failure).count() {
+            0 => Stage::AwaitingRoundDecision,
+            n if n < MAX_NO_VERDICT => Stage::RoundDecisionIncomplete,
+            _ => scope.stuck(),
+        }
+    }
+
     /// The attempts that count toward the stage of the revision in force: no planner's, and no
     /// finished gate on a superseded revision of the chain.
     pub fn build_attempts(&self, plan: &PlanFacts) -> Vec<&RoleAttempt> {
         self.attempts
             .iter()
             .filter(|a| {
-                !a.plan_only && a.role != Role::PlanReviewer && !self.superseded_gate(a, plan)
+                !a.plan_only
+                    && !matches!(a.role, Role::PlanReviewer | Role::RoundDecider)
+                    && !self.superseded_gate(a, plan)
             })
             .collect()
     }
@@ -619,9 +895,18 @@ impl PipelineFacts {
             .collect()
     }
 
-    /// Failed verdicts against the approved plan since the last round-limit override.
+    /// The event the soft counts start after. An allowed round resets them only where no
+    /// decision is recorded per failure.
+    fn soft_since(&self) -> i64 {
+        match self.rules {
+            RoundRules::Agent => 0,
+            _ => self.last_override.unwrap_or(0),
+        }
+    }
+
+    /// Failed verdicts against the approved plan: the soft count.
     pub fn failed_rounds(&self) -> usize {
-        let since = self.last_override.unwrap_or(0);
+        let since = self.soft_since();
         let reviews = self
             .verdicts_in_force(Role::Reviewer)
             .into_iter()
@@ -657,7 +942,9 @@ impl PipelineFacts {
         self.attempts
             .iter()
             .rev()
-            .filter(|a| a.role != Role::PlanReviewer && !superseded(a))
+            .filter(|a| {
+                !matches!(a.role, Role::PlanReviewer | Role::RoundDecider) && !superseded(a)
+            })
             .take_while(|a| {
                 a.role != Role::Builder
                     && a.start_event > since
@@ -702,9 +989,9 @@ impl PipelineFacts {
         out
     }
 
-    /// Failed plan reviews in `cycle` since the last round-limit override.
+    /// Failed plan reviews in `cycle`: the soft count.
     pub fn plan_review_rounds(&self, cycle: &[&PlanFacts]) -> usize {
-        let since = self.last_override.unwrap_or(0);
+        let since = self.soft_since();
         self.plan_verdicts(cycle)
             .into_iter()
             .filter(|v| !v.pass && v.event_id > since)
@@ -719,8 +1006,9 @@ impl PipelineFacts {
         if !plan.review_required || verdicts.iter().any(|v| v.plan_id == plan.id && v.pass) {
             return Stage::PlanApproval;
         }
-        if self.plan_review_rounds(&cycle) >= self.plan_review_max_rounds {
-            return Stage::StuckPlanReviewLimit;
+        let soft = self.plan_review_rounds(&cycle) >= self.plan_review_max_rounds;
+        if let Some(stage) = self.round_limit(Scope::PlanReview, soft) {
+            return stage;
         }
         let since = self.last_override.unwrap_or(0);
         let reviewers: Vec<&RoleAttempt> = self
@@ -783,7 +1071,7 @@ impl PipelineFacts {
             return false;
         }
         !self.attempts.iter().any(|a| {
-            a.role != Role::PlanReviewer
+            !matches!(a.role, Role::PlanReviewer | Role::RoundDecider)
                 && (a.start_event > at
                     || (a.role == Role::Builder
                         && !a.plan_only
@@ -900,7 +1188,10 @@ fn derive_stack_stage(p: &PipelineFacts, s: &StackGateFacts) -> Option<Stage> {
             return Some(Stage::StepInvalid);
         }
     }
-    if p.failed_rounds() >= p.max_failed_rounds {
+    // The limits wait for a ruling still to come on the gate at the top.
+    let unruled =
+        p.rules != RoundRules::Legacy && trailing.is_some_and(|(_, v)| v.awaiting_ruling());
+    if !unruled && (p.failed_rounds() >= p.max_failed_rounds || p.capped(Scope::Build)) {
         return Some(Stage::StuckRoundLimit);
     }
     let since = p.last_override.unwrap_or(0);
@@ -944,12 +1235,26 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
         return None;
     };
     let approved_at = match plan.decision {
-        None => return Some(p.plan_review_stage(plan)),
+        // A new revision does not get a task past the cap; an amendment waits for the user anyway.
+        None if plan.amends.is_none() && p.capped(Scope::Build) => {
+            return Some(Stage::StuckRoundLimit);
+        }
+        None => {
+            // A revision submitted before the replan was decided is not its new plan.
+            let owed = p
+                .pending_replan(Scope::Build)
+                .filter(|_| plan.amends.is_none());
+            return Some(match owed {
+                Some(d) => p.replan_stage(d.event_id),
+                None => p.plan_review_stage(plan),
+            });
+        }
         Some((false, _)) => return Some(Stage::PlanChanges),
         Some((true, _)) => p.build_approved_at(plan)?,
     };
     // Ahead of a running builder: in one session, nothing builds until the author is told.
-    if p.relay_pending() {
+    // An owed replan comes first, since the approval to relay is of a plan it replaces.
+    if p.relay_pending() && !p.capped(Scope::Build) && p.pending_replan(Scope::Build).is_none() {
         return Some(Stage::AwaitingBuild);
     }
     // Once a plan is approved, a planner's attempt is neither the build nor its progress.
@@ -982,8 +1287,12 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
             return Some(Stage::StepInvalid);
         }
     }
-    if p.failed_rounds() >= p.max_failed_rounds {
-        return Some(Stage::StuckRoundLimit);
+    // The limits wait for a ruling still to come on the gate in force.
+    let unruled = p.rules != RoundRules::Legacy
+        && PipelineFacts::trailing_gate(&build).is_some_and(|(_, v)| v.awaiting_ruling());
+    let soft = p.failed_rounds() >= p.max_failed_rounds;
+    if !unruled && let Some(stage) = p.round_limit(Scope::Build, soft) {
+        return Some(stage);
     }
     if p.trailing_no_verdict() >= MAX_NO_VERDICT {
         return Some(Stage::StuckNoVerdict);
@@ -995,8 +1304,9 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
             Role::Reviewer => Stage::Reviewing,
             Role::Validator => Stage::Validating,
             Role::Adjudicator => Stage::Adjudicating,
-            // build_attempts never holds a plan reviewer.
+            // build_attempts never holds a plan reviewer or a round decider.
             Role::PlanReviewer => Stage::PlanReviewing,
+            Role::RoundDecider => Stage::DecidingRound,
         });
     }
     let Some(last) = build.last() else {
@@ -1033,7 +1343,7 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
             }
         }
         Role::Adjudicator => Stage::AdjudicationIncomplete,
-        Role::PlanReviewer => return None,
+        Role::PlanReviewer | Role::RoundDecider => return None,
     })
 }
 
@@ -1061,10 +1371,10 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let settings = crate::config::pipeline_settings()?;
-    let is_stack: bool = conn.query_row(
-        "SELECT kind = 'stack' FROM task WHERE id = ?1",
+    let (is_stack, rules): (bool, String) = conn.query_row(
+        "SELECT kind = 'stack', round_rules FROM task WHERE id = ?1",
         params![task_id],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let mut stmt = conn.prepare_cached(
         "SELECT a.id, a.role, a.outcome, a.orca_state, a.liveness, a.attention,
@@ -1211,6 +1521,8 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
             .collect::<rusqlite::Result<Vec<i64>>>()?)
     };
     Ok(PipelineFacts {
+        rules: RoundRules::parse(&rules),
+        decisions: load_decisions(conn, task_id)?,
         interrupted: crate::interrupt::any_open(conn, task_id)?,
         relayed: events_of("plan_approval_relayed")?,
         relay_failed: events_of("plan_relay_failed")?,
@@ -1224,6 +1536,36 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
         findings_sent,
         plan_review_max_rounds: settings.plan_review_max_rounds,
     })
+}
+
+/// The task's round decisions, oldest first.
+pub fn load_decisions(conn: &Connection, task_id: i64) -> Result<Vec<RoundDecisionFacts>> {
+    let rows = conn
+        .prepare_cached(
+            "SELECT scope, decision, decided_by, failure_event_id, event_id FROM round_decision
+             WHERE task_id = ?1 ORDER BY id",
+        )?
+        .query_map(params![task_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(scope, choice, by, failure, event_id)| {
+            Ok(RoundDecisionFacts {
+                scope: Scope::parse(&scope).context("unknown round decision scope")?,
+                choice: RoundChoice::parse(&choice).context("unknown round decision")?,
+                by_user: by == "user",
+                failure,
+                event_id,
+            })
+        })
+        .collect()
 }
 
 // ---- plan text ----------------------------------------------------------------------------
@@ -4860,6 +5202,199 @@ mod tests {
         ] {
             let r = parse_review(&format!(r#"{{"result":"pass","findings":[],{extra}}}"#)).unwrap();
             assert!(check_plan_rows(&r, None).is_err(), "{extra}");
+        }
+    }
+
+    /// An agent-flow task with `n` failed code reviews of its approved plan, at events 20, 30, ...
+    fn failed_reviews(n: i64) -> PipelineFacts {
+        let mut p = PipelineFacts {
+            rules: RoundRules::Agent,
+            max_failed_rounds: 2,
+            ..approved()
+        };
+        for i in 1..=n {
+            let at = i * 10 + 5;
+            p.attempts
+                .push(ended(Role::Builder, "succeeded", at, at + 1));
+            p.attempts.push(with_verdict(
+                ended(Role::Reviewer, "succeeded", at + 2, at + 4),
+                false,
+                1,
+                at + 5,
+            ));
+        }
+        p
+    }
+
+    fn answered(p: &mut PipelineFacts, choice: RoundChoice, by_user: bool, event_id: i64) {
+        let failure = *p.failures(Scope::Build).last().unwrap();
+        p.decisions.push(RoundDecisionFacts {
+            scope: Scope::Build,
+            choice,
+            by_user,
+            failure,
+            event_id,
+        });
+    }
+
+    #[test]
+    fn round_limit_goes_to_a_decider_then_follows_its_answer() {
+        assert_eq!(
+            derive_stage(&failed_reviews(1)),
+            Some(Stage::ReviewFailed),
+            "below the soft limit"
+        );
+        let p = failed_reviews(2);
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingRoundDecision));
+
+        let mut q = p.clone();
+        q.attempts.push(running(Role::RoundDecider, 40));
+        assert_eq!(derive_stage(&q), Some(Stage::DecidingRound));
+        for (n, want) in [
+            (1, Stage::RoundDecisionIncomplete),
+            (2, Stage::RoundDecisionIncomplete),
+            (3, Stage::StuckRoundLimit),
+        ] {
+            let mut q = p.clone();
+            for i in 0..n {
+                q.attempts
+                    .push(ended(Role::RoundDecider, "succeeded", 40 + i, 50 + i));
+            }
+            assert_eq!(derive_stage(&q), Some(want), "{n} ended deciders");
+            assert_eq!(q.trailing_no_verdict(), 0);
+        }
+
+        for (choice, want) in [
+            (RoundChoice::Retry, Stage::ReviewFailed),
+            (RoundChoice::Replan, Stage::AwaitingReplan),
+            (RoundChoice::AskUser, Stage::StuckRoundLimit),
+        ] {
+            let mut q = p.clone();
+            answered(&mut q, choice, false, 40);
+            assert_eq!(derive_stage(&q), Some(want), "{choice:?}");
+        }
+    }
+
+    #[test]
+    fn round_replan_stays_owed_until_an_author_is_told() {
+        let mut p = failed_reviews(2);
+        answered(&mut p, RoundChoice::Replan, false, 40);
+        let mut waiting = p.clone();
+        waiting.attempts.push(running(Role::Builder, 41));
+        assert_eq!(derive_stage(&waiting), Some(Stage::AwaitingReplan));
+        waiting.findings_sent.push(42);
+        assert_eq!(derive_stage(&waiting), Some(Stage::Planning));
+
+        let mut gone = p.clone();
+        for i in 0..3 {
+            gone.attempts
+                .push(ended(Role::Builder, "succeeded", 41 + i, 50 + i));
+        }
+        assert_eq!(derive_stage(&gone), Some(Stage::StuckNoPlan));
+
+        // The new plan answers the replan, approved or not.
+        p.plans.push(plan(2, 45, Some((true, 46))));
+        assert!(p.pending_replan(Scope::Build).is_none());
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingBuild));
+    }
+
+    #[test]
+    fn round_cap_counts_the_task_life_and_is_answered_one_failure_at_a_time() {
+        let p = failed_reviews(4);
+        assert!(p.capped(Scope::Build));
+        assert_eq!(derive_stage(&p), Some(Stage::StuckRoundLimit));
+
+        // A new approved plan zeroes the soft count, not the cap's.
+        let mut replanned = p.clone();
+        replanned.plans.push(plan(2, 60, Some((true, 61))));
+        assert_eq!(replanned.failed_rounds(), 0);
+        assert_eq!(replanned.failures(Scope::Build).len(), 4);
+        assert_eq!(derive_stage(&replanned), Some(Stage::StuckRoundLimit));
+        replanned.plans.push(plan(3, 62, None));
+        assert_eq!(
+            derive_stage(&replanned),
+            Some(Stage::StuckRoundLimit),
+            "an undecided plan does not step past the cap"
+        );
+
+        let mut allowed = p.clone();
+        answered(&mut allowed, RoundChoice::Retry, true, 60);
+        assert_eq!(derive_stage(&allowed), Some(Stage::ReviewFailed));
+        allowed.last_override = Some(60);
+        assert_eq!(
+            allowed.failed_rounds(),
+            4,
+            "an allowed round resets nothing"
+        );
+
+        let mut cap = p.clone();
+        cap.rules = RoundRules::Cap;
+        cap.max_failed_rounds = 10;
+        assert_eq!(derive_stage(&cap), Some(Stage::StuckRoundLimit));
+        let mut legacy = p;
+        legacy.rules = RoundRules::Legacy;
+        legacy.max_failed_rounds = 10;
+        assert_eq!(derive_stage(&legacy), Some(Stage::ReviewFailed));
+    }
+
+    #[test]
+    fn round_replan_is_not_answered_by_a_revision_that_came_before_it() {
+        let mut p = failed_reviews(4);
+        p.plans.push(plan(2, 60, None));
+        answered(&mut p, RoundChoice::Replan, true, 61);
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingReplan));
+
+        let mut approved_by_user = p.clone();
+        approved_by_user.plans[1].decision = Some((true, 62));
+        assert!(approved_by_user.pending_replan(Scope::Build).is_none());
+        let mut approved_by_review = approved_by_user;
+        approved_by_review.plans[1].auto = true;
+        assert!(approved_by_review.pending_replan(Scope::Build).is_some());
+        assert!(approved_by_review.relay_pending());
+        assert_eq!(
+            derive_stage(&approved_by_review),
+            Some(Stage::AwaitingReplan),
+            "the approval is not relayed and nothing is built"
+        );
+
+        p.plans.push(plan(3, 63, None));
+        assert!(p.pending_replan(Scope::Build).is_none());
+    }
+
+    #[test]
+    fn counts_for_life_reads_rows_never_the_setting() {
+        let gate = |failed_steps, adjudication| VerdictFacts {
+            failed_steps,
+            adjudication,
+            ..Default::default()
+        };
+        let ruled = |real| {
+            Some(AdjudicationFacts {
+                real,
+                ..Default::default()
+            })
+        };
+        assert!(gate(Some(1), None).counts_for_life());
+        assert!(
+            gate(None, None).counts_for_life(),
+            "a row without the column"
+        );
+        assert!(!gate(Some(0), None).counts_for_life(), "step_invalid only");
+        assert!(gate(Some(1), ruled(1)).counts_for_life());
+        assert!(!gate(Some(1), ruled(0)).counts_for_life());
+        let mut named = gate(Some(1), ruled(0));
+        named.user_real = 1;
+        assert!(named.counts_for_life());
+        let passed = VerdictFacts {
+            pass: true,
+            ..Default::default()
+        };
+        assert!(!passed.counts_for_life());
+        for on in [true, false] {
+            let mut v = gate(Some(1), None);
+            v.refused_steps = Some(0);
+            v.adjudicate_on = on;
+            assert!(v.counts_for_life(), "adjudication {on}");
         }
     }
 }

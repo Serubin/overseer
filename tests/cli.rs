@@ -4134,6 +4134,26 @@ fn request_changes_needs_a_new_revision_and_approval() {
     );
 }
 
+/// Puts `task` back on the flow tasks already under way keep (D-36).
+fn keep_old_rounds(env: &Env, task: &str) {
+    let conn = db(env);
+    let trigger: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name = 'task_round_rules_fixed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    conn.execute_batch("DROP TRIGGER task_round_rules_fixed")
+        .unwrap();
+    conn.execute(
+        "UPDATE task SET round_rules = 'legacy' WHERE id = ?1",
+        [task.trim_start_matches("T-")],
+    )
+    .unwrap();
+    conn.execute_batch(&trigger).unwrap();
+}
+
 /// Fails `cap` review rounds in a row and returns at `stuck_round_limit`.
 fn fail_rounds(env: &Env, p: &mut Pipe, cap: usize) {
     let mut n = 1;
@@ -4162,6 +4182,7 @@ fn round_limit_needs_the_user() {
     let env = setup(true);
     let mut p = Pipe::new(&env, "T-1");
     planned_and_approved(&env, &mut p);
+    keep_old_rounds(&env, "T-1");
     fail_rounds(&env, &mut p, 2);
     let t = env.task("T-1");
     assert_eq!(t["task"]["status"], "needs_attention");
@@ -4194,6 +4215,7 @@ fn round_limit_follows_the_configured_cap() {
     env.sr(&["config", "set", "pipeline.max_failed_rounds", "3"]);
     let mut p = Pipe::new(&env, "T-1");
     planned_and_approved(&env, &mut p);
+    keep_old_rounds(&env, "T-1");
     fail_rounds(&env, &mut p, 2);
     assert_eq!(
         p.stage(),
@@ -4595,6 +4617,7 @@ fn pushed_pipeline_task_stays_open_while_validating_or_stuck() {
     let env = setup(true);
     let mut p = Pipe::new(&env, "T-1");
     planned_and_approved_as(&env, &mut p, "pushed");
+    keep_old_rounds(&env, "T-1");
     let still_open = |p: &Pipe, stage: &str, status: &str| {
         env.push_branch(&p.wt);
         detect(&env);
@@ -7874,8 +7897,9 @@ fn step_invalid_never_counts_toward_the_cap() {
     assert_eq!(t["pipeline"]["failed_rounds"], 0);
     env.sr(&["validate", "accept", "T-1", "--dispatch", "ctx_fake3"]);
     let t = env.task("T-1");
-    assert_eq!(t["pipeline"]["stage"], "stuck_round_limit");
+    assert_eq!(t["pipeline"]["stage"], "awaiting_round_decision");
     assert_eq!(t["pipeline"]["failed_rounds"], 1);
+    assert_eq!(t["pipeline"]["rounds"]["code_and_validation"], 1);
 
     // An invalid-only verdict never counts, whether accepted or sent back for a revision.
     for decision in ["accept", "revise"] {
@@ -21044,6 +21068,7 @@ fn plan_review_fail_sends_findings_and_re_reviews_the_delta() {
 fn plan_review_round_limit_needs_attention() {
     let env = review_env(REVIEW_SPLIT);
     let mut p = Pipe::new(&env, "T-1");
+    keep_old_rounds(&env, "T-1");
     env.sr(&["task", "start", "T-1"]);
     p.live("ctx_fake1", "term_p");
     submit_plan(&env, &p, PLAN_MD);
@@ -23465,4 +23490,972 @@ fn answered_planner_combined_builder_relayed_by_hand_is_building() {
     env.sr(&["answer", "Q-1", "approved: build it"]);
     assert_eq!(p.stage(), "building");
     assert_eq!(waiting_of(&env).0, "in_progress");
+}
+
+// ---- round decision (D-36) ---------------------------------------------------------------
+
+const FIND_A: &str = "UNIQUE-A the parser drops the last field";
+const FIND_B: &str = "UNIQUE-B the lock is released too early";
+const FIND_C: &str = "UNIQUE-C the retry loop never stops";
+const REPLAN: &str = r#"{"decision":"replan","reason":"REPLAN-REASON the approach is wrong"}"#;
+const ASK: &str = r#"{"decision":"ask_user","reason":"ASK-REASON the design has to change"}"#;
+/// Room for more soft failures than the hard cap, so only the cap stops the task.
+const NO_SOFT_LIMIT: &str = "20";
+
+/// A review that fails on one blocker per summary.
+fn failing(summaries: &[&str]) -> String {
+    let findings: Vec<Value> = summaries
+        .iter()
+        .map(|s| json!({"severity":"blocker","area":"code","location":"a.rs:1","summary":s}))
+        .collect();
+    json!({"result":"fail","findings":findings}).to_string()
+}
+
+fn last_dispatch(env: &Env) -> String {
+    format!("ctx_fake{}", starts(env).len())
+}
+
+/// `sr task advance` on T-1; the worker it starts is reported live on `terminal`.
+fn advance_worker(env: &Env, p: &mut Pipe, terminal: &str) -> String {
+    let before = starts(env).len();
+    env.sr(&["task", "advance", "T-1"]);
+    assert_eq!(starts(env).len(), before + 1, "no worker started");
+    let d = last_dispatch(env);
+    p.live(&d, terminal);
+    d
+}
+
+/// The builder `builder` commits and finishes, then a reviewer reports `report`.
+fn review_of(env: &Env, p: &mut Pipe, builder: &str, report: &str) {
+    p.commit(&format!("c{}.rs", starts(env).len()));
+    p.done(builder, "succeeded", true);
+    let r = advance_worker(env, p, "term_r");
+    ok(&p.submit("review", &r, report));
+    p.done(&r, "succeeded", false);
+}
+
+/// The builder fixes what it was sent and the next review fails with `report`.
+fn another_round(env: &Env, p: &mut Pipe, report: &str) {
+    let b = advance_worker(env, p, "term_b");
+    review_of(env, p, &b, report);
+}
+
+/// T-1 after two failed code reviews, reporting `first` and `second`.
+fn at_round_decision(env: &Env, p: &mut Pipe, first: &str, second: &str) {
+    planned_and_approved(env, p);
+    review_of(env, p, "ctx_fake1", first);
+    another_round(env, p, second);
+    assert_eq!(p.stage(), "awaiting_round_decision");
+}
+
+fn decide(env: &Env, p: &Pipe, dispatch: &str, body: &str) -> Output {
+    let f = env.root.join(format!("decision-{dispatch}.json"));
+    fs::write(&f, body).unwrap();
+    p.in_wt(&[
+        "round",
+        "decide",
+        "--dispatch",
+        dispatch,
+        "--file",
+        f.to_str().unwrap(),
+    ])
+}
+
+fn retry(closed: &str, quote: &str) -> String {
+    json!({"decision":"retry","reason":"RETRY-REASON converging",
+           "progress":{"closed":closed,"quote":quote}})
+    .to_string()
+}
+
+/// A decider starts, records `body` and finishes.
+fn decided(env: &Env, p: &mut Pipe, body: &str) -> String {
+    let d = advance_worker(env, p, "term_d");
+    ok(&decide(env, p, &d, body));
+    p.done(&d, "succeeded", false);
+    d
+}
+
+fn rounds_of(env: &Env, task: &str) -> (i64, i64) {
+    let r = env.task(task)["pipeline"]["rounds"].clone();
+    (
+        r["plan_reviews"].as_i64().unwrap(),
+        r["code_and_validation"].as_i64().unwrap(),
+    )
+}
+
+fn count_of(env: &Env, sql: &str) -> i64 {
+    db(env).query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+fn decisions_recorded(env: &Env) -> i64 {
+    count_of(env, "SELECT count(*) FROM round_decision")
+}
+
+#[test]
+fn round_decision_retry_sends_findings_and_is_shown() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    at_round_decision(&env, &mut p, &failing(&[FIND_A]), &failing(&[FIND_B]));
+    let t = env.task("T-1");
+    assert_eq!(t["task"]["status"], "review");
+    assert_eq!(t["task"]["needs_you"], 0);
+
+    let d = advance_worker(&env, &mut p, "term_d");
+    assert_eq!(attempt_config_role(&env, &d), "round-decider");
+    assert_eq!(p.stage(), "deciding_round");
+    let spec = spec_of(&env, starts(&env).len());
+    for want in [
+        "round decider for task T-1",
+        "<<<SR-BRIEF-",
+        "<<<SR-PLAN-",
+        "<<<SR-FAILURES-",
+        "r1.1 [blocker]",
+        "r2.1 [blocker]",
+        "0 failed plan review(s) and 2 failed code",
+        "2 more failed code reviews",
+    ] {
+        assert!(spec.contains(want), "{want}: {spec}");
+    }
+    let out = ok(&decide(&env, &p, &d, &retry("r1.1", FIND_A)));
+    assert!(out.contains("round decision recorded: retry"), "{out}");
+    let e = refused(&decide(&env, &p, &d, &retry("r1.1", FIND_A)));
+    assert!(e.contains("already submitted"), "{e}");
+    p.done(&d, "succeeded", false);
+    assert_eq!(p.stage(), "review_failed");
+
+    let b = advance_worker(&env, &mut p, "term_b");
+    assert!(starts(&env).last().unwrap().contains("--terminal term_b"));
+    assert_eq!(p.stage(), "building");
+    let shown = env.sr(&["task", "show", "T-1"]);
+    for want in [
+        "rounds     plan reviews 0 of 4, code reviews and validation 2 of 4",
+        "decided:",
+        &format!("by round-decider:{d}"),
+        "RETRY-REASON converging",
+    ] {
+        assert!(shown.contains(want), "{want}: {shown}");
+    }
+    let t = env.task("T-1");
+    let row = &t["pipeline"]["rounds"]["decisions"][0];
+    assert_eq!(
+        (&row["by"], &row["closed"]),
+        (&json!("agent"), &json!("r1.1"))
+    );
+    assert_eq!(t["pipeline"]["failed_rounds"], 2, "not reset");
+    assert_eq!(events_of(&env, "T-1", "round_decided").len(), 1);
+    assert!(events_of(&env, "T-1", "round_limit_override").is_empty());
+
+    // The retry covered only that failure: the next one goes back to an agent.
+    review_of(&env, &mut p, &b, &failing(&[FIND_C]));
+    assert_eq!(p.stage(), "awaiting_round_decision");
+}
+
+#[test]
+fn round_decision_retry_needs_progress() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    at_round_decision(&env, &mut p, &failing(&[FIND_A]), &failing(&[FIND_A]));
+    let d = advance_worker(&env, &mut p, "term_d");
+    let bare = r#"{"decision":"retry","reason":"again"}"#;
+    let e = refused(&decide(&env, &p, &d, bare));
+    assert!(e.contains("needs `progress`"), "{e}");
+    let e = refused(&decide(&env, &p, &d, &retry("r1.1", FIND_A)));
+    assert!(e.contains("still in round 2"), "{e}");
+    assert_eq!(
+        decisions_recorded(&env),
+        0,
+        "a refused retry records nothing"
+    );
+    assert_eq!(p.stage(), "deciding_round");
+    ok(&decide(&env, &p, &d, REPLAN));
+    p.done(&d, "succeeded", false);
+    assert_eq!(p.stage(), "awaiting_replan");
+}
+
+#[test]
+fn round_decision_retry_compares_failures() {
+    // A subset at a new HEAD: the one that stayed is refused, the one that closed accepted.
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    at_round_decision(
+        &env,
+        &mut p,
+        &failing(&[FIND_A, FIND_B]),
+        &failing(&[FIND_A]),
+    );
+    let d = advance_worker(&env, &mut p, "term_d");
+    let e = refused(&decide(&env, &p, &d, &retry("r1.1", FIND_A)));
+    assert!(e.contains("still in round 2"), "{e}");
+    ok(&decide(&env, &p, &d, &retry("r1.2", FIND_B)));
+
+    // The old failures plus a new one.
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    at_round_decision(
+        &env,
+        &mut p,
+        &failing(&[FIND_A, FIND_B]),
+        &failing(&[FIND_A, FIND_B, FIND_C]),
+    );
+    let d = advance_worker(&env, &mut p, "term_d");
+    for (id, quote) in [("r1.1", FIND_A), ("r1.2", FIND_B)] {
+        let e = refused(&decide(&env, &p, &d, &retry(id, quote)));
+        assert!(e.contains("still in round 2"), "{e}");
+    }
+
+    // A short failure is quoted whole.
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    at_round_decision(&env, &mut p, &failing(&["off by one"]), &failing(&[FIND_B]));
+    let d = advance_worker(&env, &mut p, "term_d");
+    let e = refused(&decide(&env, &p, &d, &retry("r1.1", "off by")));
+    assert!(e.contains("characters"), "{e}");
+    ok(&decide(&env, &p, &d, &retry("r1.1", "off by one")));
+
+    // A gate step that fails again with no evidence cannot show progress.
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    at_validator(&env, &mut p);
+    let silent = r#"{"steps":[{"step":1,"result":"fail","evidence":""},{"step":2,"result":"pass","evidence":"ok"}]}"#;
+    validated_with(&env, &mut p, silent);
+    let b = advance_worker(&env, &mut p, "term_b");
+    review_of(&env, &mut p, &b, CLEAN);
+    let v = advance_worker(&env, &mut p, "term_v");
+    ok(&p.submit("validate", &v, silent));
+    p.done(&v, "succeeded", false);
+    let d = advance_worker(&env, &mut p, "term_d");
+    let e = refused(&decide(&env, &p, &d, &retry("r1.1", "")));
+    assert!(e.contains("characters"), "{e}");
+}
+
+/// The plan review is on: T-1's planner (ctx_fake1) submits r1, which passes and is approved,
+/// then the builder it returns fails two code reviews.
+fn reviewed_to_round_decision(env: &Env, p: &mut Pipe) {
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_p");
+    let sha = submit_plan(env, p, PLAN_MD);
+    p.ask("ctx_fake1", "Plan r1 ready");
+    review_round(env, p, "ctx_fake2", CLEAN);
+    env.sr(&["plan", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]]);
+    let builder = last_dispatch(env);
+    p.done("ctx_fake1", "succeeded", false);
+    p.live(&builder, "term_b");
+    review_of(env, p, &builder, &failing(&[FIND_A]));
+    another_round(env, p, &failing(&[FIND_A]));
+    assert_eq!(p.stage(), "awaiting_round_decision");
+}
+
+#[test]
+fn round_decision_replan_goes_through_plan_review() {
+    let env = review_env(REVIEW_SPLIT);
+    let mut p = Pipe::new(&env, "T-1");
+    reviewed_to_round_decision(&env, &mut p);
+    decided(&env, &mut p, REPLAN);
+    assert_eq!(p.stage(), "awaiting_replan");
+    assert_eq!(env.task("T-1")["task"]["status"], "review");
+
+    let author = advance_worker(&env, &mut p, "term_p2");
+    let spec = spec_of(&env, starts(&env).len());
+    for want in [
+        "A new plan is needed",
+        "<<<SR-REPLAN-",
+        "REPLAN-REASON",
+        FIND_A,
+    ] {
+        assert!(spec.contains(want), "{want}: {spec}");
+    }
+    assert_eq!(p.stage(), "planning");
+    assert_eq!(events_of(&env, "T-1", "plan_findings_sent").len(), 1);
+    let sha = submit_plan(&env, &p, PLAN_MD_R2);
+    p.ask(&author, "Plan r2 ready");
+    assert_eq!(p.stage(), "awaiting_plan_review");
+    let reviewer = last_dispatch(&env);
+    let n: usize = reviewer.trim_start_matches("ctx_fake").parse().unwrap();
+    review_round(&env, &mut p, &format!("ctx_fake{}", n + 1), CLEAN);
+    assert_eq!(p.stage(), "plan_approval");
+    env.sr(&["plan", "approve", "T-1", "--rev", "2", "--sha", &sha[..12]]);
+    assert_eq!(p.stage(), "building");
+    assert_eq!(rounds_of(&env, "T-1"), (0, 2), "the lifetime count is kept");
+    assert_eq!(env.task("T-1")["pipeline"]["failed_rounds"], 0);
+}
+
+/// T-1 after two failed plan reviews, the author (ctx_fake1) waiting on its question.
+fn plan_round_decision(env: &Env, p: &mut Pipe) {
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_p");
+    submit_plan(env, p, PLAN_MD);
+    p.ask("ctx_fake1", "Plan r1 ready");
+    review_round(env, p, "ctx_fake2", PLAN_FAIL);
+    env.sr(&["task", "advance", "T-1"]);
+    submit_plan(env, p, PLAN_MD_R2);
+    p.ask("ctx_fake1", "Plan r2 ready");
+    review_round(env, p, "ctx_fake3", PLAN_FAIL);
+    assert_eq!(p.stage(), "awaiting_round_decision");
+}
+
+#[test]
+fn round_decision_replan_at_plan_review_limit_gets_a_full_review() {
+    let env = review_env(REVIEW_SPLIT);
+    let mut p = Pipe::new(&env, "T-1");
+    plan_round_decision(&env, &mut p);
+    decided(&env, &mut p, REPLAN);
+    assert_eq!(p.stage(), "awaiting_replan");
+    p.done("ctx_fake1", "succeeded", false);
+    let author = advance_worker(&env, &mut p, "term_p2");
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(
+        spec.contains("<<<SR-REPLAN-") && spec.contains("PLAN-BLOCKER"),
+        "{spec}"
+    );
+    assert!(spec.contains("Rethink the approach"), "{spec}");
+    submit_plan(
+        &env,
+        &p,
+        "# Plan\n\nAnother way.\n\n## Scope\n\nIn: x. Out: y.\n\n## VALIDATION\n\n1. `true` exits 0.\n",
+    );
+    p.ask(&author, "Plan r3 ready");
+    assert_eq!(p.stage(), "awaiting_plan_review");
+    env.sr(&["task", "advance", "T-1"]);
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(
+        spec.contains("SR-BRIEF-") && !spec.contains("plan re-reviewer"),
+        "a first review, not a delta: {spec}"
+    );
+}
+
+#[test]
+fn round_decision_replan_reaches_an_author_still_waiting() {
+    let env = review_env(REVIEW_SPLIT);
+    let mut p = Pipe::new(&env, "T-1");
+    plan_round_decision(&env, &mut p);
+    decided(&env, &mut p, REPLAN);
+    assert_eq!(p.stage(), "awaiting_replan");
+    let t = env.task("T-1");
+    assert_eq!(
+        t["task"]["status"], "review",
+        "its question is not the user's"
+    );
+    let (started, sent) = (starts(&env).len(), replies(&env).len());
+    env.sr(&["task", "advance", "T-1"]);
+    assert_eq!(starts(&env).len(), started, "no fresh author");
+    let replies = replies(&env);
+    assert_eq!(replies.len(), sent + 1);
+    assert!(
+        replies[sent].contains("<<<SR-REPLAN-") && replies[sent].contains("REPLAN-REASON"),
+        "{}",
+        replies[sent]
+    );
+    assert_eq!(p.stage(), "planning");
+}
+
+#[test]
+fn round_decision_ask_user_stops_the_task() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    at_round_decision(&env, &mut p, &failing(&[FIND_A]), &failing(&[FIND_B]));
+    decided(&env, &mut p, ASK);
+    let t = env.task("T-1");
+    assert_eq!(t["pipeline"]["stage"], "stuck_round_limit");
+    assert_eq!(t["task"]["status"], "needs_attention");
+    let next = t["pipeline"]["next"].as_str().unwrap();
+    for want in ["ASK-REASON", "--allow-another-round", "--replan"] {
+        assert!(next.contains(want), "{want}: {next}");
+    }
+    assert!(
+        env.sr_err(&["task", "advance", "T-1"])
+            .contains("ASK-REASON")
+    );
+    let out = env.sr(&["task", "advance", "T-1", "--replan"]);
+    assert!(out.contains("replan of r1"), "{out}");
+    assert_eq!(p.stage(), "planning");
+    assert_eq!(events_of(&env, "T-1", "round_limit_override").len(), 1);
+}
+
+#[test]
+fn round_hard_cap_for_code_and_validation_is_the_users() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved(&env, &mut p);
+    review_of(&env, &mut p, "ctx_fake1", &failing(&[FIND_A]));
+    let b = advance_worker(&env, &mut p, "term_b");
+    review_of(&env, &mut p, &b, CLEAN);
+    let v = advance_worker(&env, &mut p, "term_v");
+    ok(&p.submit("validate", &v, GATE_FAIL));
+    p.done(&v, "succeeded", false);
+    assert_eq!(p.stage(), "awaiting_round_decision");
+    decided(&env, &mut p, REPLAN);
+
+    let author = advance_worker(&env, &mut p, "term_b2");
+    let sha = submit_plan(&env, &p, PLAN_MD_R2);
+    p.ask(&author, "Plan r2 ready");
+    env.sr(&["plan", "approve", "T-1", "--rev", "2", "--sha", &sha[..12]]);
+    review_of(&env, &mut p, &author, &failing(&[FIND_B]));
+    assert_eq!(p.stage(), "review_failed", "the new plan's soft count is 1");
+
+    let sha = amend_ok(&env, "1. `cargo test` passes.\n2. The CLI prints usage.\n");
+    approve_rev(&env, 3, &sha);
+    let b = advance_worker(&env, &mut p, "term_b2");
+    review_of(&env, &mut p, &b, CLEAN);
+    let v = advance_worker(&env, &mut p, "term_v");
+    ok(&p.submit("validate", &v, GATE_FAIL));
+    p.done(&v, "succeeded", false);
+
+    assert_eq!(rounds_of(&env, "T-1"), (0, 4));
+    assert_eq!(p.stage(), "stuck_round_limit");
+    let n = starts(&env).len();
+    let e = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(e.contains("at the cap of 4"), "{e}");
+    assert_eq!(starts(&env).len(), n, "no decider at the cap");
+}
+
+#[test]
+fn round_hard_cap_for_plan_reviews_is_separate() {
+    let env = review_env(&format!("{REVIEW_SPLIT}[plan_review]\nmax_rounds = 20\n"));
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_p");
+    let plan = |n: usize| {
+        format!(
+            "# Plan\n\nTry {n}.\n\n## Scope\n\nIn: x. Out: y.\n\n## VALIDATION\n\n1. `true` exits 0.\n"
+        )
+    };
+    let round = |p: &mut Pipe, n: usize| {
+        submit_plan(&env, p, &plan(n));
+        p.ask("ctx_fake1", &format!("Plan r{n} ready"));
+        review_round(&env, p, &format!("ctx_fake{}", n + 1), PLAN_FAIL);
+    };
+    for n in 1..=4 {
+        round(&mut p, n);
+        if n < 4 {
+            assert_eq!(p.stage(), "plan_review_failed", "round {n}");
+            env.sr(&["task", "advance", "T-1"]);
+        }
+    }
+    assert_eq!(p.stage(), "stuck_plan_review_limit");
+    assert_eq!(rounds_of(&env, "T-1"), (4, 0));
+    env.sr(&["task", "advance", "T-1", "--allow-another-round"]);
+    assert_eq!(p.stage(), "planning");
+    round(&mut p, 5);
+    assert_eq!(p.stage(), "stuck_plan_review_limit", "one round only");
+    assert_eq!(rounds_of(&env, "T-1"), (5, 0));
+}
+
+#[test]
+fn round_hard_cap_counts_a_gate_amended_before_its_ruling() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    adjudicating(&env, &mut p, FAIL_SECOND);
+    p.done("ctx_fake4", "succeeded", false);
+    assert_eq!(p.stage(), "adjudication_incomplete");
+    let sha = amend_ok(&env, "1. `cargo test` passes.\n2. The CLI prints usage.\n");
+    approve_rev(&env, 2, &sha);
+    assert_eq!(rounds_of(&env, "T-1"), (0, 1));
+    assert_eq!(env.task("T-1")["pipeline"]["failed_rounds"], 0);
+}
+
+const RULED_REAL: &str =
+    r#"{"rulings":[{"step":1,"ruling":"real","why":"fails only with the change"}]}"#;
+
+/// Three failed code reviews, then a passed one and a validator that reports `report`.
+fn fourth_is_a_gate(env: &Env, p: &mut Pipe, report: &str) {
+    env.sr(&["config", "set", "pipeline.max_failed_rounds", NO_SOFT_LIMIT]);
+    planned_and_approved(env, p);
+    review_of(env, p, "ctx_fake1", &failing(&[FIND_A]));
+    another_round(env, p, &failing(&[FIND_B]));
+    another_round(env, p, &failing(&[FIND_C]));
+    let b = advance_worker(env, p, "term_b");
+    review_of(env, p, &b, CLEAN);
+    let v = advance_worker(env, p, "term_v");
+    ok(&p.submit("validate", &v, report));
+    p.done(&v, "succeeded", false);
+}
+
+#[test]
+fn round_hard_cap_waits_for_the_ruling_on_a_fourth_gate() {
+    for (report, ruling, stage, count) in [
+        (REFUSED_GATE, WAIVE_REFUSED, "ready", 3),
+        (FAIL_FIRST, RULED_REAL, "stuck_round_limit", 4),
+    ] {
+        let env = setup(true);
+        env.sr(&["config", "set", "adjudicate.enabled", "true"]);
+        let mut p = Pipe::new(&env, "T-1");
+        fourth_is_a_gate(&env, &mut p, report);
+        assert_eq!(p.stage(), "awaiting_adjudication");
+        let a = advance_worker(&env, &mut p, "term_a");
+        assert_eq!(p.stage(), "adjudicating");
+        p.done(&a, "succeeded", false);
+        assert_eq!(p.stage(), "adjudication_incomplete");
+        let a = advance_worker(&env, &mut p, "term_a");
+        ok(&p.submit("adjudicate", &a, ruling));
+        p.done(&a, "succeeded", false);
+        assert_eq!(p.stage(), stage);
+        assert_eq!(rounds_of(&env, "T-1"), (0, count));
+    }
+
+    // A stack gate waits the same way.
+    let env = setup(false);
+    env.sr(&["config", "set", "pipeline.max_failed_rounds", NO_SOFT_LIMIT]);
+    let mut p = gate_stack(&env, 2, &["true"]);
+    approve_gate(&env, "T-3");
+    let mut seen = Vec::new();
+    for i in 0..3 {
+        seen.push(run_stack_gate(&env, &mut p));
+        assert_eq!(stage_of(&env, "T-3"), "gate_failed");
+        reassemble(&env, &mut p, &seen, i);
+    }
+    env.sr(&["config", "set", "adjudicate.enabled", "true"]);
+    run_stack_gate(&env, &mut p);
+    assert_eq!(stage_of(&env, "T-3"), "awaiting_adjudication");
+    env.sr(&["task", "advance", "T-3"]);
+    let a = last_dispatch(&env);
+    p.live(&a, "term_a");
+    assert_eq!(stage_of(&env, "T-3"), "adjudicating");
+    p.done(&a, "succeeded", false);
+    assert_eq!(stage_of(&env, "T-3"), "adjudication_incomplete");
+    env.sr(&["task", "advance", "T-3"]);
+    let a = last_dispatch(&env);
+    p.live(&a, "term_a");
+    let wt = env.repo.join(".claude/worktrees/t-3");
+    let f = env.root.join("ruling.json");
+    fs::write(&f, RULED_REAL).unwrap();
+    ok(&env.sr_in(
+        &wt,
+        &[
+            "adjudicate",
+            "submit",
+            "--dispatch",
+            &a,
+            "--file",
+            f.to_str().unwrap(),
+        ],
+        &[],
+    ));
+    p.done(&a, "succeeded", false);
+    assert_eq!(stage_of(&env, "T-3"), "stuck_round_limit");
+    assert_eq!(rounds_of(&env, "T-3"), (0, 4));
+}
+
+/// The stack gate of T-3 runs and fails; returns the validator's dispatch.
+fn run_stack_gate(env: &Env, p: &mut Pipe) -> String {
+    env.sr(&["task", "advance", "T-3"]);
+    let d = last_dispatch(env);
+    p.live(&d, "term_v");
+    ok(&p.submit("validate", &d, FAIL_ONE));
+    p.done(&d, "succeeded", false);
+    d
+}
+
+/// A member of the two-layer stack changes and the stack is assembled again.
+fn reassemble(env: &Env, p: &mut Pipe, ran: &[String], n: usize) {
+    commit_in(&wt_of(env, 2), &format!("again{n}.txt"));
+    for d in ["ctx_fake1", "ctx_fake2"]
+        .into_iter()
+        .chain(ran.iter().map(String::as_str))
+    {
+        p.workers.insert(
+            d.into(),
+            json!({"dispatchId": d, "state": "succeeded", "liveness": "exited"}),
+        );
+    }
+    p.flush();
+    env.sr(&["stack", "assemble", "s"]);
+}
+
+#[test]
+fn round_hard_cap_ignores_the_adjudication_setting() {
+    // A gate that failed with adjudication off, then a failed review as the fourth.
+    let env = setup(true);
+    env.sr(&["config", "set", "pipeline.max_failed_rounds", NO_SOFT_LIMIT]);
+    let mut p = Pipe::new(&env, "T-1");
+    at_validator(&env, &mut p);
+    validated_with(&env, &mut p, GATE_FAIL);
+    another_round(&env, &mut p, &failing(&[FIND_A]));
+    another_round(&env, &mut p, &failing(&[FIND_B]));
+    another_round(&env, &mut p, &failing(&[FIND_C]));
+    assert_eq!(p.stage(), "stuck_round_limit");
+    env.sr(&["config", "set", "adjudicate.enabled", "true"]);
+    assert_eq!(rounds_of(&env, "T-1"), (0, 4));
+    assert_eq!(p.stage(), "stuck_round_limit");
+
+    // The unruled gate as the fourth.
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    fourth_is_a_gate(&env, &mut p, GATE_FAIL);
+    assert_eq!(p.stage(), "stuck_round_limit");
+    env.sr(&["config", "set", "adjudicate.enabled", "true"]);
+    assert_eq!(rounds_of(&env, "T-1"), (0, 4));
+    assert_eq!(p.stage(), "awaiting_adjudication");
+}
+
+#[test]
+fn round_hard_cap_covers_doc_and_stack_tasks() {
+    let env = setup(true);
+    env.sr(&["config", "set", "pipeline.max_failed_rounds", "10"]);
+    let mut p = Pipe::new(&env, "T-1");
+    reviewed_doc(&env, &mut p);
+    let review = |p: &mut Pipe| {
+        let d = advance_worker(&env, p, "term_r");
+        ok(&p.submit("review", &d, BLOCKING));
+        p.done(&d, "succeeded", false);
+    };
+    let revise = |p: &mut Pipe, n: usize| {
+        let body = format!("{DOC_MD2}\nround {n}\n");
+        ok(&doc_submit(p, &write_doc(&env, "d.md", &body)));
+        p.ask("ctx_fake1", &format!("Doc round {n}"));
+    };
+    for n in 1..=4 {
+        review(&mut p);
+        if n < 4 {
+            assert_eq!(doc_stage(&env), "review_failed", "round {n}");
+            env.sr(&["task", "advance", "T-1"]);
+            revise(&mut p, n);
+        }
+    }
+    assert_eq!(doc_stage(&env), "stuck_round_limit");
+    assert!(
+        env.sr(&["task", "show", "T-1"])
+            .contains("doc reviews 4 of 4")
+    );
+    assert!(
+        env.sr_err(&["task", "advance", "T-1", "--replan"])
+            .contains("doc task")
+    );
+    env.sr(&["task", "advance", "T-1", "--allow-another-round"]);
+    assert_eq!(doc_stage(&env), "writing");
+    revise(&mut p, 4);
+    review(&mut p);
+    assert_eq!(doc_stage(&env), "stuck_round_limit", "one round only");
+
+    let env = setup(false);
+    env.sr(&["config", "set", "pipeline.max_failed_rounds", "10"]);
+    let mut p = gate_stack(&env, 2, &["true"]);
+    approve_gate(&env, "T-3");
+    let mut seen = Vec::new();
+    for i in 0..4 {
+        seen.push(run_stack_gate(&env, &mut p));
+        if i < 3 {
+            assert_eq!(stage_of(&env, "T-3"), "gate_failed", "round {i}");
+            reassemble(&env, &mut p, &seen, i);
+        }
+    }
+    assert_eq!(stage_of(&env, "T-3"), "stuck_round_limit");
+    assert!(
+        env.sr_err(&["task", "advance", "T-3", "--replan"])
+            .contains("stack task")
+    );
+    // The allowance is recorded; the gate's own next step is what is left to do.
+    let e = env.sr_err(&["task", "advance", "T-3", "--allow-another-round"]);
+    assert!(e.contains("failed the gate"), "{e}");
+    assert_eq!(stage_of(&env, "T-3"), "gate_failed");
+    reassemble(&env, &mut p, &seen, 4);
+    run_stack_gate(&env, &mut p);
+    assert_eq!(stage_of(&env, "T-3"), "stuck_round_limit");
+}
+
+#[test]
+fn round_cap_allowance_is_one_round_and_user_only() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    at_round_decision(&env, &mut p, &failing(&[FIND_A]), &failing(&[FIND_B]));
+    for flag in ["--allow-another-round", "--replan"] {
+        let e = refused(&p.in_wt(&["task", "advance", "T-1", flag]));
+        assert!(e.contains("refusing"), "{e}");
+    }
+    assert_eq!(decisions_recorded(&env), 0);
+
+    env.sr(&["task", "advance", "T-1", "--allow-another-round"]);
+    let b = last_dispatch(&env);
+    p.live(&b, "term_b");
+    review_of(&env, &mut p, &b, &failing(&[FIND_C]));
+    assert_eq!(p.stage(), "awaiting_round_decision", "one round only");
+    env.sr(&["task", "advance", "T-1", "--allow-another-round"]);
+    let b = last_dispatch(&env);
+    p.live(&b, "term_b");
+    review_of(&env, &mut p, &b, &failing(&[FIND_A]));
+    assert_eq!(p.stage(), "stuck_round_limit");
+    env.sr(&["task", "advance", "T-1", "--allow-another-round"]);
+    let b = last_dispatch(&env);
+    p.live(&b, "term_b");
+    review_of(&env, &mut p, &b, &failing(&[FIND_B]));
+    assert_eq!(p.stage(), "stuck_round_limit", "at every further failure");
+    let t = env.task("T-1");
+    assert!(
+        t["pipeline"]["rounds"]["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["by"] == "user"),
+        "{t}"
+    );
+    let logged = db_events(&env, "round_limit_override");
+    assert_eq!(logged.len(), 3);
+    assert!(
+        logged[0].contains("the user allowed another round at awaiting_round_decision"),
+        "{logged:?}"
+    );
+}
+
+#[test]
+fn round_counts_skip_failures_ruled_not_real() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    adjudicating(&env, &mut p, REFUSED_GATE);
+    assert_eq!(rounds_of(&env, "T-1"), (0, 1), "counted until ruled");
+    ok(&p.submit("adjudicate", "ctx_fake4", WAIVE_REFUSED));
+    p.done("ctx_fake4", "succeeded", false);
+    assert_eq!(p.stage(), "ready");
+    assert_eq!(rounds_of(&env, "T-1"), (0, 0));
+}
+
+#[test]
+fn round_decider_without_a_decision_goes_to_the_user() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    at_round_decision(&env, &mut p, &failing(&[FIND_A]), &failing(&[FIND_B]));
+    for (n, want) in [
+        (1, "round_decision_incomplete"),
+        (2, "round_decision_incomplete"),
+        (3, "stuck_round_limit"),
+    ] {
+        let d = advance_worker(&env, &mut p, "term_d");
+        p.done(&d, "succeeded", false);
+        assert_eq!(p.stage(), want, "after {n}");
+    }
+    let t = env.task("T-1");
+    assert_eq!(t["task"]["status"], "needs_attention");
+    let next = t["pipeline"]["next"].as_str().unwrap();
+    assert!(
+        next.contains("no round decider reached a decision"),
+        "{next}"
+    );
+    env.sr(&["task", "advance", "T-1", "--allow-another-round"]);
+    assert_eq!(p.stage(), "building");
+}
+
+#[test]
+fn round_decide_refuses_other_workers_and_stale_failures() {
+    let env = review_env(REVIEW_SPLIT);
+    let mut p = Pipe::new(&env, "T-1");
+    plan_round_decision(&env, &mut p);
+    let d = advance_worker(&env, &mut p, "term_d");
+    let e = refused(&decide(&env, &p, "ctx_fake3", ASK));
+    assert!(e.contains("is not a round decider"), "{e}");
+    let f = env.root.join("foreign.json");
+    fs::write(&f, ASK).unwrap();
+    let e = refused(&env.sr_in(
+        &p.wt,
+        &[
+            "round",
+            "decide",
+            "--dispatch",
+            &d,
+            "--file",
+            f.to_str().unwrap(),
+        ],
+        &[("ORCA_TERMINAL_HANDLE", "term_p")],
+    ));
+    assert!(e.contains("another worker"), "{e}");
+    let e = env.sr_err(&["task", "advance", "T-1", "--allow-another-round"]);
+    assert!(e.contains("while a round decider runs"), "{e}");
+
+    // The user answers the failure first, by asking for changes to the plan.
+    let (rev, sha) = plan_head(&env, "T-1");
+    env.sr(&[
+        "plan",
+        "request-changes",
+        "T-1",
+        "--rev",
+        &rev.to_string(),
+        "--sha",
+        &sha[..12],
+        "rethink it",
+    ]);
+    let e = refused(&decide(&env, &p, &d, ASK));
+    assert!(e.contains("no longer the one waiting"), "{e}");
+    assert_eq!(
+        count_of(
+            &env,
+            "SELECT count(*) FROM round_decision WHERE decided_by = 'agent'"
+        ),
+        0
+    );
+    p.done(&d, "succeeded", false);
+    let e = refused(&decide(&env, &p, &d, ASK));
+    assert!(e.contains("already ended"), "{e}");
+    // The revision the user asked for is reviewed.
+    submit_plan(
+        &env,
+        &p,
+        "# Plan\n\nThird.\n\n## Scope\n\nIn: x. Out: y.\n\n## VALIDATION\n\n1. `true` exits 0.\n",
+    );
+    assert_eq!(p.stage(), "awaiting_plan_review");
+}
+
+#[test]
+fn round_flow_is_unchanged_for_tasks_under_way() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved(&env, &mut p);
+    keep_old_rounds(&env, "T-1");
+    review_of(&env, &mut p, "ctx_fake1", &failing(&[FIND_A]));
+    another_round(&env, &mut p, &failing(&[FIND_A]));
+    assert_eq!(p.stage(), "stuck_round_limit");
+    assert!(env.task("T-1")["pipeline"]["rounds"].is_null());
+    assert!(!env.sr(&["task", "show", "T-1"]).contains("rounds     "));
+    let e = env.sr_err(&["task", "advance", "T-1", "--replan"]);
+    assert!(e.contains("keeps the old flow"), "{e}");
+    env.sr(&["task", "advance", "T-1", "--allow-another-round"]);
+    assert_eq!(env.task("T-1")["pipeline"]["failed_rounds"], 0, "reset");
+    let b = last_dispatch(&env);
+    p.live(&b, "term_b");
+    review_of(&env, &mut p, &b, &failing(&[FIND_A]));
+    assert_eq!(p.stage(), "review_failed");
+    assert_eq!(decisions_recorded(&env), 0);
+}
+
+const PLAN_MD_R3: &str =
+    "# Plan\n\nThird.\n\n## Scope\n\nIn: x. Out: y.\n\n## VALIDATION\n\n1. `true` exits 0.\n";
+
+#[test]
+fn round_replan_is_sent_when_a_newer_revision_waits() {
+    // Failed plan reviews: the revision arrives while the decider runs.
+    let env = review_env(REVIEW_SPLIT);
+    let mut p = Pipe::new(&env, "T-1");
+    plan_round_decision(&env, &mut p);
+    let d = advance_worker(&env, &mut p, "term_d");
+    env.sr(&["answer", "Q-2", "carry on"]);
+    submit_plan(&env, &p, PLAN_MD_R3);
+    p.ask("ctx_fake1", "Plan r3 ready");
+    ok(&decide(&env, &p, &d, REPLAN));
+    p.done(&d, "succeeded", false);
+    assert_eq!(p.stage(), "awaiting_replan");
+    let sent = replies(&env).len();
+    env.sr(&["task", "advance", "T-1"]);
+    let replies = replies(&env);
+    assert_eq!(replies.len(), sent + 1);
+    assert!(replies[sent].contains("<<<SR-REPLAN-"), "{}", replies[sent]);
+    assert_eq!(p.stage(), "planning");
+
+    // Failed code reviews at the cap: the user's replan.
+    let env = setup(true);
+    env.sr(&["config", "set", "pipeline.max_failed_rounds", NO_SOFT_LIMIT]);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved(&env, &mut p);
+    review_of(&env, &mut p, "ctx_fake1", &failing(&[FIND_A]));
+    for find in [FIND_B, FIND_C, FIND_A] {
+        another_round(&env, &mut p, &failing(&[find]));
+    }
+    submit_plan(&env, &p, PLAN_MD_R2);
+    assert_eq!(p.stage(), "stuck_round_limit");
+    env.sr(&["task", "advance", "T-1", "--replan"]);
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(
+        spec.contains("<<<SR-REPLAN-") && spec.contains(FIND_A),
+        "{spec}"
+    );
+    assert_eq!(events_of(&env, "T-1", "plan_findings_sent").len(), 1);
+}
+
+#[test]
+fn round_question_settled_by_skip_review_does_not_hold_a_later_plan() {
+    let skip = |env: &Env| {
+        let (rev, sha) = plan_head(env, "T-1");
+        env.sr(&[
+            "plan",
+            "approve",
+            "T-1",
+            "--rev",
+            &rev.to_string(),
+            "--sha",
+            &sha[..12],
+            "--skip-review",
+        ]);
+    };
+    let env = review_env(REVIEW_SPLIT);
+    let mut p = Pipe::new(&env, "T-1");
+    plan_round_decision(&env, &mut p);
+    decided(&env, &mut p, ASK);
+    assert_eq!(p.stage(), "stuck_plan_review_limit");
+    skip(&env);
+    let builder = last_dispatch(&env);
+    p.done("ctx_fake1", "succeeded", false);
+    p.live(&builder, "term_b");
+    review_of(&env, &mut p, &builder, &failing(&[FIND_A]));
+    another_round(&env, &mut p, &failing(&[FIND_A]));
+    decided(&env, &mut p, REPLAN);
+    let author = advance_worker(&env, &mut p, "term_p2");
+    submit_plan(&env, &p, PLAN_MD_R3);
+    p.ask(&author, "Plan r3 ready");
+    assert_eq!(p.stage(), "awaiting_plan_review");
+    assert_eq!(rounds_of(&env, "T-1"), (2, 2), "a skip resets nothing");
+
+    // Settled while the decider still runs: its decision is void.
+    let env = review_env(REVIEW_SPLIT);
+    let mut p = Pipe::new(&env, "T-1");
+    plan_round_decision(&env, &mut p);
+    let d = advance_worker(&env, &mut p, "term_d");
+    skip(&env);
+    let e = refused(&decide(&env, &p, &d, ASK));
+    assert!(e.contains("no longer the one waiting"), "{e}");
+    assert_eq!(decisions_recorded(&env), 0);
+}
+
+#[test]
+fn round_replan_is_not_built_over_by_an_automatic_approval() {
+    for author_waits in [false, true] {
+        let env = auto_env(REVIEW_SPLIT);
+        let mut p = Pipe::new(&env, "T-1");
+        auto_submitted(&env, &mut p);
+        review_round(&env, &mut p, "ctx_fake2", &auto_report(&[]).to_string());
+        env.sr(&["task", "advance", "T-1"]);
+        let builder = last_dispatch(&env);
+        if !author_waits {
+            p.done("ctx_fake1", "succeeded", false);
+        }
+        p.live(&builder, "term_b");
+        review_of(&env, &mut p, &builder, &failing(&[FIND_A]));
+        another_round(&env, &mut p, &failing(&[FIND_A]));
+        let decider = advance_worker(&env, &mut p, "term_d");
+        submit_plan(&env, &p, PLAN_MD_R2);
+        if author_waits {
+            p.ask("ctx_fake1", "Plan r2 ready");
+        }
+        let reviewer = advance_worker(&env, &mut p, "term_pr");
+        ok(&decide(&env, &p, &decider, REPLAN));
+        p.done(&decider, "succeeded", false);
+        ok(&p.submit("review", &reviewer, &auto_report(&[]).to_string()));
+        p.done(&reviewer, "succeeded", false);
+        assert_eq!(p.stage(), "awaiting_replan", "author waits: {author_waits}");
+
+        let (started, sent) = (starts(&env).len(), replies(&env).len());
+        env.sr(&["task", "advance", "T-1"]);
+        let block = if author_waits {
+            assert_eq!(starts(&env).len(), started, "no worker started");
+            replies(&env)[sent].clone()
+        } else {
+            assert_eq!(starts(&env).len(), started + 1);
+            spec_of(&env, started + 1)
+        };
+        assert!(block.contains("<<<SR-REPLAN-"), "{block}");
+        assert_eq!(events_of(&env, "T-1", "plan_findings_sent").len(), 1);
+        assert_eq!(p.stage(), "planning");
+
+        if author_waits {
+            // Told to replan, the author is held to a new revision, not to the old approval.
+            let vars = [("ORCA_TERMINAL_HANDLE", "term_p")];
+            let input = json!({"session_id": "s", "cwd": p.wt}).to_string();
+            let stop = ok(&stop_hook(&env, &p.wt, &input, &vars));
+            assert!(stop.contains("sr plan submit"), "{stop}");
+            let out = run_hook(
+                &env,
+                "session-start",
+                &p.wt,
+                &compact_input(&p.wt, "compact"),
+                &vars,
+            );
+            let context = ok(&out);
+            assert!(context.contains("r2 is to be replaced"), "{context}");
+            assert!(!context.contains("wait for sr's message"), "{context}");
+        }
+    }
 }

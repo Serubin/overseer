@@ -14,6 +14,7 @@ use crate::flow::{self, PlanRow, TaskRow, load_task, plan_row, read_input, requi
 use crate::interrupt::{self, Rule};
 use crate::pipeline::{self, PipelineFacts, ReviewReport, Role, Severity, Stage};
 use crate::relay::{self, Delivery};
+pub(crate) use crate::spec::AuthorBlock;
 use crate::status::AttemptFacts;
 use crate::{design, lean, spec, store};
 
@@ -122,7 +123,15 @@ pub(crate) fn start(
     let cycle = facts.review_cycle();
     let rows = cycle_verdicts(&ctx.conn, t.id, &cycle)?;
     let round = rows.len() + 1;
-    let prior = rows.iter().rev().find(|v| !v.pass && v.rev < plan.revision);
+    // A replanned revision may be wholly new: it gets a first review, not a delta.
+    let replanned = facts.decisions.iter().rfind(|d| {
+        d.scope == pipeline::Scope::PlanReview && d.choice == pipeline::RoundChoice::Replan
+    });
+    let prior = rows
+        .iter()
+        .rev()
+        .find(|v| !v.pass && v.rev < plan.revision)
+        .filter(|v| replanned.is_none_or(|d| d.event_id < v.event_id));
     let cfg = config::load()?;
     let setting = ov.apply(cfg.role(ConfigRole::PlanReviewer))?;
     let log = interrupt::is_auto(&ctx.conn, t.id)?
@@ -290,7 +299,7 @@ pub(crate) fn send_findings(
             t.task_ref
         );
     }
-    let started = start_author(ctx, t, agent, ov, &info)?;
+    let started = start_author(ctx, t, agent, ov, AuthorBlock::Findings(&info))?;
     store::add_event(
         &ctx.conn,
         t.id,
@@ -314,12 +323,12 @@ pub(crate) fn send_findings(
 
 /// Starts the author that revises the plan, on the setting `sr task start` would choose now:
 /// a planner when the planner and builder settings differ, else a builder that also builds.
-fn start_author(
+pub(crate) fn start_author(
     ctx: &mut Ctx,
     t: &TaskRow,
     agent: &str,
     ov: &Overrides,
-    findings: &spec::PlanFindingsInfo<'_>,
+    block: AuthorBlock<'_>,
 ) -> Result<app::Started> {
     let worktree = t.worktree()?.to_owned();
     let run_id = t.run_id()?.to_owned();
@@ -333,9 +342,9 @@ fn start_author(
     let rules = lean::rules(&cfg.lean)?;
     let info = t.info(&worktree, rules.as_deref());
     let text = if plan_only {
-        spec::render_planner(&info, Some(findings))?
+        spec::render_planner(&info, Some(&block))?
     } else {
-        spec::render_builder_plan(&info, Some(findings))?
+        spec::render_builder_plan(&info, Some(&block))?
     };
     let text = spec::with_interrupts(&ctx.conn, t.id, text, spec::Audience::Maker, true, None)?;
     let path = app::write_spec(&ctx.data_dir(), &t.task_ref, &text)?;
@@ -427,7 +436,7 @@ pub fn verdict_submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> 
     require_open(&ctx.conn, &t)?;
     let auto = interrupt::is_auto(&ctx.conn, task_id)?;
     if auto {
-        refuse_foreign_terminal(&ctx.conn, aid)?;
+        refuse_foreign_terminal(&ctx.conn, aid, "plan reviewer")?;
     }
     let raw = read_input(file, pipeline::MAX_REPORT_BYTES, "report")?;
     let report = pipeline::parse_review(&raw)?;
@@ -625,7 +634,7 @@ pub fn verdict_submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> 
 
 /// The planner shares the worktree and can read the reviewer's dispatch id, and on an `auto`
 /// task the verdict is the approval: no other worker's terminal may submit it.
-fn refuse_foreign_terminal(conn: &Connection, aid: i64) -> Result<()> {
+pub(crate) fn refuse_foreign_terminal(conn: &Connection, aid: i64, role: &str) -> Result<()> {
     let Ok(term) = std::env::var("ORCA_TERMINAL_HANDLE") else {
         return Ok(());
     };
@@ -636,9 +645,7 @@ fn refuse_foreign_terminal(conn: &Connection, aid: i64) -> Result<()> {
         |r| r.get(0),
     )?;
     if foreign {
-        bail!(
-            "this terminal belongs to another worker: only the plan reviewer submits its own verdict"
-        );
+        bail!("this terminal belongs to another worker: only the {role} submits its own verdict");
     }
     Ok(())
 }
@@ -940,7 +947,9 @@ pub(crate) fn history(
     stage: Option<Stage>,
 ) -> Result<Vec<HistoryRound>> {
     let shown = stage.is_some_and(|s| {
-        s.is_plan_review() || matches!(s, Stage::StuckPlanReviewLimit | Stage::StuckNoVerdict)
+        s.is_plan_review()
+            || s.is_round_decision()
+            || matches!(s, Stage::StuckPlanReviewLimit | Stage::StuckNoVerdict)
     });
     let Some(plan) = facts.plans.last().filter(|p| shown && p.decision.is_none()) else {
         return Ok(Vec::new());

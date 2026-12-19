@@ -18,9 +18,11 @@ use crate::app::{
 use crate::config::{self, ConfigRole, Overrides};
 use crate::interrupt;
 use crate::pipeline::{
-    self, MAX_PLAN_BYTES, PipelineFacts, ReviewReport, Role, Stage, StepOutcome, ValidationReport,
+    self, MAX_PLAN_BYTES, PipelineFacts, ReviewReport, Role, RoundRules, Stage, StepOutcome,
+    ValidationReport,
 };
 use crate::relay::{self, Delivery};
+use crate::rounds::{self, Allowed};
 use crate::stack;
 use crate::status::{self, Status};
 use crate::{git, lean, sha256, spec, store, worker};
@@ -1037,6 +1039,15 @@ fn amend_refusal(t: &TaskRow, stage: Option<Stage>, plan: Option<&PlanRow>) -> O
         ) => {
             format!("the task is at its limit; the user answers that first (`sr task show {r}`)")
         }
+        Some(
+            Stage::AwaitingRoundDecision
+            | Stage::DecidingRound
+            | Stage::RoundDecisionIncomplete
+            | Stage::AwaitingReplan,
+        ) => format!(
+            "the task is at its failed-round limit; the round decision or replan comes first \
+             (`sr task show {r}`)"
+        ),
         Some(Stage::Writing | Stage::DocApproval | Stage::DocChanges | Stage::StuckNoDoc) => {
             "doc stages have no VALIDATION steps".to_owned()
         }
@@ -1471,6 +1482,15 @@ pub fn plan_decide(
         };
         interrupt::record_answer(&tx, i, &answer, "coordinator")?;
     }
+    if !approve && let Some((at, counted)) = rounds::changes_answer(&review_facts) {
+        rounds::record_user(
+            &tx,
+            id,
+            at,
+            Allowed::Replan,
+            Some((pipeline::Scope::PlanReview, counted)),
+        )?;
+    }
     let kept = if approve && amendment {
         Some(amendment_review_kept(&tx, &t)?)
     } else {
@@ -1591,6 +1611,13 @@ pub fn plan_decide(
     }
     if approve && planner && relayed {
         let facts = pipeline::load(&ctx.conn, id)?;
+        if let Some(stage @ Stage::StuckRoundLimit) = pipeline::derive_stage(&facts) {
+            outln!(
+                "the build waits: {}",
+                next_action(&ctx.conn, &t, &facts, stage)?
+            );
+            return Ok(());
+        }
         let agent = handoff.agent.as_deref().unwrap_or("claude");
         start_builder(ctx, &t, &facts, agent, None, &handoff.overrides)
             .map(drop)
@@ -1775,6 +1802,8 @@ pub(crate) fn open_question_after(
 pub struct AdvanceArgs<'a> {
     pub agent: &'a str,
     pub allow_another_round: bool,
+    /// The user chose a new plan at the round limit (D-36).
+    pub replan: bool,
     /// Start the gate although a builder or reviewer flagged a VALIDATION step as suspect.
     pub despite_suspect: bool,
     pub confirm: Option<&'a str>,
@@ -1800,6 +1829,26 @@ pub fn task_advance(ctx: &mut Ctx, task: &str, args: AdvanceArgs<'_>) -> Result<
     }
     require_open(&ctx.conn, &t)?;
     args.overrides.validate()?;
+    if (args.allow_another_round || args.replan)
+        && let Some(why) = worker_context(&ctx.conn)?
+    {
+        bail!(
+            "refusing `task advance {}`: {why}. Only the user allows more rounds, recorded by \
+             the coordinator; a worker never does",
+            if args.replan {
+                "--replan"
+            } else {
+                "--allow-another-round"
+            }
+        );
+    }
+    if args.replan && t.kind != "build" && t.kind != "debug" {
+        bail!(
+            "--replan is only for build and debug tasks; {} is a {} task",
+            t.task_ref,
+            t.kind
+        );
+    }
     crate::bind::guard_task(ctx, &t)?;
     if t.kind == "doc" {
         crate::doc::check_can_advance(&t)?;
@@ -1815,11 +1864,16 @@ pub fn task_advance(ctx: &mut Ctx, task: &str, args: AdvanceArgs<'_>) -> Result<
     }
     record_cross(&ctx.conn, id, "coordinator", cross)?;
     crate::decisions::record_chat(&ctx.conn, id, "task advance");
+    let allowed = if args.replan {
+        Some(Allowed::Replan)
+    } else {
+        args.allow_another_round.then_some(Allowed::Round)
+    };
     advance(
         ctx,
         &t,
         args.agent,
-        args.allow_another_round,
+        allowed,
         args.despite_suspect,
         &args.overrides,
     )
@@ -1829,34 +1883,54 @@ pub(crate) fn advance(
     ctx: &mut Ctx,
     t: &TaskRow,
     agent: &str,
-    allow_another_round: bool,
+    allowed: Option<Allowed>,
     despite_suspect: bool,
     ov: &Overrides,
 ) -> Result<()> {
     let mut facts = pipeline::load(&ctx.conn, t.id)?;
     let mut stage = pipeline::derive_stage(&facts);
-    if allow_another_round {
-        if !matches!(
-            stage,
-            Some(Stage::StuckRoundLimit | Stage::StuckNoVerdict | Stage::StuckPlanReviewLimit)
-        ) {
+    if let Some(allowed) = allowed {
+        let flag = match allowed {
+            Allowed::Round => "--allow-another-round",
+            Allowed::Replan => "--replan",
+        };
+        if facts
+            .attempts
+            .iter()
+            .any(|a| a.role == Role::RoundDecider && a.facts.is_running())
+        {
             bail!(
-                "--allow-another-round is only for a task at its round limit; {} is at stage {}",
-                t.task_ref,
-                stage.map_or("-", Stage::as_str)
+                "{flag} is refused while a round decider runs on {}; wait for it to end",
+                t.task_ref
             );
         }
-        store::add_event(
+        let at = match stage {
+            Some(
+                s @ (Stage::StuckRoundLimit
+                | Stage::StuckPlanReviewLimit
+                | Stage::AwaitingRoundDecision
+                | Stage::RoundDecisionIncomplete),
+            ) => s,
+            Some(Stage::StuckNoVerdict) if allowed == Allowed::Round => Stage::StuckNoVerdict,
+            _ => bail!(
+                "{flag} is only for a task at its round limit; {} is at stage {}",
+                t.task_ref,
+                stage.map_or("-", Stage::as_str)
+            ),
+        };
+        if allowed == Allowed::Replan && facts.rules != RoundRules::Agent {
+            bail!(
+                "--replan is not available: {} started before the round decision, so it keeps \
+                 the old flow",
+                t.task_ref
+            );
+        }
+        rounds::record_user(
             &ctx.conn,
             t.id,
-            None,
-            "round_limit_override",
-            "coordinator",
-            Some(&format!(
-                "the user allowed another round at {}",
-                stage.map_or("-", Stage::as_str)
-            )),
-            None,
+            at,
+            allowed,
+            rounds::answered_by_user(&facts, at),
         )?;
         facts = pipeline::load(&ctx.conn, t.id)?;
         stage = pipeline::derive_stage(&facts);
@@ -1899,6 +1973,15 @@ pub(crate) fn advance(
             crate::plan_review::start(ctx, t, &facts, agent, ov)
         }
         Stage::PlanReviewFailed => crate::plan_review::send_findings(ctx, t, &facts, agent, ov),
+        Stage::AwaitingRoundDecision | Stage::RoundDecisionIncomplete => {
+            rounds::start_decider(ctx, t, &facts, agent, ov)
+        }
+        Stage::AwaitingReplan => rounds::replan(ctx, t, &facts, agent, ov),
+        Stage::StuckPlanReviewLimit | Stage::StuckRoundLimit
+            if facts.rules == RoundRules::Agent =>
+        {
+            bail!("{}", rounds::stuck_next(&ctx.conn, t, &facts, stage)?)
+        }
         Stage::StuckPlanReviewLimit => bail!(
             "{} is at its plan review limit ({}). Show the user the findings history (`sr task \
              show {}`) and ask: `sr task advance {} --allow-another-round` for another round, \
@@ -4140,6 +4223,8 @@ pub struct PipelineView {
     pub plan: Option<PlanRow>,
     pub failed_rounds: usize,
     pub max_failed_rounds: usize,
+    /// The lifetime counts and round decisions; `None` under the old flow.
+    pub rounds: Option<rounds::RoundsView>,
     pub review: Option<VerdictView>,
     pub validation: Option<VerdictView>,
     /// Open `sr validate suspect` flags on the approved plan; worker text, untrusted.
@@ -4347,6 +4432,22 @@ pub(crate) fn next_action(
                  `sr stack send-back {name} {r} --file <note>` sends it back to its builder"
             )
         }
+        Stage::AwaitingRoundDecision => format!(
+            "`sr task advance {r}` starts a round decider, which picks retry, replan or ask the user"
+        ),
+        Stage::DecidingRound => "the round decider is deciding".to_owned(),
+        Stage::RoundDecisionIncomplete => format!(
+            "the last round decider ended without a decision; `sr task advance {r}` starts a \
+             fresh one"
+        ),
+        Stage::AwaitingReplan => {
+            format!("`sr task advance {r}` sends the failures to a planner for a new plan")
+        }
+        Stage::StuckRoundLimit | Stage::StuckPlanReviewLimit
+            if facts.rules == RoundRules::Agent =>
+        {
+            rounds::stuck_next(conn, t, facts, stage)?
+        }
         Stage::StuckNoPlan => format!(
             "the builder finished without a plan; `sr task start {r}` restarts it to write one"
         ),
@@ -4434,6 +4535,7 @@ pub fn pipeline_view(conn: &Connection, id: i64) -> Result<Option<PipelineView>>
         plan: plan_in_force(conn, id)?,
         failed_rounds: facts.failed_rounds(),
         max_failed_rounds: facts.max_failed_rounds,
+        rounds: rounds::view(conn, &facts, id)?,
         review: latest_verdict(conn, id, "reviewer")?,
         validation: latest_verdict(conn, id, "validator")?,
         suspect_steps: open_suspects(conn, id)?,
@@ -4447,6 +4549,9 @@ pub fn print_pipeline(v: &PipelineView) {
         v.failed_rounds,
         v.max_failed_rounds
     );
+    if let Some(r) = &v.rounds {
+        rounds::print_counts(r);
+    }
     outln!("next       {}", v.next);
     if let Some(p) = &v.plan {
         let amends = match p.amends {

@@ -190,7 +190,9 @@ pub fn derive(f: &TaskFacts) -> Status {
         return Status::Todo;
     }
     // The author waits on its own plan question while the plan is reviewed: not the user's.
-    if f.stage.is_some_and(Stage::is_plan_review) {
+    if f.stage
+        .is_some_and(|s| s.is_plan_review() || s.is_round_decision())
+    {
         return Status::Review;
     }
     if running.iter().any(|a| a.role == Role::Builder) {
@@ -263,6 +265,7 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
     )?;
     let mut assembled = false;
     let mut relay_pending = false;
+    let mut replan_owed = false;
     let (attempts, stage) = if kind == "doc" {
         let f = crate::doc::load(conn, task_id)?;
         let stage = match terminal {
@@ -278,6 +281,7 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
         };
         assembled = p.stack.as_ref().is_some_and(|s| s.assembly.is_some());
         relay_pending = terminal.is_none() && p.relay_pending();
+        replan_owed = p.pending_replan(pipeline::Scope::Build).is_some();
         (p.attempts.into_iter().map(|a| a.facts).collect(), stage)
     } else {
         let mut stmt = conn.prepare_cached(
@@ -304,7 +308,9 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
         && crate::interrupt::open_of(conn, task_id)?
             .iter()
             .any(|i| i.plan_id.is_some());
-    if (stage.is_some_and(Stage::is_plan_review) || relay_pending || interrupted_plan)
+    if (stage.is_some_and(|s| s.is_plan_review() || s.is_round_decision())
+        || relay_pending
+        || interrupted_plan)
         && let Some(qid) = crate::plan_review::open_plan_question_id(conn, task_id)?
     {
         // The wait of the plan's open question; any other open wait stays.
@@ -321,6 +327,14 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
         {
             open_wait_kinds.remove(i);
         }
+    }
+    // The revision a replan replaces still has its approval wait: not the user's to answer.
+    let replanning = matches!(
+        stage,
+        Some(Stage::AwaitingReplan | Stage::Planning | Stage::StuckNoPlan)
+    );
+    if replan_owed && replanning {
+        open_wait_kinds.retain(|k| k != "plan_approval");
     }
     Ok(TaskFacts {
         terminal,

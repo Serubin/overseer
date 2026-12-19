@@ -324,10 +324,9 @@ state change goes through `sr`.
    open question (or in the spec of a fresh author if none waits); the author submits a new
    revision and asks again, and a re-review judges only the delta from the failed revision, with
    the prior findings and a diff, never the brief. After `plan_review.max_rounds` failed
-   reviews in one cycle (default 2) the task is `needs_attention` at `stuck_plan_review_limit`:
-   `sr task show T-1` holds every round's findings, and `sr task advance T-1
-   --allow-another-round` grants another round. A cycle is a revision and the undecided
-   revisions before it; any approval or `request-changes` ends it. On a pass the task is
+   reviews in one cycle (default 2) a fresh agent decides what happens next, or the task stops at
+   `stuck_plan_review_limit` (see **Failed-round limits** below); `sr task show T-1` holds every
+   round's findings. A cycle is a revision and the undecided revisions before it; any approval or `request-changes` ends it. On a pass the task is
    `waiting` on `plan_approval` as before, and `sr plan show T-1 --summary` carries a `plan
    review` line (`passed in round 2`, `failed, round 2 of 2`, `pending (stage)`, `skipped by
    the coordinator`, `off`) and the remaining `minor` and `follow_up` findings by round, which
@@ -497,7 +496,8 @@ refused from a worker, `--confirm-workspace` across workspaces), and a decline l
 approved revision in force. Approving starts no worker: the build and a passed review stand
 while `HEAD` is still the reviewed commit (otherwise `head_moved` is recorded and the task goes
 back to review), the previous gate verdict is dropped so the next `sr task advance`
-runs the gate on the new steps, and the round it used no longer counts. Review verdicts
+runs the gate on the new steps, and the round it used no longer counts toward
+`max_failed_rounds` (it still counts toward the hard cap). Review verdicts
 count across the whole amendment chain, so an amendment never resets the review round limit. It
 is accepted at `building`, `reviewing`, `awaiting_review`, `review_failed`,
 `review_incomplete`, `awaiting_validation`, `validation_incomplete`, `validation_failed` and
@@ -528,11 +528,31 @@ exactly them, so the worker restores and submits again. The recorded verdict the
 it came after refused submits. The validator spec also has the validator check `git status`
 after each step, fail a step that changed tracked files, and restore just those files. Untracked files that appeared since the reviewer or validator
 started are listed in the verdict event but do not reject it: unignored ones, and ignored ones outside build output (a `conftest.py` in an
-ignored `notes/`, say). `pipeline.max_failed_rounds` failed rounds (reviews and gates; default
-2) against one approved plan, or three reviewers or validators in a row that end without a
-verdict, make the task
-`needs_attention`; after the user decides, `sr task advance T-1 --allow-another-round`
-records that and continues.
+ignored `notes/`, say). Three reviewers or validators in a row that end without a verdict make
+the task `needs_attention` (`stuck_no_verdict`); after the user decides, `sr task advance T-1
+--allow-another-round` records that and continues.
+
+**Failed-round limits (D-36).** Two limits apply:
+
+- **The configured limit** (`pipeline.max_failed_rounds`, default 2, for reviews and gates
+  against one approved plan; `plan_review.max_rounds` for plan reviews in one cycle). On a build
+  or debug task, `sr task advance` then starts a fresh `round-decider` (stages
+  `awaiting_round_decision`, `deciding_round`, `round_decision_incomplete`), which records
+  `retry`, `replan` or `ask_user` with its reason through `sr round decide`. A retry sends the
+  findings on, and needs a failure of the round before that the latest round no longer has. A
+  replan sends every failure to the plan's author or a fresh planner (`awaiting_replan`), and the
+  new plan goes through plan review. `ask_user`, or three deciders with no decision, stops the
+  task at `stuck_round_limit` or `stuck_plan_review_limit` (`needs_attention`).
+- **The hard cap** of 4 failed plan reviews, and separately 4 failed code reviews or validation
+  runs, over the task's whole life. Nothing resets it; at 4, and at every failure after, only
+  you can allow one more round. Failures adjudicated as not real do not count. Doc and stack
+  tasks stop for you at either limit.
+
+At a limit you choose with `sr task advance T-1 --allow-another-round` (one round) or, on a build
+or debug task, `--replan`; both are refused from a worker. `sr task show` prints `rounds  plan
+reviews 1 of 4, code reviews and validation 3 of 4` and every decision with who made it and why.
+Tasks already started when this shipped keep the earlier flow: no cap, and
+`--allow-another-round` at the configured limit resets its count.
 
 Plans, findings and step results are untrusted text: each goes into worker specs inside its
 own delimited block below the fixed constraints, and the reviewer reads the diff itself
@@ -695,7 +715,7 @@ of any task's gate.
   and closes under the repo's done-when ([Merging a stack](#merging-a-stack)). It
   never has a builder or review stage: a re-assembly that moves
   the top means a new gate (`awaiting_gate`), never review, and failed gates count toward
-  `pipeline.max_failed_rounds` across assemblies.
+  `pipeline.max_failed_rounds` across assemblies, and stop for you at the fourth failed gate.
 - **`sr task advance <stack task>`.** At `awaiting_gate` and `gate_incomplete` it starts a
   validator on the top layer; at `awaiting_adjudication` it starts the adjudicator; at
   `assembling`, `gate_approval`, `plan_changes`, `gating`, `adjudicating` and `gate_failed` it
@@ -903,7 +923,7 @@ There is no review by default: spec review rounds were the worst thrash. `--revi
 `sr task add` gives a task one full review of the first revision before the user sees it
 (`sr task advance T-5` starts it); a failed review's blocker and should_fix findings go to
 the writer, and later reviews are re-reviews of the delta between revisions (`sr doc diff`),
-up to `pipeline.max_failed_rounds`. Once a revision passes, no more reviews run. Approving a
+up to `pipeline.max_failed_rounds`, and never past 4 failed reviews without you. Once a revision passes, no more reviews run. Approving a
 `--review` task whose review has not passed needs `--skip-review`, which the event records.
 
 ### Designs
@@ -1006,6 +1026,7 @@ its own.
 | `re-review` | any review after the first on the same approved plan or doc | `claude-sonnet-5-5` | `high` |
 | `validator` | the validation gate | `claude-haiku-5-5` | `high` |
 | `plan-reviewer` | the plan review before the user's approval, first review and re-review | the `reviewer`'s | the `reviewer`'s |
+| `round-decider` | the decision at a failed-round limit | `claude-opus-5-5` | `high` |
 
 ```toml
 [builder]
@@ -1017,11 +1038,11 @@ subagent_model = "claude-sonnet-5-5"
 code_review_model = "claude-opus-5-5"
 
 [pipeline]
-max_failed_rounds = 2               # failed rounds before the task needs you; 1 to 20
+max_failed_rounds = 2               # failed rounds before a round decision; 1 to 20
 
 [plan_review]
 enabled = true                      # review each plan before you see it
-max_rounds = 2                      # failed plan reviews in one cycle before the task needs you; 1 to 20
+max_rounds = 2                      # failed plan reviews in one cycle before a round decision; 1 to 20
 ```
 
 ```sh

@@ -451,6 +451,8 @@ except to add a `Superseded by` line.
   runs under.
 - **Superseded by:** D-35 in part: on an `auto` task a passing plan review can approve the plan, and an interrupt
   rule can stop any stage for the user.
+- **Superseded by:** D-36 in part: the failed-round limit goes to a fresh agent before the user on build and
+  debug tasks, and no task passes 4 failed rounds without the user.
 
 ## D-15: A model per worker role, a separate planner, and token usage per attempt
 
@@ -540,6 +542,8 @@ except to add a `Superseded by` line.
   never counts toward `max_failed_rounds`.
 - **Superseded by:** D-35 in part: a plan review of an `auto` task answers every interrupt rule and "done" item
   for the whole revision, not the delta.
+- **Superseded by:** D-36 in part: on a task with the round decider, a new approved revision still starts the
+  configured count at zero but not the count toward the cap of 4.
 
 ## D-17: Lean launch for every worker
 
@@ -680,6 +684,8 @@ except to add a `Superseded by` line.
   user is the only check on a doc.
 - **Superseded by:** D-34 in part: a doc task made with `--design-doc` must parse as a design
   when it is submitted. Every other doc stays free-form.
+- **Superseded by:** D-36 in part: a doc task also stops at its fourth failed review over its whole life, however
+  high `max_failed_rounds` is set.
 
 ## D-19: Pinned review and validation base, and a `step_invalid` validator result
 
@@ -923,6 +929,8 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-26 in part: a VALIDATION amendment an adjudicator writes under
   fix-the-step does not wait for the user's approval, within the limits D-26 sets; an
   adjudicated gate's real failed round counts on every revision of the chain.
+- **Superseded by:** D-36 in part: an amendment that drops a failed gate's verdict from the configured count does
+  not drop it from the count toward the cap of 4.
 
 ## D-23: Reclaiming build output automatically, and Rust caches on the cache disk
 
@@ -1436,6 +1444,7 @@ except to add a `Superseded by` line.
   layers of a canceled stack whose PRs did not merge, cleaning the layer refs of a canceled
   stack that never pushed, and accepting a layer that origin holds at a descendant or rewritten
   sha as pushed.
+- **Superseded by:** D-36 in part: a stack task also stops at its fourth failed gate over its whole life.
 
 ## D-29: Watches: a condition, then one mechanical action, with the user's approval pinned
 
@@ -1784,6 +1793,8 @@ except to add a `Superseded by` line.
   `--review`; a separate model setting for re-reviews; UI changes beyond the stage labels.
 - **Superseded by:** D-35 in part: on an `auto` task the plan reviewer is given the design and its pass can be
   the approval.
+- **Superseded by:** D-36 in part: at the plan-review limit a fresh agent decides before the user, and the plan
+  review after a replan for failed plan reviews is a full first review.
 
 ## D-34: Designs: every build and debug task links to an approved design or to the user's request
 
@@ -1915,3 +1926,46 @@ except to add a `Superseded by` line.
 - **Out of scope:** The round-limit decision and hard cap, the per-task and whole-design checks,
   recording deviations, the coordinator skill rewrite, moving a task to a newer design, undoing
   an automatic approval, and doc and stack gate plans.
+
+## D-36: A fresh agent decides at the failed-round limit, under a hard cap
+
+- **Date:** 2026-12-19
+- **Decision:** The third of the five stacked changes of D-34. At `stuck_round_limit` and
+  `stuck_plan_review_limit` a fresh `round_decider` worker chooses `retry`, `replan` or
+  `ask_user` for a build or debug task, with a reason `sr task show` prints. No task passes its
+  fourth failed round without the user. Supersedes D-14, D-16, D-18, D-22, D-28 and D-33 in part
+  (see their `Superseded by` lines); D-24 and D-26 stand.
+  - **The cap.** Two counts over the task's whole life, each capped at 4: failed plan reviews,
+    and failed code reviews plus failed validation runs. No replan, amendment, new revision or
+    allowed round resets them. A failed gate counts unless its adjudication rules every step not
+    real; the count reads stored rows, never the adjudication setting, and a limit waits for a
+    ruling still to come. At the cap, and at every failure after it, only the user allows one
+    more round. Doc and stack tasks have the cap and no decider.
+  - **The decision.** `sr task advance` starts the decider, never `sr` on its own. It is a fresh,
+    read-only session (role `round-decider`) given the brief, design, plan, every counted
+    failure, earlier decisions and interrupts, and it records `sr round decide`. Each decision
+    answers one failure; the next one asks again. A decider that ends without one is replaced,
+    and three of them send the task to the user.
+  - **Retry needs progress.** It names a failure of the round before the latest and quotes text
+    of it that the latest round no longer has. A validation step closes when it passes, or fails
+    with different evidence. Numbers and hashes are ignored in the comparison.
+  - **Replan.** The counted failures go to the plan's author, or a fresh planner, as the reason a
+    new plan is needed. The new plan goes through plan review.
+  - **The user.** `--allow-another-round` and the new `--replan` work at both stuck stages and
+    while a decision is awaited, and are refused from any worker. `request-changes` at the
+    plan-review limit is recorded as the user's replan.
+  - **Data.** Migration 0024 adds the append-only `round_decision` table, `task.round_rules`
+    (fixed at creation) and the `round_decider` attempt role. Tasks already started keep the old
+    flow; open tasks with no worktree and no attempt get the new one.
+- **Why:** D-34 lets test failures and review kickbacks run without the user, but the limit still
+  stopped the task for them, and each allowed round reset the count, so nothing bounded the total.
+- **Trade-offs accepted:** A wrong `retry` costs at most the rounds left under the cap. The
+  progress check compares text, so a reworded finding passes it. A repo whose plans the user
+  approves gets the decider too. An allowed round at the cap is one round.
+- **Threat model:** As D-14 and D-35. Plans, findings and evidence are untrusted and reach the
+  decider in nonced blocks, and are escaped when printed. A decision is refused from another
+  worker's terminal, from another role, and after the cap, and an agent's is never recorded as
+  the user's. `sr` cannot authenticate its caller.
+- **Out of scope:** The per-task and whole-design checks, recording deviations, the coordinator
+  skill rewrite, a decider for doc and stack tasks, a configurable cap, turning the decider off,
+  and moving a running task to the new flow.

@@ -12,6 +12,7 @@ use sr::config::Overrides;
 use sr::doc;
 use sr::done::DoneWhen;
 use sr::flow::{self, AdvanceArgs};
+use sr::rounds;
 use sr::{db, errln, pipeline::Role};
 
 /// Release builds set `SR_VERSION`; any other build reports the placeholder.
@@ -85,6 +86,9 @@ enum Cmd {
     /// Reviewer workers: submit a review verdict.
     #[command(subcommand)]
     Review(ReviewCmd),
+    /// The decision at a task's failed-round limit (D-36).
+    #[command(subcommand)]
+    Round(RoundCmd),
     /// Validator workers: submit the validation gate's results.
     #[command(subcommand)]
     Validate(ValidateCmd),
@@ -845,6 +849,21 @@ enum ReviewCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum RoundCmd {
+    /// Round decider: record what happens next. JSON: {"decision":"retry|replan|ask_user",
+    /// "reason":"...","progress":{"closed":"r2.1","quote":"..."}}. A retry must name a failure
+    /// of the round before the latest that is gone. Rejected if HEAD or a tracked file changed.
+    Decide {
+        /// Your dispatch id, from the Orca preamble.
+        #[arg(long)]
+        dispatch: String,
+        /// The JSON decision, or `-` for stdin.
+        #[arg(long, value_name = "PATH")]
+        file: PathBuf,
+    },
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum RerunSide {
     /// The commit the validator pinned as the base.
@@ -1093,6 +1112,9 @@ enum TaskCmd {
         /// The user allowed another round after the failed-round or no-verdict limit.
         #[arg(long)]
         allow_another_round: bool,
+        /// The user chose a new plan at the round limit of a build or debug task.
+        #[arg(long, conflicts_with = "allow_another_round")]
+        replan: bool,
         /// Start the validation gate although a builder or reviewer flagged a step as suspect
         /// (`sr validate suspect`); records the override.
         #[arg(long)]
@@ -1214,6 +1236,7 @@ impl Cmd {
                 DocCmd::List { .. } | DocCmd::Show { .. } | DocCmd::Diff { .. } => false,
             },
             Cmd::Review(ReviewCmd::Submit { .. }) | Cmd::Validate(_) | Cmd::Adjudicate(_) => true,
+            Cmd::Round(_) => true,
             Cmd::Config(ConfigCmd::Set { .. }) => true,
             Cmd::Config(ConfigCmd::Show { .. }) => false,
             Cmd::WorkerHook(_) => false,
@@ -1415,6 +1438,7 @@ fn run(cli: Cli) -> Result<()> {
                 task,
                 agent,
                 allow_another_round,
+                replan,
                 despite_suspect,
                 model,
                 effort,
@@ -1425,6 +1449,7 @@ fn run(cli: Cli) -> Result<()> {
                 AdvanceArgs {
                     agent: &agent,
                     allow_another_round,
+                    replan,
                     despite_suspect,
                     confirm: confirm_workspace.as_deref(),
                     overrides: Overrides { model, effort },
@@ -1703,6 +1728,9 @@ fn run(cli: Cli) -> Result<()> {
                 },
             ),
         },
+        Cmd::Round(RoundCmd::Decide { dispatch, file }) => {
+            rounds::decide(&mut ctx, &dispatch, &file)
+        }
         Cmd::Review(ReviewCmd::Submit { dispatch, file }) => {
             flow::verdict_submit(&mut ctx, Role::Reviewer, &dispatch, &file)
         }

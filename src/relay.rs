@@ -182,22 +182,43 @@ pub(crate) fn answered_by_hand(conn: &Connection, task_id: i64, question: i64) -
     Ok(())
 }
 
-/// Whether the attempt wrote a plan whose approval sr still owes it: an automatic approval, or
-/// one whose relay failed.
-pub(crate) fn owed_approval(conn: &Connection, attempt_id: i64) -> Result<bool> {
+/// Whether findings sent to an author have replaced the approved latest revision: any since an
+/// automatic approval's revision was submitted, else only those since the user's decision.
+pub(crate) fn approval_replaced(conn: &Connection, task_id: i64) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM plan p JOIN plan_decision d ON d.plan_id = p.id
+             JOIN task_event e ON e.task_id = p.task_id AND e.kind = 'plan_findings_sent'
+               AND e.id > CASE WHEN d.actor LIKE 'plan-reviewer:%' THEN p.event_id
+                               ELSE d.event_id END
+             WHERE p.task_id = ?1 AND d.decision = 'approved'
+               AND p.revision = (SELECT max(revision) FROM plan WHERE task_id = p.task_id))",
+        params![task_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether the attempt wrote a plan whose approval sr still owes it: an automatic approval, or
+/// one whose relay failed, that no findings have replaced.
+pub(crate) fn owed_approval(conn: &Connection, attempt_id: i64) -> Result<bool> {
+    let task: Option<i64> = conn
+        .query_row(
+            "SELECT p.task_id FROM plan p JOIN plan_decision d ON d.plan_id = p.id
              WHERE p.attempt_id = ?1 AND d.decision = 'approved'
                AND p.revision = (SELECT max(revision) FROM plan WHERE task_id = p.task_id)
                AND (d.actor LIKE 'plan-reviewer:%'
                     OR EXISTS (SELECT 1 FROM task_event e WHERE e.task_id = p.task_id
                                AND e.kind = 'plan_relay_failed' AND e.id > d.event_id))
                AND NOT EXISTS (SELECT 1 FROM task_event e WHERE e.task_id = p.task_id
-                               AND e.kind = 'plan_approval_relayed' AND e.id > d.event_id))",
-        params![attempt_id],
-        |r| r.get(0),
-    )?)
+                               AND e.kind = 'plan_approval_relayed' AND e.id > d.event_id)",
+            params![attempt_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(match task {
+        Some(t) => !approval_replaced(conn, t)?,
+        None => false,
+    })
 }
 
 /// Whether the attempt is rightly waiting: an idle notice about it then needs no one.
