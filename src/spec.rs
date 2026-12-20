@@ -161,6 +161,7 @@ struct BuilderPlan<'a> {
     plan_sha: &'a str,
     findings: &'a str,
     findings_nonce: &'a str,
+    replan: &'a str,
 }
 
 #[derive(Template)]
@@ -179,6 +180,7 @@ struct Planner<'a> {
     plan_sha: &'a str,
     findings: &'a str,
     findings_nonce: &'a str,
+    replan: &'a str,
 }
 
 #[derive(Template)]
@@ -708,6 +710,130 @@ pub struct PlanFindingsInfo<'a> {
     pub findings: &'a str,
 }
 
+/// The pending replan of revision `rev`; `block` is untrusted.
+pub struct ReplanInfo<'a> {
+    pub rev: i64,
+    pub sha: &'a str,
+    pub block: &'a str,
+}
+
+/// What the author that revises a plan is given.
+pub enum AuthorBlock<'a> {
+    Findings(&'a PlanFindingsInfo<'a>),
+    Replan(&'a ReplanInfo<'a>),
+}
+
+#[derive(Template)]
+#[template(path = "replan.md", escape = "none")]
+struct Replan<'a> {
+    plan_rev: i64,
+    plan_sha: &'a str,
+    block: &'a str,
+    nonce: &'a str,
+}
+
+/// The replan as sent to a waiting author, or set in a fresh author's spec.
+pub fn render_replan(r: &ReplanInfo<'_>) -> Result<String> {
+    let [nonce] = nonces::<1>(&[r.block])?;
+    let short = sha(r.sha)?;
+    Ok(Replan {
+        plan_rev: r.rev,
+        plan_sha: &short[..short.len().min(12)],
+        block: r.block,
+        nonce: &nonce,
+    }
+    .render()?)
+}
+
+fn author_parts<'a>(
+    b: Option<&AuthorBlock<'a>>,
+) -> Result<(Option<&'a PlanFindingsInfo<'a>>, String)> {
+    Ok(match b {
+        Some(AuthorBlock::Findings(f)) => (Some(f), String::new()),
+        Some(AuthorBlock::Replan(r)) => (None, render_replan(r)?),
+        None => (None, String::new()),
+    })
+}
+
+/// What a round decider reads; every text but the counts is untrusted.
+pub struct RoundDeciderInfo<'a> {
+    pub plan: &'a PlanInfo<'a>,
+    pub design: Option<&'a str>,
+    /// The scope at its limit, as words.
+    pub what: &'a str,
+    pub plan_count: usize,
+    pub build_count: usize,
+    pub cap: usize,
+    pub left: usize,
+    /// Whether an earlier round exists, so a retry must show progress.
+    pub has_previous: bool,
+    pub failures: &'a str,
+    pub decisions: &'a str,
+    pub interrupts: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "round_decider.md", escape = "none")]
+struct RoundDecider<'a> {
+    house_rules: Option<&'a str>,
+    target_dir: Option<&'a str>,
+    task_ref: &'a str,
+    title: &'a str,
+    kind: &'a str,
+    worktree: &'a str,
+    what: &'a str,
+    plan_count: usize,
+    build_count: usize,
+    cap: usize,
+    left: usize,
+    has_previous: bool,
+    blocks: &'a str,
+}
+
+pub fn render_round_decider(t: &TaskInfo<'_>, r: &RoundDeciderInfo<'_>) -> Result<String> {
+    let mut blocks = untrusted("Brief", "BRIEF", t.brief)?;
+    if let Some(d) = r.design {
+        blocks.push_str(&untrusted("The pinned design", "DESIGN", d)?);
+    }
+    blocks.push_str(&untrusted(
+        &format!("Plan, revision {}", r.plan.rev),
+        "PLAN",
+        r.plan.body,
+    )?);
+    blocks.push_str(&untrusted("Failed rounds", "FAILURES", r.failures)?);
+    if !r.decisions.is_empty() {
+        blocks.push_str(&untrusted(
+            "Earlier round decisions",
+            "DECISIONS",
+            r.decisions,
+        )?);
+    }
+    if !r.interrupts.is_empty() {
+        blocks.push_str(&untrusted(
+            "Earlier interrupts",
+            "INTERRUPTS",
+            r.interrupts,
+        )?);
+    }
+    let title = one_line(t.title);
+    Ok(RoundDecider {
+        house_rules: t.house_rules,
+        target_dir: safe_dir(t.target_dir),
+        task_ref: t.task_ref,
+        title: &title,
+        kind: t.kind,
+        worktree: t.worktree,
+        what: r.what,
+        plan_count: r.plan_count,
+        build_count: r.build_count,
+        cap: r.cap,
+        left: r.left,
+        has_previous: r.has_previous,
+        blocks: &blocks,
+    }
+    .render()?)
+}
+
 /// The revision, sha and text of the findings block; empty values when there are none.
 fn findings_parts<'a>(f: Option<&PlanFindingsInfo<'a>>) -> Result<(i64, &'a str, &'a str)> {
     match f {
@@ -716,7 +842,8 @@ fn findings_parts<'a>(f: Option<&PlanFindingsInfo<'a>>) -> Result<(i64, &'a str,
     }
 }
 
-pub fn render_builder_plan(t: &TaskInfo<'_>, f: Option<&PlanFindingsInfo<'_>>) -> Result<String> {
+pub fn render_builder_plan(t: &TaskInfo<'_>, b: Option<&AuthorBlock<'_>>) -> Result<String> {
+    let (f, replan) = author_parts(b)?;
     let (plan_rev, plan_sha, findings) = findings_parts(f)?;
     let [brief_nonce, findings_nonce] = nonces::<2>(&[t.brief, findings])?;
     let title = one_line(t.title);
@@ -734,12 +861,14 @@ pub fn render_builder_plan(t: &TaskInfo<'_>, f: Option<&PlanFindingsInfo<'_>>) -
         plan_sha,
         findings,
         findings_nonce: &findings_nonce,
+        replan: &replan,
     }
     .render()?)
 }
 
 /// The plan-only spec: the worker stops once its plan is approved and a builder builds it.
-pub fn render_planner(t: &TaskInfo<'_>, f: Option<&PlanFindingsInfo<'_>>) -> Result<String> {
+pub fn render_planner(t: &TaskInfo<'_>, b: Option<&AuthorBlock<'_>>) -> Result<String> {
+    let (f, replan) = author_parts(b)?;
     let (plan_rev, plan_sha, findings) = findings_parts(f)?;
     let [brief_nonce, findings_nonce] = nonces::<2>(&[t.brief, findings])?;
     let title = one_line(t.title);
@@ -757,6 +886,7 @@ pub fn render_planner(t: &TaskInfo<'_>, f: Option<&PlanFindingsInfo<'_>>) -> Res
         plan_sha,
         findings,
         findings_nonce: &findings_nonce,
+        replan: &replan,
     }
     .render()?)
 }

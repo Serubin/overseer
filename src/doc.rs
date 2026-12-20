@@ -17,9 +17,9 @@ use crate::flow::{
     self, Decision, TaskRow, decision_text, load_task, open_question_after, read_input,
     require_open, shell_quote, short, worker_context,
 };
-use crate::pipeline::{self, MAX_NO_VERDICT, ReviewReport, Role, Stage};
+use crate::pipeline::{self, HARD_ROUND_CAP, MAX_NO_VERDICT, ReviewReport, Role, Scope, Stage};
 use crate::status::{self, AttemptFacts, Status};
-use crate::{cleanup, db, lean, sha256, spec, store};
+use crate::{cleanup, db, lean, rounds, sha256, spec, store};
 
 pub const MAX_DOC_BYTES: usize = 256 * 1024;
 const SHA_PREFIX_MIN: usize = 12;
@@ -65,6 +65,9 @@ pub struct DocFacts {
     /// `findings_sent` events, which hand a failed review to the writer.
     pub findings_sent: Vec<i64>,
     pub max_failed_rounds: usize,
+    /// Whether the task runs under the hard cap (D-36), and the failures the user answered.
+    pub capped_rules: bool,
+    pub answered: Vec<i64>,
 }
 
 impl DocFacts {
@@ -81,6 +84,25 @@ impl DocFacts {
 
     fn verdicts(&self) -> impl Iterator<Item = &VerdictFacts> {
         self.attempts.iter().filter_map(|a| a.verdict.as_ref())
+    }
+
+    /// The verdict events of every failed review over the task's life, oldest first.
+    fn failures(&self) -> Vec<i64> {
+        let mut out: Vec<i64> = self
+            .verdicts()
+            .filter(|v| !v.pass)
+            .map(|v| v.event_id)
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Whether the hard cap holds the task for the user (D-36).
+    fn capped(&self) -> bool {
+        let failures = self.failures();
+        self.capped_rules
+            && failures.len() >= HARD_ROUND_CAP
+            && failures.last().is_some_and(|f| !self.answered.contains(f))
     }
 
     /// Failed verdicts since the last round-limit override.
@@ -130,7 +152,7 @@ pub fn derive_stage(f: &DocFacts) -> Option<Stage> {
     if !f.review || f.passed() {
         return Some(Stage::DocApproval);
     }
-    if f.failed_rounds() >= f.max_failed_rounds {
+    if f.failed_rounds() >= f.max_failed_rounds || f.capped() {
         return Some(Stage::StuckRoundLimit);
     }
     if f.trailing_no_verdict() >= MAX_NO_VERDICT {
@@ -252,6 +274,16 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<DocFacts> {
         last_override,
         findings_sent,
         max_failed_rounds: config::max_failed_rounds()?,
+        capped_rules: conn.query_row(
+            "SELECT round_rules = 'cap' FROM task WHERE id = ?1",
+            params![task_id],
+            |r| r.get(0),
+        )?,
+        answered: crate::pipeline::load_decisions(conn, task_id)?
+            .iter()
+            .filter(|d| d.by_user)
+            .map(|d| d.failure)
+            .collect(),
     })
 }
 
@@ -1117,18 +1149,10 @@ pub(crate) fn advance(
                 stage.map_or("-", Stage::as_str)
             );
         }
-        store::add_event(
-            &ctx.conn,
-            t.id,
-            None,
-            "round_limit_override",
-            "coordinator",
-            Some(&format!(
-                "the user allowed another round at {}",
-                stage.map_or("-", Stage::as_str)
-            )),
-            None,
-        )?;
+        let at = stage.context("internal: no stage")?;
+        let answers = (facts.capped_rules && at == Stage::StuckRoundLimit)
+            .then(|| (Scope::Build, facts.failures()));
+        rounds::record_user(&ctx.conn, t.id, at, rounds::Allowed::Round, answers)?;
         facts = load(&ctx.conn, t.id)?;
         stage = derive_stage(&facts);
     }
@@ -1629,6 +1653,8 @@ pub struct DocView {
     pub review: bool,
     pub failed_rounds: usize,
     pub max_failed_rounds: usize,
+    /// The lifetime count and the user's answers; `None` under the old flow.
+    pub rounds: Option<rounds::RoundsView>,
     pub latest: Option<DocRow>,
     pub path: Option<String>,
 }
@@ -1653,7 +1679,19 @@ pub fn view(conn: &Connection, data_dir: &Path, id: i64) -> Result<Option<DocVie
         .as_ref()
         .map(|_| mirror_path(conn, data_dir, id).map(|p| p.display().to_string()))
         .transpose()?;
+    let rounds = facts
+        .capped_rules
+        .then(|| -> Result<_> {
+            Ok(rounds::RoundsView {
+                plan_reviews: 0,
+                code_and_validation: facts.failures().len(),
+                cap: HARD_ROUND_CAP,
+                decisions: rounds::decisions(conn, id)?,
+            })
+        })
+        .transpose()?;
     Ok(Some(DocView {
+        rounds,
         stage,
         next,
         review: facts.review,
@@ -1677,6 +1715,13 @@ pub fn print_view(v: &DocView) {
             String::new()
         }
     );
+    if let Some(r) = &v.rounds {
+        outln!(
+            "rounds     doc reviews {} of {}",
+            r.code_and_validation,
+            r.cap
+        );
+    }
     outln!("next       {}", v.next);
     if let Some(d) = &v.latest {
         outln!(
@@ -1753,6 +1798,8 @@ mod tests {
             last_override: None,
             findings_sent: Vec::new(),
             max_failed_rounds: 2,
+            capped_rules: false,
+            answered: Vec::new(),
         }
     }
 

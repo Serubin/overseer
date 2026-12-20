@@ -501,7 +501,7 @@ pub fn assume(ctx: &mut Ctx, dispatch: &str, text: &str) -> Result<()> {
 /// Something settled without the user, or for them by an interrupt, and who settled it.
 #[derive(Debug, Clone, Serialize)]
 pub struct Decided {
-    /// `approval`, `assumption` or `interrupt`.
+    /// `approval`, `assumption`, `round` or `interrupt`.
     pub kind: &'static str,
     pub at: String,
     pub by: String,
@@ -510,7 +510,7 @@ pub struct Decided {
     pub answered_by: Option<String>,
 }
 
-/// The task's automatic approvals, assumptions and interrupts.
+/// The task's automatic approvals, assumptions, round decisions and interrupts.
 pub(crate) fn decided(conn: &Connection, task_id: i64) -> Result<Vec<Decided>> {
     let plain = |kind, at, by, text| Decided {
         kind,
@@ -556,6 +556,21 @@ pub(crate) fn decided(conn: &Connection, task_id: i64) -> Result<Vec<Decided>> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     out.extend(assumptions);
+    out.extend(
+        crate::rounds::decisions(conn, task_id)?
+            .into_iter()
+            .map(|d| {
+                let what = format!(
+                    "after failed {} ({} of {}): {}: {}",
+                    crate::rounds::scope_words(d.scope),
+                    d.count,
+                    crate::pipeline::HARD_ROUND_CAP,
+                    d.decision,
+                    d.reason
+                );
+                plain("round", d.at, d.actor, what)
+            }),
+    );
     out.extend(of_task(conn, task_id)?.into_iter().map(|i| Decided {
         kind: "interrupt",
         at: i.raised_at,

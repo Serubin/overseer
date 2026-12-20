@@ -62,6 +62,7 @@ SQLite, WAL, `busy_timeout`, global at `~/.local/share/overseer/sr.db`.
 | `stack_member` | stack, task (in at most one stack), `position` (1..n, no gaps) for a layer member, or `fixes_task_id` and `seq` for a fix of a layer; rows change as members are added, moved and removed, each change also a `stack_*` event |
 | `stack_assembly`, `stack_layer`, `stack_push` | assembly attempts (`pending`, `complete`, `abandoned`), the layer branches an assembly wrote, and approved push plans with their write-once results. `sr stack assemble` writes `stack_assembly` (an intent row `pending`, then `complete`, or `abandoned`) and one `stack_layer` row per layer (branch, sha, tree, the member tip it came from, the merge base it applied from); `sr stack push` inserts a `stack_push` row (the plan's sha256 and `approved_by`) before anything is pushed, then fills `branches_pushed_at` and `pushed_shas` (JSON `{branch: sha}`) after the atomic branch push, and `pr_numbers` (JSON list, bottom to top) and `gh_stack_number` once the PRs are linked and checked; each result column is written once |
 | `design`, `design_item`, `design_link`, `design_link_item` | what a build or debug task is judged against (D-34): one `design` row per submitted design-doc revision or per user request (origin, goal, sections, sha256, the user's own words for a request), its numbered "done" items, and the link that pins a task to one design row and the items it covers; append-only, and a trigger refuses a link to a doc revision the user has not approved |
+| `round_decision` | one answer to one failed round at a limit: retry, replan or ask the user, by an agent or the user, with the reason (D-36); append-only. `task.round_rules` says which flow a task runs under |
 | `interrupt`, `interrupt_answer` | a rule that stopped a task for the user, who raised it, and the one answer (D-35); append-only |
 | `stack_gate` | where each synthetic gate plan's commands came from: stack, the stack task's `plan` row (unique), `source` (`repo` or `file`) and the commands; append-only, and a trigger refuses a plan that is not the stack task's |
 | `stack_send_back` | a coordinator's note (and optional gate or assembly report) that sent a stack member back to its builder, with the builder attempt it started; append-only |
@@ -110,13 +111,16 @@ the latest attempt succeeded (D-9) or a build/debug task is in review or its val
    plan with a VALIDATION section; the user approves that exact revision through the
    coordinator; the builder builds; a fresh reviewer reviews until clean; a fresh validator
    runs every VALIDATION step; a pass makes the task `ready` and the coordinator asks about
-   push and PR. `sr task advance` takes each step. Three failed rounds need the user.
+   push and PR. `sr task advance` takes each step. At the failed-round limit a fresh agent
+   decides, and no task passes its fourth failed round without the user (D-36).
    Designs (D-34, the first of five stacked changes toward fewer interrupts): every new build and
    debug task links to an approved design doc or carries the user's request as its design, and
-   `sr design list|show` report which "done" items no task covers. Later changes: the round-limit
-   decision, the per-task and whole-design checks, then the coordinator skill.
+   `sr design list|show` report which "done" items no task covers. Later changes: the per-task and
+   whole-design checks, then the coordinator skill.
    Automatic approval (D-35, the second): a passing plan review approves an `auto` task's plan
    unless an interrupt rule applies.
+   Round decision (D-36, the third): a fresh agent chooses retry, replan or ask the user at the
+   failed-round limit, under a hard cap of 4.
 4. **Freshness and cleanup.** `sr sync` reports behind/ahead for every active worktree and
    non-main coordinator workspace, rebases only idle clean conflict-free worktrees, otherwise
    messages the worker or asks the user. Runs on coordinator wake and on an Orca automation.

@@ -139,6 +139,10 @@ enum Own {
         /// How it was approved, when not by the user.
         note: String,
     },
+    /// Approved, then replaced by a replan its author was sent.
+    Replaced {
+        rev: i64,
+    },
     Changes {
         rev: i64,
         note: Option<String>,
@@ -163,9 +167,11 @@ fn own_state(conn: &Connection, a: &Row, doc: bool) -> Result<Own> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
+    let replaced = !doc && crate::relay::approval_replaced(conn, a.task_id)?;
     Ok(match row {
         None => Own::None,
         Some((rev, sha, None, _)) => Own::Pending { rev, sha },
+        Some((rev, _, Some(d), _)) if d == "approved" && replaced => Own::Replaced { rev },
         Some((rev, sha, Some(d), _)) if d == "approved" => Own::Approved {
             rev,
             sha,
@@ -277,6 +283,9 @@ fn own_line(label: &str, own: &Own) -> String {
             "{label}: r{rev} (sha256 {}) approved{note}: send worker_done.",
             object_id(sha)
         ),
+        Own::Replaced { rev } => {
+            format!("{label}: r{rev} is to be replaced: submit a new revision.")
+        }
         Own::Changes { rev, .. } => {
             format!("{label}: changes requested on r{rev}: submit a new revision.")
         }
@@ -345,6 +354,17 @@ fn build(conn: &Connection, t: &Tied, cap: Option<usize>) -> Result<Context> {
             None => None,
         }
         .unwrap_or_else(|| "Doc under review: not recorded.".to_owned()),
+        (None, Kind::RoundDecider) => match a.plan_id {
+            Some(id) => rev_sha("SELECT revision, sha256 FROM plan WHERE id = ?1", id)?
+                .map(|(rev, sha)| {
+                    format!(
+                        "Plan under decision: r{rev}, sha256 {}. Print it with `sr plan show`.",
+                        object_id(&sha)
+                    )
+                })
+                .unwrap_or_else(|| "Plan under decision: not recorded.".to_owned()),
+            None => "Plan under decision: not recorded.".to_owned(),
+        },
         (None, Kind::Builder) if !t.pipeline => {
             "Plan: none; this task does not use the plan pipeline.".to_owned()
         }
@@ -422,12 +442,14 @@ fn build(conn: &Connection, t: &Tied, cap: Option<usize>) -> Result<Context> {
     }
 
     let (missing, finish) = match (&own, t.kind) {
-        (Some(Own::None | Own::Changes { .. }), _) => (Missing::Submit, "Finish with"),
+        (Some(Own::None | Own::Replaced { .. } | Own::Changes { .. }), _) => {
+            (Missing::Submit, "Finish with")
+        }
         (Some(Own::Pending { .. }), _) => (
             Missing::WorkerDone,
             "Once the user approves it, finish with",
         ),
-        (None, Kind::Reviewer | Kind::DocReviewer | Kind::Validator) => {
+        (None, Kind::Reviewer | Kind::DocReviewer | Kind::Validator | Kind::RoundDecider) => {
             if verdict_rejected(conn, a.id)? {
                 (
                     Missing::Rejected,
