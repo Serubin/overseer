@@ -32,10 +32,50 @@ const MIN_QUOTE_CHARS: usize = 8;
 #[serde(deny_unknown_fields)]
 pub struct CheckReport {
     pub items: Vec<Row>,
+    /// Whole-design checks only: one row per "must not change" rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Vec<RuleRow>>,
     #[serde(default)]
     pub deviations: Vec<Note>,
     #[serde(default)]
     pub choices: Vec<Note>,
+    /// Standing entries of earlier checks that no longer hold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved: Vec<Resolved>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleRow {
+    pub rule: i64,
+    pub status: RuleStatus,
+    pub reason: String,
+    #[serde(default)]
+    pub evidence: Vec<Evidence>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleStatus {
+    Kept,
+    Broken,
+}
+
+impl RuleStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            RuleStatus::Kept => "kept",
+            RuleStatus::Broken => "broken",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resolved {
+    /// The entry's reference, such as `T-2#1`.
+    pub note: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,24 +127,15 @@ pub struct Note {
     pub reason: Option<String>,
 }
 
-impl Note {
-    fn line(&self) -> String {
-        let reason = self
-            .reason
-            .as_deref()
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .unwrap_or("no reason given");
-        format!("{} (by {}): {reason}", self.what.trim(), self.by.trim())
-    }
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Stored {
     report: Option<CheckReport>,
     /// Changed files the plan does not name.
     #[serde(default)]
     outside_plan: Vec<String>,
+    /// The rules as the checker was given them; rule `n` is `rules[n - 1]`.
+    #[serde(default)]
+    rules: Vec<String>,
 }
 
 fn parse_report(raw: &str) -> Result<CheckReport> {
@@ -113,7 +144,9 @@ fn parse_report(raw: &str) -> Result<CheckReport> {
             "not a check report ({e}); want {{\"items\":[{{\"item\":1,\"status\":\"met|not_met\",\
              \"reason\":\"...\",\"evidence\":[{{\"kind\":\"rerun\",\"id\":1}},{{\"kind\":\"line\",\
              \"path\":\"src/a.rs\",\"line\":1,\"quote\":\"...\"}}]}}],\"deviations\":[],\
-             \"choices\":[]}}"
+             \"choices\":[],\"resolved\":[{{\"note\":\"T-2#1\",\"reason\":\"...\"}}]}}; a \
+             whole-design check also wants \"rules\":[{{\"rule\":1,\"status\":\"kept|broken\",\
+             \"reason\":\"...\",\"evidence\":[...]}}]"
         )
     })
 }
@@ -154,6 +187,8 @@ struct Scope {
     items: Vec<(i64, String)>,
     /// Items no task covers; whole design only.
     uncovered: Vec<(i64, String)>,
+    /// The "must not change" rules; whole design only.
+    rules: Vec<String>,
     /// The tasks whose records the check reads.
     tasks: Vec<i64>,
     /// Set for a whole-design check.
@@ -171,6 +206,7 @@ fn scope_of(conn: &Connection, t: &TaskRow) -> Result<Scope> {
             head: target.head,
             items: covered,
             uncovered,
+            rules: design::rules_of(conn, target.design_id)?,
             tasks: target.tasks.clone(),
             target: Some(target),
         });
@@ -183,6 +219,7 @@ fn scope_of(conn: &Connection, t: &TaskRow) -> Result<Scope> {
         head: d.task_id,
         items: pinned.covers,
         uncovered: Vec::new(),
+        rules: Vec::new(),
         tasks: vec![t.id],
         target: None,
     })
@@ -409,6 +446,304 @@ fn check_left_to(conn: &Connection, me: i64, to: i64, design_head: i64, text: &s
     Ok(())
 }
 
+// ---- deviations and choices across checks --------------------------------------------------
+
+/// Whose checks an entry comes from.
+#[derive(Debug, Clone, Copy)]
+enum Subject {
+    Task(i64),
+    /// The whole-design checks of one design revision, up to check `upto`.
+    Design {
+        id: i64,
+        head: i64,
+        upto: i64,
+    },
+}
+
+/// One recorded check, as an entry names it.
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckRef {
+    #[serde(skip)]
+    whole: bool,
+    pub task: String,
+    /// Counts that task's checks from 1.
+    pub check: i64,
+    pub head: String,
+}
+
+impl CheckRef {
+    fn name(&self) -> String {
+        format!("{} check {}", self.task, self.check)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Resolution {
+    #[serde(flatten)]
+    pub by_check: CheckRef,
+    pub reason: String,
+}
+
+/// What an entry has beyond the words of one report.
+#[derive(Debug, Clone, Serialize)]
+pub struct History {
+    pub reference: String,
+    /// `standing` or `resolved`.
+    pub status: &'static str,
+    pub reported_by: Vec<CheckRef>,
+    pub resolved: Option<Resolution>,
+}
+
+/// One deviation or choice, over every check that reported it.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct Entry {
+    /// `deviation` or `choice`.
+    kind: &'static str,
+    what: String,
+    by: String,
+    /// The newest reason given.
+    reason: Option<String>,
+    reasons: Vec<String>,
+    #[serde(flatten)]
+    history: History,
+    #[serde(skip)]
+    at: String,
+}
+
+type EntryKey = (&'static str, String, String);
+
+fn entry_key(kind: &'static str, what: &str, by: &str) -> EntryKey {
+    (kind, pipeline::collapse_ws(what), pipeline::collapse_ws(by))
+}
+
+impl Entry {
+    fn key(&self) -> EntryKey {
+        entry_key(self.kind, &self.what, &self.by)
+    }
+
+    fn standing(&self) -> bool {
+        self.history.resolved.is_none()
+    }
+
+    fn text(&self) -> String {
+        let reasons = match self.reasons.is_empty() {
+            true => "no reason given".to_owned(),
+            false => self.reasons.join("; "),
+        };
+        format!("{} (by {}): {reasons}", self.what, self.by)
+    }
+
+    /// The entry as printed, unescaped; `kind` when no heading says it.
+    fn lines(&self, kind: bool) -> Vec<String> {
+        let kind = match kind {
+            true => format!("{}: ", self.kind),
+            false => String::new(),
+        };
+        let by: Vec<String> = self
+            .history
+            .reported_by
+            .iter()
+            .map(CheckRef::name)
+            .collect();
+        let mut out = vec![format!(
+            "    {} {kind}{} [{}]",
+            self.history.reference,
+            pipeline::collapse_ws(&self.text()),
+            by.join(", ")
+        )];
+        if let Some(r) = &self.history.resolved {
+            out.push(format!(
+                "        resolved by {}: {}",
+                r.by_check.name(),
+                pipeline::collapse_ws(&r.reason)
+            ));
+        }
+        out
+    }
+}
+
+/// Replays the subject's checks, oldest first. A task's replay also applies what whole-design
+/// checks resolved of its entries. Only a `resolved` row closes an entry.
+fn history(conn: &Connection, subject: Subject) -> Result<Vec<Entry>> {
+    let (clause, args, head) = match subject {
+        Subject::Task(t) => (
+            "(c.task_id = ?1 AND c.scope = 'task') OR c.scope = 'design'",
+            vec![t],
+            t,
+        ),
+        Subject::Design { id, head, upto } => (
+            "c.design_id = ?1 AND c.scope = 'design' AND c.id <= ?2",
+            vec![id, upto],
+            head,
+        ),
+    };
+    type Row = (i64, String, String, String, String, i64);
+    let rows: Vec<Row> = conn
+        .prepare(&format!(
+            "SELECT c.task_id, c.scope, c.head_sha, c.body, c.submitted_at,
+                    (SELECT count(*) FROM design_check p
+                     WHERE p.task_id = c.task_id AND p.scope = c.scope AND p.id <= c.id)
+             FROM design_check c WHERE {clause} ORDER BY c.id"
+        ))?
+        .query_map(rusqlite::params_from_iter(args), |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out: Vec<Entry> = Vec::new();
+    for (task, scope, sha, body, at, number) in rows {
+        let Some(report) = serde_json::from_str::<Stored>(&body)?.report else {
+            continue;
+        };
+        let check = CheckRef {
+            whole: scope == "design",
+            task: format!("T-{task}"),
+            check: number,
+            head: sha,
+        };
+        let own = matches!(subject, Subject::Design { .. }) || !check.whole;
+        if own {
+            for (kind, notes) in [
+                ("deviation", &report.deviations),
+                ("choice", &report.choices),
+            ] {
+                for n in notes {
+                    let key = entry_key(kind, &n.what, &n.by);
+                    let i = out.iter().position(|e| e.key() == key).unwrap_or_else(|| {
+                        out.push(Entry {
+                            kind,
+                            what: n.what.trim().to_owned(),
+                            by: n.by.trim().to_owned(),
+                            reason: None,
+                            reasons: Vec::new(),
+                            history: History {
+                                reference: format!("T-{head}#{}", out.len() + 1),
+                                status: "standing",
+                                reported_by: Vec::new(),
+                                resolved: None,
+                            },
+                            at: at.clone(),
+                        });
+                        out.len() - 1
+                    });
+                    let e = &mut out[i];
+                    if let Some(r) = n.reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                        e.reason = Some(r.to_owned());
+                        if !e.reasons.iter().any(|x| same_text(x, r)) {
+                            e.reasons.push(r.to_owned());
+                        }
+                    }
+                    let by = &mut e.history.reported_by;
+                    if by.last().map(CheckRef::name) != Some(check.name()) {
+                        by.push(check.clone());
+                    }
+                    // Reported again, so it stands again.
+                    e.history.status = "standing";
+                    e.history.resolved = None;
+                }
+            }
+        }
+        for r in &report.resolved {
+            if let Some(e) = out
+                .iter_mut()
+                .find(|e| e.history.reference == r.note.trim())
+            {
+                e.history.status = "resolved";
+                e.history.resolved = Some(Resolution {
+                    by_check: check.clone(),
+                    reason: r.reason.trim().to_owned(),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The entries a check of `task` in `scope` may resolve.
+fn in_reach(conn: &Connection, task: i64, scope: &Scope) -> Result<Vec<Entry>> {
+    if scope.target.is_none() {
+        return history(conn, Subject::Task(task));
+    }
+    let mut out = history(
+        conn,
+        Subject::Design {
+            id: scope.design_id,
+            head: scope.head,
+            upto: i64::MAX,
+        },
+    )?;
+    for t in &scope.tasks {
+        out.extend(history(conn, Subject::Task(*t))?);
+    }
+    Ok(out)
+}
+
+fn standing_text(entries: &[Entry]) -> String {
+    entries
+        .iter()
+        .filter(|e| e.standing())
+        .map(|e| format!("{} {}: {}", e.history.reference, e.kind, e.text()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Refuses a `resolved` row that names no standing entry in reach.
+fn check_resolved(conn: &Connection, task: i64, scope: &Scope, r: &CheckReport) -> Result<()> {
+    if r.resolved.is_empty() {
+        return Ok(());
+    }
+    let reach = in_reach(conn, task, scope)?;
+    let listed: BTreeSet<EntryKey> = r
+        .deviations
+        .iter()
+        .map(|n| entry_key("deviation", &n.what, &n.by))
+        .chain(
+            r.choices
+                .iter()
+                .map(|n| entry_key("choice", &n.what, &n.by)),
+        )
+        .collect();
+    let mut seen = BTreeSet::new();
+    for row in &r.resolved {
+        let name = row.note.trim();
+        if !seen.insert(name) {
+            bail!("resolved: {name:?} is named twice");
+        }
+        if row.reason.trim().is_empty() || row.reason.chars().count() > MAX_REASON_CHARS {
+            bail!("resolved {name:?}: the reason needs 1 to {MAX_REASON_CHARS} characters");
+        }
+        let Some(e) = reach.iter().find(|e| e.history.reference == name) else {
+            let open: Vec<&str> = reach
+                .iter()
+                .filter(|e| e.standing())
+                .map(|e| e.history.reference.as_str())
+                .collect();
+            bail!(
+                "resolved: {name:?} is not an entry this check can resolve; name one of those \
+                 standing by its full reference: {}",
+                if open.is_empty() {
+                    "none".to_owned()
+                } else {
+                    open.join(", ")
+                }
+            );
+        };
+        if !e.standing() {
+            bail!("resolved: {name} is already resolved");
+        }
+        if listed.contains(&e.key()) {
+            bail!("resolved: {name} is also listed in this report; it stands or it is resolved");
+        }
+    }
+    Ok(())
+}
+
 // ---- refused commands ---------------------------------------------------------------------
 
 /// The text of every step a validator refused, on any plan revision of `tasks`.
@@ -531,7 +866,7 @@ pub(crate) fn start_checker(ctx: &mut Ctx, t: &TaskRow, agent: &str, ov: &Overri
                     target.head
                 );
             }
-            let blocks = design_blocks(&ctx.conn, &scope)?;
+            let blocks = design_blocks(&ctx.conn, t.id, &scope)?;
             let text = spec::render_whole_design_checker(&spec::DesignCheckerInfo {
                 task: &t.info(&worktree, rules.as_deref()),
                 head: &head,
@@ -692,6 +1027,12 @@ fn task_blocks(
     )?;
     block(
         &mut out,
+        STANDING_TITLE,
+        "STANDING",
+        &standing_text(&in_reach(conn, t.id, scope)?),
+    )?;
+    block(
+        &mut out,
         "Interrupts",
         "INTERRUPTS",
         &interrupts_text(conn, &scope.tasks)?,
@@ -711,7 +1052,19 @@ fn task_blocks(
     Ok(out)
 }
 
-fn design_blocks(conn: &Connection, scope: &Scope) -> Result<String> {
+const STANDING_TITLE: &str = "Deviations and choices earlier checks recorded, still standing";
+
+/// Each rule under its number, as the checker reports it.
+fn rules_text(rules: &[String]) -> String {
+    rules
+        .iter()
+        .enumerate()
+        .map(|(i, r)| format!("{}. {}", i + 1, r.replace('\n', "\n   ")))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn design_blocks(conn: &Connection, task: i64, scope: &Scope) -> Result<String> {
     let mut out = String::new();
     let body: String = conn.query_row(
         "SELECT doc.body FROM design x JOIN doc ON doc.id = x.doc_id WHERE x.id = ?1",
@@ -725,6 +1078,12 @@ fn design_blocks(conn: &Connection, scope: &Scope) -> Result<String> {
         "ITEMS",
         &items_text(&scope.items),
     )?;
+    block(
+        &mut out,
+        "The \"must not change\" rules to judge",
+        "RULES",
+        &rules_text(&scope.rules),
+    )?;
     let mut tasks = String::new();
     for task in &scope.tasks {
         let t = load_task(conn, *task)?;
@@ -736,6 +1095,12 @@ fn design_blocks(conn: &Connection, scope: &Scope) -> Result<String> {
         }
     }
     block(&mut out, "The tasks and their own checks", "TASKS", &tasks)?;
+    block(
+        &mut out,
+        STANDING_TITLE,
+        "STANDING",
+        &standing_text(&in_reach(conn, task, scope)?),
+    )?;
     block(
         &mut out,
         "Interrupts",
@@ -986,41 +1351,62 @@ fn quote_matches(line: &str, quote: &str) -> bool {
         && (line == quote || (quote.chars().count() >= MIN_QUOTE_CHARS && line.contains(quote)))
 }
 
-/// Whether one piece of evidence of item `n` holds; `Ok(true)` when it can carry a `met` row.
+/// The row one piece of evidence supports.
+struct Claim {
+    /// The item, or `None` for a rule, which may cite any item's rerun.
+    item: Option<i64>,
+    number: i64,
+    /// `met` or `kept`.
+    holds: bool,
+}
+
+impl Claim {
+    fn label(&self) -> String {
+        let kind = if self.item.is_some() { "item" } else { "rule" };
+        format!("{kind} {}", self.number)
+    }
+}
+
+/// Whether one piece of evidence holds; `Ok(true)` when it can carry a `met` or `kept` row.
 fn check_evidence(
     conn: &Connection,
     c: &Checker,
     worktree: &str,
     tasks: &[i64],
-    n: i64,
-    status: RowStatus,
+    claim: &Claim,
     e: &Evidence,
 ) -> Result<bool> {
+    let n = claim.label();
     Ok(match e {
         Evidence::Rerun { id } => {
             let (exit, timed_out): (Option<i64>, bool) = conn
                 .query_row(
                     "SELECT exit_status, timed_out FROM check_rerun
-                     WHERE id = ?1 AND attempt_id = ?2 AND n = ?3 AND sha = ?4",
-                    params![id, c.attempt_id, n, c.head_sha],
+                     WHERE id = ?1 AND attempt_id = ?2 AND (?3 IS NULL OR n = ?3) AND sha = ?4",
+                    params![id, c.attempt_id, claim.item, c.head_sha],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?
-                .with_context(|| {
-                    format!("item {n}: rerun {id} is not a rerun of yours for this item")
+                .with_context(|| match claim.item {
+                    Some(_) => format!("{n}: rerun {id} is not a rerun of yours for this item"),
+                    None => format!("{n}: rerun {id} is not a rerun of yours"),
                 })?;
             let passed = exit == Some(0) && !timed_out;
-            if !passed && status == RowStatus::Met {
-                bail!("item {n}: rerun {id} did not exit 0, so it does not show the item met");
+            if !passed && claim.holds {
+                let shows = match claim.item {
+                    Some(_) => "the item met",
+                    None => "the rule kept",
+                };
+                bail!("{n}: rerun {id} did not exit 0, so it does not show {shows}");
             }
             passed
         }
         Evidence::Line { path, line, quote } => {
             let text = tracked_line(worktree, &c.head_sha, path, *line)
-                .map_err(|e| anyhow::anyhow!("item {n}: {e:#}"))?;
+                .map_err(|e| anyhow::anyhow!("{n}: {e:#}"))?;
             if !quote_matches(&text, quote) {
                 bail!(
-                    "item {n}: {path}:{line} does not hold that quote (give the whole line, or \
+                    "{n}: {path}:{line} does not hold that quote (give the whole line, or \
                      at least {MIN_QUOTE_CHARS} characters of it)"
                 );
             }
@@ -1035,13 +1421,13 @@ fn check_evidence(
                 .flatten()
                 .any(|i| i.id == *id && i.answer.is_some());
             if !answered {
-                bail!("item {n}: I-{id} is not an answered interrupt of the task under check");
+                bail!("{n}: I-{id} is not an answered interrupt of the task under check");
             }
             false
         }
         Evidence::Observation { text } => {
             if text.trim().is_empty() || text.chars().count() > MAX_REASON_CHARS {
-                bail!("item {n}: an observation needs 1 to {MAX_REASON_CHARS} characters of text");
+                bail!("{n}: an observation needs 1 to {MAX_REASON_CHARS} characters of text");
             }
             false
         }
@@ -1076,9 +1462,14 @@ fn check_rows(
         if row.evidence.is_empty() || row.evidence.len() > MAX_EVIDENCE {
             bail!("item {n}: give 1 to {MAX_EVIDENCE} pieces of evidence");
         }
+        let claim = Claim {
+            item: Some(n),
+            number: n,
+            holds: row.status == RowStatus::Met,
+        };
         let mut checked = false;
         for e in &row.evidence {
-            checked |= check_evidence(conn, c, worktree, &scope.tasks, n, row.status, e)?;
+            checked |= check_evidence(conn, c, worktree, &scope.tasks, &claim, e)?;
         }
         if row.status == RowStatus::Met && !checked {
             bail!(
@@ -1119,7 +1510,85 @@ fn check_rows(
             bail!("each entry of {what} needs `what` and `by`");
         }
     }
+    check_rules(conn, c, worktree, scope, r)?;
+    check_resolved(conn, c.task_id, scope, r)?;
     Ok(left)
+}
+
+/// Refuses a whole-design report that does not judge every rule exactly once.
+fn check_rules(
+    conn: &Connection,
+    c: &Checker,
+    worktree: &str,
+    scope: &Scope,
+    r: &CheckReport,
+) -> Result<()> {
+    if scope.target.is_none() {
+        if r.rules.is_some() {
+            bail!("a task check takes no `rules`; only a whole-design check judges them");
+        }
+        return Ok(());
+    }
+    let rows = r.rules.as_deref().unwrap_or_default();
+    let all = 1..=scope.rules.len() as i64;
+    let mut seen = BTreeSet::new();
+    let mut wrong = Vec::new();
+    for row in rows {
+        if !all.contains(&row.rule) {
+            wrong.push(format!("there is no rule {}", row.rule));
+        } else if !seen.insert(row.rule) {
+            wrong.push(format!("rule {} has two rows", row.rule));
+        }
+    }
+    let missing: Vec<String> = all
+        .clone()
+        .filter(|n| !seen.contains(n))
+        .map(|n| n.to_string())
+        .collect();
+    if !missing.is_empty() {
+        wrong.push(format!("no row for rule(s) {}", missing.join(", ")));
+    }
+    if !wrong.is_empty() {
+        outln!(
+            "{}",
+            spec::untrusted(
+                "The \"must not change\" rules",
+                "RULES",
+                &escape(&rules_text(&scope.rules)),
+            )?
+        );
+        bail!(
+            "{}; give one `rules` row for each rule numbered above: {{\"rule\":1,\"status\":\
+             \"kept|broken\",\"reason\":\"...\",\"evidence\":[...]}}",
+            wrong.join("; ")
+        );
+    }
+    for row in rows {
+        let n = row.rule;
+        if row.reason.trim().is_empty() || row.reason.chars().count() > MAX_REASON_CHARS {
+            bail!("rule {n}: the reason needs 1 to {MAX_REASON_CHARS} characters");
+        }
+        if row.evidence.is_empty() || row.evidence.len() > MAX_EVIDENCE {
+            bail!("rule {n}: give 1 to {MAX_EVIDENCE} pieces of evidence");
+        }
+        let claim = Claim {
+            item: None,
+            number: n,
+            holds: row.status == RuleStatus::Kept,
+        };
+        let mut carried = false;
+        for e in &row.evidence {
+            carried |= check_evidence(conn, c, worktree, &scope.tasks, &claim, e)?;
+            carried |= matches!(e, Evidence::Observation { .. });
+        }
+        if claim.holds && !carried {
+            bail!(
+                "rule {n}: a kept row needs a rerun that exited 0, a line of a tracked file or \
+                 an observation"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// `sr check submit`.
@@ -1183,18 +1652,26 @@ pub fn submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
         .map(|r| r.item)
         .chain(scope.uncovered.iter().map(|(n, _)| *n))
         .collect();
-    let result = if unmet.is_empty() { "met" } else { "unmet" };
-    let summary = if unmet.is_empty() {
+    let broken: Vec<i64> = report
+        .rules
+        .iter()
+        .flatten()
+        .filter(|r| r.status == RuleStatus::Broken)
+        .map(|r| r.rule)
+        .collect();
+    let list = |n: &[i64]| n.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+    let mut wrong = Vec::new();
+    if !unmet.is_empty() {
+        wrong.push(format!("item(s) {}", list(&unmet)));
+    }
+    if !broken.is_empty() {
+        wrong.push(format!("rule(s) {} broken", list(&broken)));
+    }
+    let result = if wrong.is_empty() { "met" } else { "unmet" };
+    let summary = if wrong.is_empty() {
         format!("met: {} item(s)", report.items.len())
     } else {
-        format!(
-            "unmet: item(s) {}",
-            unmet
-                .iter()
-                .map(i64::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
+        format!("unmet: {}", wrong.join("; "))
     };
     let kind = if scope.target.is_some() {
         "design"
@@ -1204,11 +1681,14 @@ pub fn submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
     let body = serde_json::to_string(&Stored {
         report: Some(report.clone()),
         outside_plan,
+        rules: scope.rules.clone(),
     })?;
     let tx = ctx
         .conn
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
     running_checker(&tx, dispatch)?;
+    // Again under the write lock: another check may have resolved an entry meanwhile.
+    check_resolved(&tx, c.task_id, &scope, &report)?;
     // Again under the write lock: the task taking a part may have passed meanwhile.
     for (n, to) in &left {
         if let Some((_, text)) = scope.items.iter().find(|(i, _)| i == n) {
@@ -1579,6 +2059,73 @@ impl Recorded {
         Ok(out)
     }
 
+    fn is_whole(&self, conn: &Connection) -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT kind = 'check' FROM task WHERE id = ?1",
+            params![self.task_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The deviations and choices up to this check, standing or resolved.
+    fn entries(&self, conn: &Connection) -> Result<Vec<Entry>> {
+        if !self.is_whole(conn)? {
+            return history(conn, Subject::Task(self.task_id));
+        }
+        let head = conn.query_row(
+            "SELECT task_id FROM design WHERE id = ?1",
+            params![self.design_id],
+            |r| r.get(0),
+        )?;
+        history(
+            conn,
+            Subject::Design {
+                id: self.design_id,
+                head,
+                upto: self.id,
+            },
+        )
+    }
+
+    /// From sr's own records, so a whole-design checker cannot leave them out: what stands of
+    /// its tasks' entries, then what a whole-design check resolved.
+    fn task_entries(&self, conn: &Connection) -> Result<Vec<Entry>> {
+        if !self.is_whole(conn)? {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for t in self.target(conn)?.tasks {
+            out.extend(history(conn, Subject::Task(t))?);
+        }
+        out.retain(|e| e.history.resolved.as_ref().is_none_or(|r| r.by_check.whole));
+        out.sort_by_key(|e| !e.standing());
+        Ok(out)
+    }
+
+    fn rule_rows(&self) -> Option<Vec<RuleView>> {
+        let mut rows: Vec<RuleView> = self
+            .body
+            .report
+            .as_ref()?
+            .rules
+            .as_ref()?
+            .iter()
+            .map(|r| RuleView {
+                rule: r.rule,
+                text: usize::try_from(r.rule - 1)
+                    .ok()
+                    .and_then(|i| self.body.rules.get(i))
+                    .cloned()
+                    .unwrap_or_default(),
+                status: r.status,
+                reason: r.reason.clone(),
+                evidence: r.evidence.clone(),
+            })
+            .collect();
+        rows.sort_by_key(|r| r.rule);
+        Some(rows)
+    }
+
     /// The short report, unescaped: rows, then deviations, choices, sr's records and files.
     pub(crate) fn lines(&self, conn: &Connection) -> Result<Vec<String>> {
         let mut out = vec![format!(
@@ -1587,19 +2134,56 @@ impl Recorded {
             flow::short(&self.head_sha)
         )];
         out.extend(self.item_lines(conn, false)?);
-        if let Some(r) = &self.body.report {
-            for (title, notes) in [("deviations", &r.deviations), ("choices", &r.choices)] {
-                if !notes.is_empty() {
-                    out.push(format!("{title}:"));
-                    out.extend(notes.iter().map(|n| format!("    {}", n.line())));
+        let whole = self.is_whole(conn)?;
+        match self.rule_rows() {
+            Some(rows) => {
+                for r in rows {
+                    out.push(format!(
+                        "rule {} {}: {}",
+                        r.rule,
+                        r.status.as_str(),
+                        pipeline::collapse_ws(&r.reason)
+                    ));
+                    out.push(format!("    the rule: {}", pipeline::collapse_ws(&r.text)));
+                    for e in &r.evidence {
+                        out.push(format!("    {}", self.evidence_line(conn, e)?));
+                    }
                 }
             }
+            None if whole => out.push(
+                "\"must not change\" rules: not reported one by one (checked before sr asked for \
+                 them)"
+                    .to_owned(),
+            ),
+            None => {}
         }
-        let tasks = match conn.query_row(
-            "SELECT kind = 'check' FROM task WHERE id = ?1",
-            params![self.task_id],
-            |r| r.get::<_, bool>(0),
-        )? {
+        let entries = self.entries(conn)?;
+        for (title, kind) in [("deviations", "deviation"), ("choices", "choice")] {
+            let lines: Vec<String> = entries
+                .iter()
+                .filter(|e| e.kind == kind && e.standing())
+                .flat_map(|e| e.lines(false))
+                .collect();
+            if !lines.is_empty() {
+                out.push(format!("{title}:"));
+                out.extend(lines);
+            }
+        }
+        if entries.iter().any(|e| !e.standing()) {
+            out.push("resolved:".to_owned());
+            out.extend(
+                entries
+                    .iter()
+                    .filter(|e| !e.standing())
+                    .flat_map(|e| e.lines(true)),
+            );
+        }
+        let members = self.task_entries(conn)?;
+        if !members.is_empty() {
+            out.push("its tasks' deviations and choices:".to_owned());
+            out.extend(members.iter().flat_map(|e| e.lines(true)));
+        }
+        let tasks = match whole {
             true => self.target(conn)?.tasks,
             false => vec![self.task_id],
         };
@@ -1622,7 +2206,7 @@ impl Recorded {
 
     /// The unmet rows as `(shown, compared)` pairs, for a round's items.
     pub(crate) fn unmet_items(&self, conn: &Connection) -> Result<Vec<(String, String)>> {
-        Ok(self
+        let items = self
             .items(conn)?
             .into_iter()
             .filter(|i| i.status != "met")
@@ -1631,8 +2215,24 @@ impl Recorded {
                     format!("Item {} not met: {}", i.n, i.reason),
                     i.reason.clone(),
                 )
-            })
-            .collect())
+            });
+        let rules = self
+            .rule_rows()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.status == RuleStatus::Broken)
+            .map(|r| {
+                (
+                    format!(
+                        "Rule {} broken (\"{}\"): {}",
+                        r.rule,
+                        pipeline::collapse_ws(&r.text),
+                        r.reason.trim()
+                    ),
+                    r.reason.clone(),
+                )
+            });
+        Ok(items.chain(rules).collect())
     }
 }
 
@@ -1665,31 +2265,25 @@ fn records(conn: &Connection, tasks: &[i64]) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// The deviations and choices of the task's newest check, for the `decided` list.
+/// The deviations and choices of all the task's checks, for the `decided` list.
 pub(crate) fn noted(conn: &Connection, task: i64) -> Result<Vec<Decided>> {
-    let Some(c) = latest(conn, task, "task")?.or(latest(conn, task, "design")?) else {
-        return Ok(Vec::new());
+    let entries = if latest(conn, task, "task")?.is_some() {
+        history(conn, Subject::Task(task))?
+    } else if let Some(c) = latest(conn, task, "design")? {
+        c.entries(conn)?
+    } else {
+        Vec::new()
     };
-    let Some(r) = &c.body.report else {
-        return Ok(Vec::new());
-    };
-    let at: String = conn.query_row(
-        "SELECT submitted_at FROM design_check WHERE id = ?1",
-        params![c.id],
-        |r| r.get(0),
-    )?;
-    Ok([("deviation", &r.deviations), ("choice", &r.choices)]
+    Ok(entries
         .into_iter()
-        .flat_map(|(kind, notes)| {
-            let at = &at;
-            notes.iter().map(move |n| Decided {
-                kind,
-                at: at.clone(),
-                by: n.by.clone(),
-                text: n.line(),
-                answer: None,
-                answered_by: None,
-            })
+        .map(|e| Decided {
+            kind: e.kind,
+            text: e.text(),
+            at: e.at,
+            by: e.by,
+            answer: None,
+            answered_by: None,
+            history: Some(e.history),
         })
         .collect())
 }
@@ -1717,6 +2311,15 @@ pub(crate) fn recorded_for(conn: &Connection, id: i64) -> Result<Option<Recorded
     })
 }
 
+#[derive(Serialize)]
+pub(crate) struct RuleView {
+    rule: i64,
+    text: String,
+    status: RuleStatus,
+    reason: String,
+    evidence: Vec<Evidence>,
+}
+
 /// One recorded check, as `--json` prints it.
 #[derive(Serialize)]
 pub(crate) struct View {
@@ -1724,8 +2327,13 @@ pub(crate) struct View {
     result: &'static str,
     head: String,
     items: Vec<ItemRow>,
-    deviations: Vec<Note>,
-    choices: Vec<Note>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rules: Option<Vec<RuleView>>,
+    deviations: Vec<Entry>,
+    choices: Vec<Entry>,
+    /// A whole-design check's: its tasks' entries, from their own checks.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    task_entries: Vec<Entry>,
     records: Vec<String>,
     outside_plan: Vec<String>,
 }
@@ -1736,16 +2344,19 @@ impl Recorded {
             Ok(t) => t.tasks,
             Err(_) => vec![self.task_id],
         };
-        let report = self.body.report.clone();
-        let (deviations, choices) =
-            report.map_or_else(Default::default, |r| (r.deviations, r.choices));
+        let (deviations, choices) = self
+            .entries(conn)?
+            .into_iter()
+            .partition(|e| e.kind == "deviation");
         Ok(View {
             task: format!("T-{}", self.task_id),
             result: if self.met { "met" } else { "unmet" },
             head: self.head_sha.clone(),
             items: self.items(conn)?,
+            rules: self.rule_rows(),
             deviations,
             choices,
+            task_entries: self.task_entries(conn)?,
             records: records(conn, &tasks)?,
             outside_plan: self.body.outside_plan.clone(),
         })

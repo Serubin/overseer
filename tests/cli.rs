@@ -24537,6 +24537,17 @@ fn report_of(rows: &[Value]) -> String {
     json!({ "items": rows }).to_string()
 }
 
+/// A rule row resting on an observation.
+fn rule_row(rule: i64, status: &str, reason: &str) -> Value {
+    json!({"rule": rule, "status": status, "reason": reason,
+        "evidence": [{"kind": "observation", "text": "read the code"}]})
+}
+
+/// A whole-design report; `DESIGN_MD` has one "must not change" rule.
+fn whole_report(rows: &[Value]) -> String {
+    json!({"items": rows, "rules": [rule_row(1, "kept", "pushes still ask")]}).to_string()
+}
+
 fn wt_named(env: &Env, task: &str) -> PathBuf {
     env.repo.join(".claude/worktrees").join(task.to_lowercase())
 }
@@ -24670,7 +24681,7 @@ fn start_design_check(env: &Env, p: &mut Pipe) -> (String, String) {
 /// Runs a whole-design check that reports `rows`; returns the check task.
 fn design_check_of(env: &Env, p: &mut Pipe, rows: &[Value]) -> String {
     let (check, d) = start_design_check(env, p);
-    ok(&p.submit("check", &d, &report_of(rows)));
+    ok(&p.submit("check", &d, &whole_report(rows)));
     p.done(&d, "succeeded", false);
     check
 }
@@ -25207,7 +25218,7 @@ fn whole_design_check_runs_on_one_assembled_stack() {
     for want in ["this checks a whole design", "sr check submit --dispatch"] {
         assert!(text.contains(want), "{want}\n{text}");
     }
-    ok(&p.submit("check", &d, &report_of(&all_met("T-3.rs"))));
+    ok(&p.submit("check", &d, &whole_report(&all_met("T-3.rs"))));
     assert!(design_shown(&env).contains("design check: met"));
     p.done(&d, "succeeded", false);
     let hint = format!("`sr task cleanup {check}`");
@@ -25500,6 +25511,361 @@ fn whole_design_check_is_refused_from_a_worker() {
         let e = refused(&env.sr_in(&env.repo, args, &[("SR_TASK", "T-2")]));
         assert!(e.contains("refusing"), "{e}");
     }
+}
+
+// ---- every check's entries, and the "must not change" rules (D-41) ------------------------
+
+fn note(what: &str, reason: &str) -> Value {
+    json!({"what": what, "by": "builder", "reason": reason})
+}
+
+/// A task report with one item row and the given entries.
+fn noted_report(row: Value, deviations: &[Value], choices: &[Value]) -> String {
+    json!({"items": [row], "deviations": deviations, "choices": choices}).to_string()
+}
+
+/// After a failed check: rebuilds T-1 and returns the next checker's dispatch.
+fn next_check(env: &Env, p: &mut Pipe, failed: &str, file: &str) -> String {
+    p.done(failed, "succeeded", false);
+    let b = advance_worker(env, p, "term_b");
+    p.commit(file);
+    p.done(&b, "succeeded", true);
+    let r = advance_worker(env, p, "term_r");
+    ok(&p.submit("review", &r, CLEAN));
+    p.done(&r, "succeeded", false);
+    let v = advance_worker(env, p, "term_v");
+    ok(&p.submit("validate", &v, PASS));
+    p.done(&v, "succeeded", false);
+    advance_worker(env, p, "term_c")
+}
+
+/// The deviations and choices `sr task show --json` lists as decided.
+fn decided_entries(env: &Env, task: &str) -> Vec<Value> {
+    env.task(task)["decided"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["kind"] == "deviation" || d["kind"] == "choice")
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn task_show_keeps_deviations_of_every_check() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let d = at_task_check(&env, &mut p);
+    let first = noted_report(
+        unmet_row(1, "UNMET"),
+        &[note("DEV-ONE", "WHY-ONE")],
+        &[note("CHOICE-ONE", "WHY-TWO")],
+    );
+    ok(&p.submit("check", &d, &first));
+    let d = next_check(&env, &mut p, &d, "two.rs");
+    let second = noted_report(
+        met_row(1, "one.rs"),
+        &[note("DEV-TWO", "WHY-THREE")],
+        &[note("CHOICE-TWO", "WHY-FOUR")],
+    );
+    ok(&p.submit("check", &d, &second));
+    p.done(&d, "succeeded", false);
+    let entries = [
+        "T-1#1 DEV-ONE (by builder): WHY-ONE [T-1 check 1]",
+        "T-1#2 CHOICE-ONE (by builder): WHY-TWO [T-1 check 1]",
+        "T-1#3 DEV-TWO (by builder): WHY-THREE [T-1 check 2]",
+        "T-1#4 CHOICE-TWO (by builder): WHY-FOUR [T-1 check 2]",
+    ];
+    for out in [
+        env.sr(&["task", "show", "T-1"]),
+        env.sr(&["check", "show", "T-1"]),
+        env.sr(&["task", "advance", "T-1"]),
+    ] {
+        for want in entries {
+            assert_eq!(out.matches(want).count(), 1, "{want}: {out}");
+        }
+    }
+    let decided = decided_entries(&env, "T-1");
+    assert_eq!(decided.len(), 4, "{decided:?}");
+    assert_eq!(decided[0]["reference"], "T-1#1");
+    assert_eq!(decided[0]["by"], "builder");
+    assert_eq!(decided[0]["status"], "standing");
+    assert_eq!(decided[0]["reported_by"][0]["check"], 1);
+    assert_eq!(decided[0]["resolved"], Value::Null);
+    let shown = env.task("T-1");
+    let check = &shown["design_check"];
+    assert_eq!(check["deviations"].as_array().unwrap().len(), 2, "{check}");
+    assert_eq!(check["choices"].as_array().unwrap().len(), 2, "{check}");
+    assert_eq!(check["deviations"][0]["what"], "DEV-ONE");
+    assert_eq!(check["deviations"][0]["reason"], "WHY-ONE");
+}
+
+#[test]
+fn task_check_lists_a_repeated_deviation_once() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let d = at_task_check(&env, &mut p);
+    let first = noted_report(unmet_row(1, "UNMET"), &[note("DEV ONE", "WHY-ONE")], &[]);
+    ok(&p.submit("check", &d, &first));
+    let d = next_check(&env, &mut p, &d, "two.rs");
+    let second = noted_report(
+        met_row(1, "one.rs"),
+        &[
+            note("DEV \n ONE ", "WHY-TWO\ndeviations:"),
+            note("DEV ONE", "WHY-ONE"),
+        ],
+        &[],
+    );
+    ok(&p.submit("check", &d, &second));
+    p.done(&d, "succeeded", false);
+    let out = env.sr(&["check", "show", "T-1"]);
+    let want =
+        "T-1#1 DEV ONE (by builder): WHY-ONE; WHY-TWO deviations: [T-1 check 1, T-1 check 2]";
+    assert!(out.contains(want), "{out}");
+    assert!(!out.contains("T-1#2"), "{out}");
+    let decided = decided_entries(&env, "T-1");
+    assert_eq!(decided.len(), 1, "{decided:?}");
+    assert_eq!(decided[0]["reported_by"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn task_check_marks_a_resolved_deviation() {
+    let env = setup(true);
+    env.sr(&["config", "set", "pipeline.max_failed_rounds", "10"]);
+    let mut p = Pipe::new(&env, "T-1");
+    let d = at_task_check(&env, &mut p);
+    let first = noted_report(unmet_row(1, "UNMET"), &[note("DEV-ONE", "WHY-ONE")], &[]);
+    ok(&p.submit("check", &d, &first));
+    let d = next_check(&env, &mut p, &d, "two.rs");
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(spec.contains("<<<SR-STANDING-"), "{spec}");
+    assert!(
+        spec.contains("T-1#1 deviation: DEV-ONE (by builder): WHY-ONE"),
+        "{spec}"
+    );
+    let resolving = |notes: &[&str], deviations: &[Value]| {
+        let resolved: Vec<Value> = notes
+            .iter()
+            .map(|n| json!({"note": n, "reason": "FIXED-WHY"}))
+            .collect();
+        json!({"items": [unmet_row(1, "STILL")], "deviations": deviations, "resolved": resolved})
+            .to_string()
+    };
+    for (report, want) in [
+        (resolving(&["T-1#9"], &[]), "is not an entry"),
+        (resolving(&["1"], &[]), "is not an entry"),
+        (resolving(&["T-1#1", "T-1#1"], &[]), "named twice"),
+        (
+            resolving(&["T-1#1"], &[note("DEV-ONE", "still")]),
+            "also listed",
+        ),
+    ] {
+        let e = refused(&p.submit("check", &d, &report));
+        assert!(e.contains(want), "{want}: {e}");
+    }
+    let blank = json!({"items": [unmet_row(1, "STILL")],
+        "resolved": [{"note": "T-1#1", "reason": " "}]});
+    let e = refused(&p.submit("check", &d, &blank.to_string()));
+    assert!(e.contains("the reason needs"), "{e}");
+    ok(&p.submit("check", &d, &resolving(&["T-1#1"], &[])));
+    let out = env.sr(&["task", "show", "T-1"]);
+    assert!(
+        out.contains(
+            "resolved:\n    T-1#1 deviation: DEV-ONE (by builder): WHY-ONE [T-1 check 1]\n        \
+             resolved by T-1 check 2: FIXED-WHY"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("deviations:"), "{out}");
+    let decided = decided_entries(&env, "T-1");
+    assert_eq!(decided[0]["status"], "resolved");
+    assert_eq!(decided[0]["resolved"]["check"], 2);
+    assert_eq!(decided[0]["resolved"]["reason"], "FIXED-WHY");
+
+    let d = next_check(&env, &mut p, &d, "three.rs");
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(!spec.contains("<<<SR-STANDING-"), "{spec}");
+    let e = refused(&p.submit("check", &d, &resolving(&["T-1#1"], &[])));
+    assert!(e.contains("already resolved"), "{e}");
+    let again = noted_report(met_row(1, "one.rs"), &[note("DEV-ONE", "BACK")], &[]);
+    ok(&p.submit("check", &d, &again));
+    let decided = decided_entries(&env, "T-1");
+    assert_eq!(decided.len(), 1, "{decided:?}");
+    assert_eq!(decided[0]["status"], "standing");
+    assert_eq!(decided[0]["reported_by"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn task_check_refuses_rules() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let d = at_task_check(&env, &mut p);
+    let e = refused(&p.submit("check", &d, &whole_report(&[met_row(1, "one.rs")])));
+    assert!(e.contains("takes no `rules`"), "{e}");
+}
+
+#[test]
+fn whole_design_check_broken_rule_holds_the_push() {
+    let env = setup(true);
+    install_gh_stack(&env);
+    let mut p = stacked_design(&env);
+    let (_, sha) = pushed_sha(&env);
+    let (check, d) = start_design_check(&env, &mut p);
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(spec.contains("<<<SR-RULES-"), "{spec}");
+    assert!(spec.contains("1. Pushes still need the user."), "{spec}");
+    let report = json!({"items": all_met("T-2.rs"),
+        "rules": [rule_row(1, "broken", "BROKEN-REASON")]});
+    ok(&p.submit("check", &d, &report.to_string()));
+    p.done(&d, "succeeded", false);
+    let shown = design_shown(&env);
+    assert!(shown.contains("design check: open"), "{shown}");
+    assert!(
+        shown.contains("Rule 1 broken (\"Pushes still need the user.\"): BROKEN-REASON"),
+        "{shown}"
+    );
+    let (plan, _) = pushed_sha(&env);
+    assert!(plan.contains("rule 1 broken: BROKEN-REASON"), "{plan}");
+    let e = refused(&push_with(&env, &sha));
+    assert!(e.contains("completes design T-1"), "{e}");
+    assert!(!env.origin_has("sr/stack/s1-s/1-t-2"));
+    let view: Value = serde_json::from_str(&env.sr(&["check", "show", &check, "--json"])).unwrap();
+    assert_eq!(view["result"], "unmet");
+    assert_eq!(view["rules"][0]["status"], "broken");
+    assert_eq!(view["rules"][0]["text"], "Pushes still need the user.");
+}
+
+#[test]
+fn whole_design_check_refuses_a_missing_rule() {
+    let env = setup(true);
+    let mut p = stacked_design(&env);
+    let (_, d) = start_design_check(&env, &mut p);
+    let items = all_met("T-2.rs");
+    let with = |rules: Value| json!({"items": items, "rules": rules}).to_string();
+    let kept = rule_row(1, "kept", "why");
+    let failed = ok(&exec_check(&p, &d, "2", &["false"]));
+    assert!(failed.contains("rerun 1: item 2"), "{failed}");
+    let cites = |evidence: Value| {
+        with(json!([{"rule": 1, "status": "kept", "reason": "r", "evidence": evidence}]))
+    };
+    for (report, want) in [
+        (report_of(&items), "no row for rule(s) 1"),
+        (with(json!([])), "no row for rule(s) 1"),
+        (with(json!([kept, kept])), "rule 1 has two rows"),
+        (
+            with(json!([kept, rule_row(2, "kept", "why")])),
+            "there is no rule 2",
+        ),
+    ] {
+        let out = p.submit("check", &d, &report);
+        let e = refused(&out);
+        assert!(e.contains(want), "{want}: {e}");
+        let printed = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            printed.contains("1. Pushes still need the user."),
+            "{printed}"
+        );
+    }
+    for (report, want) in [
+        (cites(json!([])), "rule 1: give 1 to"),
+        (
+            cites(json!([{"kind": "rerun", "id": 1}])),
+            "does not show the rule kept",
+        ),
+        (
+            cites(json!([{"kind": "line", "path": "T-2.rs", "line": 1, "quote": "not there"}])),
+            "does not hold that quote",
+        ),
+    ] {
+        let e = refused(&p.submit("check", &d, &report));
+        assert!(e.contains(want), "{want}: {e}");
+    }
+    assert!(design_shown(&env).contains("design check: checking"));
+    let ran = ok(&exec_check(&p, &d, "3", &["true"]));
+    assert!(ran.contains("rerun 2: item 3"), "{ran}");
+    ok(&p.submit("check", &d, &cites(json!([{"kind": "rerun", "id": 2}]))));
+    assert!(design_shown(&env).contains("design check: met"));
+}
+
+#[test]
+fn design_check_reads_reports_stored_before_rules() {
+    let env = setup(true);
+    let mut p = stacked_design(&env);
+    let check = design_check_of(&env, &mut p, &all_met("T-2.rs"));
+    let old = json!({"report": {"items": all_met("T-2.rs"),
+        "deviations": [note("OLD-DEV", "OLD-WHY")], "choices": []}, "outside_plan": []});
+    let db = db(&env);
+    db.execute_batch("DROP TRIGGER design_check_no_update")
+        .unwrap();
+    db.execute(
+        "UPDATE design_check SET body = ?1 WHERE scope = 'design'",
+        [old.to_string()],
+    )
+    .unwrap();
+    drop(db);
+    assert!(design_shown(&env).contains("design check: met"));
+    let out = env.sr(&["check", "show", &check]);
+    for want in [
+        "design check: met",
+        "T-1#1 OLD-DEV (by builder): OLD-WHY",
+        "rules: not reported one by one",
+    ] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+    let view: Value = serde_json::from_str(&env.sr(&["check", "show", &check, "--json"])).unwrap();
+    assert_eq!(view["deviations"][0]["what"], "OLD-DEV");
+    assert_eq!(view.get("rules"), None);
+}
+
+#[test]
+fn whole_design_check_resolves_a_members_deviation() {
+    let env = setup(true);
+    design_with(&env, &["1", "2,3"]);
+    give_gate(&env);
+    env.sr(&["stack", "add", "s", "T-2", "T-3"]);
+    let mut p = Pipe::new(&env, "T-2");
+    for (task, items, what) in [("T-2", &[1][..], "DEV-T2"), ("T-3", &[2, 3][..], "DEV-T3")] {
+        through_gate(&env, &mut p, task);
+        p.wt = wt_named(&env, task);
+        let c = advance_task(&env, &mut p, task, &format!("term_c{task}"));
+        let rows: Vec<Value> = items
+            .iter()
+            .map(|n| met_row(*n, &format!("{task}.rs")))
+            .collect();
+        let report = json!({"items": rows, "deviations": [note(what, "why")]});
+        ok(&p.submit("check", &c, &report.to_string()));
+        p.done(&c, "succeeded", false);
+    }
+    assemble_and_gate(&env, &mut p, "T-4");
+    let (check, d) = start_design_check(&env, &mut p);
+    let spec = spec_of(&env, starts(&env).len());
+    for want in [
+        "T-2#1 deviation: DEV-T2 (by builder): why",
+        "T-3#1 deviation: DEV-T3 (by builder): why",
+    ] {
+        assert!(spec.contains(want), "{want}: {spec}");
+    }
+    let resolving = |name: &str| {
+        json!({"items": all_met("T-2.rs"), "rules": [rule_row(1, "kept", "why")],
+            "resolved": [{"note": name, "reason": "T-3 FIXED IT"}]})
+        .to_string()
+    };
+    let e = refused(&p.submit("check", &d, &resolving("1")));
+    assert!(e.contains("is not an entry"), "{e}");
+    ok(&p.submit("check", &d, &resolving("T-2#1")));
+    p.done(&d, "succeeded", false);
+    let resolved = format!("resolved by {check} check 1: T-3 FIXED IT");
+    let (plan, _) = pushed_sha(&env);
+    assert_eq!(plan.matches(&resolved).count(), 1, "{plan}");
+    let (standing, closed) = (plan.find("T-3#1").unwrap(), plan.find("T-2#1").unwrap());
+    assert!(standing < closed, "standing entries come first: {plan}");
+    let shown = env.sr(&["task", "show", "T-2"]);
+    assert!(shown.contains("resolved:"), "{shown}");
+    assert!(shown.contains(&resolved), "{shown}");
+    assert_eq!(decided_entries(&env, "T-2")[0]["status"], "resolved");
+    assert_eq!(decided_entries(&env, "T-3")[0]["status"], "standing");
+    let view: Value = serde_json::from_str(&env.sr(&["check", "show", &check, "--json"])).unwrap();
+    assert_eq!(view["task_entries"][0]["reference"], "T-3#1");
+    assert_eq!(view["task_entries"][1]["status"], "resolved");
 }
 
 /// The code spans and fenced lines of a Markdown file, comments cut and wrapped spans joined.

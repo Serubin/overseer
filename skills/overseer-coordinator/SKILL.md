@@ -489,7 +489,7 @@ At `ready` and at `awaiting_assembly`, read `sr check show T-3` and `sr task sho
 
 - each "done" item with its result and evidence;
 - deviations and why, and the choices made without the user (automatic approvals, assumptions,
-  round decisions);
+  round decisions): every standing entry of every check, then the resolved ones with why;
 - every skipped, waived or overridden check, with the reason; say which steps the gate did not
   run (`not run by the gate`);
 - every suspect flag with its evidence, and every step the adjudicator rewrote, with its diff
@@ -506,8 +506,9 @@ push is asked once, for the stack, and members never reach `ready`.
 `sr` says when a design's check is due, and `sr design list` shows `check due`; look before a
 stack's push question too. Run `sr design check T-5`. It runs as its own `check` task: advance it
 like any other, and run `sr task cleanup` on it once its worker has ended. Then show every item
-of `sr check show T-5` with its evidence. An unmet item keeps the design open: ask whether to
-send a member back, add a task or revise the design (`--revises`). Only with the user's own
+of `sr check show T-5` and every "must not change" rule with its evidence, and its standing
+deviations and choices and its tasks'. An unmet item or a broken rule keeps the design open: ask
+whether to send a member back, add a task or revise the design (`--revises`). Only with the user's own
 words: `sr stack push <name> --sha <sha> --despite-design-check "$(cat words.txt)"` pushes
 anyway, and `sr design show T-5 --confirm-landed T-7` records that a task's work is on the trunk
 when `sr` cannot see it.

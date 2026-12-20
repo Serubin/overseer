@@ -504,13 +504,16 @@ pub fn assume(ctx: &mut Ctx, dispatch: &str, text: &str) -> Result<()> {
 /// Something settled without the user, or for them by an interrupt, and who settled it.
 #[derive(Debug, Clone, Serialize)]
 pub struct Decided {
-    /// `approval`, `assumption`, `round` or `interrupt`.
+    /// `approval`, `assumption`, `round`, `interrupt`, `deviation` or `choice`.
     pub kind: &'static str,
     pub at: String,
     pub by: String,
     pub text: String,
     pub answer: Option<String>,
     pub answered_by: Option<String>,
+    /// Set for a deviation or choice.
+    #[serde(flatten)]
+    pub history: Option<crate::check::History>,
 }
 
 /// Everything decided on the task without the user, and its interrupts: [`recorded`] plus what
@@ -530,6 +533,7 @@ pub(crate) fn recorded(conn: &Connection, task_id: i64) -> Result<Vec<Decided>> 
         text,
         answer: None,
         answered_by: None,
+        history: None,
     };
     let mut out: Vec<Decided> = conn
         .prepare(
@@ -589,6 +593,7 @@ pub(crate) fn recorded(conn: &Connection, task_id: i64) -> Result<Vec<Decided>> 
         text: format!("I-{} {}: {}", i.id, i.rule, i.why),
         answer: i.answer,
         answered_by: i.answered_by,
+        history: None,
     }));
     Ok(out)
 }
