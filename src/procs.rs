@@ -1,5 +1,5 @@
 //! Process probe (D-27): which processes of this user belong to a worker's terminal or run in
-//! its worktree, read from `/proc` on Linux.
+//! its worktree, read from `/proc` on Linux and from libproc and sysctl on macOS.
 
 use std::collections::HashSet;
 use std::io::Read as _;
@@ -58,7 +58,7 @@ struct Proc {
     oversized: bool,
 }
 
-/// One pass over `/proc`.
+/// One pass over the process list.
 pub struct Scan {
     procs: Vec<Proc>,
     scanned: usize,
@@ -80,6 +80,7 @@ impl Scan {
 
     /// Reads `root` (`/proc`): processes of `uid` other than `own_pid`; `ignore_exe` names a
     /// binary whose processes never match (sr's own sccache server).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn read(root: &Path, own_pid: u32, uid: u32, ignore_exe: Option<&Path>) -> Self {
         let entries = match std::fs::read_dir(root) {
             Ok(e) => e,
@@ -101,6 +102,16 @@ impl Scan {
         scan
     }
 
+    fn env_entry(&mut self, proc: &mut Proc, entry: &[u8]) {
+        if let Some(h) = entry.strip_prefix(format!("{HANDLE_VAR}=").as_bytes()) {
+            proc.handles.push(String::from_utf8_lossy(h).into_owned());
+        } else if let Some(r) = entry.strip_prefix(format!("{RUNTIME_VAR}=").as_bytes()) {
+            self.runtimes
+                .insert(String::from_utf8_lossy(r).into_owned());
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn one(&mut self, dir: &Path, pid: u32, own_pid: u32, uid: u32, ignore_exe: Option<&Path>) {
         let Ok(status) = std::fs::read_to_string(dir.join("status")) else {
             return;
@@ -144,15 +155,7 @@ impl Scan {
                     Ok(_) if buf.len() as u64 > ENVIRON_LIMIT => proc.oversized = true,
                     Ok(_) => {
                         for entry in buf.split(|b| *b == 0) {
-                            if let Some(h) = entry.strip_prefix(format!("{HANDLE_VAR}=").as_bytes())
-                            {
-                                proc.handles.push(String::from_utf8_lossy(h).into_owned());
-                            } else if let Some(r) =
-                                entry.strip_prefix(format!("{RUNTIME_VAR}=").as_bytes())
-                            {
-                                self.runtimes
-                                    .insert(String::from_utf8_lossy(r).into_owned());
-                            }
+                            self.env_entry(&mut proc, entry);
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
@@ -245,21 +248,145 @@ impl Scan {
     }
 }
 
-/// Scans `/proc` once. Elsewhere than Linux the scan is unavailable and every probe is
-/// inconclusive.
+/// Scans the processes once. Elsewhere than Linux and macOS the scan is unavailable and every
+/// probe is inconclusive.
 pub fn scan(ignore_exe: Option<&Path>) -> Scan {
-    if !cfg!(target_os = "linux") {
-        return Scan::unavailable("no process probe on this platform");
-    }
     // SAFETY: getuid never fails and touches no memory.
     let uid = unsafe { libc::getuid() };
     let ignore = ignore_exe.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned()));
-    Scan::read(
-        Path::new("/proc"),
-        std::process::id(),
-        uid,
-        ignore.as_deref(),
-    )
+    let me = std::process::id();
+    #[cfg(target_os = "macos")]
+    return macos::read(me, uid, ignore.as_deref());
+    #[cfg(target_os = "linux")]
+    return Scan::read(Path::new("/proc"), me, uid, ignore.as_deref());
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (me, uid, ignore);
+        Scan::unavailable("no process probe on this platform")
+    }
+}
+
+/// The environment strings of a `KERN_PROCARGS2` answer; `None` when the kernel withheld them.
+#[cfg(target_os = "macos")]
+fn environ_of(raw: &[u8]) -> Option<Vec<&[u8]>> {
+    let argc = usize::try_from(i32::from_ne_bytes(raw.get(..4)?.try_into().ok()?)).ok()?;
+    let rest = &raw[4..];
+    let end = rest.iter().position(|b| *b == 0)?;
+    let args = end + rest[end..].iter().position(|b| *b != 0)?;
+    let env: Vec<&[u8]> = rest[args..]
+        .split(|b| *b == 0)
+        .skip(argc)
+        .filter(|e| !e.is_empty())
+        .collect();
+    (!env.is_empty()).then_some(env)
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    fn info<T>(pid: i32, flavor: i32) -> Option<T> {
+        let size = std::mem::size_of::<T>() as i32;
+        let mut v = std::mem::MaybeUninit::<T>::zeroed();
+        // SAFETY: the kernel writes at most `size` bytes of plain data into `v`.
+        let n = unsafe { libc::proc_pidinfo(pid, flavor, 0, v.as_mut_ptr().cast(), size) };
+        // SAFETY: `n == size` means it was filled; zeroed is valid for these C structs.
+        (n == size).then(|| unsafe { v.assume_init() })
+    }
+
+    fn pids() -> Option<Vec<i32>> {
+        let mut buf = vec![0i32; 4096];
+        loop {
+            let bytes = std::mem::size_of_val(&buf[..]) as i32;
+            // SAFETY: the buffer is `bytes` long.
+            let n = unsafe { libc::proc_listallpids(buf.as_mut_ptr().cast(), bytes) };
+            let n = usize::try_from(n).ok().filter(|n| *n > 0)?;
+            if n < buf.len() {
+                buf.truncate(n);
+                return Some(buf);
+            }
+            buf = vec![0; buf.len() * 2];
+        }
+    }
+
+    fn cstr(b: &[libc::c_char]) -> Vec<u8> {
+        b.iter()
+            .take_while(|c| **c != 0)
+            .map(|c| *c as u8)
+            .collect()
+    }
+
+    pub(super) fn read(own_pid: u32, uid: u32, ignore_exe: Option<&Path>) -> Scan {
+        let Some(pids) = pids() else {
+            return Scan::unavailable("cannot list processes");
+        };
+        let mut scan = Scan {
+            procs: Vec::new(),
+            scanned: 0,
+            runtimes: HashSet::new(),
+            unavailable: None,
+            unreadable: 0,
+        };
+        let mut buf = vec![0u8; 1 << 20];
+        for pid in pids {
+            let Some(b) = info::<libc::proc_bsdinfo>(pid, libc::PROC_PIDTBSDINFO) else {
+                continue;
+            };
+            if b.pbi_ruid != uid || b.pbi_status == libc::SZOMB {
+                continue;
+            }
+            let mut proc = Proc {
+                pid: pid as u32,
+                comm: String::from_utf8_lossy(&cstr(&b.pbi_comm)).into_owned(),
+                cwd: None,
+                handles: Vec::new(),
+                oversized: false,
+            };
+            let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+            let mut len = buf.len();
+            // SAFETY: `len` is the buffer's size and the kernel writes no more.
+            let rc = unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    3,
+                    buf.as_mut_ptr().cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            match (rc == 0).then(|| environ_of(&buf[..len])).flatten() {
+                Some(env) => {
+                    for e in env {
+                        scan.env_entry(&mut proc, e)
+                    }
+                }
+                None => scan.unreadable += 1,
+            }
+            match info::<libc::proc_vnodepathinfo>(pid, libc::PROC_PIDVNODEPATHINFO) {
+                Some(v) => {
+                    let p = cstr(v.pvi_cdir.vip_path.as_flattened());
+                    proc.cwd = Some(PathBuf::from(std::ffi::OsStr::from_bytes(&p)));
+                }
+                None => scan.unreadable += 1,
+            }
+            scan.scanned += 1;
+            if proc.pid == own_pid {
+                continue;
+            }
+            if let Some(bin) = ignore_exe {
+                let mut p = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+                // SAFETY: the buffer has the size passed.
+                let n = unsafe { libc::proc_pidpath(pid, p.as_mut_ptr().cast(), p.len() as u32) };
+                if n > 0 && Path::new(std::ffi::OsStr::from_bytes(&p[..n as usize])) == bin {
+                    continue;
+                }
+            }
+            scan.procs.push(proc);
+        }
+        scan
+    }
 }
 
 /// The Orca runtime id of sr's own process, when sr runs inside an Orca terminal.
@@ -272,6 +399,22 @@ mod tests {
     use super::*;
 
     const ME: u32 = 1;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn procargs_environment_starts_after_argv() {
+        let mut raw = 3i32.to_ne_bytes().to_vec();
+        raw.extend_from_slice(b"/bin/env\0\0\0\0env\0\0ORCA_TERMINAL_HANDLE=arg\0");
+        assert_eq!(environ_of(&raw), None, "withheld");
+        raw.extend_from_slice(b"ORCA_TERMINAL_HANDLE=term_a\0X=\0\0");
+        assert_eq!(
+            environ_of(&raw).unwrap(),
+            [b"ORCA_TERMINAL_HANDLE=term_a".as_slice(), b"X="]
+        );
+        for n in 0..raw.len() {
+            environ_of(&raw[..n]);
+        }
+    }
 
     fn uid() -> u32 {
         // SAFETY: getuid never fails.

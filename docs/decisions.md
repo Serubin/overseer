@@ -1371,6 +1371,7 @@ except to add a `Superseded by` line.
   are.
 - **Superseded by:** D-39 in part: the sweep skips an approved task whose branch has no commits of
   its own.
+- **Superseded by:** D-40 in part: the probe also runs on macOS.
 
 ## D-28: Stacked work: local bases, ordered stacks, one push as a native GitHub stack
 
@@ -2140,3 +2141,22 @@ except to add a `Superseded by` line.
 - **Out of scope:** The sweep and `merged` watches still count a PR merged into another branch
   (D-27, D-29). A PR landing does not check for commits after the merged head. The plan's
   VALIDATION parser still toggles on any fence. Stored rows are not repaired.
+
+## D-40: The process probe also runs on macOS
+
+- **Date:** 2026-12-19
+- **Decision:** Supersedes D-27 in part (see its `Superseded by` line). `procs::scan` also works
+  on macOS, with the matching rules and results of D-27.
+  - Processes of sr's real uid that are not zombies come from `proc_listallpids` and
+    `proc_pidinfo`, the environment from `sysctl(KERN_PROCARGS2)` after exactly `argc`
+    arguments, the working directory from `proc_pidinfo` and the executable from `proc_pidpath`.
+  - A process list that cannot be read makes the probe inconclusive.
+  - A test is limited to Linux only when macOS cannot create the situation it tests.
+- **Why:** `sr` ships for macOS, where every probe was inconclusive: `--worker-ended` cleared a
+  process that was still running, and the `rebase` watch rebased under one.
+- **Trade-offs accepted:** With System Integrity Protection on, macOS can withhold the
+  environment of a system binary such as `/bin/zsh`. sr still sees one whose working directory
+  is in the worktree, but misses one left running elsewhere. Linux has the same gap for
+  processes it cannot read.
+- **Threat model:** As D-27.
+- **Out of scope:** Probes on other platforms.

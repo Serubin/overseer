@@ -43,7 +43,7 @@ pub struct Options {
     pub to_stderr: bool,
     /// The only commit the worktree's HEAD and the branch tip may be at to be removed.
     pub expect_tip: Option<String>,
-    /// The `/proc` scan shared by every attempt, and by every task of one command (D-27).
+    /// The process scan shared by every attempt, and by every task of one command (D-27).
     pub scan: ScanCell,
     /// Delete a stack task's merged layer branches on origin (D-28); set only by an explicit
     /// `sr stack cleanup` or `sr task cleanup` of the stack task, never with `--keep-remote`.
@@ -53,7 +53,7 @@ pub struct Options {
     pub stack_task: bool,
 }
 
-/// One lazily-made `/proc` scan, shared by clones.
+/// One lazily-made process scan, shared by clones.
 #[derive(Clone, Default)]
 pub struct ScanCell(Rc<OnceCell<Scan>>);
 
@@ -1259,7 +1259,7 @@ fn handle_of(
     .map(str::to_owned)
 }
 
-/// Decides from Orca's answer about `handle` and a scan of `/proc` whether the worker's
+/// Decides from Orca's answer about `handle` and a process scan whether the worker's
 /// processes are gone (D-27). Any Orca error leaves the decision to the caller's rules.
 fn evidence(
     orca: &Orca,
