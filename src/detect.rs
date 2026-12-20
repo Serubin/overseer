@@ -129,6 +129,13 @@ fn try_run(
             && let Some(validated) = close(conn, &repo, &c, detail, dw, gate.pr_url().as_deref())?
         {
             closed.push(c.id);
+            // Before cleanup can delete the branch whose work is looked for.
+            if let Err(e) = crate::check::probe_landing(conn, c.id, Some(deadline)) {
+                errln!("sr: warning: could not look for T-{}'s work: {e:#}", c.id);
+            }
+            for line in crate::check::due_lines(conn, &[c.id]) {
+                errln!("sr: {line}");
+            }
             // Failed steps are already warned about; an automatic close never fails a command.
             let _ = cleanup::run_with(
                 conn,
@@ -150,7 +157,8 @@ fn try_run(
             );
         }
     }
-    Ok(())
+    // Tasks closed before their work reached the trunk.
+    crate::check::probe_closed(conn, ws_id, deadline, limits.ttl_checked)
 }
 
 type Row = (
@@ -272,7 +280,7 @@ fn is_candidate(conn: &Connection, id: i64) -> Result<bool> {
         r.get(0)
     })?;
     match kind.as_str() {
-        "doc" => return Ok(false),
+        "doc" | "check" => return Ok(false),
         "stack" => return Ok(pushed_top(conn, id)?.is_some()),
         _ => {}
     }

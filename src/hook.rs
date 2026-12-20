@@ -247,6 +247,7 @@ enum Kind {
     DocReviewer,
     Validator,
     RoundDecider,
+    DesignChecker,
     Planner,
     DocWriter,
     Builder,
@@ -259,6 +260,7 @@ impl Kind {
             Kind::DocReviewer => "doc reviewer",
             Kind::Validator => "validator",
             Kind::RoundDecider => "round decider",
+            Kind::DesignChecker => "design checker",
             Kind::Planner => "planner",
             Kind::DocWriter => "doc writer",
             Kind::Builder => "builder",
@@ -350,6 +352,7 @@ fn tie(conn: &Connection, a: Row) -> Result<Tied> {
         (Some("reviewer"), None) => Kind::Reviewer,
         (Some("validator"), _) => Kind::Validator,
         (Some("round_decider"), _) => Kind::RoundDecider,
+        (Some("design_checker"), _) => Kind::DesignChecker,
         _ if task_kind == "doc" => Kind::DocWriter,
         _ if a.config_role.as_deref() == Some("planner") => Kind::Planner,
         _ => Kind::Builder,
@@ -422,6 +425,9 @@ fn decide(conn: &Connection, handle: &str, worktrees: &[PathBuf]) -> Result<Opti
         Kind::RoundDecider => {
             exists("SELECT 1 FROM round_decision WHERE attempt_id = ?1 AND task_id = ?2")?
         }
+        Kind::DesignChecker => {
+            exists("SELECT 1 FROM design_check WHERE attempt_id = ?1 AND task_id = ?2")?
+        }
         Kind::DocReviewer => {
             exists("SELECT 1 FROM doc_verdict WHERE attempt_id = ?1 AND task_id = ?2")?
         }
@@ -452,7 +458,11 @@ fn decide(conn: &Connection, handle: &str, worktrees: &[PathBuf]) -> Result<Opti
     };
     let replaced = crate::relay::approval_replaced(conn, a.task_id)?;
     let missing = match kind {
-        Kind::Reviewer | Kind::DocReviewer | Kind::Validator | Kind::RoundDecider => {
+        Kind::Reviewer
+        | Kind::DocReviewer
+        | Kind::Validator
+        | Kind::RoundDecider
+        | Kind::DesignChecker => {
             if verdict_rejected(conn, a.id)? {
                 Missing::Rejected
             } else {
@@ -563,6 +573,9 @@ fn hand_back(a: &Row, handle: &str, kind: Kind, missing: Missing) -> String {
         Kind::Validator => format!("sr validate submit --dispatch {dispatch} --file <report.json>"),
         Kind::RoundDecider => {
             format!("sr round decide --dispatch {dispatch} --file <decision.json>")
+        }
+        Kind::DesignChecker => {
+            format!("sr check submit --dispatch {dispatch} --file <report.json>")
         }
         Kind::Planner | Kind::Builder if submit => format!(
             "sr plan submit --file <path>, then orca orchestration ask --from {from} \

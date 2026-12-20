@@ -477,6 +477,27 @@ impl Env {
             "--claude-config",
             self.cfg_untrusted.to_str().unwrap(),
         ]);
+        self.old_flow();
+    }
+
+    /// Tasks added from here on skip the design check, as tasks started before it do; most
+    /// tests are about the flow around it.
+    fn old_flow(&self) {
+        if self.root.join("design-checks").exists() {
+            return;
+        }
+        db(self)
+            .execute_batch(
+                "DROP TRIGGER IF EXISTS task_result_check_fixed;
+                 CREATE TRIGGER IF NOT EXISTS harness_old_flow AFTER INSERT ON task
+                 BEGIN UPDATE task SET result_check = 0 WHERE id = NEW.id; END;",
+            )
+            .unwrap();
+    }
+
+    /// Undoes [`Env::old_flow`]: tasks added from here on are checked against their design.
+    fn design_checks(&self) {
+        fs::write(self.root.join("design-checks"), "").unwrap();
     }
 }
 
@@ -24457,5 +24478,987 @@ fn round_replan_is_not_built_over_by_an_automatic_approval() {
             assert!(context.contains("r2 is to be replaced"), "{context}");
             assert!(!context.contains("wait for sr's message"), "{context}");
         }
+    }
+}
+
+// ---- the design check (D-37) --------------------------------------------------------------
+
+/// A report row that cites line 1 of `file`, which holds its own name.
+fn met_row(item: i64, file: &str) -> Value {
+    json!({"item": item, "status": "met", "reason": format!("{file} holds item {item}"),
+        "evidence": [{"kind": "line", "path": file, "line": 1, "quote": file}]})
+}
+
+fn unmet_row(item: i64, reason: &str) -> Value {
+    json!({"item": item, "status": "not_met", "reason": reason,
+        "evidence": [{"kind": "observation", "text": "nothing does it"}]})
+}
+
+fn report_of(rows: &[Value]) -> String {
+    json!({ "items": rows }).to_string()
+}
+
+fn wt_named(env: &Env, task: &str) -> PathBuf {
+    env.repo.join(".claude/worktrees").join(task.to_lowercase())
+}
+
+/// `sr task advance task`, which must start one worker; returns its dispatch.
+fn advance_task(env: &Env, p: &mut Pipe, task: &str, terminal: &str) -> String {
+    let before = starts(env).len();
+    env.sr(&["task", "advance", task]);
+    assert_eq!(starts(env).len(), before + 1, "no worker started");
+    let d = last_dispatch(env);
+    p.live(&d, terminal);
+    d
+}
+
+/// Takes `task` from start to a passed gate; its builder commits `<task>.rs`.
+fn through_gate(env: &Env, p: &mut Pipe, task: &str) {
+    env.sr(&["task", "start", task]);
+    p.wt = wt_named(env, task);
+    let b = last_dispatch(env);
+    p.live(&b, &format!("term_b{task}"));
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, PLAN_MD).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    p.ask(&b, "Plan ready");
+    let sha = sha_of(&out);
+    env.sr(&["plan", "approve", task, "--rev", "1", "--sha", &sha[..12]]);
+    p.commit(&format!("{task}.rs"));
+    p.done(&b, "succeeded", true);
+    let r = advance_task(env, p, task, &format!("term_r{task}"));
+    ok(&p.submit("review", &r, CLEAN));
+    p.done(&r, "succeeded", false);
+    let v = advance_task(env, p, task, &format!("term_v{task}"));
+    ok(&p.submit("validate", &v, PASS));
+    p.done(&v, "succeeded", false);
+}
+
+/// Runs the checker of a task that passed its gate, which reports `rows`.
+fn run_check(env: &Env, p: &mut Pipe, task: &str, rows: &[Value]) {
+    p.wt = wt_named(env, task);
+    let c = advance_task(env, p, task, &format!("term_c{task}"));
+    ok(&p.submit("check", &c, &report_of(rows)));
+    p.done(&c, "succeeded", false);
+}
+
+/// T-1 through its gate with the check on, its checker running; returns the dispatch.
+fn at_task_check(env: &Env, p: &mut Pipe) -> String {
+    env.design_checks();
+    at_validator(env, p);
+    ok(&p.submit("validate", "ctx_fake3", PASS));
+    p.done("ctx_fake3", "succeeded", false);
+    assert_eq!(p.stage(), "awaiting_design_check");
+    advance_worker(env, p, "term_c")
+}
+
+/// A design doc T-1 and one build task per `covers`, all checked against it.
+fn design_with(env: &Env, covers: &[&str]) {
+    env.design_checks();
+    env.init();
+    give_identity(env);
+    approved_design(env, DESIGN_MD, &[]);
+    for c in covers {
+        build_on(env, "T-1", c);
+    }
+}
+
+/// Merges the task's branch into origin's main and closes the task.
+fn land(env: &Env, task: &str) {
+    let branch = format!("sr/{}", task.to_lowercase());
+    git(
+        &env.repo,
+        &["merge", "-q", "--no-ff", "-m", "merge", &branch],
+    );
+    git(&env.repo, &["push", "-q", "origin", "main"]);
+    env.sr(&["task", "done", task]);
+}
+
+fn move_trunk(env: &Env, file: &str, text: &str) {
+    fs::write(env.repo.join(file), text).unwrap();
+    git(&env.repo, &["add", file]);
+    git(&env.repo, &["commit", "-q", "-m", file]);
+    git(&env.repo, &["push", "-q", "origin", "main"]);
+}
+
+/// A task from a request, built, checked and reported met.
+fn built_and_checked(env: &Env, p: &mut Pipe, task: &str, items: &[i64]) {
+    through_gate(env, p, task);
+    let rows: Vec<Value> = items
+        .iter()
+        .map(|n| met_row(*n, &format!("{task}.rs")))
+        .collect();
+    run_check(env, p, task, &rows);
+}
+
+/// Assembles stack `s` and passes its gate; `carrier` is its stack task.
+fn assemble_and_gate(env: &Env, p: &mut Pipe, carrier: &str) {
+    env.sr(&["stack", "assemble", "s"]);
+    p.wt = wt_named(env, carrier);
+    if stage_of(env, carrier) == "gate_approval" {
+        approve_gate(env, carrier);
+    }
+    let v = advance_task(env, p, carrier, "term_v");
+    ok(&p.submit("validate", &v, PASS_ONE));
+    p.done(&v, "succeeded", false);
+    assert_eq!(stage_of(env, carrier), "ready");
+}
+
+/// Stack `s` (T-4) holds the whole of design T-1 (T-2 and T-3) and passed its gate.
+fn stacked_design<'a>(env: &'a Env) -> Pipe<'a> {
+    design_with(env, &["1", "2,3"]);
+    give_gate(env);
+    env.sr(&["stack", "add", "s", "T-2", "T-3"]);
+    let mut p = Pipe::new(env, "T-2");
+    built_and_checked(env, &mut p, "T-2", &[1]);
+    assert_eq!(stage_of(env, "T-2"), "awaiting_assembly");
+    built_and_checked(env, &mut p, "T-3", &[2, 3]);
+    assemble_and_gate(env, &mut p, "T-4");
+    p
+}
+
+/// Starts the whole-design check of T-1; returns the check task and its checker's dispatch.
+fn start_design_check(env: &Env, p: &mut Pipe) -> (String, String) {
+    let out = env.sr(&["design", "check", "T-1"]);
+    let line = out.lines().find(|l| l.contains("checks design")).unwrap();
+    let check = line.split_whitespace().next().unwrap().to_owned();
+    let d = last_dispatch(env);
+    p.wt = wt_named(env, &check);
+    p.live(&d, "term_dc");
+    (check, d)
+}
+
+/// Runs a whole-design check that reports `rows`; returns the check task.
+fn design_check_of(env: &Env, p: &mut Pipe, rows: &[Value]) -> String {
+    let (check, d) = start_design_check(env, p);
+    ok(&p.submit("check", &d, &report_of(rows)));
+    p.done(&d, "succeeded", false);
+    check
+}
+
+fn design_shown(env: &Env) -> String {
+    env.sr(&["design", "show", "T-1"])
+}
+
+fn all_met(file: &str) -> Vec<Value> {
+    (1..=3).map(|n| met_row(n, file)).collect()
+}
+
+/// The push plan's sha256 line; the design results follow it.
+fn pushed_sha(env: &Env) -> (String, String) {
+    let text = ok(&gh_sr(env, &["stack", "show", "s", "--push-plan"]));
+    let sha = text
+        .lines()
+        .find_map(|l| l.strip_prefix("sha256 "))
+        .unwrap()
+        .to_owned();
+    (text, sha)
+}
+
+fn exec_check(p: &Pipe, dispatch: &str, item: &str, command: &[&str]) -> Output {
+    let mut args = vec![
+        "check",
+        "exec",
+        "--dispatch",
+        dispatch,
+        "--item",
+        item,
+        "--",
+    ];
+    args.extend_from_slice(command);
+    p.in_wt(&args)
+}
+
+#[test]
+fn task_check_passes_before_ready() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let d = at_task_check(&env, &mut p);
+    assert_eq!(p.stage(), "design_checking");
+    let spec = spec_of(&env, 4);
+    for want in [
+        "design check",
+        "<<<SR-DESIGN-",
+        "<<<SR-ITEMS-",
+        "<<<SR-PLAN-",
+    ] {
+        assert!(spec.contains(want), "{want}: {spec}");
+    }
+    let ran = ok(&exec_check(&p, &d, "1", &["true"]));
+    assert!(ran.contains("rerun 1: item 1"), "{ran}");
+    let report = json!({"items": [{"item": 1, "status": "met", "reason": "done", "evidence": [
+        {"kind": "rerun", "id": 1},
+        {"kind": "line", "path": "one.rs", "line": 1, "quote": "one.rs"}]}]});
+    ok(&p.submit("check", &d, &report.to_string()));
+    p.done(&d, "succeeded", false);
+    assert_eq!(p.stage(), "ready");
+    let out = env.sr(&["task", "advance", "T-1"]);
+    for want in ["is ready", "design check: met", "rerun 1: `true` exit 0"] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+    let shown: Value = serde_json::from_str(&env.sr(&["check", "show", "T-1", "--json"])).unwrap();
+    assert_eq!(shown["result"], "met");
+    assert!(
+        env.sr(&["design", "show", "T-1"])
+            .contains("design check: met")
+    );
+    let task = env.sr(&["task", "show", "T-1"]);
+    for want in [
+        "design check: met",
+        "item 1 met: done",
+        "one.rs:1 \"one.rs\"",
+    ] {
+        assert!(task.contains(want), "{want}: {task}");
+    }
+    assert_eq!(env.task("T-1")["design_check"]["items"][0]["status"], "met");
+}
+
+#[test]
+fn task_check_refuses_a_missing_row() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let d = at_task_check(&env, &mut p);
+    let e = refused(&p.submit("check", &d, &report_of(&[])));
+    assert!(e.contains("no row for item(s) 1"), "{e}");
+    let extra = report_of(&[met_row(1, "one.rs"), met_row(2, "one.rs")]);
+    let e = refused(&p.submit("check", &d, &extra));
+    assert!(e.contains("item 2 is not one you are checking"), "{e}");
+    let twice = report_of(&[met_row(1, "one.rs"), met_row(1, "one.rs")]);
+    let e = refused(&p.submit("check", &d, &twice));
+    assert!(e.contains("item 1 has two rows"), "{e}");
+    // A refused report can be sent again.
+    ok(&p.submit("check", &d, &report_of(&[met_row(1, "one.rs")])));
+}
+
+#[test]
+fn task_check_refuses_a_row_without_evidence() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let d = at_task_check(&env, &mut p);
+    for status in ["met", "not_met"] {
+        let row = json!({"item": 1, "status": status, "reason": "trust me", "evidence": []});
+        let e = refused(&p.submit("check", &d, &report_of(&[row])));
+        assert!(e.contains("pieces of evidence"), "{e}");
+    }
+    assert_eq!(p.stage(), "design_checking");
+}
+
+#[test]
+fn task_check_refuses_evidence_that_does_not_hold() {
+    let env = setup(true);
+    env.design_checks();
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved(&env, &mut p);
+    std::os::unix::fs::symlink("one.rs", p.wt.join("link")).unwrap();
+    git(&p.wt, &["add", "link"]);
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    let r = advance_worker(&env, &mut p, "term_r1");
+    ok(&p.submit("review", &r, CLEAN));
+    p.done(&r, "succeeded", false);
+    let v = advance_worker(&env, &mut p, "term_v1");
+    ok(&p.submit("validate", &v, PASS));
+    p.done(&v, "succeeded", false);
+    let d = advance_worker(&env, &mut p, "term_c");
+    fs::write(p.wt.join("loose.rs"), "loose.rs\n").unwrap();
+    ok(&exec_check(&p, &d, "1", &["false"]));
+    let cited = |e: Value| {
+        report_of(&[json!({"item": 1, "status": "met", "reason": "r", "evidence": [e]})])
+    };
+    let line = |path: &str, n: u32, quote: &str| {
+        cited(json!({"kind": "line", "path": path, "line": n, "quote": quote}))
+    };
+    let cases = [
+        (
+            line("one.rs", 1, "not there at all"),
+            "does not hold that quote",
+        ),
+        (line("one.rs", 1, "one"), "does not hold that quote"),
+        (line("one.rs", 9, "one.rs"), "has no line 9"),
+        (line("../one.rs", 1, "one.rs"), "not a path inside the repo"),
+        (line("loose.rs", 1, "loose.rs"), "not a tracked file"),
+        (line("link", 1, "one.rs"), "not a regular tracked file"),
+        (cited(json!({"kind": "rerun", "id": 1})), "did not exit 0"),
+        (
+            cited(json!({"kind": "rerun", "id": 7})),
+            "not a rerun of yours",
+        ),
+        (
+            cited(json!({"kind": "observation", "text": "looks fine"})),
+            "needs evidence sr can check",
+        ),
+    ];
+    for (report, want) in cases {
+        let e = refused(&p.submit("check", &d, &report));
+        assert!(e.contains(want), "{want}: {e}");
+    }
+}
+
+#[test]
+fn task_check_unmet_item_goes_to_the_builder_as_a_failed_round() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let d = at_task_check(&env, &mut p);
+    ok(&p.submit(
+        "check",
+        &d,
+        &report_of(&[unmet_row(1, "UNMET-REASON no help")]),
+    ));
+    p.done(&d, "succeeded", false);
+    assert_eq!(p.stage(), "design_check_failed");
+    let b = advance_worker(&env, &mut p, "term_b");
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(spec.contains("Design check findings"), "{spec}");
+    assert!(spec.contains("UNMET-REASON"), "{spec}");
+    assert_eq!(env.task("T-1")["pipeline"]["failed_rounds"], 1);
+    p.commit("two.rs");
+    p.done(&b, "succeeded", true);
+    let r = advance_worker(&env, &mut p, "term_r2");
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(spec.contains("UNMET-REASON"), "{spec}");
+    ok(&p.submit("review", &r, CLEAN));
+    p.done(&r, "succeeded", false);
+    let v = advance_worker(&env, &mut p, "term_v2");
+    ok(&p.submit("validate", &v, PASS));
+    p.done(&v, "succeeded", false);
+    assert_eq!(p.stage(), "awaiting_design_check");
+    advance_worker(&env, &mut p, "term_c2");
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(spec.contains("Item 1 was not met: UNMET-REASON"), "{spec}");
+}
+
+#[test]
+fn task_check_counts_toward_the_hard_cap() {
+    let env = setup(true);
+    env.sr(&["config", "set", "pipeline.max_failed_rounds", "10"]);
+    let mut p = Pipe::new(&env, "T-1");
+    let mut d = at_task_check(&env, &mut p);
+    for round in 1..=4 {
+        ok(&p.submit("check", &d, &report_of(&[unmet_row(1, "still missing")])));
+        p.done(&d, "succeeded", false);
+        if round == 4 {
+            break;
+        }
+        assert_eq!(p.stage(), "design_check_failed", "round {round}");
+        let b = advance_worker(&env, &mut p, "term_b");
+        p.commit(&format!("fix{round}.rs"));
+        p.done(&b, "succeeded", true);
+        let r = advance_worker(&env, &mut p, &format!("term_r{round}x"));
+        ok(&p.submit("review", &r, CLEAN));
+        p.done(&r, "succeeded", false);
+        let v = advance_worker(&env, &mut p, &format!("term_v{round}x"));
+        ok(&p.submit("validate", &v, PASS));
+        p.done(&v, "succeeded", false);
+        d = advance_worker(&env, &mut p, &format!("term_c{round}x"));
+    }
+    assert_eq!(p.stage(), "stuck_round_limit");
+}
+
+#[test]
+fn task_check_shared_item_names_the_other_task() {
+    let env = setup(true);
+    design_with(&env, &["1", "1"]);
+    let mut p = Pipe::new(&env, "T-2");
+    through_gate(&env, &mut p, "T-2");
+    let mut row = met_row(1, "T-2.rs");
+    row["left_to"] = json!("T-3");
+    run_check(&env, &mut p, "T-2", &[row]);
+    assert_eq!(stage_of(&env, "T-2"), "ready");
+    let shown = env.sr(&["check", "show", "T-2"]);
+    assert!(shown.contains("the rest is left to T-3"), "{shown}");
+}
+
+#[test]
+fn task_check_shared_item_refuses_a_closed_checked_or_mutual_task() {
+    let env = setup(true);
+    // T-2 and T-3 share item 1; T-4 covers another; T-5 is canceled; T-6 comes last.
+    design_with(&env, &["1,2", "1", "3", "1", "1"]);
+    env.sr(&["task", "cancel", "T-5"]);
+    let mut p = Pipe::new(&env, "T-2");
+    through_gate(&env, &mut p, "T-2");
+    let c = advance_task(&env, &mut p, "T-2", "term_c2");
+    let leaving = |to: &str| {
+        let mut row = met_row(1, "T-2.rs");
+        row["left_to"] = json!(to);
+        report_of(&[row, unmet_row(2, "item two is missing")])
+    };
+    for (to, want) in [
+        ("T-2", "to itself"),
+        ("T-4", "does not cover"),
+        ("T-5", "is canceled"),
+        ("T-99", "does not exist"),
+    ] {
+        let e = refused(&p.submit("check", &c, &leaving(to)));
+        assert!(e.contains(want), "{want}: {e}");
+    }
+    ok(&p.submit("check", &c, &leaving("T-3")));
+    p.done(&c, "succeeded", false);
+
+    through_gate(&env, &mut p, "T-3");
+    let c = advance_task(&env, &mut p, "T-3", "term_c3");
+    let mut back = met_row(1, "T-3.rs");
+    back["left_to"] = json!("T-2");
+    let e = refused(&p.submit("check", &c, &report_of(&[back])));
+    assert!(
+        e.contains("cannot leave the same item to each other"),
+        "{e}"
+    );
+    ok(&p.submit("check", &c, &report_of(&[met_row(1, "T-3.rs")])));
+    p.done(&c, "succeeded", false);
+
+    through_gate(&env, &mut p, "T-6");
+    let c = advance_task(&env, &mut p, "T-6", "term_c6");
+    let mut late = met_row(1, "T-6.rs");
+    late["left_to"] = json!("T-3");
+    let e = refused(&p.submit("check", &c, &report_of(&[late])));
+    assert!(e.contains("already passed its design check"), "{e}");
+}
+
+#[test]
+fn task_check_left_part_reaches_the_named_task() {
+    let env = setup(true);
+    design_with(&env, &["1", "1"]);
+    let mut p = Pipe::new(&env, "T-2");
+    through_gate(&env, &mut p, "T-2");
+    let mut row = met_row(1, "T-2.rs");
+    row["left_to"] = json!("T-3");
+    row["reason"] = json!("LEFT-REASON the second half");
+    run_check(&env, &mut p, "T-2", &[row]);
+
+    through_gate(&env, &mut p, "T-3");
+    let planner = starts(&env).len() - 2;
+    let spec = spec_of(&env, planner);
+    assert!(
+        spec.contains("T-2 left the rest to you: LEFT-REASON"),
+        "{spec}"
+    );
+    advance_task(&env, &mut p, "T-3", "term_c3");
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(
+        spec.contains("T-2 left the rest to you: LEFT-REASON"),
+        "{spec}"
+    );
+
+    env.sr(&["task", "cancel", "T-3", "--worker-ended"]);
+    let shown = design_shown(&env);
+    assert!(shown.contains("is left undone"), "{shown}");
+}
+
+#[test]
+fn task_check_interrupt_alone_is_not_evidence() {
+    let env = setup(true);
+    env.design_checks();
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved(&env, &mut p);
+    ok(&raise(&p, "ctx_fake1", "credentials", "needs a token"));
+    env.sr(&["interrupt", "answer", "I-1", "go on"]);
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    let r = advance_worker(&env, &mut p, "term_r1");
+    ok(&p.submit("review", &r, CLEAN));
+    p.done(&r, "succeeded", false);
+    let v = advance_worker(&env, &mut p, "term_v1");
+    ok(&p.submit("validate", &v, PASS));
+    p.done(&v, "succeeded", false);
+    let d = advance_worker(&env, &mut p, "term_c");
+    let row = json!({"item": 1, "status": "met", "reason": "r",
+        "evidence": [{"kind": "interrupt", "id": 1}]});
+    let e = refused(&p.submit("check", &d, &report_of(&[row])));
+    assert!(e.contains("needs evidence sr can check"), "{e}");
+    let mut row = met_row(1, "one.rs");
+    row["evidence"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind": "interrupt", "id": 1}));
+    ok(&p.submit("check", &d, &report_of(&[row])));
+}
+
+#[test]
+fn task_check_refuses_to_rerun_a_refused_step() {
+    let env = setup(true);
+    env.design_checks();
+    let mut p = Pipe::new(&env, "T-1");
+    at_validator(&env, &mut p);
+    let refused_first = r#"{"steps":[{"step":1,"result":"refused","evidence":"needs the network"},{"step":2,"result":"pass","evidence":"ok"}]}"#;
+    ok(&p.submit("validate", "ctx_fake3", refused_first));
+    p.done("ctx_fake3", "succeeded", false);
+    let b = advance_worker(&env, &mut p, "term_b");
+    p.commit("two.rs");
+    p.done(&b, "succeeded", true);
+    let r = advance_worker(&env, &mut p, "term_r2");
+    ok(&p.submit("review", &r, CLEAN));
+    p.done(&r, "succeeded", false);
+    let v = advance_worker(&env, &mut p, "term_v2");
+    ok(&p.submit("validate", &v, PASS));
+    p.done(&v, "succeeded", false);
+    let d = advance_worker(&env, &mut p, "term_c");
+    for command in [&["cargo", "test"][..], &["sh", "-c", "cargo  test"][..]] {
+        let e = refused(&exec_check(&p, &d, "1", command));
+        assert!(e.contains("the validator refused a step"), "{e}");
+    }
+    ok(&exec_check(&p, &d, "1", &["true"]));
+}
+
+#[test]
+fn task_check_without_a_report_is_restarted_then_stops() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let mut d = at_task_check(&env, &mut p);
+    for round in 1..=2 {
+        p.done(&d, "succeeded", false);
+        assert_eq!(p.stage(), "design_check_incomplete", "round {round}");
+        d = advance_worker(&env, &mut p, &format!("term_c{round}"));
+    }
+    p.done(&d, "succeeded", false);
+    assert_eq!(p.stage(), "stuck_no_verdict");
+    let e = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(e.contains("--allow-another-round"), "{e}");
+    env.sr(&["task", "advance", "T-1", "--allow-another-round"]);
+    assert_eq!(p.stage(), "design_checking");
+}
+
+#[test]
+fn task_check_lists_deviations_assumptions_approvals_and_waivers() {
+    let env = setup(true);
+    env.design_checks();
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved(&env, &mut p);
+    ok(&p.in_wt(&["assume", "--dispatch", "ctx_fake1", "ASSUMED-ONE"]));
+    ok(&p.in_wt(&[
+        "validate",
+        "suspect",
+        "--dispatch",
+        "ctx_fake1",
+        "--step",
+        "2",
+        "--evidence",
+        "The CLI prints help.",
+    ]));
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    let r = advance_worker(&env, &mut p, "term_r1");
+    ok(&p.submit("review", &r, CLEAN));
+    p.done(&r, "succeeded", false);
+    env.sr(&["task", "advance", "T-1", "--despite-suspect"]);
+    let v = last_dispatch(&env);
+    p.live(&v, "term_v1");
+    ok(&p.submit("validate", &v, PASS));
+    p.done(&v, "succeeded", false);
+    let d = advance_worker(&env, &mut p, "term_c");
+    let report = json!({"items": [met_row(1, "one.rs")],
+        "deviations": [{"what": "DEVIATED", "by": "builder", "reason": null}],
+        "choices": [{"what": "CHOSE", "by": "builder", "reason": "REASON-X"}]});
+    ok(&p.submit("check", &d, &report.to_string()));
+    p.done(&d, "succeeded", false);
+    let checked = env.sr(&["check", "show", "T-1"]);
+    for want in [
+        "DEVIATED (by builder): no reason given",
+        "CHOSE (by builder): REASON-X",
+        "ASSUMED-ONE",
+        "suspect_overridden by coordinator",
+    ] {
+        assert!(checked.contains(want), "{want}: {checked}");
+    }
+    let shown = env.sr(&["task", "show", "T-1"]);
+    for want in ["deviation", "choice", "ASSUMED-ONE"] {
+        assert!(shown.contains(want), "{want}: {shown}");
+    }
+}
+
+#[test]
+fn task_check_lists_files_outside_the_plan() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let d = at_task_check(&env, &mut p);
+    ok(&p.submit("check", &d, &report_of(&[met_row(1, "one.rs")])));
+    p.done(&d, "succeeded", false);
+    let shown = env.sr(&["check", "show", "T-1"]);
+    assert!(
+        shown.contains("changed files the plan does not name:\n    \"one.rs\""),
+        "{shown}"
+    );
+    assert_eq!(p.stage(), "ready", "a file outside the plan never fails");
+}
+
+#[test]
+fn task_check_refuses_another_workers_report() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let d = at_task_check(&env, &mut p);
+    let report = report_of(&[met_row(1, "one.rs")]);
+    let file = env.root.join("check.json");
+    fs::write(&file, &report).unwrap();
+    let e = refused(&env.sr_in(
+        &p.wt,
+        &[
+            "check",
+            "submit",
+            "--dispatch",
+            &d,
+            "--file",
+            file.to_str().unwrap(),
+        ],
+        &[("ORCA_TERMINAL_HANDLE", "term_b")],
+    ));
+    assert!(e.contains("another worker"), "{e}");
+    let e = refused(&p.submit("check", "ctx_fake2", &report));
+    assert!(e.contains("not a design checker"), "{e}");
+    p.done(&d, "succeeded", false);
+    let e = refused(&p.submit("check", &d, &report));
+    assert!(e.contains("already ended"), "{e}");
+}
+
+#[test]
+fn task_check_started_tasks_keep_the_old_flow() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    validated_and_ready(&env, &mut p);
+    let e = env.sr_err(&["check", "show", "T-1"]);
+    assert!(e.contains("no recorded design check"), "{e}");
+}
+
+#[test]
+fn whole_design_check_waits_for_every_task_to_land() {
+    let env = setup(true);
+    design_with(&env, &["1,2", "3"]);
+    let mut p = Pipe::new(&env, "T-2");
+    built_and_checked(&env, &mut p, "T-2", &[1, 2]);
+    built_and_checked(&env, &mut p, "T-3", &[3]);
+    land(&env, "T-2");
+    let shown = design_shown(&env);
+    assert!(shown.contains("design check: waiting"), "{shown}");
+    assert!(shown.contains("T-3 has not landed"), "{shown}");
+    let e = env.sr_err(&["design", "check", "T-1"]);
+    assert!(e.contains("T-3 has not landed"), "{e}");
+    land(&env, "T-3");
+    assert!(design_shown(&env).contains("design check: check due"));
+    let check = design_check_of(&env, &mut p, &all_met("T-2.rs"));
+    assert!(design_shown(&env).contains("design check: met"));
+    assert_eq!(status_of(&env, &check), "done");
+}
+
+#[test]
+fn whole_design_check_runs_on_one_assembled_stack() {
+    let env = setup(true);
+    let mut p = stacked_design(&env);
+    assert!(design_shown(&env).contains("design check: check due"));
+    let (check, d) = start_design_check(&env, &mut p);
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(spec.contains("whole-design check"), "{spec}");
+    assert!(design_shown(&env).contains("design check: checking"));
+    let e = env.sr_err(&["design", "check", "T-1"]);
+    assert!(e.contains(&format!("{check} is already checking")), "{e}");
+    let e = env.sr_err(&["task", "done", &check]);
+    assert!(e.contains("closes when its report is recorded"), "{e}");
+    let ran = ok(&exec_check(&p, &d, "1", &["true"]));
+    assert!(ran.contains("rerun 1: item 1"), "{ran}");
+    let shown = env.sr(&["task", "show", &check]);
+    assert!(shown.contains("check"), "{shown}");
+    let out = run_hook(
+        &env,
+        "session-start",
+        &p.wt,
+        &compact_input(&p.wt, "compact"),
+        &[("ORCA_TERMINAL_HANDLE", "term_dc")],
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let text = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    for want in ["this checks a whole design", "sr check submit --dispatch"] {
+        assert!(text.contains(want), "{want}\n{text}");
+    }
+    ok(&p.submit("check", &d, &report_of(&all_met("T-3.rs"))));
+    assert!(design_shown(&env).contains("design check: met"));
+    p.done(&d, "succeeded", false);
+    let hint = format!("`sr task cleanup {check}`");
+    assert!(design_shown(&env).contains(&hint));
+    env.sr(&["task", "cleanup", &check, "--worker-ended"]);
+    assert!(!wt_named(&env, &check).exists(), "{check}");
+    assert!(!design_shown(&env).contains(&hint));
+}
+
+#[test]
+fn whole_design_check_counts_tasks_on_an_older_revision() {
+    let env = setup(true);
+    design_with(&env, &["1"]);
+    let v2 = approved_design(&env, DESIGN_V2_MD, &["--revises", "T-1"]);
+    let newer = build_on(&env, &v2, "2,3,4");
+    let shown = env.sr(&["design", "show", &v2]);
+    for t in ["T-2", newer.as_str()] {
+        assert!(shown.contains(&format!("{t} has not landed")), "{shown}");
+    }
+}
+
+#[test]
+fn whole_design_check_is_not_due_without_tasks() {
+    let env = setup(true);
+    design_with(&env, &[]);
+    let shown = design_shown(&env);
+    assert!(shown.contains("design check: not due"), "{shown}");
+    let e = env.sr_err(&["design", "check", "T-1"]);
+    assert!(e.contains("no task covers"), "{e}");
+}
+
+#[test]
+fn whole_design_check_remembers_a_landing_after_later_changes() {
+    let env = setup(true);
+    design_with(&env, &["1,2,3"]);
+    let mut p = Pipe::new(&env, "T-2");
+    built_and_checked(&env, &mut p, "T-2", &[1, 2, 3]);
+    land(&env, "T-2");
+    move_trunk(&env, "T-2.rs", "rewritten by later work\n");
+    let shown = design_shown(&env);
+    assert!(shown.contains("design check: check due"), "{shown}");
+}
+
+#[test]
+fn whole_design_check_takes_the_users_word_for_an_unseen_landing() {
+    let env = setup(true);
+    design_with(&env, &["1,2,3"]);
+    let mut p = Pipe::new(&env, "T-2");
+    built_and_checked(&env, &mut p, "T-2", &[1, 2, 3]);
+    env.sr(&["task", "done", "T-2", "--keep-worktree"]);
+    let shown = design_shown(&env);
+    assert!(
+        shown.contains("T-2 is done, but its work was not found on main"),
+        "{shown}"
+    );
+    let shown = env.sr(&["design", "show", "T-1", "--confirm-landed", "T-2"]);
+    assert!(shown.contains("design check: check due"), "{shown}");
+}
+
+#[test]
+fn whole_design_check_confirmed_landing_counts_for_a_later_assembly() {
+    let env = setup(true);
+    design_with(&env, &["1", "2,3"]);
+    give_gate(&env);
+    env.sr(&["stack", "add", "s", "T-2"]);
+    let mut p = Pipe::new(&env, "T-2");
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    built_and_checked(&env, &mut p, "T-3", &[2, 3]);
+    git(&env.repo, &["merge", "-q", "--squash", "sr/t-3"]);
+    git(&env.repo, &["commit", "-q", "-m", "squash T-3"]);
+    move_trunk(&env, "T-3.rs", "rewritten by later work\n");
+    env.sr(&["task", "done", "T-3", "--keep-worktree"]);
+    assemble_and_gate(&env, &mut p, "T-4");
+    let shown = env.sr(&["design", "show", "T-1", "--confirm-landed", "T-3"]);
+    assert!(shown.contains("design check: check due"), "{shown}");
+    start_design_check(&env, &mut p);
+}
+
+#[test]
+fn whole_design_check_survives_a_pruned_commit() {
+    let env = setup(true);
+    design_with(&env, &["1,2,3"]);
+    let mut p = Pipe::new(&env, "T-2");
+    built_and_checked(&env, &mut p, "T-2", &[1, 2, 3]);
+    env.sr(&["task", "done", "T-2", "--keep-worktree"]);
+    let wt = wt_named(&env, "T-2");
+    let tip = git(&env.repo, &["rev-parse", "sr/t-2"]);
+    git(
+        &env.repo,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
+    git(&env.repo, &["branch", "-q", "-D", "sr/t-2"]);
+    git(&env.repo, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&env.repo, &["gc", "-q", "--prune=now"]);
+    let kept = Command::new("git")
+        .current_dir(&env.repo)
+        .args(["cat-file", "-e", tip.trim()])
+        .output()
+        .unwrap();
+    assert!(!kept.status.success(), "the commit was not pruned");
+    env.sr(&["design", "list"]);
+    let shown = design_shown(&env);
+    assert!(
+        shown.contains("T-2 is done, but its work was not found on main"),
+        "{shown}"
+    );
+    let shown = env.sr(&["design", "show", "T-1", "--confirm-landed", "T-2"]);
+    assert!(shown.contains("design check: check due"), "{shown}");
+}
+
+#[test]
+fn whole_design_check_needs_landed_work_in_the_assembly() {
+    let env = setup(true);
+    design_with(&env, &["1", "2,3"]);
+    give_gate(&env);
+    env.sr(&["stack", "add", "s", "T-2"]);
+    let mut p = Pipe::new(&env, "T-2");
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    assemble_and_gate(&env, &mut p, "T-4");
+    built_and_checked(&env, &mut p, "T-3", &[2, 3]);
+    land(&env, "T-3");
+    let e = env.sr_err(&["design", "check", "T-1"]);
+    assert!(e.contains("landed after stack s was assembled"), "{e}");
+    assemble_and_gate(&env, &mut p, "T-4");
+    start_design_check(&env, &mut p);
+}
+
+#[test]
+fn whole_design_check_without_a_report_is_restarted_then_stops() {
+    let env = setup(true);
+    let mut p = stacked_design(&env);
+    let (check, mut d) = start_design_check(&env, &mut p);
+    for round in 1..=2 {
+        p.done(&d, "succeeded", false);
+        assert_eq!(stage_of(&env, &check), "design_check_incomplete");
+        d = advance_task(&env, &mut p, &check, &format!("term_dc{round}"));
+    }
+    p.done(&d, "succeeded", false);
+    assert_eq!(stage_of(&env, &check), "stuck_no_verdict");
+    env.sr_err(&["task", "advance", &check]);
+    env.sr(&["task", "advance", &check, "--allow-another-round"]);
+    assert_eq!(stage_of(&env, &check), "design_checking");
+}
+
+#[test]
+fn whole_design_check_is_void_when_the_assembly_moves() {
+    let env = setup(true);
+    let mut p = stacked_design(&env);
+    let (check, d) = start_design_check(&env, &mut p);
+    let checked = p.wt.clone();
+    move_trunk(&env, "later.rs", "later\n");
+    env.sr(&["stack", "assemble", "s"]);
+    p.wt = checked;
+    let e = refused(&p.submit("check", &d, &report_of(&all_met("T-2.rs"))));
+    assert!(e.contains("assembled again"), "{e}");
+    assert_eq!(status_of(&env, &check), "canceled");
+    assert!(design_shown(&env).contains("design check: waiting"));
+}
+
+#[test]
+fn whole_design_check_unmet_item_keeps_the_design_open() {
+    let env = setup(true);
+    let mut p = stacked_design(&env);
+    let rows = [
+        met_row(1, "T-2.rs"),
+        unmet_row(2, "ITEM-TWO is missing"),
+        met_row(3, "T-3.rs"),
+    ];
+    design_check_of(&env, &mut p, &rows);
+    let shown = design_shown(&env);
+    assert!(shown.contains("design check: open"), "{shown}");
+    assert!(shown.contains("Item 2 not met: ITEM-TWO"), "{shown}");
+}
+
+#[test]
+fn whole_design_check_uncovered_item_keeps_the_design_open() {
+    let env = setup(true);
+    design_with(&env, &["1,2"]);
+    let mut p = Pipe::new(&env, "T-2");
+    built_and_checked(&env, &mut p, "T-2", &[1, 2]);
+    land(&env, "T-2");
+    let rows = [met_row(1, "T-2.rs"), met_row(2, "T-2.rs")];
+    design_check_of(&env, &mut p, &rows);
+    let shown = design_shown(&env);
+    assert!(shown.contains("design check: open"), "{shown}");
+    assert!(
+        shown.contains("Item 3 not met: covered by no task"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn whole_design_check_closed_tasks_alone_do_not_close_the_design() {
+    let env = setup(true);
+    design_with(&env, &["1,2,3"]);
+    let mut p = Pipe::new(&env, "T-2");
+    built_and_checked(&env, &mut p, "T-2", &[1, 2, 3]);
+    land(&env, "T-2");
+    let shown = design_shown(&env);
+    assert!(shown.contains("design check: check due"), "{shown}");
+    assert!(!shown.contains("design check: met"), "{shown}");
+    let list = env.sr(&["design", "list"]);
+    assert!(list.contains("check due"), "{list}");
+}
+
+#[test]
+fn whole_design_check_refuses_a_row_without_evidence() {
+    let env = setup(true);
+    let mut p = stacked_design(&env);
+    let (_, d) = start_design_check(&env, &mut p);
+    let mut rows = all_met("T-2.rs");
+    rows[1]["evidence"] = json!([]);
+    let e = refused(&p.submit("check", &d, &report_of(&rows)));
+    assert!(e.contains("item 2: give"), "{e}");
+    let e = refused(&p.submit("check", &d, &report_of(&rows[..1])));
+    assert!(e.contains("no row for item(s) 2, 3"), "{e}");
+}
+
+#[test]
+fn whole_design_check_is_due_again_after_reassembly() {
+    let env = setup(true);
+    let mut p = stacked_design(&env);
+    design_check_of(&env, &mut p, &all_met("T-2.rs"));
+    assert!(design_shown(&env).contains("design check: met"));
+    move_trunk(&env, "later.rs", "later\n");
+    assemble_and_gate(&env, &mut p, "T-4");
+    let shown = design_shown(&env);
+    assert!(shown.contains("design check: check due"), "{shown}");
+}
+
+#[test]
+fn whole_design_check_holds_the_stack_push() {
+    let env = setup(true);
+    install_gh_stack(&env);
+    let mut p = stacked_design(&env);
+    let (plan, sha) = pushed_sha(&env);
+    assert!(
+        plan.contains("design T-1:\n  design check: check due"),
+        "{plan}"
+    );
+    let e = refused(&push_with(&env, &sha));
+    assert!(e.contains("completes design T-1"), "{e}");
+    assert!(!env.origin_has("sr/stack/s1-s/1-t-2"));
+    design_check_of(&env, &mut p, &all_met("T-2.rs"));
+    ok(&push_with(&env, &sha));
+}
+
+#[test]
+fn whole_design_check_push_override_is_recorded_as_the_users() {
+    let env = setup(true);
+    install_gh_stack(&env);
+    let mut p = stacked_design(&env);
+    let (_, sha) = pushed_sha(&env);
+    ok(&gh_sr(
+        &env,
+        &[
+            "stack",
+            "push",
+            "s",
+            "--sha",
+            &sha[..12],
+            "--despite-design-check",
+            "USER-WORDS ship it",
+        ],
+    ));
+    let (actor, body): (String, String) = db(&env)
+        .query_row(
+            "SELECT actor, body FROM task_event WHERE kind = 'design_check_push_override' LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(actor, "user");
+    assert!(body.contains("USER-WORDS ship it"), "{body}");
+    let shown = design_shown(&env);
+    assert!(shown.contains("design check: check due"), "{shown}");
+    design_check_of(&env, &mut p, &all_met("T-2.rs"));
+    let shown = design_shown(&env);
+    assert!(shown.contains("design check: met"), "{shown}");
+}
+
+#[test]
+fn whole_design_check_is_refused_from_a_worker() {
+    let env = setup(true);
+    stacked_design(&env);
+    for args in [
+        &["design", "check", "T-1"][..],
+        &["design", "show", "T-1", "--confirm-landed", "T-2"][..],
+    ] {
+        let e = refused(&env.sr_in(&env.repo, args, &[("SR_TASK", "T-2")]));
+        assert!(e.contains("refusing"), "{e}");
     }
 }

@@ -888,7 +888,7 @@ fn design_by_id(conn: &Connection, id: i64) -> Result<DesignRow> {
 }
 
 /// The design doc task's approved revision. Approval closes a doc task, so there is at most one.
-fn approved_design(conn: &Connection, task: i64) -> Result<Option<DesignRow>> {
+pub(crate) fn approved_design(conn: &Connection, task: i64) -> Result<Option<DesignRow>> {
     Ok(conn
         .query_row(
             &format!(
@@ -918,7 +918,7 @@ fn latest_design(conn: &Connection, task: i64) -> Result<Option<DesignRow>> {
         .optional()?)
 }
 
-fn items_of(conn: &Connection, design: i64) -> Result<Vec<(i64, String)>> {
+pub(crate) fn items_of(conn: &Connection, design: i64) -> Result<Vec<(i64, String)>> {
     Ok(conn
         .prepare("SELECT n, text FROM design_item WHERE design_id = ?1 ORDER BY n")?
         .query_map(params![design], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -952,7 +952,7 @@ fn children(conn: &Connection, task: i64) -> Result<Vec<i64>> {
 }
 
 /// The newest approved design that replaces `task`, if any.
-fn replacement(conn: &Connection, task: i64) -> Result<Option<i64>> {
+pub(crate) fn replacement(conn: &Connection, task: i64) -> Result<Option<i64>> {
     let mut found = None;
     let mut cur = task;
     loop {
@@ -975,7 +975,7 @@ fn replacement(conn: &Connection, task: i64) -> Result<Option<i64>> {
 
 /// The chain `task` belongs to, oldest first: designs that replace one another, canceled
 /// revisions left out.
-fn chain(conn: &Connection, task: i64) -> Result<Vec<i64>> {
+pub(crate) fn chain(conn: &Connection, task: i64) -> Result<Vec<i64>> {
     let mut root = task;
     while let Some(up) = conn
         .query_row(
@@ -1162,7 +1162,7 @@ pub struct DesignRef {
     pub newer: Option<String>,
 }
 
-fn link_of(conn: &Connection, task: i64) -> Result<Option<(i64, DesignRow)>> {
+pub(crate) fn link_of(conn: &Connection, task: i64) -> Result<Option<(i64, DesignRow)>> {
     let Some((link, design)) = conn
         .query_row(
             "SELECT id, design_id FROM design_link WHERE task_id = ?1 ORDER BY id DESC LIMIT 1",
@@ -1381,6 +1381,10 @@ struct DesignShow {
     items: Vec<ItemCover>,
     tasks: Vec<LinkedTask>,
     uncovered: Vec<i64>,
+    /// Where the whole-design check stands; absent before approval and once replaced.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    check: Option<String>,
+    check_detail: Vec<String>,
 }
 
 fn show_view(conn: &Connection, id: i64) -> Result<DesignShow> {
@@ -1415,10 +1419,25 @@ fn show_view(conn: &Connection, id: i64) -> Result<DesignShow> {
         } else {
             Vec::new()
         };
+        let replaced = replacement(conn, id)?;
+        let state = match replaced {
+            None if approved.is_some() => crate::check::state(conn, id)?,
+            _ => None,
+        };
+        let mut check_detail = state.as_ref().map_or_else(Vec::new, |s| s.lines(id));
+        let texts: Vec<(i64, String)> = items.iter().map(|i| (i.n, i.text.clone())).collect();
+        for line in crate::check::left_undone(conn, &texts)? {
+            check_detail.push(format!("    {line}"));
+        }
+        for line in crate::check::leftover_worktrees(conn, id)? {
+            check_detail.push(format!("    {line}"));
+        }
         return Ok(DesignShow {
             task: format!("T-{id}"),
             title,
             origin: "doc".into(),
+            check: state.map(|s| s.label().to_owned()),
+            check_detail,
             status,
             revision: approved.as_ref().and_then(|d| d.revision),
             sha256: approved.as_ref().map(|d| d.sha256.clone()),
@@ -1430,7 +1449,7 @@ fn show_view(conn: &Connection, id: i64) -> Result<DesignShow> {
             goal: latest.map(|d| d.goal),
             request: None,
             chain: chain_view,
-            replaced_by: replacement(conn, id)?.map(|t| format!("T-{t}")),
+            replaced_by: replaced.map(|t| format!("T-{t}")),
             items,
             tasks,
             uncovered,
@@ -1451,7 +1470,10 @@ fn show_view(conn: &Connection, id: i64) -> Result<DesignShow> {
         })
         .collect();
     let lt = linked_tasks(conn, &d)?;
+    let state = crate::check::request_state(conn, id)?;
     Ok(DesignShow {
+        check: Some(state.label().to_owned()),
+        check_detail: state.lines(id),
         task: format!("T-{id}"),
         title,
         origin: "request".into(),
@@ -1469,10 +1491,26 @@ fn show_view(conn: &Connection, id: i64) -> Result<DesignShow> {
     })
 }
 
-pub fn show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
+/// Looks for the landing of the design's done tasks, so its state is current.
+fn probe_done_tasks(conn: &Connection, head: i64) -> Result<()> {
+    let (items, _) = coverage(conn, head)?;
+    for name in items.iter().flat_map(|i| &i.covered_by) {
+        let task = store::parse_task_id(name)?;
+        if crate::status::task_status(conn, task)? == crate::status::Status::Done {
+            crate::check::probe_landing(conn, task, None)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn show(ctx: &mut Ctx, task: &str, json: bool, confirm_landed: Option<&str>) -> Result<()> {
     ctx.sync(None);
     let id = store::parse_task_id(task)?;
     app::require_task(&ctx.conn, id)?;
+    if let Some(landed) = confirm_landed {
+        crate::check::confirm_landed(ctx, id, landed)?;
+    }
+    probe_done_tasks(&ctx.conn, id)?;
     let v = show_view(&ctx.conn, id)?;
     if json {
         outln!("{}", serde_json::to_string_pretty(&v)?);
@@ -1540,6 +1578,9 @@ pub fn show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             outln!("uncovered: items {}", join_numbers(&v.uncovered));
         }
     }
+    for line in &v.check_detail {
+        outln!("{}", escape(line));
+    }
     if let Some(r) = &v.request {
         outln!("the user's words:");
         for l in escape(r.trim_end()).lines() {
@@ -1566,6 +1607,7 @@ pub fn list(ctx: &mut Ctx, all: bool, json: bool, workspace: Option<&str>) -> Re
         .collect::<rusqlite::Result<_>>()?;
     let mut views = Vec::new();
     for id in ids {
+        probe_done_tasks(&ctx.conn, id)?;
         views.push(show_view(&ctx.conn, id)?);
     }
     if json {
@@ -1577,12 +1619,13 @@ pub fn list(ctx: &mut Ctx, all: bool, json: bool, workspace: Option<&str>) -> Re
         return Ok(());
     }
     outln!(
-        "{:<6} {:<12} {:<22} {:<6} {:<10} TITLE",
+        "{:<6} {:<12} {:<22} {:<6} {:<10} {:<10} TITLE",
         "ID",
         "STATUS",
         "REVISION",
         "TASKS",
-        "UNCOVERED"
+        "UNCOVERED",
+        "CHECK"
     );
     for v in views {
         let rev = match (&v.sha256, v.revision) {
@@ -1600,12 +1643,13 @@ pub fn list(ctx: &mut Ctx, all: bool, json: bool, workspace: Option<&str>) -> Re
             .as_ref()
             .map_or_else(String::new, |t| format!("  replaced by {t}"));
         outln!(
-            "{:<6} {:<12} {:<22} {:<6} {:<10} {}{by}",
+            "{:<6} {:<12} {:<22} {:<6} {:<10} {:<10} {}{by}",
             v.task,
             v.status,
             rev,
             live,
             uncovered,
+            v.check.as_deref().unwrap_or("-"),
             escape(&v.title)
         );
     }

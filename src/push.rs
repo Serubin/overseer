@@ -919,6 +919,10 @@ pub fn show_plan(ctx: &mut Ctx, name: &str, workspace: Option<&str>) -> Result<(
         );
     }
     outln!("{}", loaded.plan.printed().trim_end());
+    // Outside the plan's sha256: it is for the user to read, not what the push does.
+    for line in crate::check::push_lines(&ctx.conn, st.id)? {
+        outln!("{line}");
+    }
     Ok(())
 }
 
@@ -1291,7 +1295,13 @@ fn record_branches(
 }
 
 /// `sr stack push <name> --sha <hex>`.
-pub fn push_cmd(ctx: &mut Ctx, name: &str, sha: &str, workspace: Option<&str>) -> Result<()> {
+pub fn push_cmd(
+    ctx: &mut Ctx,
+    name: &str,
+    sha: &str,
+    workspace: Option<&str>,
+    despite_design_check: Option<&str>,
+) -> Result<()> {
     stack::refuse_worker(ctx, "sr stack push")?;
     let w = stack::locate(ctx, workspace)?;
     let st = stack::require_stack(&ctx.conn, w.ws, name)?;
@@ -1341,6 +1351,27 @@ pub fn push_cmd(ctx: &mut Ctx, name: &str, sha: &str, workspace: Option<&str>) -
             outln!("  {}", l.repo.pr_url(p));
         }
         return Ok(());
+    }
+
+    // The first push of a stack that completes a design waits for that design's check (D-37).
+    let holds = if plan.kind == Kind::First && approved.is_none() {
+        crate::check::push_holds(&ctx.conn, st.id)?
+    } else {
+        Vec::new()
+    };
+    let words = despite_design_check.map(str::trim);
+    if words.is_some_and(|w| w.is_empty() || w.chars().count() > 2000) {
+        bail!("--despite-design-check takes the user's words, 1 to 2000 characters");
+    }
+    if let Some((head, state)) = holds.first()
+        && words.is_none()
+    {
+        bail!(
+            "this stack completes design T-{head}, whose check is {}: nothing was pushed.\n  {}\n\
+             To push anyway, only on the user's word: `--despite-design-check \"<their words>\"`",
+            state.label(),
+            state.lines(*head).join("\n  ")
+        );
     }
 
     // Local layer refs: the push sends the recorded shas, but a moved ref means a write sr
@@ -1433,6 +1464,10 @@ pub fn push_cmd(ctx: &mut Ctx, name: &str, sha: &str, workspace: Option<&str>) -
             lines.join("\n  - ")
         ),
     };
+
+    if let Some(words) = words {
+        crate::check::record_override(&ctx.conn, st.carrier, &holds, words)?;
+    }
 
     // Step 0: the intent row, before anything is pushed.
     let row = match approved {
@@ -1624,7 +1659,7 @@ fn close_and_clean(ctx: &mut Ctx, closed: &[i64]) {
     let scan = cleanup::ScanCell::default();
     for id in closed {
         outln!("T-{id} done (its work is in a pushed layer)");
-        crate::adjudicate::remove_task_scratch(&ctx.conn, *id);
+        crate::rerun::remove_task_scratch(&ctx.conn, *id);
         let report = cleanup::run(
             &ctx.conn,
             &ctx.orca,

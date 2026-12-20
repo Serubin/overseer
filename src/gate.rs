@@ -914,6 +914,10 @@ pub(crate) fn print_ready(ctx: &Ctx, t: &TaskRow) -> Result<()> {
     for l in crate::adjudicate::ready_lines(&ctx.conn, t.id) {
         outln!("{l}");
     }
+    let members = crate::stack::layer_members(&ctx.conn, stack.id)?;
+    for l in crate::check::due_lines(&ctx.conn, &members) {
+        outln!("{l}");
+    }
     Ok(())
 }
 

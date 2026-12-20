@@ -510,8 +510,16 @@ pub struct Decided {
     pub answered_by: Option<String>,
 }
 
-/// The task's automatic approvals, assumptions, round decisions and interrupts.
+/// Everything decided on the task without the user, and its interrupts: [`recorded`] plus what
+/// its design check noted.
 pub(crate) fn decided(conn: &Connection, task_id: i64) -> Result<Vec<Decided>> {
+    let mut out = recorded(conn, task_id)?;
+    out.extend(crate::check::noted(conn, task_id)?);
+    Ok(out)
+}
+
+/// The task's automatic approvals, assumptions, round decisions and interrupts.
+pub(crate) fn recorded(conn: &Connection, task_id: i64) -> Result<Vec<Decided>> {
     let plain = |kind, at, by, text| Decided {
         kind,
         at,

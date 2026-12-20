@@ -363,6 +363,8 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-28 in part: a task in an open stack is never an automatic-done
   candidate; the stack task is one at its stage `pushed`, tested layer by layer (the `pr` rule
   by one Stacks API call), and its automatic close never deletes a branch on origin.
+- **Superseded by:** D-37 in part: a task with a design check is an automatic-done candidate only once the check passed, and
+  the probe records the first landing it sees for a design doc's tasks.
 
 ## D-14: Plan, review and validation-gate pipeline for build and debug tasks
 
@@ -453,6 +455,7 @@ except to add a `Superseded by` line.
   rule can stop any stage for the user.
 - **Superseded by:** D-36 in part: the failed-round limit goes to a fresh agent before the user on build and
   debug tasks, and no task passes 4 failed rounds without the user.
+- **Superseded by:** D-37 in part: a design check runs after the validation gate, before `ready`.
 
 ## D-15: A model per worker role, a separate planner, and token usage per attempt
 
@@ -1277,6 +1280,7 @@ except to add a `Superseded by` line.
 - **Out of scope, deliberately:** Sandboxing reruns; rerunning a refused step; adjudicating
   review findings; doc tasks (D-18); rewriting verdicts written before this change; Bazel, LFS
   and submodule warm-up for the clones; T-67's mapping; UI beyond the stage.
+- **Superseded by:** D-37 in part: the rerun clone, timeout and excerpt code is shared with the design checks.
 
 ## D-27: Cleanup proves a worker ended, sweeps merged tasks and cleans a workspace in bulk
 
@@ -1445,6 +1449,8 @@ except to add a `Superseded by` line.
   stack that never pushed, and accepting a layer that origin holds at a descendant or rewritten
   sha as pushed.
 - **Superseded by:** D-36 in part: a stack task also stops at its fourth failed gate over its whole life.
+- **Superseded by:** D-37 in part: a member reaches `awaiting_assembly` only after its design check, and the first push of a
+  stack that completes a design waits for the whole-design check.
 
 ## D-29: Watches: a condition, then one mechanical action, with the user's approval pinned
 
@@ -1875,6 +1881,8 @@ except to add a `Superseded by` line.
   turning an ordinary doc into a design, linking `misc` tasks, and showing designs in the web UI.
 - **Superseded by:** D-35 in part: the setting is now read, and planners, builders and first code reviewers of
   `auto` tasks are given the design.
+- **Superseded by:** D-37 in part: a task is now checked against its design, and a design with a doc is closed only by a passing
+  whole-design check.
 
 ## D-35: A passing plan review approves a plan unless an interrupt rule applies
 
@@ -1926,6 +1934,7 @@ except to add a `Superseded by` line.
 - **Out of scope:** The round-limit decision and hard cap, the per-task and whole-design checks,
   recording deviations, the coordinator skill rewrite, moving a task to a newer design, undoing
   an automatic approval, and doc and stack gate plans.
+- **Superseded by:** D-37 in part: `sr task show` also lists what a design check found decided, and the check's deviations.
 
 ## D-36: A fresh agent decides at the failed-round limit, under a hard cap
 
@@ -1969,3 +1978,58 @@ except to add a `Superseded by` line.
 - **Out of scope:** The per-task and whole-design checks, recording deviations, the coordinator
   skill rewrite, a decider for doc and stack tasks, a configurable cap, turning the decider off,
   and moving a running task to the new flow.
+- **Superseded by:** D-37 in part: an unmet item of a task's design check is a failed round.
+
+## D-37: A fresh agent checks each task, then the whole design, before it counts as done
+
+- **Date:** 2026-12-19
+- **Decision:** The fourth of the five stacked changes of D-34. A fresh, read-only
+  `design_checker` worker judges the result against the design: first after each build or debug
+  task's gate, then once for the whole design. Supersedes D-13, D-14, D-26, D-28, D-34, D-35 and
+  D-36 in part (see their `Superseded by` lines).
+  - **After each task.** A passed gate leads to `awaiting_design_check`, and `sr task advance`
+    starts the checker. `ready`, `awaiting_assembly` and automatic done wait for it.
+  - **The report.** `sr check submit` takes exactly one row per covered item, `met` or
+    `not_met`, with a reason and evidence. A `met` row needs evidence `sr` can check: a rerun by
+    this attempt, for that item, at `HEAD`, that exited 0, or a quoted line of a tracked file. An
+    answered interrupt may be cited but is not evidence on its own.
+  - **Reruns.** `sr check exec` reruns a command in a scratch clone, at most 4 times per item and
+    30 per attempt, each under `adjudicate.rerun_timeout_secs`. A command the validator refused,
+    on any plan revision, is not run.
+  - **Unmet.** For a task, a failed round: the builder gets the rows, then review, gate and check
+    run again, under D-36's limits.
+  - **A shared item.** A `met` row may leave the rest to a named task that covers the same item,
+    is open and has yet to pass its check. That task's specs carry the part left to it, and two
+    tasks cannot leave an item to each other.
+  - **The whole design.** It is due when every task that covers an item of the newest approved
+    design has landed, or is in one assembled stack that passed its gate. `sr design check T-n`,
+    refused from a worker, runs it as a task of kind `check` at the trunk commit or the stack
+    top. A recorded report closes that task. Items no task covers are recorded as such. Only a
+    passing check marks the design met; a newer assembly or linked task makes it due again.
+  - **Landings.** `sr` records the first time it sees a task's work on the trunk, so later
+    changes to the same files do not undo it. `sr design show T-n --confirm-landed T-m` records
+    the user's word when `sr` cannot see it.
+  - **Push.** The first push of a stack that completes a design is refused until its check
+    passes. `--despite-design-check "<the user's words>"` pushes and records that decision; the
+    design stays open.
+  - **Deviations.** The checker lists deviations and choices with who made each and why. `sr`
+    adds assumptions, automatic approvals, round decisions and waived or overridden checks from
+    its own records, and lists changed files the plan does not name.
+  - **Data.** Migration 0025 adds the `design_checker` role, the `check` task kind,
+    `task.result_check` (fixed at creation) and the append-only `design_check`,
+    `design_check_item`, `check_rerun` and `task_landing` tables. Open design-linked tasks with no
+    worktree and no attempt get the check; started ones keep the earlier flow.
+- **Why:** The validation gate proves the plan's steps pass, not that the result is what the
+  design asked for. With fewer approvals (D-35, D-36), that is where the user still needs a say.
+- **Trade-offs accepted:** `sr` checks that evidence exists, not that it proves the item, so every
+  command and quote is printed. Each task costs one more agent run. A file outside the plan is
+  listed and never fails a check.
+- **Threat model:** As D-14 and D-35. Designs, plans, reports and rerun output are untrusted,
+  nonced in specs and escaped when printed. A report is refused from another worker's terminal,
+  another role or an ended attempt. Evidence paths must be tracked regular files inside the repo.
+  The refused-step match stops mistakes, not a reworded command, which only the spec forbids.
+  Workers cannot start the whole-design check, confirm a landing or override the push hold.
+  `sr` cannot authenticate its caller, and reruns are not sandboxed.
+- **Out of scope:** The coordinator skill rewrite, opening follow-up tasks for unmet items,
+  accepting an unmet item as met, holding a push that updates a pushed stack, checks for `misc`
+  and doc tasks, sandboxing reruns, and a setting that turns the checks off.

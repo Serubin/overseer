@@ -297,7 +297,7 @@ worktree, where the task comes from `SR_TASK` or the path.
 
 ### Build and debug pipeline
 
-Build and debug tasks run plan → build → review → validation gate (D-14). `misc` tasks keep
+Build and debug tasks run plan → build → review → validation gate → design check (D-14, D-37). `misc` tasks keep
 the plain flow above. Every step is a worker in the task worktree, started by `sr`, and every
 state change goes through `sr`.
 
@@ -940,6 +940,7 @@ sr task add "One-off" --kind build --request "Fix the typo in the header" \
     --goal "The header has no typo" --done "The header reads correctly" --done "A test covers it"
 sr design list               # this workspace's design docs; --all, --json
 sr design show T-5           # revision, sha256, chain, linked tasks, uncovered items; --json
+sr design check T-5          # check the whole design, once it is due
 ```
 
 **Design doc.** `--design-doc` makes a doc task (see [Doc tasks](#doc-tasks)) whose every
@@ -972,6 +973,37 @@ with control characters escaped. Creating a link or a request, `--design-doc` an
 --plan-approval` are refused from a worker. `repo set --plan-approval auto|user` (default `auto`)
 is copied onto a build or debug task when it is added and cannot change after that; every task
 from before designs is `user`.
+
+### Design checks
+
+A fresh, read-only `design-checker` worker judges the result against the design (D-37). Tasks
+already started when this shipped are not checked.
+
+**After each task.** A passed gate leaves the task at `awaiting_design_check`; `sr task advance`
+starts the checker, and `ready`, `awaiting_assembly` and automatic done wait for it. The checker
+reports one `met` or `not_met` row per covered item with `sr check submit`. A `met` row needs a
+rerun that exited 0 (`sr check exec --dispatch <id> --item N -- <command>`, at most 4 per item
+and 30 per attempt) or a quoted line of a tracked file. An unmet item goes back to the builder
+as a failed round. When several tasks share an item, a row may leave the rest to one of them.
+
+**The whole design.** It is due once every task covering it has landed, or all are in one
+assembled stack that passed its gate. `sr design list` and `sr design show` print `waiting`,
+`check due`, `checking`, `open` or `met`; only a passing check gives `met`. `sr design check T-5`
+starts it, as a task of kind `check`. A newer assembly or a new linked task makes it due again.
+As for doc tasks, remove its worktree with `sr task cleanup` once the checker has ended.
+If a task is done but `sr` cannot find its work on the trunk, `sr design show T-5
+--confirm-landed T-7` records your word.
+
+**Push.** The first `sr stack push` of a stack that completes a design is refused until that
+check passes. `--despite-design-check "<your words>"` pushes anyway and records them.
+
+```sh
+sr check show T-7            # rows, evidence, deviations, files the plan does not name; --json
+```
+
+A report also lists deviations and choices, who made each and why, plus what `sr` recorded
+itself: assumptions, automatic approvals, round decisions and skipped or overridden checks.
+`sr design check` and `--confirm-landed` are refused from a worker.
 
 ### The user's decisions in review
 
@@ -1027,6 +1059,7 @@ its own.
 | `validator` | the validation gate | `claude-haiku-5-5` | `high` |
 | `plan-reviewer` | the plan review before the user's approval, first review and re-review | the `reviewer`'s | the `reviewer`'s |
 | `round-decider` | the decision at a failed-round limit | `claude-opus-5-5` | `high` |
+| `design-checker` | the check of a task's result, and of a whole design | `claude-opus-5-5` | `high` |
 
 ```toml
 [builder]

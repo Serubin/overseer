@@ -57,7 +57,7 @@ impl Ctx {
                     errln!("sr: warning: recording token usage failed: {e:#}");
                 }
                 self.reclaim_parked();
-                crate::adjudicate::sweep(&self.conn);
+                crate::rerun::sweep(&self.conn);
                 true
             }
             Err(e) => {
@@ -869,12 +869,15 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
     } else {
         "user".to_owned()
     };
+    // A build or debug task with a design or a request is checked against it (D-37).
+    let result_check =
+        matches!(kind, "build" | "debug") && (plan.link.is_some() || plan.request.is_some());
     tx.execute(
         "INSERT INTO task(workspace_id, title, kind, brief, review, plan_approval, design_doc,
-                          revises_task_id, round_rules)
+                          revises_task_id, round_rules, result_check)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                  CASE WHEN ?3 IN ('build', 'debug') THEN 'agent'
-                      WHEN ?3 = 'doc' THEN 'cap' ELSE 'legacy' END)",
+                      WHEN ?3 = 'doc' THEN 'cap' ELSE 'legacy' END, ?9)",
         params![
             ws,
             title.trim(),
@@ -883,7 +886,8 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
             review,
             plan_approval,
             plan.design_doc,
-            resolved.revises
+            resolved.revises,
+            result_check
         ],
     )?;
     let id = tx.last_insert_rowid();
@@ -1066,6 +1070,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     let design_doc = crate::design::design_doc_view(&ctx.conn, id)?;
     let attempts = view::attempts(&ctx.conn, id)?;
     let decided = crate::interrupt::decided(&ctx.conn, id)?;
+    let check = crate::check::recorded_for(&ctx.conn, id)?;
     let usage_total = view::usage_total(&attempts);
     let (_, target) = task_title_and_workspace(&ctx.conn, id)?;
     let current = current_workspace(&ctx.conn).unwrap_or_else(|e| {
@@ -1094,6 +1099,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             "doc": doc,
             "design": design, "design_doc": design_doc,
             "decided": decided,
+            "design_check": check.as_ref().map(|c| c.view(&ctx.conn)).transpose()?,
             "attempts": attempts, "usage_total": usage_total,
             "workspace": {"path": target.path, "orca_id": target.orca_id},
             "current_workspace": current.as_ref().map(|c| &c.path),
@@ -1176,6 +1182,11 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
         );
     }
     crate::interrupt::print_decided(&decided);
+    if let Some(c) = &check {
+        for line in c.lines(&ctx.conn)? {
+            outln!("{}", crate::design::escape(&line));
+        }
+    }
     match (&design, &design_doc) {
         (Some(d), _) => {
             for line in d.lines(true) {
@@ -1295,6 +1306,12 @@ pub fn task_finish(
              `sr task cancel` it"
         );
     }
+    if kind == "done" && flow::load_task(&ctx.conn, id)?.kind == "check" {
+        bail!(
+            "T-{id} is a design check: it closes when its report is recorded; `sr task cancel` \
+             drops it"
+        );
+    }
     let is_stack = flow::is_stack_task(&ctx.conn, id)?;
     if kind == "done" && is_stack {
         let stage = pipeline::derive_stage(&pipeline::load(&ctx.conn, id)?);
@@ -1341,7 +1358,16 @@ pub fn task_finish(
     if let Some(w) = &waived {
         outln!("{w}");
     }
-    adjudicate::remove_task_scratch(&ctx.conn, id);
+    if kind == "done" {
+        // Before cleanup can delete the branch whose work is looked for.
+        if let Err(e) = crate::check::probe_landing(&ctx.conn, id, None) {
+            errln!("sr: warning: could not look for T-{id}'s work on the trunk: {e:#}");
+        }
+    }
+    for line in crate::check::due_lines(&ctx.conn, &[id]) {
+        outln!("{line}");
+    }
+    crate::rerun::remove_task_scratch(&ctx.conn, id);
     let confirm = rerun_flag(&rerun_workspace);
     let report = cleanup::run(
         &ctx.conn,
@@ -1905,8 +1931,10 @@ fn start_task(ctx: &mut Ctx, task: &str, args: StartArgs, acting: Option<i64>) -
         bail!("T-{id} is {st}");
     }
     args.overrides.validate()?;
-    if flow::load_task(&ctx.conn, id)?.kind == "stack" {
-        bail!("T-{id} is a stack task; it gets a worktree at assembly");
+    match flow::load_task(&ctx.conn, id)?.kind.as_str() {
+        "stack" => bail!("T-{id} is a stack task; it gets a worktree at assembly"),
+        "check" => bail!("T-{id} is a design check; `sr task advance T-{id}` starts its checker"),
+        _ => {}
     }
     let (has_worktree, repo_path, default_base): (bool, String, String) = ctx.conn.query_row(
         "SELECT t.worktree IS NOT NULL, r.path, r.default_base
@@ -2087,7 +2115,8 @@ fn start_steps(
         .query_row(
             "SELECT id, orca_dispatch_id, orca_task_id, outcome, orca_state, liveness, config_role,
                     orca_run_id
-             FROM attempt WHERE task_id = ?1 AND coalesce(role, '') <> 'round_decider'
+             FROM attempt WHERE task_id = ?1
+               AND coalesce(role, '') NOT IN ('round_decider', 'design_checker')
              ORDER BY id DESC LIMIT 1",
             params![id],
             |r| {
@@ -2589,6 +2618,7 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
         (false, false, Role::Adjudicator) => "adjudicator started",
         (false, false, Role::PlanReviewer) => "plan reviewer started",
         (false, false, Role::RoundDecider) => "round decider started",
+        (false, false, Role::DesignChecker) => "design checker started",
     };
     let detail = if failed {
         format!(

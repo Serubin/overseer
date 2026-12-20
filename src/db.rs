@@ -33,6 +33,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0022_design.sql"),
     include_str!("migrations/0023_auto_approval.sql"),
     include_str!("migrations/0024_round_decision.sql"),
+    include_str!("migrations/0025_design_check.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -1742,13 +1743,17 @@ mod tests {
              CREATE TEMP TABLE interrupt_answer(interrupt_id);
              CREATE TEMP TABLE round_decision(id, task_id, scope, decision, decided_by,
                                               failure_event_id, event_id);
-             ALTER TABLE task ADD COLUMN round_rules TEXT NOT NULL DEFAULT 'legacy';",
+             ALTER TABLE task ADD COLUMN round_rules TEXT NOT NULL DEFAULT 'legacy';
+             ALTER TABLE task ADD COLUMN result_check INTEGER NOT NULL DEFAULT 0;
+             CREATE TEMP TABLE design_check(id, task_id, attempt_id, result, event_id);",
         )
         .unwrap();
         let stages = (1..=tasks).map(|t| stage_of(conn, t)).collect();
         conn.execute_batch(
             "DROP TABLE temp.interrupt; DROP TABLE temp.interrupt_answer;
-             DROP TABLE temp.round_decision; ALTER TABLE task DROP COLUMN round_rules;",
+             DROP TABLE temp.round_decision; DROP TABLE temp.design_check;
+             ALTER TABLE task DROP COLUMN round_rules;
+             ALTER TABLE task DROP COLUMN result_check;",
         )
         .unwrap();
         stages
@@ -2034,6 +2039,103 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert!(broken.is_empty(), "{broken:?}");
+    }
+
+    #[test]
+    fn migration_0025_upgrades_a_live_database() {
+        let conn = open_memory_at(24).unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 'unstarted', 'build');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 'no design', 'build');
+             INSERT INTO task(workspace_id, title, kind, worktree, branch, start_sha)
+               VALUES (1, 'started', 'build', '/r/w3', 'sr/t-3', 'aaa');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 'attempted', 'debug');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 'closed', 'build');
+             INSERT INTO task(workspace_id, title, kind, legacy) VALUES (1, 'old', 'debug', 1);
+             INSERT INTO task_event(task_id, kind, actor) VALUES (5, 'canceled', 'test');
+             INSERT INTO attempt(task_id, orca_dispatch_id, role, config_role, orca_state)
+               VALUES (4, 'ctx_4', 'round_decider', 'round-decider', 'ready');",
+        )
+        .unwrap();
+        for task in [1, 3, 4, 5, 6] {
+            conn.execute(
+                "INSERT INTO design(origin, task_id, source, goal, sections, sha256)
+                 VALUES ('request', ?1, 'r', 'g', '{}', 'h')",
+                [task],
+            )
+            .unwrap();
+            let design = conn.last_insert_rowid();
+            let ev = crate::store::add_event(&conn, task, None, "design_linked", "t", None, None)
+                .unwrap();
+            conn.execute(
+                "INSERT INTO design_link(task_id, design_id, event_id) VALUES (?1, ?2, ?3)",
+                [task, design, ev],
+            )
+            .unwrap();
+        }
+        let objects = |conn: &Connection| -> Vec<(String, String)> {
+            conn.prepare(
+                "SELECT name, coalesce(sql, '') FROM sqlite_master
+                 WHERE type IN ('trigger', 'index') ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        };
+        let before = objects(&conn);
+        let tasks = snapshot_tasks(&conn);
+        let columns = attempt_columns(&conn);
+        let rows = attempt_rows(&conn);
+
+        apply(&conn, 25, MIGRATIONS[24]).unwrap();
+
+        let after = objects(&conn);
+        for object in &before {
+            assert!(after.contains(object), "{} is lost or changed", object.0);
+        }
+        assert_eq!(attempt_columns(&conn), columns);
+        assert_eq!(attempt_rows(&conn), rows);
+        let upgraded = snapshot_tasks(&conn);
+        assert_eq!(upgraded.len(), tasks.len());
+        for (old, new) in tasks.iter().zip(&upgraded) {
+            assert_eq!(&new[..old.len()], &old[..], "a task row changed");
+        }
+        let checked: Vec<i64> = conn
+            .prepare("SELECT id FROM task WHERE result_check = 1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(checked, [1], "only the task that had not started");
+        let fk: Vec<String> = conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(fk.is_empty(), "{fk:?}");
+
+        conn.execute_batch(
+            "INSERT INTO task(workspace_id, title, kind) VALUES (1, 'c', 'check');
+             INSERT INTO attempt(task_id, orca_dispatch_id, role, config_role)
+               VALUES (7, 'ctx_c', 'design_checker', 'design-checker');",
+        )
+        .unwrap();
+        for refused in [
+            "UPDATE task SET result_check = 0 WHERE id = 1",
+            "INSERT INTO task(workspace_id, title, kind, result_check)
+             VALUES (1, 'm', 'misc', 1)",
+            "DELETE FROM task WHERE id = 1",
+            "DELETE FROM attempt",
+        ] {
+            assert!(conn.execute(refused, []).is_err(), "{refused}");
+        }
     }
 
     fn seed_0022() -> Connection {
