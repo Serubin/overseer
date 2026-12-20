@@ -400,8 +400,7 @@ fn repo_of_workspace(conn: &Connection, ws: i64) -> Result<RepoRow> {
 }
 
 /// Said wherever the setting is shown: it is recorded now and acts in a later change.
-const PLAN_APPROVAL_NOTE: &str =
-    "applies to tasks added later; every plan still waits for the user for now";
+const PLAN_APPROVAL_NOTE: &str = "applies to tasks added later";
 
 /// `sr repo set`: changes only settings, with no Orca calls. Everything is checked before
 /// anything is written.
@@ -1064,6 +1063,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     let design = crate::design::task_design(&ctx.conn, id)?;
     let design_doc = crate::design::design_doc_view(&ctx.conn, id)?;
     let attempts = view::attempts(&ctx.conn, id)?;
+    let decided = crate::interrupt::decided(&ctx.conn, id)?;
     let usage_total = view::usage_total(&attempts);
     let (_, target) = task_title_and_workspace(&ctx.conn, id)?;
     let current = current_workspace(&ctx.conn).unwrap_or_else(|e| {
@@ -1091,6 +1091,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             "decisions": decisions,
             "doc": doc,
             "design": design, "design_doc": design_doc,
+            "decided": decided,
             "attempts": attempts, "usage_total": usage_total,
             "workspace": {"path": target.path, "orca_id": target.orca_id},
             "current_workspace": current.as_ref().map(|c| &c.path),
@@ -1166,12 +1167,13 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             "plan approval {}{}",
             row.plan_approval,
             if row.plan_approval == "auto" {
-                " (every plan still waits for the user for now)"
+                " (a passing plan review approves, unless an interrupt rule applies)"
             } else {
                 ""
             }
         );
     }
+    crate::interrupt::print_decided(&decided);
     match (&design, &design_doc) {
         (Some(d), _) => {
             for line in d.lines(true) {
@@ -2110,8 +2112,11 @@ fn start_steps(
             );
             (None, None)
         }
+        // A retry reuses the old spec, which would miss the answers to the task's interrupts.
         Some((aid, dispatch, Some(orca_task), facts, role, _))
-            if !args.fresh && facts.is_failed() =>
+            if !args.fresh
+                && facts.is_failed()
+                && crate::interrupt::of_task(&ctx.conn, id)?.is_empty() =>
         {
             let role = role
                 .as_deref()
@@ -2217,6 +2222,11 @@ fn start_steps(
                     brief: &t.brief,
                     target_dir,
                 })?
+            };
+            let spec = if pipeline {
+                spec::with_interrupts(&ctx.conn, id, spec, spec::Audience::Maker, true, None)?
+            } else {
+                spec
             };
             Some(write_spec(&ctx.data_dir(), &task_ref, &spec)?)
         }
@@ -2929,6 +2939,7 @@ pub fn answer(ctx: &mut Ctx, question: &str, text: &str, confirm: Option<&str>) 
     crate::decisions::record_chat(&ctx.conn, task_id, "answer");
     ctx.orca.run(&cmd)?;
     store::record_answer(&ctx.conn, qid, text, "coordinator")?;
+    crate::relay::answered_by_hand(&ctx.conn, task_id, qid)?;
     outln!("Q-{qid} answered");
     Ok(())
 }

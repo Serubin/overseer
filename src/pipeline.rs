@@ -102,6 +102,8 @@ pub enum Stage {
     /// Stack task: no complete assembly, a member is not ready at its assembled commit, or the
     /// gate plan is not written yet.
     Assembling,
+    /// An interrupt rule applies: the task waits for the user (D-35).
+    Interrupted,
     /// Stack task: the gate plan's latest revision waits for the user.
     GateApproval,
     /// Stack task: the top layer has no gate yet.
@@ -155,6 +157,7 @@ impl Stage {
             Stage::StuckRoundLimit => "stuck_round_limit",
             Stage::StuckNoVerdict => "stuck_no_verdict",
             Stage::Assembling => "assembling",
+            Stage::Interrupted => "interrupted",
             Stage::GateApproval => "gate_approval",
             Stage::AwaitingGate => "awaiting_gate",
             Stage::Gating => "gating",
@@ -200,6 +203,7 @@ impl Stage {
             Stage::StuckRoundLimit => "round limit",
             Stage::StuckNoVerdict => "no verdicts",
             Stage::Assembling => "assembling",
+            Stage::Interrupted => "interrupted",
             Stage::GateApproval => "gate approval",
             Stage::AwaitingGate => "awaiting gate",
             Stage::Gating => "gating",
@@ -288,6 +292,8 @@ pub struct PlanFacts {
     pub amends: Option<i64>,
     /// Whether a passing plan review must precede the user's approval (D-33).
     pub review_required: bool,
+    /// Whether a plan review approved it, not the user (D-35).
+    pub auto: bool,
 }
 
 /// The user's answer to a validation verdict that reported `step_invalid`.
@@ -466,6 +472,11 @@ pub struct PipelineFacts {
     pub findings_sent: Vec<i64>,
     /// Failed plan reviews in one review cycle before the task needs the user.
     pub plan_review_max_rounds: usize,
+    /// An interrupt waits for the user's answer.
+    pub interrupted: bool,
+    /// `plan_relay_failed` and `plan_approval_relayed` events.
+    pub relay_failed: Vec<i64>,
+    pub relayed: Vec<i64>,
 }
 
 /// The latest complete assembly of a stack.
@@ -506,6 +517,9 @@ impl Default for PipelineFacts {
             stack: None,
             findings_sent: Vec::new(),
             plan_review_max_rounds: crate::config::DEFAULT_PLAN_REVIEW_ROUNDS,
+            interrupted: false,
+            relay_failed: Vec::new(),
+            relayed: Vec::new(),
         }
     }
 }
@@ -752,6 +766,32 @@ impl PipelineFacts {
         Stage::AwaitingPlanReview
     }
 
+    /// Whether the approval of the plan in force has yet to reach its author: an automatic one,
+    /// or one whose relay failed, with no builder started or finished since.
+    pub fn relay_pending(&self) -> bool {
+        let Some(plan) = self.approved_plan() else {
+            return false;
+        };
+        let Some(root) = self.chain(plan).last().copied() else {
+            return false;
+        };
+        let Some((true, at)) = root.decision else {
+            return false;
+        };
+        let after = |events: &[i64]| events.iter().any(|e| *e > at);
+        if after(&self.relayed) || !(root.auto || after(&self.relay_failed)) {
+            return false;
+        }
+        !self.attempts.iter().any(|a| {
+            a.role != Role::PlanReviewer
+                && (a.start_event > at
+                    || (a.role == Role::Builder
+                        && !a.plan_only
+                        && a.facts.is_succeeded()
+                        && a.end_event.is_some_and(|e| e > at)))
+        })
+    }
+
     fn moved_after(&self, event: i64) -> bool {
         self.head_moved.iter().any(|m| *m > event)
     }
@@ -779,6 +819,9 @@ impl PipelineFacts {
 }
 
 pub fn derive_stage(p: &PipelineFacts) -> Option<Stage> {
+    if p.interrupted {
+        return Some(Stage::Interrupted);
+    }
     if let Some(s) = &p.stack {
         return derive_stack_stage(p, s);
     }
@@ -905,6 +948,10 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
         Some((false, _)) => return Some(Stage::PlanChanges),
         Some((true, _)) => p.build_approved_at(plan)?,
     };
+    // Ahead of a running builder: in one session, nothing builds until the author is told.
+    if p.relay_pending() {
+        return Some(Stage::AwaitingBuild);
+    }
     // Once a plan is approved, a planner's attempt is neither the build nor its progress.
     let build = p.build_attempts(plan);
     // A revision request holds the plan open whatever attempt follows, such as the re-planning
@@ -992,7 +1039,8 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
 
 pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
     let mut stmt = conn.prepare_cached(
-        "SELECT p.id, p.revision, p.event_id, d.decision, d.event_id, p.amends, p.review_required
+        "SELECT p.id, p.revision, p.event_id, d.decision, d.event_id, p.amends, p.review_required,
+                coalesce(d.actor, '')
          FROM plan p LEFT JOIN plan_decision d ON d.plan_id = p.id
          WHERE p.task_id = ?1 AND NOT (p.amends IS NOT NULL AND coalesce(d.decision, '') = 'changes_requested')
          ORDER BY p.revision",
@@ -1008,6 +1056,7 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 decision: decision.zip(ev).map(|(d, e)| (d == "approved", e)),
                 amends: r.get(5)?,
                 review_required: r.get::<_, i64>(6)? != 0,
+                auto: crate::interrupt::reviewer_of(&r.get::<_, String>(7)?).is_some(),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1155,7 +1204,16 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
     let findings_sent = stmt
         .query_map(params![task_id], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
+    let events_of = |kind: &str| -> Result<Vec<i64>> {
+        Ok(conn
+            .prepare_cached("SELECT id FROM task_event WHERE task_id = ?1 AND kind = ?2")?
+            .query_map(params![task_id, kind], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?)
+    };
     Ok(PipelineFacts {
+        interrupted: crate::interrupt::any_open(conn, task_id)?,
+        relayed: events_of("plan_approval_relayed")?,
+        relay_failed: events_of("plan_relay_failed")?,
         plans,
         attempts,
         last_override,
@@ -1531,6 +1589,9 @@ pub struct Finding {
     /// The key of the user's decision this finding reports as contradicted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<String>,
+    /// The "done" item this finding reports as missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<i64>,
 }
 
 /// How the work stands against one of the user's decisions.
@@ -1554,6 +1615,31 @@ pub struct DecisionRow {
     pub location: String,
 }
 
+/// A plan reviewer's answer to one interrupt rule.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InterruptRow {
+    pub rule: crate::interrupt::Rule,
+    pub applies: bool,
+    pub why: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoneStatus {
+    Covered,
+    Missing,
+}
+
+/// Whether the plan covers one of the design's "done" items.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DoneRow {
+    pub item: i64,
+    pub status: DoneStatus,
+    pub evidence: String,
+}
+
 /// A reviewer's overall result; it must agree with the findings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1570,6 +1656,12 @@ pub struct ReviewReport {
     /// One row per decision in the log the review was given; absent in older verdicts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<DecisionRow>,
+    /// One row per interrupt rule; only a plan review of an `auto` task carries them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interrupts: Vec<InterruptRow>,
+    /// One row per "done" item the task covers; as `interrupts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub done_items: Vec<DoneRow>,
 }
 
 impl ReviewReport {
@@ -1777,6 +1869,82 @@ pub fn parse_review(raw: &str) -> Result<ReviewReport> {
         _ => {}
     }
     Ok(r)
+}
+
+/// Checks a review's interrupt and "done" rows. `items` is `None` for every review but a plan
+/// review of an `auto` task, which answers each rule and each covered item exactly once.
+pub fn check_plan_rows(r: &ReviewReport, items: Option<&[i64]>) -> Result<()> {
+    use crate::interrupt::Rule;
+    let Some(items) = items else {
+        if !r.interrupts.is_empty()
+            || !r.done_items.is_empty()
+            || r.findings.iter().any(|f| f.item.is_some())
+        {
+            bail!(
+                "only a plan review of an `auto` task carries `interrupts`, `done_items` or a \
+                 finding's `item`"
+            );
+        }
+        return Ok(());
+    };
+    let short = |what: &str, text: &str| -> Result<()> {
+        if text.trim().is_empty() {
+            bail!("{what} is empty");
+        }
+        if text.chars().count() > MAX_DECISION_EVIDENCE_CHARS {
+            bail!("{what} is over {MAX_DECISION_EVIDENCE_CHARS} characters");
+        }
+        Ok(())
+    };
+    for rule in Rule::ALL {
+        let n = r.interrupts.iter().filter(|i| i.rule == rule).count();
+        if n != 1 {
+            bail!(
+                "`interrupts` needs exactly one row for the `{}` rule ({n} sent)",
+                rule.as_str()
+            );
+        }
+    }
+    for i in &r.interrupts {
+        short(&format!("the `{}` row's why", i.rule.as_str()), &i.why)?;
+    }
+    for n in items {
+        let count = r.done_items.iter().filter(|d| d.item == *n).count();
+        if count != 1 {
+            bail!("`done_items` needs exactly one row for item {n} ({count} sent)");
+        }
+    }
+    for d in &r.done_items {
+        if !items.contains(&d.item) {
+            bail!("item {} is not one this task covers", d.item);
+        }
+        short(&format!("item {}'s evidence", d.item), &d.evidence)?;
+        let named = r
+            .findings
+            .iter()
+            .any(|f| f.item == Some(d.item) && f.severity == Severity::Blocker);
+        if d.status == DoneStatus::Missing && !named {
+            bail!(
+                "item {} is missing: add a blocker finding with \"item\":{}",
+                d.item,
+                d.item
+            );
+        }
+    }
+    let missing = |n: i64| {
+        r.done_items
+            .iter()
+            .any(|d| d.item == n && d.status == DoneStatus::Missing)
+    };
+    if let Some(n) = r
+        .findings
+        .iter()
+        .filter_map(|f| f.item)
+        .find(|n| !missing(*n))
+    {
+        bail!("a finding names item {n}, which no `done_items` row reports missing");
+    }
+    Ok(())
 }
 
 /// Longest `evidence` a decision row may carry.
@@ -2552,6 +2720,7 @@ mod tests {
             decision,
             amends: None,
             review_required: false,
+            auto: false,
         }
     }
 
@@ -2619,6 +2788,7 @@ mod tests {
     fn reviewed_plan(id: i64, ev: i64, decision: Option<(bool, i64)>) -> PlanFacts {
         PlanFacts {
             review_required: true,
+            auto: false,
             ..plan(id, ev, decision)
         }
     }
@@ -3485,6 +3655,7 @@ mod tests {
             decision: approve.then_some((true, 41)),
             amends: Some(1),
             review_required: false,
+            auto: false,
         });
         p
     }
@@ -3610,6 +3781,7 @@ mod tests {
             decision: Some((true, 91)),
             amends: Some(2),
             review_required: false,
+            auto: false,
         });
         assert_eq!(p.chain_ids(p.plans.last().unwrap()), [3, 2, 1]);
         assert_eq!(p.failed_rounds(), p.max_failed_rounds);
@@ -3879,6 +4051,7 @@ mod tests {
                 decision: Some((true, 21)),
                 amends: Some(1),
                 review_required: false,
+                auto: false,
             });
             p
         };
@@ -3925,6 +4098,7 @@ mod tests {
             decision: Some((true, 21)),
             amends: Some(1),
             review_required: false,
+            auto: false,
         });
         assert_eq!(rounds(&p), 1);
         // Verdicts without an adjudication keep the D-19 counting.
@@ -4675,6 +4849,17 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn plan_rows_are_refused_outside_an_auto_plan_review() {
+        for extra in [
+            r#""interrupts":[{"rule":"design","applies":false,"why":"w"}]"#,
+            r#""done_items":[{"item":1,"status":"covered","evidence":"e"}]"#,
+        ] {
+            let r = parse_review(&format!(r#"{{"result":"pass","findings":[],{extra}}}"#)).unwrap();
+            assert!(check_plan_rows(&r, None).is_err(), "{extra}");
         }
     }
 }

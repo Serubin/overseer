@@ -449,6 +449,8 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-34 in part: a brief alone no longer adds a build or debug task; it links
   to an approved design doc or carries the user's request, and records the plan-approval flow it
   runs under.
+- **Superseded by:** D-35 in part: on an `auto` task a passing plan review can approve the plan, and an interrupt
+  rule can stop any stage for the user.
 
 ## D-15: A model per worker role, a separate planner, and token usage per attempt
 
@@ -536,6 +538,8 @@ except to add a `Superseded by` line.
   size changes, so a long-running `sr ui` follows edits.
 - **Superseded by:** D-19 in part: a verdict whose only non-passing steps are `step_invalid`
   never counts toward `max_failed_rounds`.
+- **Superseded by:** D-35 in part: a plan review of an `auto` task answers every interrupt rule and "done" item
+  for the whole revision, not the delta.
 
 ## D-17: Lean launch for every worker
 
@@ -1097,6 +1101,7 @@ except to add a `Superseded by` line.
   before approval; the log for the planner, builder, validator or doc reviewers (D-18);
   sandboxing a reviewer from transcripts; chats `sr` never saw a command from; redacting
   secrets inside a decision.
+- **Superseded by:** D-35 in part: a plan review of an `auto` task is given the decision log too.
 
 ## D-25: Cleanup removes ignored directories that already have a durable copy
 
@@ -1586,6 +1591,8 @@ except to add a `Superseded by` line.
   rest); pipeline stages, round limits and the `stuck_no_verdict` rule; making non-claude
   agents honour the gate; a per-attempt column for hook state; registering the hook into
   sessions that are already running.
+- **Superseded by:** D-35 in part: the hook lets a worker stop while its interrupt is open or its plan's
+  approval is not yet relayed.
 
 ## D-31: Re-inject task state into a worker after compaction
 
@@ -1775,6 +1782,8 @@ except to add a `Superseded by` line.
   approval.
 - **Out of scope:** Code review, the validation gate and adjudication; doc tasks, which keep
   `--review`; a separate model setting for re-reviews; UI changes beyond the stage labels.
+- **Superseded by:** D-35 in part: on an `auto` task the plan reviewer is given the design and its pass can be
+  the approval.
 
 ## D-34: Designs: every build and debug task links to an approved design or to the user's request
 
@@ -1853,3 +1862,56 @@ except to add a `Superseded by` line.
   and the hard cap; the per-task check and the whole-design check; coordinator skill changes
   beyond the `sr task add` usage. Not planned in this stack: linking tasks that already exist,
   turning an ordinary doc into a design, linking `misc` tasks, and showing designs in the web UI.
+- **Superseded by:** D-35 in part: the setting is now read, and planners, builders and first code reviewers of
+  `auto` tasks are given the design.
+
+## D-35: A passing plan review approves a plan unless an interrupt rule applies
+
+- **Date:** 2026-12-19
+- **Decision:** The second of the five stacked changes of D-34. On a task set to `auto`, a passing
+  plan review with no interrupt rule approves the plan, recorded as the reviewer's
+  (`plan-reviewer:<dispatch>`). If a rule applies, the task stops for the user and says which and
+  why. Tasks set to `user` keep the old flow, and so does the text their reviewer is given.
+  Supersedes D-14, D-16, D-24, D-30, D-33 and D-34 in part (see their `Superseded by` lines).
+  - **The rules.** `design` (the work cannot be done inside the design, or outgrows it),
+    `credentials` (credentials or security boundaries), `hard_to_undo`, and `only_user`
+    (something only the user has). A fixable contradiction of the design is a `blocker` for the
+    planner instead. The verdict answers every rule and every covered "done" item with a reason,
+    or sr refuses it. If a newer approved design has replaced the pinned one, sr raises the
+    `design` rule itself.
+  - **The approval.** The verdict, the `plan_approved` event and the decision are one
+    transaction, which rechecks that the task is open, the revision is the latest and undecided,
+    it is not an amendment and no interrupt is open. Every place that shows it says "approved
+    automatically by plan review, not by the user". `sr task advance` tells the author and starts
+    the build. With no decision log the approval records why. With plan review off the user
+    approves.
+  - **Interrupts from workers.** A planner, builder, reviewer or validator runs
+    `sr interrupt raise` and asks. The interrupt has its own wait with no worker on it, so Orca's
+    automatic answer to the question, or the worker ending, leaves the task stopped (stage
+    `interrupted`). `sr interrupt answer` is refused from a worker. Earlier interrupts and their
+    answers go into the specs of later workers, and a rule applies again only for something those
+    answers do not cover. A plan review's interrupts are answered by `sr plan approve` or
+    `request-changes`.
+  - **Assumptions.** Anything a later check would catch is recorded with `sr assume`, not asked.
+    `sr task show` lists assumptions, automatic approvals and interrupts, with who decided each.
+  - **Reaching a waiting author.** sr replies to the first question it asked since the revision,
+    again if that is already answered; else sends to its dispatch. Later questions are the
+    user's. Orca's notice that a rightly waiting worker
+    is idle is an event, not an escalation.
+  - **Data.** Migration 0023 adds the append-only `interrupt` and `interrupt_answer` tables and
+    sets `auto` tasks already started to `user`, with an event on each. Unstarted tasks stay
+    `auto`.
+- **Why:** The user approves the design and checks results; planning should not wait for them
+  unless something is theirs to decide.
+- **Trade-offs accepted:** The reviewer's judgment replaces the user's on the plan. An automatic
+  approval cannot be undone by a command. A second reply to an answered Orca question is untested
+  against a live worker, which is why `send` backs it up.
+- **Threat model:** Design and plan text is untrusted and reaches the reviewer in nonced blocks;
+  text claiming no rule applies, or that the plan is approved, is a blocker. The verdict is
+  refused from any other worker's terminal, so a planner cannot submit its reviewer's. `sr`
+  cannot authenticate its caller (as in D-14), so this stops role confusion and injected text,
+  not a process set on forging it. Workers still cannot approve or answer, and nothing pushes or
+  posts.
+- **Out of scope:** The round-limit decision and hard cap, the per-task and whole-design checks,
+  recording deviations, the coordinator skill rewrite, moving a task to a newer design, undoing
+  an automatic approval, and doc and stack gate plans.

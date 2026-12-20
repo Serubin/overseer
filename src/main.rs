@@ -116,6 +116,17 @@ enum Cmd {
     /// Watches: wait for a condition on a task, then run one fixed action, checked by a
     /// deterministic evaluator with no LLM. `--once` is the evaluator, for a timer.
     Watch(WatchArgs),
+    /// Interrupts: the rules that stop a task for the user.
+    #[command(subcommand)]
+    Interrupt(InterruptCmd),
+    /// Worker: record what you assumed instead of asking, when a later check would catch it.
+    Assume {
+        /// Your dispatch id, from the Orca preamble.
+        #[arg(long)]
+        dispatch: String,
+        /// The assumption.
+        text: String,
+    },
     /// Answer a worker's question (or escalation) and reply through Orca.
     Answer {
         /// Question id, Q-n.
@@ -786,6 +797,38 @@ enum DocCmd {
 }
 
 #[derive(Subcommand)]
+enum InterruptCmd {
+    /// Worker (builder, planner, reviewer or validator): an interrupt rule applies; the task
+    /// waits for the user.
+    Raise {
+        /// Your dispatch id, from the Orca preamble.
+        #[arg(long)]
+        dispatch: String,
+        /// The rule that applies.
+        #[arg(long, value_enum)]
+        rule: sr::interrupt::Rule,
+        /// Why it applies, in the user's terms.
+        #[arg(long)]
+        why: String,
+    },
+    /// Coordinator: record the user's answer and relay it to the worker that raised it.
+    Answer {
+        /// Interrupt id, I-n.
+        interrupt: String,
+        /// The user's answer.
+        text: String,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
+    },
+    /// An interrupt and whether it is answered.
+    Show {
+        /// Interrupt id, I-n.
+        interrupt: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum ReviewCmd {
     /// Reviewer: record the verdict. JSON: {"result":"pass|fail","findings":[{"severity":
     /// "blocker|should_fix|minor|follow_up","area":"code|plan|brief","location":"path:line",
@@ -1138,7 +1181,8 @@ impl Cmd {
     /// Whether the command changes state, so rerunning it to recover lost output is unsafe.
     fn changes_state(&self) -> bool {
         match self {
-            Cmd::Init { .. } | Cmd::Answer { .. } | Cmd::Note { .. } => true,
+            Cmd::Init { .. } | Cmd::Answer { .. } | Cmd::Note { .. } | Cmd::Assume { .. } => true,
+            Cmd::Interrupt(i) => !matches!(i, InterruptCmd::Show { .. }),
             Cmd::Repo(RepoCmd::Set { .. }) => true,
             Cmd::Repo(RepoCmd::Show { .. }) => false,
             Cmd::Task(t) => match t {
@@ -1722,6 +1766,20 @@ fn run(cli: Cli) -> Result<()> {
                 confirm: confirm_workspace.as_deref(),
             },
         ),
+        Cmd::Interrupt(InterruptCmd::Raise {
+            dispatch,
+            rule,
+            why,
+        }) => sr::interrupt::raise(&mut ctx, &dispatch, rule, &why),
+        Cmd::Interrupt(InterruptCmd::Answer {
+            interrupt,
+            text,
+            confirm_workspace,
+        }) => sr::interrupt::answer(&mut ctx, &interrupt, &text, confirm_workspace.as_deref()),
+        Cmd::Interrupt(InterruptCmd::Show { interrupt }) => {
+            sr::interrupt::show(&mut ctx, &interrupt)
+        }
+        Cmd::Assume { dispatch, text } => sr::interrupt::assume(&mut ctx, &dispatch, &text),
         Cmd::Answer {
             question,
             text,

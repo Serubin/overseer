@@ -1474,6 +1474,7 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
     }
     let raw = read_input(file, pipeline::MAX_REPORT_BYTES, "report")?;
     let report = pipeline::parse_review(&raw)?;
+    pipeline::check_plan_rows(&report, None)?;
     pipeline::check_decision_rows(&report, None)?;
     let pass = report.pass();
     let mut summary = format!(

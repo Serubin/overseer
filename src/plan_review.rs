@@ -11,16 +11,18 @@ use serde::Serialize;
 use crate::app::{self, Ctx, Dispatch, Placement, RunAs, resolve_task};
 use crate::config::{self, ConfigRole, Overrides};
 use crate::flow::{self, PlanRow, TaskRow, load_task, plan_row, read_input, require_open};
+use crate::interrupt::{self, Rule};
 use crate::pipeline::{self, PipelineFacts, ReviewReport, Role, Severity, Stage};
+use crate::relay::{self, Delivery};
 use crate::status::AttemptFacts;
-use crate::{lean, spec, store};
+use crate::{design, lean, spec, store};
 
 /// The id of the question the plan's author has open about the latest revision, if any.
 pub(crate) fn open_plan_question_id(conn: &Connection, task_id: i64) -> Result<Option<i64>> {
     let Some(p) = plan_row(conn, task_id, None)? else {
         return Ok(None);
     };
-    Ok(flow::open_question_after(conn, p.attempt_id, p.event_id)?.map(|(qid, _)| qid))
+    Ok(flow::open_first_question_after(conn, p.attempt_id, p.event_id)?.map(|(qid, _)| qid))
 }
 
 /// Whether the revision must pass a plan review before it can be approved.
@@ -123,6 +125,9 @@ pub(crate) fn start(
     let prior = rows.iter().rev().find(|v| !v.pass && v.rev < plan.revision);
     let cfg = config::load()?;
     let setting = ov.apply(cfg.role(ConfigRole::PlanReviewer))?;
+    let log = interrupt::is_auto(&ctx.conn, t.id)?
+        .then(|| crate::decisions::prepare_review_log(ctx, t, None))
+        .transpose()?;
     let rules = lean::rules(&cfg.lean)?;
     let info = t.info(&worktree, rules.as_deref());
     let spec_text = match prior {
@@ -149,6 +154,7 @@ pub(crate) fn start(
                     rev: plan.revision,
                     sha: &plan.sha256,
                     body: &plan.body,
+                    auto_by: None,
                 },
                 &diff,
             )?
@@ -159,10 +165,19 @@ pub(crate) fn start(
                 rev: plan.revision,
                 sha: &plan.sha256,
                 body: &plan.body,
+                auto_by: None,
             },
             round,
         )?,
     };
+    let spec_text = spec::with_interrupts(
+        &ctx.conn,
+        t.id,
+        spec_text,
+        spec::Audience::PlanReviewer,
+        false,
+        log.as_ref(),
+    )?;
     let loose = flow::loose_snapshot(&ctx.conn, t.id, &worktree)?;
     let head = flow::head(&worktree)?;
     let path = app::write_spec(&ctx.data_dir(), &t.task_ref, &spec_text)?;
@@ -188,7 +203,7 @@ pub(crate) fn start(
             base_pin: None,
             head_sha: Some(&head),
             untracked_at_start: Some(&loose),
-            decision_snapshot_id: None,
+            decision_snapshot_id: log.as_ref().map(|l| l.snapshot_id),
         },
     )?;
     outln!(
@@ -232,38 +247,31 @@ pub(crate) fn send_findings(
         sha: &plan.sha256,
         findings: &findings,
     };
-    if let Some((qid, msg)) = flow::open_question_after(&ctx.conn, plan.attempt_id, plan.event_id)?
-    {
-        let text = spec::render_plan_findings(&info)?;
-        let run = crate::bind::checked_reply_run(ctx, t, plan.attempt_id, &msg)?;
-        let mut cmd = vec![
-            "orchestration",
-            "reply",
-            "--id",
-            msg.as_str(),
-            "--body",
-            text.as_str(),
-            "--json",
-        ];
-        if let Some(r) = run.as_deref() {
-            cmd.extend(["--run", r]);
-        }
-        ctx.orca.run(&cmd)?;
-        store::record_answer(&ctx.conn, qid, &text, "coordinator")?;
+    let text = spec::render_plan_findings(&info)?;
+    let sent = relay::deliver(
+        ctx,
+        t,
+        plan.attempt_id,
+        plan.event_id,
+        &format!(
+            "sr: {} plan review findings of r{}",
+            t.task_ref, plan.revision
+        ),
+        &text,
+    )?;
+    if !matches!(sent, Delivery::NotRunning) {
+        let how = sent.describe();
         store::add_event(
             &ctx.conn,
             t.id,
             plan.attempt_id,
             "plan_findings_sent",
             "sr",
-            Some(&format!(
-                "plan review findings of r{} sent as the answer to Q-{qid}",
-                plan.revision
-            )),
+            Some(&format!("plan review findings of r{} {how}", plan.revision)),
             None,
         )?;
         outln!(
-            "{} plan review findings of r{} sent to the author as the answer to Q-{qid}",
+            "{} plan review findings of r{} {how}",
             t.task_ref,
             plan.revision
         );
@@ -275,8 +283,8 @@ pub(crate) fn send_findings(
         .any(|a| a.role == Role::Builder && a.facts.is_running())
     {
         bail!(
-            "{}'s author is running but has no open question about r{}; wait for it to ask, \
-             then run `sr task advance {}` again",
+            "{}'s author is running but did not write r{}; wait for it to submit, then run \
+             `sr task advance {}` again",
             t.task_ref,
             plan.revision,
             t.task_ref
@@ -329,6 +337,7 @@ fn start_author(
     } else {
         spec::render_builder_plan(&info, Some(findings))?
     };
+    let text = spec::with_interrupts(&ctx.conn, t.id, text, spec::Audience::Maker, true, None)?;
     let path = app::write_spec(&ctx.data_dir(), &t.task_ref, &text)?;
     app::dispatch_worker(
         ctx,
@@ -385,6 +394,8 @@ fn attempt_open_for_verdict(conn: &Connection, aid: i64, dispatch: &str) -> Resu
 
 /// `sr review submit` for a plan reviewer's attempt.
 pub fn verdict_submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
+    // Learns the terminals of running workers before the caller's is checked.
+    ctx.ingest();
     type Row = (i64, i64, Option<i64>, Option<String>, AttemptFacts);
     let (aid, task_id, plan_id, head_sha, facts): Row = ctx.conn.query_row(
         "SELECT a.id, a.task_id, a.plan_id, a.head_sha, a.outcome, a.orca_state, a.liveness
@@ -414,9 +425,26 @@ pub fn verdict_submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> 
         .context("internal: this attempt has no plan or commit to judge")?;
     let t = load_task(&ctx.conn, task_id)?;
     require_open(&ctx.conn, &t)?;
+    let auto = interrupt::is_auto(&ctx.conn, task_id)?;
+    if auto {
+        refuse_foreign_terminal(&ctx.conn, aid)?;
+    }
     let raw = read_input(file, pipeline::MAX_REPORT_BYTES, "report")?;
     let report = pipeline::parse_review(&raw)?;
-    pipeline::check_decision_rows(&report, None)?;
+    let log = crate::decisions::snapshot_for_attempt(&ctx.conn, aid)?;
+    let keys: Option<Vec<String>> = log
+        .as_ref()
+        .map(|l| l.entries.iter().map(|e| e.key.clone()).collect());
+    pipeline::check_decision_rows(&report, keys.as_deref())?;
+    let pinned = auto
+        .then(|| design::pinned(&ctx.conn, task_id))
+        .transpose()?
+        .flatten();
+    let items: Option<Vec<i64>> = pinned
+        .as_ref()
+        .map(|d| d.covers.iter().map(|(n, _)| *n).collect());
+    pipeline::check_plan_rows(&report, items.as_deref())?;
+    let no_log = log.and_then(|l| l.no_log_reason);
     let pass = report.pass();
     let mut summary = format!(
         "{}: {}",
@@ -490,6 +518,47 @@ pub fn verdict_submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> 
             ev
         ],
     )?;
+    // Read again under the write lock, so a design replaced meanwhile is seen.
+    let replaced_by = match pinned {
+        Some(_) => design::pinned(&tx, task_id)?.and_then(|d| d.replaced_by),
+        None => None,
+    };
+    let by = format!("plan-reviewer:{dispatch}");
+    let mut raised = Vec::new();
+    if pinned.is_some() {
+        let interrupt = |rule: Rule, why: &str, by: &str, attempt: Option<i64>| {
+            interrupt::insert(
+                &tx,
+                &interrupt::Raise {
+                    task_id,
+                    rule,
+                    why,
+                    attempt_id: attempt,
+                    plan_id: Some(plan_id),
+                    raised_by: by,
+                },
+            )
+        };
+        for row in report.interrupts.iter().filter(|r| r.applies) {
+            let id = interrupt(row.rule, row.why.trim(), &by, Some(aid))?;
+            raised.push(format!("I-{id} {}", row.rule.as_str()));
+        }
+        // A pass never approves against a replaced design; a failure raises it once.
+        let known = interrupt::of_task(&tx, task_id)?
+            .iter()
+            .any(|i| i.raised_by == "sr" && i.rule == Rule::Design.as_str());
+        if let Some(new) = &replaced_by
+            && (pass || !known)
+        {
+            let why = format!("design {new} has replaced the one this task is pinned to");
+            let id = interrupt(Rule::Design, &why, "sr", None)?;
+            raised.push(format!("I-{id} design"));
+        }
+    }
+    let approve = pass
+        && pinned.is_some()
+        && latest.amends.is_none()
+        && interrupt::open_of(&tx, task_id)?.is_empty();
     if pass {
         let open: Vec<i64> = tx
             .prepare(
@@ -501,6 +570,37 @@ pub fn verdict_submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> 
         for w in open {
             store::close_wait(&tx, w, "superseded by the passed plan review", "sr")?;
         }
+    }
+    if approve {
+        // Rechecked under the write lock: the task may have closed since.
+        require_open(&tx, &t)?;
+        let note = no_log.map(|why| format!("no decision log: {why}"));
+        let body = format!(
+            "r{} sha256 {}: approved automatically by plan review {dispatch}, not by the user{}",
+            latest.revision,
+            flow::short(&latest.sha256),
+            note.as_ref()
+                .map_or_else(String::new, |n| format!(" ({n})"))
+        );
+        let ev = store::add_event(
+            &tx,
+            task_id,
+            Some(aid),
+            "plan_approved",
+            &by,
+            Some(&body),
+            None,
+        )?;
+        tx.execute(
+            "INSERT INTO plan_decision(plan_id, decision, note, actor, event_id)
+             VALUES (?1, 'approved', ?2, ?3, ?4)",
+            params![plan_id, note, by, ev],
+        )?;
+    } else if pass
+        && !interrupt::open_of(&tx, task_id)?
+            .iter()
+            .any(|i| i.plan_id.is_some())
+    {
         store::open_wait(
             &tx,
             task_id,
@@ -513,11 +613,54 @@ pub fn verdict_submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> 
     }
     tx.commit()?;
     outln!("{} plan review verdict recorded: {summary}", t.task_ref);
+    if approve {
+        outln!("the plan is approved automatically");
+    }
+    if !raised.is_empty() {
+        outln!("the task waits for the user: {}", raised.join(", "));
+    }
     outln!("Now report with `orca orchestration send --type worker_done`.");
     Ok(())
 }
 
+/// The planner shares the worktree and can read the reviewer's dispatch id, and on an `auto`
+/// task the verdict is the approval: no other worker's terminal may submit it.
+fn refuse_foreign_terminal(conn: &Connection, aid: i64) -> Result<()> {
+    let Ok(term) = std::env::var("ORCA_TERMINAL_HANDLE") else {
+        return Ok(());
+    };
+    let foreign: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attempt WHERE terminal = ?1 AND id != ?2)
+            AND NOT EXISTS(SELECT 1 FROM attempt WHERE terminal = ?1 AND id = ?2)",
+        params![term, aid],
+        |r| r.get(0),
+    )?;
+    if foreign {
+        bail!(
+            "this terminal belongs to another worker: only the plan reviewer submits its own verdict"
+        );
+    }
+    Ok(())
+}
+
 // ---- approval -----------------------------------------------------------------------------
+
+/// The blocking findings of the failed review of `p`, worded for its author.
+pub(crate) fn failed_findings(
+    conn: &Connection,
+    t: &TaskRow,
+    p: &PlanRow,
+) -> Result<Option<String>> {
+    let facts = pipeline::load(conn, t.id)?;
+    let rows = cycle_verdicts(conn, t.id, &facts.review_cycle_of(p.id))?;
+    Ok(rows
+        .iter()
+        .rev()
+        .find(|v| v.plan_id == p.id && !v.pass)
+        .map(|v| {
+            flow::review_findings(&v.report, &format!("Plan review of r{}", p.revision), false)
+        }))
+}
 
 /// Why approving `p` without `--skip-review` or with it is refused, if it is.
 pub(crate) fn approval_refusal(

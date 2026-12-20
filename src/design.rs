@@ -1283,6 +1283,50 @@ impl TaskDesign {
     }
 }
 
+/// The design a task is pinned to, as a worker is given it. The text is untrusted.
+pub(crate) struct Pinned {
+    pub text: String,
+    pub covers: Vec<(i64, String)>,
+    /// A newer approved design replaces it; names the replacement.
+    pub replaced_by: Option<String>,
+}
+
+pub(crate) fn pinned(conn: &Connection, task: i64) -> Result<Option<Pinned>> {
+    let Some((link, d)) = link_of(conn, task)? else {
+        return Ok(None);
+    };
+    let covered: Vec<i64> = conn
+        .prepare("SELECT n FROM design_link_item WHERE link_id = ?1 ORDER BY n")?
+        .query_map(params![link], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let items = items_of(conn, d.id)?;
+    let text = match &d.source {
+        Some(request) => {
+            let done: Vec<String> = items.iter().map(|(n, t)| format!("{n}. {t}")).collect();
+            format!(
+                "The user's request, not approved by the user:\n\n{}\n\nGoal: {}\n\nDone \
+                 means:\n{}",
+                request.trim_end(),
+                d.goal,
+                done.join("\n")
+            )
+        }
+        None => conn.query_row(
+            "SELECT doc.body FROM design x JOIN doc ON doc.id = x.doc_id WHERE x.id = ?1",
+            params![d.id],
+            |r| r.get(0),
+        )?,
+    };
+    Ok(Some(Pinned {
+        text,
+        covers: items
+            .into_iter()
+            .filter(|(n, _)| covered.contains(n))
+            .collect(),
+        replaced_by: newer_of(conn, &d)?.map(|n| n.design),
+    }))
+}
+
 /// What a design doc task shows: the chain it is in.
 #[derive(Debug, Clone, Serialize)]
 pub struct DesignDocView {
