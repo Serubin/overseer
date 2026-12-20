@@ -393,6 +393,132 @@ pub fn parse(body: &str) -> Result<Parsed> {
     })
 }
 
+// ---- the "must not change" rules -----------------------------------------------------------
+
+/// A `What must not change` section being split.
+#[derive(Default)]
+struct Rules<'a> {
+    out: Vec<String>,
+    block: Vec<&'a str>,
+    heading: Option<&'a str>,
+    /// Whether `heading` has a rule under it.
+    used: bool,
+    /// The last paragraph, when it ends in `:`.
+    lead: Option<String>,
+    /// The line that introduces the list being read.
+    intro: Option<String>,
+    /// The marker indent of the open list item.
+    item: Option<usize>,
+    in_list: bool,
+}
+
+impl<'a> Rules<'a> {
+    fn flush(&mut self) {
+        let text = self.block.join("\n").trim().to_owned();
+        self.block.clear();
+        let item = self.item.take();
+        if text.is_empty() {
+            return;
+        }
+        let mut rule = String::new();
+        for context in [self.heading, self.intro.as_deref()].into_iter().flatten() {
+            let _ = write!(rule, "[{context}] ");
+        }
+        rule.push_str(&text);
+        self.out.push(rule);
+        self.used = true;
+        if item.is_none() {
+            let ends = text.trim_end_matches(['*', '_']).ends_with(':');
+            self.lead = ends.then_some(text);
+        }
+    }
+
+    /// Ends the list and whatever introduced it.
+    fn cut(&mut self) {
+        self.flush();
+        (self.lead, self.intro, self.in_list) = (None, None, false);
+    }
+
+    fn end_heading(&mut self) {
+        if let Some(h) = self.heading.take()
+            && !self.used
+            && !h.is_empty()
+        {
+            self.out.push(h.to_owned());
+        }
+        self.used = false;
+    }
+}
+
+fn is_break(line: &str) -> bool {
+    let mut marks = line.chars().filter(|c| !c.is_whitespace());
+    marks.next().is_some_and(|first| {
+        matches!(first, '-' | '*' | '_') && marks.clone().count() >= 2 && marks.all(|c| c == first)
+    })
+}
+
+/// The rules of a section: each top-level list item and each separate paragraph, after the
+/// heading and introducing line it stands under. Text with none of these is one rule.
+fn split_rules(section: &str) -> Vec<String> {
+    let mut r = Rules::default();
+    let mut fence = Fence::default();
+    let mut blank = false;
+    for (at, l) in section.lines().enumerate() {
+        if fence.turn(l, at) || fence.is_open() {
+            r.block.push(l.trim_end());
+            blank = false;
+            continue;
+        }
+        if l.trim().is_empty() {
+            blank = true;
+            continue;
+        }
+        let indent = l.len() - l.trim_start().len();
+        let nested = r.item.is_some_and(|i| indent >= i + 2);
+        if !nested && let Some((_, text)) = heading(l) {
+            r.cut();
+            r.end_heading();
+            r.heading = Some(text);
+        } else if !nested && is_break(l) {
+            r.cut();
+        } else if !nested && let Some((indent, rest)) = list_item(l) {
+            r.flush();
+            if !r.in_list {
+                r.intro = r.lead.take();
+                r.in_list = true;
+            }
+            r.item = Some(indent);
+            r.block.push(rest);
+        } else if nested || (!blank && !r.block.is_empty()) || (r.item.is_some() && indent > 0) {
+            r.block.push(l.trim_end());
+        } else {
+            r.flush();
+            (r.intro, r.in_list) = (None, false);
+            r.block.push(l);
+        }
+        blank = false;
+    }
+    r.cut();
+    r.end_heading();
+    if r.out.is_empty() && !section.trim().is_empty() {
+        r.out.push(section.trim().to_owned());
+    }
+    r.out
+}
+
+/// The numbered "must not change" rules of a design; a request has none.
+pub(crate) fn rules_of(conn: &Connection, design: i64) -> Result<Vec<String>> {
+    let sections: String = conn.query_row(
+        "SELECT sections FROM design WHERE id = ?1",
+        params![design],
+        |r| r.get(0),
+    )?;
+    let sections: Value = serde_json::from_str(&sections)?;
+    Ok(split_rules(
+        sections["must_not_change"].as_str().unwrap_or(""),
+    ))
+}
+
 // ---- a request as a design ----------------------------------------------------------------
 
 /// The user's own request, with the goal and "done" items the coordinator derived from it.
@@ -1771,6 +1897,47 @@ mod tests {
         assert!(refused(&with("- a\n- b\n")).contains("bullets"));
         assert!(refused(&with("Nothing here\n")).contains("no numbered items"));
         assert!(refused(&with("1.\n2. b\n")).contains("item 1 is empty"));
+    }
+
+    #[test]
+    fn an_introducing_line_is_a_rule_and_gives_context() {
+        let text = "Nothing may weaken:\n\n- the gate.\n- the push question:\n  - asked once.\n\n  \
+            even on a rerun.\n\nLogs stay.\n- and traces.";
+        assert_eq!(
+            split_rules(text),
+            [
+                "Nothing may weaken:",
+                "[Nothing may weaken:] the gate.",
+                "[Nothing may weaken:] the push question:\n  - asked once.\n  even on a rerun.",
+                "Logs stay.",
+                "and traces.",
+            ]
+        );
+        assert_eq!(split_rules("1. a\n2) b\nstill b"), ["a", "b\nstill b"]);
+        assert_eq!(split_rules("One.\n\nTwo\nlines."), ["One.", "Two\nlines."]);
+        assert_eq!(split_rules("---"), ["---"]);
+        assert_eq!(
+            split_rules("```\n- not a rule\n```"),
+            ["```\n- not a rule\n```"]
+        );
+    }
+
+    #[test]
+    fn a_nested_heading_gives_its_rules_context() {
+        let text = "Always.\n\n### Storage\n- Never edit a migration.\n- Append only:\n\n\
+            ### Files\n\n### Data\nKeep these:\n* rows\n\n```\n# not a heading\n```\n\n### Last";
+        assert_eq!(
+            split_rules(text),
+            [
+                "Always.",
+                "[Storage] Never edit a migration.",
+                "[Storage] Append only:",
+                "Files",
+                "[Data] Keep these:",
+                "[Data] [Keep these:] rows\n```\n# not a heading\n```",
+                "Last",
+            ]
+        );
     }
 
     #[test]

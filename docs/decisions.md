@@ -2054,6 +2054,8 @@ except to add a `Superseded by` line.
   accepting an unmet item as met, holding a push that updates a pushed stack, checks for `misc`
   and doc tasks, sandboxing reruns, and a setting that turns the checks off.
 - **Superseded by:** D-39 in part: when a met check, a landing and a part left to a running checker count.
+- **Superseded by:** D-41 in part: every check's deviations and choices are listed, and a whole-design check also judges
+  the "must not change" rules.
 
 ## D-38: The coordinator only brings the user what needs them
 
@@ -2160,3 +2162,33 @@ except to add a `Superseded by` line.
   processes it cannot read.
 - **Threat model:** As D-27.
 - **Out of scope:** Probes on other platforms.
+
+## D-41: Checks keep every entry, and a broken "must not change" rule blocks the design
+
+- **Date:** 2026-12-20
+- **Decision:** No new stage, setting, command or migration. Supersedes D-37 in part (see its
+  `Superseded by` lines).
+  - **Entries.** A task's deviations and choices are replayed from all its checks; a design's
+    from all whole-design checks of that revision. Entries with the same kind, `what` and `by`,
+    apart from whitespace, are one, with every reason and reporting check, under a fixed
+    reference such as `T-2#1`.
+  - **Resolving.** An entry stands until a later report names it in `resolved` with a reason.
+    Silence never resolves one, and one reported again stands again. A task check resolves only
+    its task's entries; a whole-design check also those of the tasks it counts. An unknown,
+    repeated or already resolved reference, or one the same report lists, is refused.
+  - **Members.** A whole-design check's output lists its tasks' standing entries from `sr`'s
+    records, and those a whole-design check resolved.
+  - **Rules.** `sr` numbers the `What must not change` section: each top-level list item and each
+    separate paragraph, carrying the nested heading and introducing line above it. The
+    whole-design report has exactly one `kept` or `broken` row per rule. A `kept` row may rest
+    on an observation and any row may cite a rerun made under any item. A `broken` row makes the
+    result `unmet`.
+- **Why:** A later check that said nothing about a deviation erased it from `sr task show`, and a
+  design read `met` while its checker reported a broken rule in free text.
+- **Trade-offs accepted:** A reworded repeat shows as a second entry. `sr` cannot prove a `kept`
+  row, so its reason and evidence are shown. A checker running during the upgrade has its report
+  refused once, with the numbered rules.
+- **Threat model:** As D-37. `sr` decides from a row's status, never from words.
+- **Out of scope:** Carrying entries to a newer design revision, detecting a deviation that
+  contradicts a `kept` row, re-judging designs already `met`, rules in task checks, and listing
+  members' entries in the push plan of a stack with no whole-design check.

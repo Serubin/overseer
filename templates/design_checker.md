@@ -43,7 +43,8 @@ worktree, for example in `$TMPDIR`:
     {"kind":"interrupt","id":1}],
   "left_to":"T-5"}],
  "deviations":[{"what":"...","by":"builder","reason":"..."}],
- "choices":[{"what":"...","by":"builder","reason":null}]}
+ "choices":[{"what":"...","by":"builder","reason":null}],
+ "resolved":[{"note":"T-2#1","reason":"..."}]}
 ```
 
 - Exactly one row for each of items {{ items }}, `status` `met` or `not_met`, with a reason and
@@ -58,6 +59,10 @@ worktree, for example in `$TMPDIR`:
 - `deviations` lists every departure from the design and from the plan; `choices` lists every
   choice and assumption made without the user. Say who made each (`by`) and its reason, or
   `null` when none was given.
+- `sr` keeps every entry of every check, so list only what is true at `{{ head }}`. An entry of
+  an earlier check stays standing until you resolve it: if one below no longer holds, name its
+  reference in `resolved` with why. Silence never resolves one. Do not list what you resolve.
+- Send no `rules`.
 
 Submit with `sr check submit --dispatch <your dispatch id> --file <path>`; a refused report can
 be fixed and sent again. Then report with

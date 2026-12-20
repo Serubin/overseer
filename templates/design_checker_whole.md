@@ -36,8 +36,11 @@ Write JSON to a file outside the worktree, for example in `$TMPDIR`:
     {"kind":"rerun","id":1},
     {"kind":"line","path":"src/a.rs","line":12,"quote":"text on that line"},
     {"kind":"interrupt","id":1}]}],
+ "rules":[{"rule":1,"status":"kept","reason":"why","evidence":[
+    {"kind":"line","path":"src/a.rs","line":12,"quote":"text on that line"}]}],
  "deviations":[{"what":"...","by":"T-2 builder","reason":"..."}],
- "choices":[{"what":"...","by":"T-2 builder","reason":null}]}
+ "choices":[{"what":"...","by":"T-2 builder","reason":null}],
+ "resolved":[{"note":"T-2#1","reason":"..."}]}
 ```
 
 - Exactly one row for each of items {{ items }}, `status` `met` or `not_met`, with a reason and
@@ -48,8 +51,17 @@ Write JSON to a file outside the worktree, for example in `$TMPDIR`:
 - A `not_met` row may cite a failing rerun, a line, or
   `{"kind":"observation","text":"..."}`, which the user sees as not checked by sr. Say in the
   reason what is missing.
+- Exactly one `rules` row for each numbered "must not change" rule below, `status` `kept` or
+  `broken`, with a reason and evidence. Context in brackets before a rule belongs to it. Any
+  `broken` row makes the design unmet. A rule the user agreed to break is still `broken`, and no
+  deviation may say a rule was broken while its row says `kept`.
+- Evidence for a rule is checked as for an item, except that it may cite a rerun you made under
+  any item, and a `kept` row may rest on an observation, shown as not checked by sr.
 - `deviations` lists every departure from the design; `choices` lists every choice and
   assumption made without the user. Say who made each (`by`) and its reason, or `null`.
+- An entry recorded by an earlier check stays standing until you resolve it: if one below no
+  longer holds at `{{ head }}`, name its reference in `resolved` with why. This covers the
+  tasks' entries too. Silence never resolves one. Do not list what you resolve.
 
 Submit with `sr check submit --dispatch <your dispatch id> --file <path>`; a refused report can
 be fixed and sent again. Then report with

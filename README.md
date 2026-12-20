@@ -1020,6 +1020,18 @@ sr check show T-7            # rows, evidence, deviations, files the plan does n
 
 A report also lists deviations and choices, who made each and why, plus what `sr` recorded
 itself: assumptions, automatic approvals, round decisions and skipped or overridden checks.
+
+**Every check's entries are kept** (D-41). `sr task show`, `sr check show`, the report at `ready`
+and the push plan list the deviations and choices of all checks, each once, with a reference such
+as `T-2#1` and the checks that reported it. An entry stands until a later check names it in
+`resolved` with a reason; leaving it out changes nothing, and reporting it again makes it stand
+again. A task check resolves its own task's entries; a whole-design check also resolves its
+tasks'.
+
+**"Must not change" rules.** The whole-design checker reports one `kept` or `broken` row for each
+rule of that section: each top-level list item and each separate paragraph, with the heading and
+introducing line it stands under. A report that misses one is refused. A `broken` row leaves the
+design `open`, as an unmet item does, including when you agreed to break it.
 `sr design check` and `--confirm-landed` are refused from a worker.
 
 ### The user's decisions in review
