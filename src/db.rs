@@ -30,6 +30,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0019_stack_gate.sql"),
     include_str!("migrations/0020_watch.sql"),
     include_str!("migrations/0021_plan_review.sql"),
+    include_str!("migrations/0022_design.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -1378,12 +1379,14 @@ mod tests {
         .unwrap();
         let before = snapshot_tasks(&conn);
         assert_eq!(before.len(), 5);
-        migrate_for_test(&conn).unwrap();
+        // Only the rebuild is compared: later migrations add `task` columns.
+        apply(&conn, 17, MIGRATIONS[16]).unwrap();
         assert_eq!(
             snapshot_tasks(&conn),
             before,
             "rows and column order survive"
         );
+        migrate_for_test(&conn).unwrap();
 
         let fk: Vec<String> = conn
             .prepare("PRAGMA foreign_key_check")
@@ -1692,6 +1695,237 @@ mod tests {
             &conn,
             "UPDATE stack_push SET pr_numbers = '[2]'",
             "written once",
+        );
+    }
+
+    /// Every value of every column of `table` at the schema `conn` has, as text.
+    fn dump(conn: &Connection, table: &str, columns: &[String]) -> Vec<Vec<String>> {
+        let cols = columns.join(", ");
+        let mut stmt = conn
+            .prepare(&format!("SELECT {cols} FROM {table} ORDER BY id"))
+            .unwrap();
+        stmt.query_map([], |r| {
+            (0..columns.len())
+                .map(|i| {
+                    let v: rusqlite::types::Value = r.get(i)?;
+                    Ok(format!("{v:?}"))
+                })
+                .collect()
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
+    fn column_names(conn: &Connection, table: &str) -> Vec<String> {
+        conn.prepare(&format!(
+            "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
+        ))
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    fn stage_of(conn: &Connection, task: i64) -> String {
+        let f = crate::status::load_facts(conn, task).unwrap();
+        format!("{:?} {:?}", f.stage, crate::status::derive(&f))
+    }
+
+    #[test]
+    fn migration_0022_keeps_every_task_stage_and_marks_them_user() {
+        let conn = open_memory_at(21).unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 'planning', 'build');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 'plan approval', 'build');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 'building', 'debug');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 'review', 'build');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 'misc', 'misc');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 'doc', 'doc');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 'stack', 'stack');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 'planner running', 'build');
+             INSERT INTO task_event(task_id, kind, actor) VALUES (1, 'created', 'test');
+             INSERT INTO attempt(task_id, orca_dispatch_id, role, orca_state, liveness)
+               VALUES (8, 'ctx_p', 'builder', 'ready', 'live');",
+        )
+        .unwrap();
+        for (task, decided) in [(2, false), (3, true), (4, true)] {
+            let ev = crate::store::add_event(&conn, task, None, "plan_submitted", "t", None, None)
+                .unwrap();
+            conn.execute(
+                "INSERT INTO plan(task_id, revision, body, sha256, steps, event_id)
+                 VALUES (?1, 1, 'p', 'abc', '[]', ?2)",
+                rusqlite::params![task, ev],
+            )
+            .unwrap();
+            let plan = conn.last_insert_rowid();
+            if decided {
+                conn.execute(
+                    "INSERT INTO plan_decision(plan_id, decision, actor, event_id)
+                     VALUES (?1, 'approved', 'coordinator', ?2)",
+                    rusqlite::params![plan, ev],
+                )
+                .unwrap();
+            } else {
+                crate::store::open_wait(&conn, task, "plan_approval", "r1", None, None, "sr")
+                    .unwrap();
+            }
+        }
+        conn.execute_batch(
+            "INSERT INTO attempt(task_id, orca_dispatch_id, role, plan_id, orca_state, liveness)
+               VALUES (3, 'ctx_b', 'builder', 2, 'ready', 'live');
+             INSERT INTO attempt(task_id, orca_dispatch_id, role, plan_id, outcome)
+               VALUES (4, 'ctx_c', 'builder', 3, 'succeeded');",
+        )
+        .unwrap();
+
+        let task_columns = column_names(&conn, "task");
+        let repo_columns = column_names(&conn, "repo");
+        let stages: Vec<String> = (1..=8).map(|t| stage_of(&conn, t)).collect();
+        let tasks = dump(&conn, "task", &task_columns);
+        let repos = dump(&conn, "repo", &repo_columns);
+        let distinct: std::collections::BTreeSet<&String> = stages.iter().collect();
+        assert!(
+            distinct.len() >= 4,
+            "the seed spans several stages: {stages:?}"
+        );
+
+        migrate_for_test(&conn).unwrap();
+
+        let after: Vec<String> = (1..=8).map(|t| stage_of(&conn, t)).collect();
+        assert_eq!(after, stages, "no task changes stage");
+        assert_eq!(
+            dump(&conn, "task", &task_columns),
+            tasks,
+            "no task value changes"
+        );
+        assert_eq!(
+            dump(&conn, "repo", &repo_columns),
+            repos,
+            "no repo value changes"
+        );
+        let flows: Vec<String> = conn
+            .prepare("SELECT plan_approval FROM task ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            flows,
+            vec!["user"; 8],
+            "every existing task keeps the old flow"
+        );
+        let designs: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM task WHERE design_doc != 0 OR revises_task_id IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(designs, 0);
+        let repo_flow: String = conn
+            .query_row("SELECT plan_approval FROM repo", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(repo_flow, "auto", "tasks added afterwards get the new flow");
+        let broken: Vec<String> = conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(broken.is_empty(), "{broken:?}");
+    }
+
+    #[test]
+    fn migration_0022_tables_and_triggers_refuse_what_they_should() {
+        let conn = open_memory().unwrap();
+        seed(&conn);
+        conn.execute_batch(
+            "INSERT INTO task(workspace_id, title, kind, design_doc) VALUES (1, 'design', 'doc', 1);
+             INSERT INTO task(workspace_id, title, kind, plan_approval)
+               VALUES (1, 'build', 'build', 'auto');
+             INSERT INTO doc(task_id, revision, body, sha256, event_id) VALUES (2, 1, 'b', 'a', 1);
+             INSERT INTO design(origin, task_id, doc_id, goal, sections, sha256)
+               VALUES ('doc', 2, 1, 'g', '{}', 'a');
+             INSERT INTO design_item(design_id, n, text) VALUES (1, 1, 'one');",
+        )
+        .unwrap();
+        refuses(
+            &conn,
+            "INSERT INTO design_link(task_id, design_id, event_id) VALUES (3, 1, 1)",
+            "must be approved",
+        );
+        conn.execute_batch(
+            "INSERT INTO doc_decision(doc_id, decision, actor, event_id)
+               VALUES (1, 'approved', 'coordinator', 1);
+             INSERT INTO design_link(task_id, design_id, event_id) VALUES (3, 1, 1);
+             INSERT INTO design_link_item(link_id, design_id, n) VALUES (1, 1, 1);",
+        )
+        .unwrap();
+        refuses(
+            &conn,
+            "INSERT INTO design_link_item(link_id, design_id, n) VALUES (1, 1, 2)",
+            "FOREIGN KEY",
+        );
+        for table in ["design", "design_item", "design_link", "design_link_item"] {
+            for sql in [
+                format!("UPDATE {table} SET n = n"),
+                format!("DELETE FROM {table}"),
+            ] {
+                let sql = if table == "design" || table == "design_link" {
+                    sql.replace("SET n = n", "SET id = id")
+                } else {
+                    sql
+                };
+                refuses(&conn, &sql, "append-only");
+            }
+        }
+        refuses(
+            &conn,
+            "UPDATE task SET plan_approval = 'user' WHERE id = 3",
+            "fixed at creation",
+        );
+        refuses(
+            &conn,
+            "UPDATE task SET design_doc = 1 WHERE id = 3",
+            "fixed at creation",
+        );
+        refuses(
+            &conn,
+            "INSERT INTO task(workspace_id, title, kind, plan_approval) VALUES (1, 'x', 'misc', 'auto')",
+            "only a build or debug task",
+        );
+        refuses(
+            &conn,
+            "INSERT INTO task(workspace_id, title, kind, design_doc) VALUES (1, 'x', 'build', 1)",
+            "only a doc task",
+        );
+        refuses(
+            &conn,
+            "INSERT INTO task(workspace_id, title, kind, revises_task_id) VALUES (1, 'x', 'doc', 2)",
+            "can only revise another design doc",
+        );
+        refuses(
+            &conn,
+            "INSERT INTO design(origin, task_id, doc_id, goal, sections, sha256)
+             VALUES ('doc', 3, 1, 'g', '{}', 'a')",
+            "needs a revision of a design doc task",
+        );
+        refuses(
+            &conn,
+            "INSERT INTO design(origin, task_id, source, goal, sections, sha256)
+             VALUES ('request', 2, 'words', 'g', '{}', 'a')",
+            "belongs to a build or debug task",
+        );
+        refuses(
+            &conn,
+            "INSERT INTO repo(path, default_base, plan_approval) VALUES ('/q', 'main', 'maybe')",
+            "CHECK",
         );
     }
 }

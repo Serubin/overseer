@@ -446,6 +446,9 @@ except to add a `Superseded by` line.
   the user, not the builder; reviewers and validators compare against a pinned base commit.
 - **Superseded by:** D-24 in part: a review's verdict carries one row per decision of the
   user's mined log, and its spec has a decisions block beside the brief and the plan.
+- **Superseded by:** D-34 in part: a brief alone no longer adds a build or debug task; it links
+  to an approved design doc or carries the user's request, and records the plan-approval flow it
+  runs under.
 
 ## D-15: A model per worker role, a separate planner, and token usage per attempt
 
@@ -671,6 +674,8 @@ except to add a `Superseded by` line.
   anyone who sets it. A doc worker that breaks the read-only rule is an error to report, not
   something sr undoes. Cleanup after approval is a second command. Without a review, the
   user is the only check on a doc.
+- **Superseded by:** D-34 in part: a doc task made with `--design-doc` must parse as a design
+  when it is submitted. Every other doc stays free-form.
 
 ## D-19: Pinned review and validation base, and a `step_invalid` validator result
 
@@ -1770,3 +1775,81 @@ except to add a `Superseded by` line.
   approval.
 - **Out of scope:** Code review, the validation gate and adjudication; doc tasks, which keep
   `--review`; a separate model setting for re-reviews; UI changes beyond the stage labels.
+
+## D-34: Designs: every build and debug task links to an approved design or to the user's request
+
+- **Date:** 2026-12-18
+- **Decision:** The first of five stacked changes that build the design the user approved on
+  2026-12-18 ("fewer interrupts, with you owning the design and the result"). It gives every new
+  build and debug task something to be judged against and changes no approval behaviour:
+  every plan still waits for the user. Supersedes D-14 and D-18 in part (see their `Superseded
+  by` lines); D-16, D-22, D-24, D-26, D-28 and D-33 stand, and their tables, stages and rules
+  are reused as they are.
+  - **A design is a doc task.** `sr task add --kind doc --design-doc` makes a doc task (D-18)
+    whose revisions `sr doc submit` parses and refuses, naming what is missing, unless they
+    have a goal (a `**Goal:**` line or a `Goal` heading), `Key decisions`, `What must not change`
+    and `Done means` (or `Done`) with items numbered 1 to n, no gap or repeat, never bullets.
+    Other sections are allowed; headings inside code fences are ignored. Limits: 50 items,
+    2,000 characters per item or goal. `templates/doc_writer.md` tells a design's writer these
+    rules. Ordinary docs stay free-form.
+  - **A change is a new doc task.** Approval closes a doc task (D-18), so a changed design is a
+    new doc task made with `--revises T-n` that names the approved design it replaces. Only the
+    newest design of a chain can be revised, by one open task at a time. Reopening a closed task
+    would have touched status, cleanup, sweep and automatic done.
+  - **Linking.** `sr task add --kind build|debug --design T-n --covers 1,3 --brief ...` pins the
+    task to the approved revision, its sha and the items it covers. It is refused when the
+    design is unapproved, canceled, replaced (the error names the replacement), not a design
+    doc or in another repo, or when an item number is missing, repeated or unknown. Workers are
+    not given the design itself until a later change, so a linked task needs a brief.
+    One design has many tasks.
+  - **A request is a design too.** `--request <text>` or `--request-file <path>` with `--goal`
+    and one or more `--done` stores the user's own words, the goal and the items as a design
+    whose origin is `request`. It has no approval and prints as `from the user's request, not
+    approved by the user`; its task covers every item and starts without waiting for anyone.
+    sr writes the task's brief: the request verbatim, then the goal and the numbered items, then
+    any `--brief` text under `Coordinator's notes`, which adds to the request and never replaces
+    it. Limits: 64 KiB for the request. `--design` and the request flags cannot be combined.
+  - **No design, no task.** A build or debug task added with neither is refused, and the error
+    names the flags. This holds where the repo keeps per-task plan approval. `misc` tasks are
+    unchanged and cannot link.
+  - **The setting.** `sr repo set --plan-approval auto|user` (default `auto`) is copied onto a
+    build or debug task when it is added and fixed there by a trigger; every other task, and every
+    task that existed before migration 0022, is `user`. Nothing reads it yet, so every plan still
+    waits for the user until the next change lands.
+  - **Seeing it.** `sr design list` and `sr design show T-n` give the revision and sha, the
+    chain, the linked tasks and the "done" items no task covers. `sr task show` prints the
+    design, its revision and sha, the covered items and any newer approved revision; `sr task
+    list` adds `design:old` to an open task on an older revision; both carry the same facts in
+    JSON. A task from before designs prints `design: none (added before designs)`. Nothing moves
+    a task to a newer revision: the link is only shown as old. A canceled task covers nothing; a
+    task on an older revision covers an item of the newest one only when the item's text is the
+    same apart from whitespace.
+  - **Data.** Migration 0022 is additive, no table rebuilt: `repo.plan_approval`,
+    `task.plan_approval`, `task.design_doc` and `task.revises_task_id`, and the append-only
+    `design`, `design_item`, `design_link` and `design_link_item`. A trigger refuses a link to a
+    doc revision the user has not approved. The task, design, link and event rows of an add are
+    written in one transaction, so a refused add leaves nothing behind. Tasks mid-pipeline when
+    the migration runs keep their stage and the `user` flow.
+  - **Worker context.** Adding a task with a design or a request, and `repo set
+    --plan-approval`, are refused from a worker by the same check as a plan approval (D-14).
+    `sr task show` now prints a brief with control characters escaped.
+- **Why:** The user decided that they approve the design and check results, and that planning,
+  test failures and review kickbacks run without them. A task has to be judged against
+  something the user approved before an agent can stand in for them at the plan; a one-off task
+  has no document, so the user's request is the design.
+- **Trade-offs accepted:** An outdated link is shown, not moved. A changed design is a new doc
+  task, so its chain is a sequence of tasks, not revisions of one. sr cannot prove that a
+  request is the user's wording: the coordinator could paraphrase it, so the text is printed in
+  full by `sr task show` and D-24's mined decisions still reach the reviewer. A coordinator chat
+  that runs the old skill text has `task add` refused until it adds the new flags. An older `sr`
+  binary refuses the upgraded database, as after every migration.
+- **Threat model:** Design and request text is untrusted data: stored verbatim, escaped for
+  control and bidi characters when printed, and given to workers only inside the brief's nonced
+  block. A worker that tries to create a request, link a task or change the setting, by mistake
+  or through injected text, is refused. `sr` cannot authenticate its caller (as in D-14), so
+  these checks stop role confusion and prompt injection, not a process set on forging them.
+- **Out of scope:** Approving plans automatically and checking a plan against its design; giving
+  the design to planners, builders or reviewers; the interrupt rules, the round-limit decision
+  and the hard cap; the per-task check and the whole-design check; coordinator skill changes
+  beyond the `sr task add` usage. Not planned in this stack: linking tasks that already exist,
+  turning an ordinary doc into a design, linking `misc` tasks, and showing designs in the web UI.

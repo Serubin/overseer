@@ -110,8 +110,9 @@ no account trusts the root, rerun `sr init`; do not edit `.claude.json` yourself
 ## Tasks
 
 ```sh
-sr task add "Short imperative title" --kind build|debug|misc|doc --brief-file brief.md
-sr task add "..." --brief "one-paragraph brief"
+sr task add "Short imperative title" --kind build|debug --design T-5 --covers 1,3 --brief-file brief.md
+sr task add "..." --kind build|debug --request-file request.md --goal "..." --done "..." --done "..."
+sr task add "..." --kind misc|doc --brief "one-paragraph brief"
 sr task list            # this workspace; --all for every workspace; --json for parsing
 sr task show T-3        # brief, questions, worker state, recent events; --json available
 sr task start T-3       # worktree + trust + Orca worker; --agent, --base, --base-local, --after T-n, --fresh, --model, --effort
@@ -121,6 +122,12 @@ sr task cleanup T-3     # retry cleanup on a done or canceled task; same flags (
 sr task cleanup --all   # every done or canceled task of this workspace with something left
 sr task sweep [--apply] # open tasks whose PRs merged or closed, or whose work landed
 ```
+
+A build or debug task needs a design, or `sr task add` refuses it. Link an approved design doc
+with `--design T-n --covers 1,3` (`sr design list` shows them; the task needs a brief too), or,
+for a one-off, pass the user's own words with `--request-file` (or `--request`), a `--goal` and
+one `--done` per result to check. Never paraphrase the user's request: the worker and the user
+read it as their words. A design doc is `--kind doc --design-doc` (`--revises T-n` to replace one).
 
 Write a brief a worker can finish without you: the goal, what done looks like, files or
 areas involved, what not to touch, and whether to commit.

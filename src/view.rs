@@ -47,6 +47,10 @@ pub struct TaskRow {
     pub stack: Option<StackRef>,
     /// Watches that read or act on the task: live ones, and those fired in the last 24 hours.
     pub watches: Vec<crate::watch::WatchRef>,
+    /// Who approves the task's plan: `auto` for a task added after designs, `user` before (D-34).
+    pub plan_approval: String,
+    /// The design or request the task is linked to; `None` for a task added before designs.
+    pub design: Option<crate::design::DesignRef>,
 }
 
 /// A task's place in a stack, for `sr task list|show` and the UI.
@@ -142,7 +146,7 @@ pub struct WorkerRow {
 pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow>> {
     let mut stmt = conn.prepare(
         "SELECT t.id, t.title, t.kind, r.path, w.path, t.worktree, t.branch, t.pr_url,
-                t.orca_run_id
+                t.orca_run_id, t.plan_approval
          FROM task t JOIN workspace w ON w.id = t.workspace_id JOIN repo r ON r.id = w.repo_id
          WHERE ?1 IS NULL OR t.workspace_id = ?1 ORDER BY t.id",
     )?;
@@ -158,13 +162,14 @@ pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, Option<String>>(7)?,
                 r.get::<_, Option<String>>(8)?,
+                r.get::<_, String>(9)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut watches = crate::watch::refs_by_task(conn, workspace_id)?;
     base.into_iter()
         .map(
-            |(id, title, kind, repo, workspace, worktree, branch, pr_url, run)| {
+            |(id, title, kind, repo, workspace, worktree, branch, pr_url, run, approval)| {
                 let facts = status::load_facts(conn, id)?;
                 let count =
                     |kind: &str| facts.open_wait_kinds.iter().filter(|k| *k == kind).count();
@@ -208,6 +213,8 @@ pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow
                     cleanup_hint: None,
                     stack: stack_ref(conn, id)?,
                     watches: watches.remove(&id).unwrap_or_default(),
+                    plan_approval: approval,
+                    design: crate::design::design_ref(conn, id)?,
                 })
             },
         )

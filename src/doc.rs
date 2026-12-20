@@ -535,6 +535,7 @@ pub fn submit(ctx: &mut Ctx, file: &Path) -> Result<()> {
     require_open(&ctx.conn, &t)?;
     let body = read_input(file, MAX_DOC_BYTES, "document")?;
     let sha = sha256::hex(body.as_bytes());
+    let design = crate::design::check_doc(&ctx.conn, id, &body)?;
     let writer: Option<i64> = load(&ctx.conn, id)?
         .attempts
         .iter()
@@ -579,6 +580,9 @@ pub fn submit(ctx: &mut Ctx, file: &Path) -> Result<()> {
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![id, rev, body, sha, writer, ev],
     )?;
+    if let Some(p) = &design {
+        crate::design::record_doc(&tx, id, tx.last_insert_rowid(), &sha, p)?;
+    }
     close_approval_waits(&tx, id, &format!("superseded by r{rev}"), "sr")?;
     let in_review = derive_stage(&load(&tx, id)?) != Some(Stage::DocApproval);
     if !in_review {
@@ -1355,7 +1359,17 @@ fn start_writer(
     let cfg = config::load()?;
     let setting = ov.apply(cfg.role(ConfigRole::Planner))?;
     let rules = lean::rules(&cfg.lean)?;
-    let text = spec::render_doc_writer(&t.info(&worktree, rules.as_deref()), findings)?;
+    let design = crate::design::writer_info(&ctx.conn, t.id)?;
+    let text = spec::render_doc_writer(
+        &t.info(&worktree, rules.as_deref()),
+        findings,
+        design
+            .as_ref()
+            .map(|r| spec::DesignDocInfo {
+                revises: r.as_deref(),
+            })
+            .as_ref(),
+    )?;
     let path = app::write_spec(&ctx.data_dir(), &t.task_ref, &text)?;
     app::dispatch_worker(
         ctx,

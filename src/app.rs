@@ -340,6 +340,8 @@ struct RepoRow {
     /// The gate commands, one per line.
     gate: Option<String>,
     sync_base: bool,
+    /// `auto` or `user`: the flow tasks added from now on get (D-34).
+    plan_approval: String,
 }
 
 /// What `sr repo set` changes; at least one field is set.
@@ -350,6 +352,8 @@ pub struct RepoSet {
     pub clear_gate: bool,
     /// `--sync-base on|off`.
     pub sync_base: Option<bool>,
+    /// `--plan-approval auto|user`.
+    pub plan_approval: Option<&'static str>,
 }
 
 fn commands_word(n: usize) -> String {
@@ -376,7 +380,8 @@ fn print_gate(gate: Option<&str>, repo_path: &str) {
 
 fn repo_of_workspace(conn: &Connection, ws: i64) -> Result<RepoRow> {
     Ok(conn.query_row(
-        "SELECT r.id, r.path, r.remote, r.default_base, r.done_when, r.gate, r.sync_base
+        "SELECT r.id, r.path, r.remote, r.default_base, r.done_when, r.gate, r.sync_base,
+                r.plan_approval
          FROM workspace w JOIN repo r ON r.id = w.repo_id WHERE w.id = ?1",
         params![ws],
         |r| {
@@ -388,10 +393,15 @@ fn repo_of_workspace(conn: &Connection, ws: i64) -> Result<RepoRow> {
                 done_when: r.get(4)?,
                 gate: r.get(5)?,
                 sync_base: r.get(6)?,
+                plan_approval: r.get(7)?,
             })
         },
     )?)
 }
+
+/// Said wherever the setting is shown: it is recorded now and acts in a later change.
+const PLAN_APPROVAL_NOTE: &str =
+    "applies to tasks added later; every plan still waits for the user for now";
 
 /// `sr repo set`: changes only settings, with no Orca calls. Everything is checked before
 /// anything is written.
@@ -410,6 +420,14 @@ pub fn repo_set(ctx: &mut Ctx, workspace: Option<&str>, set: RepoSet) -> Result<
     {
         bail!(
             "refusing `sr repo set --sync-base`: {why}. Base sync moves a branch of the user's              checkout; setting it is the coordinator's"
+        );
+    }
+    if set.plan_approval.is_some()
+        && let Some(why) = crate::flow::worker_context(&ctx.conn)?
+    {
+        bail!(
+            "refusing `sr repo set --plan-approval`: {why}. Who approves plans is the user's \
+             setting, kept by the coordinator; a worker never changes it"
         );
     }
     if let Some(d) = set.done_when {
@@ -455,7 +473,17 @@ pub fn repo_set(ctx: &mut Ctx, workspace: Option<&str>, set: RepoSet) -> Result<
             params![r.id, on],
         )?;
     }
+    if let Some(p) = set.plan_approval {
+        tx.execute(
+            "UPDATE repo SET plan_approval = ?2 WHERE id = ?1",
+            params![r.id, p],
+        )?;
+    }
     tx.commit()?;
+    if let Some(p) = set.plan_approval {
+        outln!("{}: plan approval {} -> {p}", r.path, r.plan_approval);
+        outln!("{PLAN_APPROVAL_NOTE}");
+    }
     if let Some(on) = set.sync_base {
         let word = |b: bool| if b { "on" } else { "off" };
         outln!(
@@ -503,6 +531,7 @@ pub fn repo_show(ctx: &mut Ctx, workspace: Option<&str>, json: bool) -> Result<(
         let v = serde_json::json!({
             "path": r.path, "origin": r.remote, "base": r.base, "done_when": r.done_when,
             "gate": gate, "sync_base": r.sync_base, "sync_base_last": last,
+            "plan_approval": r.plan_approval,
         });
         outln!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
@@ -515,6 +544,7 @@ pub fn repo_show(ctx: &mut Ctx, workspace: Option<&str>, json: bool) -> Result<(
         None => outln!("done when  unset; {}", done::SET_HINT),
     }
     print_gate(r.gate.as_deref(), &r.path);
+    outln!("plan approval {}; {PLAN_APPROVAL_NOTE}", r.plan_approval);
     match (r.sync_base, sync_base_last(&ctx.conn, r.id)?) {
         (false, _) => outln!("sync base  off"),
         (true, None) => outln!("sync base  on; not run yet"),
@@ -788,6 +818,8 @@ pub struct TaskAdd<'a> {
     pub local_bind: bool,
     /// Join this existing stack as its top member.
     pub stack: Option<&'a str>,
+    /// The design the task is judged against, or the request that stands in for one (D-34).
+    pub design: crate::design::AddDesign<'a>,
 }
 
 pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
@@ -799,6 +831,7 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
         review,
         local_bind,
         stack,
+        design,
     } = a;
     ctx.sync(None);
     if title.trim().is_empty() {
@@ -810,18 +843,47 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
     if kind == "stack" {
         bail!("a stack task is created by `sr stack add`, not `sr task add`");
     }
+    if design.is_set()
+        && let Some(why) = crate::flow::worker_context(&ctx.conn)?
+    {
+        bail!(
+            "refusing to add a task with a design or a request: {why}. The design a task is \
+             judged against is set by the coordinator from the user's words; a worker never \
+             creates one"
+        );
+    }
+    let plan = crate::design::plan_add(kind, &design, brief)?;
     let ws = resolve_workspace(&ctx.conn, workspace)?;
     let joining = stack
         .map(|name| crate::stack::prepare_task_add(ctx, ws, name, kind))
         .transpose()?;
     // Resolved before the insert, so a failed resolve adds no task.
-    let resolved = local_bind
+    let bind_resolved = local_bind
         .then(|| bind::resolve_for_new_task(ctx, title.trim()))
         .transpose()?;
-    let tx = ctx.conn.transaction()?;
+    let tx = ctx
+        .conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let resolved = crate::design::resolve(&tx, ws, &plan)?;
+    let plan_approval = if matches!(kind, "build" | "debug") {
+        repo_of_workspace(&tx, ws)?.plan_approval
+    } else {
+        "user".to_owned()
+    };
     tx.execute(
-        "INSERT INTO task(workspace_id, title, kind, brief, review) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![ws, title.trim(), kind, brief, review],
+        "INSERT INTO task(workspace_id, title, kind, brief, review, plan_approval, design_doc,
+                          revises_task_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            ws,
+            title.trim(),
+            kind,
+            plan.brief,
+            review,
+            plan_approval,
+            plan.design_doc,
+            resolved.revises
+        ],
     )?;
     let id = tx.last_insert_rowid();
     store::add_event(
@@ -833,7 +895,8 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
         Some(title.trim()),
         None,
     )?;
-    let bound = resolved
+    crate::design::write_add(&tx, id, &plan, &resolved)?;
+    let bound = bind_resolved
         .map(|res| bind::apply_bind(&tx, id, res, false))
         .transpose()?;
     let position = joining
@@ -843,6 +906,7 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
     tx.commit()?;
     decisions::record_chat(&ctx.conn, id, "task add");
     outln!("T-{id}");
+    crate::design::print_added(&ctx.conn, id)?;
     if let (Some(s), Some(p)) = (&joining, position) {
         outln!("stack {} (s{}), position {p}", s.name, s.id);
     }
@@ -933,6 +997,12 @@ pub fn task_list(
             let steps: Vec<String> = r.waived_steps.iter().map(usize::to_string).collect();
             format!("{waits}  waived:{}", steps.join(","))
         };
+        let waits = match &r.design {
+            Some(d) if d.outdated && !matches!(r.status, Status::Done | Status::Canceled) => {
+                format!("{waits}  design:old")
+            }
+            _ => waits,
+        };
         let waits = match &r.stack {
             Some(st) => format!("{waits}  stack:{}", st.short()),
             None => waits,
@@ -991,6 +1061,8 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     let pipeline = flow::pipeline_view(&ctx.conn, id)?;
     let decisions = decisions::view(&ctx.conn, id)?;
     let doc = doc::view(&ctx.conn, &ctx.data_dir(), id)?;
+    let design = crate::design::task_design(&ctx.conn, id)?;
+    let design_doc = crate::design::design_doc_view(&ctx.conn, id)?;
     let attempts = view::attempts(&ctx.conn, id)?;
     let usage_total = view::usage_total(&attempts);
     let (_, target) = task_title_and_workspace(&ctx.conn, id)?;
@@ -1018,6 +1090,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             "pipeline": pipeline,
             "decisions": decisions,
             "doc": doc,
+            "design": design, "design_doc": design_doc,
             "attempts": attempts, "usage_total": usage_total,
             "workspace": {"path": target.path, "orca_id": target.orca_id},
             "current_workspace": current.as_ref().map(|c| &c.path),
@@ -1088,6 +1161,39 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     if let Some(d) = &doc {
         doc::print_view(d);
     }
+    if matches!(row.kind.as_str(), "build" | "debug") {
+        outln!(
+            "plan approval {}{}",
+            row.plan_approval,
+            if row.plan_approval == "auto" {
+                " (every plan still waits for the user for now)"
+            } else {
+                ""
+            }
+        );
+    }
+    match (&design, &design_doc) {
+        (Some(d), _) => {
+            for line in d.lines(true) {
+                outln!("{line}");
+            }
+        }
+        (None, Some(v)) => {
+            outln!(
+                "design doc {}",
+                match (&v.revises, &v.replaced_by) {
+                    (Some(r), Some(n)) => format!("revises {r}, replaced by {n}"),
+                    (Some(r), None) => format!("revises {r}"),
+                    (None, Some(n)) => format!("replaced by {n}"),
+                    (None, None) => "(no earlier or later revision)".to_owned(),
+                }
+            );
+        }
+        (None, None) if matches!(row.kind.as_str(), "build" | "debug") => {
+            outln!("design     none (added before designs)");
+        }
+        (None, None) => {}
+    }
     if !attempts.is_empty() {
         outln!("\nattempts:");
         for a in &attempts {
@@ -1111,7 +1217,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
         );
     }
     if !brief.trim().is_empty() {
-        outln!("\nbrief:\n{}", brief.trim_end());
+        outln!("\nbrief:\n{}", crate::design::escape(brief.trim_end()));
     }
     if !questions.is_empty() {
         outln!("\nquestions:");
@@ -2048,6 +2154,7 @@ fn start_steps(
                 crate::reclaim::TargetUse::Off(_) => None,
             };
             let target_dir = target_dir.as_deref();
+            let design = crate::design::writer_info(&ctx.conn, id)?;
             let spec = if doc {
                 spec::render_doc_writer(
                     &spec::TaskInfo {
@@ -2062,6 +2169,12 @@ fn start_steps(
                         local_base: None,
                     },
                     "",
+                    design
+                        .as_ref()
+                        .map(|r| spec::DesignDocInfo {
+                            revises: r.as_deref(),
+                        })
+                        .as_ref(),
                 )?
             } else if plan_only {
                 spec::render_planner(
