@@ -270,6 +270,7 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
     let mut assembled = false;
     let mut relay_pending = false;
     let mut replan_owed = false;
+    let mut ruling_first = false;
     let (attempts, stage) = if kind == "doc" {
         let f = crate::doc::load(conn, task_id)?;
         let stage = match terminal {
@@ -286,6 +287,14 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
         assembled = p.stack.as_ref().is_some_and(|s| s.assembly.is_some());
         relay_pending = terminal.is_none() && p.relay_pending();
         replan_owed = p.pending_replan(pipeline::Scope::Build).is_some();
+        // A newer plan's approval waits for the ruling on the gate it would replace.
+        ruling_first = matches!(
+            stage,
+            Some(Stage::AwaitingAdjudication | Stage::Adjudicating | Stage::AdjudicationIncomplete)
+        ) && p
+            .plans
+            .last()
+            .is_some_and(|x| x.decision.is_none() && x.amends.is_none());
         (p.attempts.into_iter().map(|a| a.facts).collect(), stage)
     } else {
         let mut stmt = conn.prepare_cached(
@@ -314,6 +323,7 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
             .any(|i| i.plan_id.is_some());
     if (stage.is_some_and(|s| s.is_plan_review() || s.is_round_decision())
         || relay_pending
+        || ruling_first
         || interrupted_plan)
         && let Some(qid) = crate::plan_review::open_plan_question_id(conn, task_id)?
     {
@@ -337,7 +347,7 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
         stage,
         Some(Stage::AwaitingReplan | Stage::Planning | Stage::StuckNoPlan)
     );
-    if replan_owed && replanning {
+    if (replan_owed && replanning) || ruling_first {
         open_wait_kinds.retain(|k| k != "plan_approval");
     }
     Ok(TaskFacts {

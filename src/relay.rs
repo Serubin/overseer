@@ -4,7 +4,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::app::Ctx;
-use crate::flow::{self, TaskRow};
+use crate::flow::TaskRow;
 use crate::status::AttemptFacts;
 use crate::store;
 
@@ -21,22 +21,104 @@ pub(crate) enum Delivery {
 
 impl Delivery {
     pub(crate) fn describe(&self) -> String {
+        self.describe_to("author")
+    }
+
+    /// As `describe`, naming the recipient's role.
+    pub(crate) fn describe_to(&self, who: &str) -> String {
         match self {
-            Delivery::Answered(q) => format!("sent to the author as the answer to Q-{q}"),
-            Delivery::Again(q) => format!("sent to the author as another reply to Q-{q}"),
-            Delivery::Sent(d) => format!("sent to the author by message to {d}"),
+            Delivery::Answered(q) => format!("sent to the {who} as the answer to Q-{q}"),
+            Delivery::Again(q) => format!("sent to the {who} as another reply to Q-{q}"),
+            Delivery::Sent(d) => format!("sent to the {who} by message to {d}"),
             Delivery::NotRunning => "not sent: no worker runs".to_owned(),
         }
     }
 }
 
-/// Delivers `text` to the worker of `attempt`, preferring the first question it asked after
-/// event `after`. An error means nothing is known to have reached it.
+/// What a message to a worker is about, which decides the question it may answer.
+pub(crate) enum About<'a> {
+    /// Plan revision `rev`, of hash `sha`, submitted at event `after`.
+    Plan { rev: i64, sha: &'a str, after: i64 },
+    /// Whatever the worker asked first after event `after`.
+    Since(i64),
+}
+
+/// The shortest hash prefix that names a revision in a worker's question.
+const SHA_NAMED_MIN: usize = 7;
+
+/// Whether `text` asks about plan revision `rev`: it names the hash, or `r<rev>` and approval.
+/// This only routes messages; it approves nothing.
+fn names_plan(text: &str, rev: i64, sha: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let words = || text.split(|c: char| !c.is_ascii_alphanumeric());
+    let tag = format!("r{rev}");
+    words().any(|w| w.len() >= SHA_NAMED_MIN && sha.starts_with(w))
+        || (text.contains("approv") && words().any(|w| w == tag))
+}
+
+/// The first question `attempt` asked about `about`, while it still runs: its id, Orca message
+/// id and whether it is open.
+pub(crate) fn first_question(
+    conn: &Connection,
+    attempt: Option<i64>,
+    about: About<'_>,
+) -> Result<Option<(i64, String, bool)>> {
+    let Some(aid) = attempt else {
+        return Ok(None);
+    };
+    let running = conn
+        .query_row(
+            "SELECT outcome, orca_state, liveness FROM attempt WHERE id = ?1",
+            params![aid],
+            |r| AttemptFacts::from_columns(r, 0),
+        )?
+        .is_running();
+    if !running {
+        return Ok(None);
+    }
+    let after = match about {
+        About::Plan { after, .. } | About::Since(after) => after,
+    };
+    let asked: Vec<(i64, String, bool, String)> = conn
+        .prepare(
+            "SELECT q.id, q.orca_message_id, q.answer IS NULL, q.text FROM question q
+             WHERE q.attempt_id = ?1 AND q.kind = 'question' AND q.orca_message_id IS NOT NULL
+               AND EXISTS (SELECT 1 FROM task_event e WHERE e.attempt_id = q.attempt_id
+                           AND e.kind = 'question' AND e.orca_message_id = q.orca_message_id
+                           AND e.id > ?2)
+             ORDER BY q.id",
+        )?
+        .query_map(params![aid, after], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(asked
+        .into_iter()
+        .find(|(_, _, _, text)| match about {
+            About::Plan { rev, sha, .. } => names_plan(text, rev, sha),
+            About::Since(_) => true,
+        })
+        .map(|(id, msg, open, _)| (id, msg, open)))
+}
+
+/// `first_question`, only while it is open.
+pub(crate) fn open_question(
+    conn: &Connection,
+    attempt: Option<i64>,
+    about: About<'_>,
+) -> Result<Option<(i64, String)>> {
+    Ok(first_question(conn, attempt, about)?
+        .filter(|(_, _, open)| *open)
+        .map(|(qid, msg, _)| (qid, msg)))
+}
+
+/// Delivers `text` to the worker of `attempt`, preferring its question about `about`. An error
+/// means nothing is known to have reached it.
 pub(crate) fn deliver(
     ctx: &mut Ctx,
     t: &TaskRow,
     attempt: Option<i64>,
-    after: i64,
+    about: About<'_>,
     subject: &str,
     text: &str,
 ) -> Result<Delivery> {
@@ -52,7 +134,7 @@ pub(crate) fn deliver(
     if !facts.is_running() {
         return Ok(Delivery::NotRunning);
     }
-    match flow::first_question_after(&ctx.conn, attempt, after)? {
+    match first_question(&ctx.conn, attempt, about)? {
         Some((qid, msg, true)) => {
             reply(ctx, t, aid, &msg, text)?;
             store::record_answer(&ctx.conn, qid, text, "coordinator")?;
@@ -109,6 +191,7 @@ pub(crate) struct OwedChanges {
     pub rev: i64,
     /// The revision's event.
     pub after: i64,
+    pub sha: String,
     pub text: String,
 }
 
@@ -116,7 +199,7 @@ pub(crate) fn owed_changes(conn: &Connection, task_id: i64) -> Result<Option<Owe
     Ok(conn
         .query_row(
             "SELECT p.attempt_id, p.revision, p.event_id, coalesce(f.body, ''),
-                    a.outcome, a.orca_state, a.liveness
+                    a.outcome, a.orca_state, a.liveness, p.sha256
              FROM plan p JOIN plan_decision d ON d.plan_id = p.id
              JOIN attempt a ON a.id = p.attempt_id
              JOIN task_event f ON f.task_id = p.task_id AND f.kind = 'plan_changes_relay_failed'
@@ -133,6 +216,7 @@ pub(crate) fn owed_changes(conn: &Connection, task_id: i64) -> Result<Option<Owe
                     rev: r.get(1)?,
                     after: r.get(2)?,
                     text: r.get(3)?,
+                    sha: r.get(7)?,
                 };
                 Ok((owed, AttemptFacts::from_columns(r, 4)?))
             },
@@ -144,17 +228,27 @@ pub(crate) fn owed_changes(conn: &Connection, task_id: i64) -> Result<Option<Owe
 
 /// `sr answer` on the plan's own question relays a decision whose relay failed.
 pub(crate) fn answered_by_hand(conn: &Connection, task_id: i64, question: i64) -> Result<()> {
-    let latest: Option<(Option<i64>, i64, i64, String, i64)> = conn
+    type Latest = (Option<i64>, i64, i64, String, i64, String);
+    let latest: Option<Latest> = conn
         .query_row(
-            "SELECT p.attempt_id, p.revision, p.event_id, d.decision, d.event_id
+            "SELECT p.attempt_id, p.revision, p.event_id, d.decision, d.event_id, p.sha256
              FROM plan p JOIN plan_decision d ON d.plan_id = p.id
              WHERE p.task_id = ?1
                AND p.revision = (SELECT max(revision) FROM plan WHERE task_id = p.task_id)",
             params![task_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((attempt, rev, after, decision, decided)) = latest else {
+    let Some((attempt, rev, after, decision, decided, sha)) = latest else {
         return Ok(());
     };
     let (failed, sent) = if decision == "approved" {
@@ -168,7 +262,12 @@ pub(crate) fn answered_by_hand(conn: &Connection, task_id: i64, question: i64) -
         params![task_id, failed, sent, decided],
         |r| r.get(0),
     )?;
-    if owed && flow::first_question_after(conn, attempt, after)?.is_some_and(|q| q.0 == question) {
+    let about = About::Plan {
+        rev,
+        sha: &sha,
+        after,
+    };
+    if owed && first_question(conn, attempt, about)?.is_some_and(|q| q.0 == question) {
         store::add_event(
             conn,
             task_id,

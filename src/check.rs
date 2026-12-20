@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::app::{self, Ctx, Dispatch, Placement, RunAs, resolve_task};
 use crate::config::{self, ConfigRole, Overrides};
 use crate::design::{self, escape};
-use crate::done::{self, DoneWhen, Found, Gate, Verdict};
+use crate::done::{DoneWhen, Gate, Verdict};
 use crate::flow::{self, JudgedState, TaskRow, load_task, read_input};
 use crate::interrupt::{self, Decided};
 use crate::pipeline::{self, Role, Stage};
@@ -268,6 +268,44 @@ pub(crate) fn left_text(parts: &[LeftPart]) -> String {
         .join("\n")
 }
 
+/// What makes a left part the same one when a later check leaves it again.
+type PartKey = (i64, String, String);
+
+fn part_key(p: &LeftPart) -> PartKey {
+    (p.from, pipeline::collapse_ws(&p.text), p.reason.clone())
+}
+
+/// Records the parts the checker of `attempt` has been told of.
+fn record_told(conn: &Connection, task: i64, attempt: i64, parts: &[LeftPart]) -> Result<()> {
+    let keys: Vec<PartKey> = parts.iter().map(part_key).collect();
+    store::add_event(
+        conn,
+        task,
+        Some(attempt),
+        "check_parts_told",
+        "sr",
+        Some(&serde_json::to_string(&keys)?),
+        None,
+    )?;
+    Ok(())
+}
+
+/// The parts left to `task` that the checker of `attempt` was never told of.
+fn untold_parts(conn: &Connection, task: i64, attempt: i64) -> Result<Vec<LeftPart>> {
+    let bodies: Vec<String> = conn
+        .prepare("SELECT body FROM task_event WHERE attempt_id = ?1 AND kind = 'check_parts_told'")?
+        .query_map(params![attempt], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut told: Vec<PartKey> = Vec::new();
+    for body in bodies {
+        told.extend(serde_json::from_str::<Vec<PartKey>>(&body)?);
+    }
+    Ok(left_to_task(conn, task)?
+        .into_iter()
+        .filter(|p| !told.contains(&part_key(p)))
+        .collect())
+}
+
 /// Closed check tasks of the design whose worktree is still on disk, as a hint to remove it.
 pub(crate) fn leftover_worktrees(conn: &Connection, head: i64) -> Result<Vec<String>> {
     let rows: Vec<(i64, String)> = conn
@@ -339,7 +377,14 @@ fn check_left_to(conn: &Connection, me: i64, to: i64, design_head: i64, text: &s
     if !load_task(conn, to)?.result_check {
         bail!("T-{to} gets no design check, so nothing would judge the rest of {item}");
     }
-    if pipeline::derive_stage(&pipeline::load(conn, to)?).is_some_and(Stage::passed_gate) {
+    let facts = pipeline::load(conn, to)?;
+    // A met report stands while its checker still runs, so nothing would judge the part.
+    let reported = facts
+        .attempts
+        .iter()
+        .rfind(|a| a.role == Role::DesignChecker)
+        .is_some_and(|a| a.facts.is_running() && a.check.is_some_and(|c| c.met));
+    if reported || pipeline::derive_stage(&facts).is_some_and(Stage::passed_gate) {
         bail!("T-{to} already passed its design check, so it cannot take the rest of {item}");
     }
     let parts = left_parts(conn)?;
@@ -456,12 +501,16 @@ pub(crate) fn start_checker(ctx: &mut Ctx, t: &TaskRow, agent: &str, ov: &Overri
     let cfg = config::load()?;
     let setting = ov.apply(cfg.role(ConfigRole::DesignChecker))?;
     let rules = lean::rules(&cfg.lean)?;
+    let parts = match scope.target {
+        None => left_to_task(&ctx.conn, t.id)?,
+        Some(_) => Vec::new(),
+    };
     let (plan_id, base, spec_text) = match &scope.target {
         None => {
             let plan = flow::plan_in_force(&ctx.conn, t.id)?
                 .context("internal: a gate passed without a plan")?;
             let base = review_base(&ctx.conn, t.id)?;
-            let blocks = task_blocks(&ctx.conn, t, &scope, &plan.body)?;
+            let blocks = task_blocks(&ctx.conn, t, &scope, &plan.body, &parts)?;
             let text = spec::render_design_checker(&spec::DesignCheckerInfo {
                 task: &t.info(&worktree, rules.as_deref()),
                 head: &head,
@@ -520,6 +569,9 @@ pub(crate) fn start_checker(ctx: &mut Ctx, t: &TaskRow, agent: &str, ov: &Overri
             decision_snapshot_id: None,
         },
     )?;
+    if !parts.is_empty() {
+        record_told(&ctx.conn, t.id, started.attempt_id, &parts)?;
+    }
     outln!(
         "design checker started for {}: dispatch {} at {}",
         t.task_ref,
@@ -583,7 +635,13 @@ fn items_text(items: &[(i64, String)]) -> String {
         .join("\n")
 }
 
-fn task_blocks(conn: &Connection, t: &TaskRow, scope: &Scope, plan: &str) -> Result<String> {
+fn task_blocks(
+    conn: &Connection,
+    t: &TaskRow,
+    scope: &Scope,
+    plan: &str,
+    parts: &[LeftPart],
+) -> Result<String> {
     let mut out = String::new();
     let pinned = design::pinned(conn, t.id)?.context("internal: no pinned design")?;
     block(&mut out, "The pinned design", "DESIGN", &pinned.text)?;
@@ -597,7 +655,7 @@ fn task_blocks(conn: &Connection, t: &TaskRow, scope: &Scope, plan: &str) -> Res
         &mut out,
         "Parts of those items other tasks left to this one",
         "LEFT",
-        &left_text(&left_to_task(conn, t.id)?),
+        &left_text(parts),
     )?;
     block(&mut out, "The approved plan in force", "PLAN", plan)?;
     let mut results = String::new();
@@ -888,8 +946,13 @@ fn tracked_line(worktree: &str, sha: &str, path: &str, n: usize) -> Result<Strin
         bail!("{path:?} is not a path inside the repo, relative to its root");
     }
     let dir = Path::new(worktree);
-    let entry = git::run(dir, &["--literal-pathspecs", "ls-tree", sha, "--", path])?;
+    // `-z`, or git quotes a non-ASCII name and it never equals `path`.
+    let entry = git::run(
+        dir,
+        &["--literal-pathspecs", "ls-tree", "-z", sha, "--", path],
+    )?;
     let (meta, name) = entry
+        .trim_end_matches('\0')
         .split_once('\t')
         .with_context(|| format!("{path} is not a tracked file at {}", flow::short(sha)))?;
     let mut fields = meta.split(' ');
@@ -1146,6 +1209,32 @@ pub fn submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
         .conn
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
     running_checker(&tx, dispatch)?;
+    // Again under the write lock: the task taking a part may have passed meanwhile.
+    for (n, to) in &left {
+        if let Some((_, text)) = scope.items.iter().find(|(i, _)| i == n) {
+            check_left_to(&tx, c.task_id, *to, scope.head, text)
+                .map_err(|e| anyhow::anyhow!("item {n}: {e:#}"))?;
+        }
+    }
+    if scope.target.is_none() {
+        let untold = untold_parts(&tx, t.id, c.attempt_id)?;
+        if !untold.is_empty() {
+            record_told(&tx, t.id, c.attempt_id, &untold)?;
+            tx.commit()?;
+            outln!(
+                "{}",
+                spec::untrusted(
+                    "Parts of your items other tasks left to this one since you started",
+                    "LEFT",
+                    &escape(&left_text(&untold)),
+                )?
+            );
+            bail!(
+                "report refused once: the parts above were left to this task after you started. \
+                 Judge them with their items, then submit again"
+            );
+        }
+    }
     let event = store::add_event(
         &tx,
         t.id,
@@ -1213,17 +1302,21 @@ pub fn submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether the stack a whole-design check judges was assembled again since.
+fn reassembled(conn: &Connection, target: &Target) -> Result<bool> {
+    let Some((stack, n)) = target.stack else {
+        return Ok(false);
+    };
+    Ok(crate::assemble::latest_complete(conn, stack)?.map(|c| c.n) != Some(n))
+}
+
 /// Cancels a `check` task whose stack was assembled again; true when it did.
 pub(crate) fn void_if_reassembled(
     conn: &mut Connection,
     check_task: i64,
     target: &Target,
 ) -> Result<bool> {
-    let Some((stack, n)) = target.stack else {
-        return Ok(false);
-    };
-    let latest = crate::assemble::latest_complete(conn, stack)?.map(|c| c.n);
-    if latest == Some(n) {
+    if !reassembled(conn, target)? {
         return Ok(false);
     }
     store::add_event(
@@ -1257,7 +1350,17 @@ fn mentions(text: &str, token: &str) -> bool {
     text.match_indices(token).any(|(at, _)| {
         let before = &text[..at];
         let before = before.strip_suffix("./").unwrap_or(before);
-        let mut after = text[at + token.len()..].chars();
+        let rest = &text[at + token.len()..];
+        // `**dir/**` is the folder in bold, not a glob under it.
+        if token.ends_with('/')
+            && before.ends_with("**")
+            && rest
+                .strip_prefix("**")
+                .is_some_and(|r| !r.chars().next().is_some_and(is_path_char))
+        {
+            return true;
+        }
+        let mut after = rest.chars();
         let ends = match after.next() {
             None => true,
             // A full stop ends a sentence, not a path.
@@ -1791,17 +1894,22 @@ pub(crate) fn probe_landing(conn: &Connection, task: i64, deadline: Option<Insta
     if let Verdict::Met(why) = &on_trunk {
         return record_landing(conn, task, "content", trunk_commit.as_deref(), why, "sr");
     }
-    if facts.has_remote
-        && branch.is_some()
-        && gate.gh_error().is_none()
-        && let Found::Merged { url, .. } = done::classify(&gate, &tip, &facts.trunk, true)
-    {
-        let detail = format!("merged: {url}");
-        return record_landing(conn, task, "pr", trunk_commit.as_deref(), &detail, "sr");
+    let mut elsewhere = String::new();
+    if facts.has_remote && branch.is_some() && gate.gh_error().is_none() {
+        match gate.merged_into(&tip, &facts.trunk) {
+            Ok(Some(url)) => {
+                let detail = format!("merged: {url}");
+                return record_landing(conn, task, "pr", trunk_commit.as_deref(), &detail, "sr");
+            }
+            Ok(None) => {}
+            Err(why) => elsewhere = format!("; {why}"),
+        }
     }
-    note(match &on_trunk {
-        Verdict::Met(why) | Verdict::Unmet(why) | Verdict::Unknown(why) => why,
-    })
+    match &on_trunk {
+        Verdict::Met(why) | Verdict::Unmet(why) | Verdict::Unknown(why) => {
+            note(&format!("{why}{elsewhere}"))
+        }
+    }
 }
 
 /// Probes the workspace's done, design-linked tasks that have no landing yet.
@@ -2023,7 +2131,9 @@ pub(crate) fn state(conn: &Connection, head: i64) -> Result<Option<State>> {
     let Some(design) = design::approved_design(conn, head)? else {
         return Ok(None);
     };
-    if let Some(t) = open_check(conn, design.id)? {
+    if let Some(t) = open_check(conn, design.id)?
+        && !reassembled(conn, &target_of(conn, t)?)?
+    {
         return Ok(Some(State::Checking(t)));
     }
     let counted = counted_tasks(conn, head)?;
@@ -2068,10 +2178,30 @@ pub(crate) fn state(conn: &Connection, head: i64) -> Result<Option<State>> {
 /// A one-off request's design: its task's own check is the whole check.
 pub(crate) fn request_state(conn: &Connection, task: i64) -> Result<State> {
     Ok(match latest(conn, task, "task")? {
-        Some(c) if c.met => State::Met,
+        Some(c) if c.met => match moved_since(conn, task, &c.head_sha)? {
+            Some(why) => State::Waiting(vec![why]),
+            None => State::Met,
+        },
         Some(c) => State::Open(c.unmet_items(conn)?.into_iter().map(|(l, _)| l).collect()),
         None => State::Waiting(vec![format!("T-{task} has not had its check")]),
     })
+}
+
+/// Why `task`'s work is no longer what its check at `checked` judged.
+fn moved_since(conn: &Connection, task: i64, checked: &str) -> Result<Option<String>> {
+    let again = format!(
+        "so its check at {} no longer counts; it needs a new one",
+        flow::short(checked)
+    );
+    let stage = pipeline::derive_stage(&pipeline::load(conn, task)?);
+    if !stage.is_some_and(Stage::passed_gate) {
+        let at = stage.map_or("-", Stage::as_str);
+        return Ok(Some(format!("T-{task} is at stage {at}, {again}")));
+    }
+    let repo = repo_of(conn, task)?.path;
+    Ok(tip_of(conn, Path::new(&repo), task)?
+        .filter(|tip| tip != checked)
+        .map(|tip| format!("T-{task}'s work is at {}, {again}", flow::short(&tip))))
 }
 
 /// The designs, as doc tasks, that the tasks are linked to.
@@ -2223,10 +2353,14 @@ pub fn design_check(ctx: &mut Ctx, task: &str, agent: &str, ov: &Overrides) -> R
         bail!("T-{head} is a one-off request: its own design check is the whole check");
     }
     if let Some(open) = open_check(&ctx.conn, design.id)? {
-        bail!(
-            "T-{open} is already checking this design; `sr task advance T-{open}` starts a fresh \
-             checker if its last one ended, or `sr task cancel T-{open}`"
-        );
+        let target = target_of(&ctx.conn, open)?;
+        if !void_if_reassembled(&mut ctx.conn, open, &target)? {
+            bail!(
+                "T-{open} is already checking this design; `sr task advance T-{open}` starts a \
+                 fresh checker if its last one ended, or `sr task cancel T-{open}`"
+            );
+        }
+        outln!("T-{open} judged an earlier assembly of the stack, so it is void and canceled");
     }
     let counted = counted_tasks(&ctx.conn, head)?;
     for t in &counted {
@@ -2434,6 +2568,18 @@ mod tests {
 
     fn strings(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_bold_folder_names_its_files() {
+        let changed = ["src/a.rs".to_owned()];
+        let left = |plan| unnamed(plan, &changed, &changed).len();
+        for plan in ["Change **src/** only.", "**src/**: the parser"] {
+            assert_eq!(left(plan), 0, "{plan}");
+        }
+        for plan in ["Change src/**/x.rs only.", "**src/**/x.rs**", "see src/**"] {
+            assert_eq!(left(plan), 1, "{plan}");
+        }
     }
 
     #[test]

@@ -772,13 +772,32 @@ pub(crate) fn start(
 ) -> Result<()> {
     let _ = facts;
     let gate = latest_gate(&ctx.conn, t.id)?.context("no gate verdict to adjudicate")?;
-    let plan = flow::plan_in_force(&ctx.conn, t.id)?.context("the task has no plan in force")?;
-    if gate.adjudication.is_some() || gate.plan.id != plan.id {
+    if gate.adjudication.is_some() {
         bail!(
             "{}'s latest gate verdict is not waiting for an adjudication",
             t.task_ref
         );
     }
+    // A stack's stage ignores moved heads: there a moved top means a new gate.
+    if t.kind != "stack"
+        && let Some(moved) = flow::record_head_moved(
+            &ctx.conn,
+            t.id,
+            &gate.head_sha,
+            &flow::head(t.worktree()?)?,
+            "HEAD",
+        )?
+    {
+        let stage = pipeline::derive_stage(&pipeline::load(&ctx.conn, t.id)?);
+        outln!(
+            "{}: {moved}. No ruling can be made on that gate, so no adjudicator started; stage {}",
+            t.task_ref,
+            stage.map_or("-", Stage::as_str)
+        );
+        return Ok(());
+    }
+    // The plan the gate judged: a newer, undecided revision does not change what is ruled on.
+    let plan = &gate.plan;
     let chain = chain_ids(&ctx.conn, plan.id)?;
     let (open, carried) = open_and_carried(&ctx.conn, &gate, &chain)?;
     if open.is_empty() {
@@ -791,8 +810,8 @@ pub(crate) fn start(
     let run_id = t.run_id()?.to_owned();
     if let Some(why) = flow::judged_state_problem(&worktree, &gate.head_sha)? {
         bail!(
-            "{}'s worktree no longer matches the gate's commit ({why}); it goes back to review \
-             and validation",
+            "{}'s worktree no longer matches the gate's commit ({why}). Restore the files to let \
+             the adjudicator start, or commit them and rerun this to send the task back to review",
             t.task_ref
         );
     }
@@ -1024,6 +1043,15 @@ pub fn submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
     let gate = latest_gate(&tx, t.id)?
         .filter(|g| g.plan.id == att.plan_id && g.adjudication.is_none())
         .context("the gate verdict this adjudicator started on is no longer waiting")?;
+    let newest = flow::plan_in_force(&tx, t.id)?.context("the task has no plan in force")?;
+    let replaced = newest.id != gate.plan.id;
+    if replaced && newest.is_approved() {
+        bail!(
+            "plan r{} was approved since this adjudicator started, so this adjudication is void; \
+             report with worker_done",
+            newest.revision
+        );
+    }
     if let Some(why) = flow::judged_state_problem(&worktree, &att.head_sha)? {
         store::add_event(
             &tx,
@@ -1051,7 +1079,8 @@ pub fn submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
         .map(|s| s.step)
         .collect();
     // A stack gate applies no amendment, so no budget is spent and a fix is never refused for one.
-    let left = if stack_gate {
+    // A newer revision is not amended over either, so a fix spends nothing there too.
+    let left = if stack_gate || replaced {
         usize::MAX
     } else {
         amendments_left(&tx, &chain)?
@@ -1108,7 +1137,7 @@ pub fn submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
         .collect();
     let mut amendment_plan_id = None;
     let mut amended_rev = None;
-    if !fixes.is_empty() && !stack_gate {
+    if !fixes.is_empty() && !stack_gate && !replaced {
         let (body, steps, _) = build_amendment(&gate.plan, &fixes).map_err(|e| {
             e.context(format!(
                 "the fix for step(s) {} cannot be applied as written; waive them or rule them `unsure`",
@@ -1168,6 +1197,12 @@ pub fn submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
     if let Some(rev) = amended_rev {
         outln!(
             "automatic VALIDATION amendment r{rev} applied; the gate reruns on the amended steps"
+        );
+    } else if !fixes.is_empty() && replaced && !stack_gate {
+        outln!(
+            "the proposed fix(es) are recorded but not applied: plan r{} is newer than the one \
+             the gate judged",
+            newest.revision
         );
     } else if !fixes.is_empty() && stack_gate {
         outln!(

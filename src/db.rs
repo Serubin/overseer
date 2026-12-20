@@ -1955,8 +1955,6 @@ mod tests {
         );
     }
 
-    /// A version 22 database: an unstarted task, one planning, one with a plan reviewer running,
-    /// one built and one done, all `auto`.
     #[test]
     fn migration_0024_upgrades_a_live_database() {
         let conn = seed_0022();
@@ -2138,6 +2136,8 @@ mod tests {
         }
     }
 
+    /// A version 22 database: an unstarted task, one planning, one with a plan reviewer running,
+    /// one built and one done, all `auto`.
     fn seed_0022() -> Connection {
         let conn = open_memory_at(22).unwrap();
         conn.execute_batch(

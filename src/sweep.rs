@@ -4,13 +4,13 @@
 use std::path::Path;
 
 use anyhow::{Result, bail};
-use rusqlite::{TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::app::{self, CrossWorkspace, Ctx};
 use crate::cleanup::{self, Scratch, raw_commit};
 use crate::done::{DoneWhen, Found, Gate, classify, short};
 use crate::status::{self, Status};
-use crate::{store, view, worker};
+use crate::{detect, store, view, worker};
 
 struct Candidate {
     id: i64,
@@ -109,6 +109,12 @@ pub fn run(ctx: &mut Ctx, apply: bool, confirm: Option<&str>) -> Result<()> {
             c.status.as_str(),
             found.describe()
         );
+        if let (Found::Merged { .. } | Found::Landed { .. }, Ok(tip)) = (&found, &tip)
+            && let Some(why) = unbuilt(&ctx.conn, repo, &trunk, &c, tip)?
+        {
+            outln!("       not closed: {why}");
+            continue;
+        }
         match &found {
             Found::Failed(_) => failed += 1,
             Found::Merged { .. } | Found::Landed { .. } => found_any = true,
@@ -247,9 +253,18 @@ fn mark_done(
             implicit: false,
         },
     )?;
+    let trunk: String = ctx.conn.query_row(
+        "SELECT r.default_base FROM task t JOIN workspace w ON w.id = t.workspace_id
+         JOIN repo r ON r.id = w.repo_id WHERE t.id = ?1",
+        params![id],
+        |r| r.get(0),
+    )?;
     let tx = ctx
         .conn
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(why) = unbuilt(&tx, repo, &trunk, c, tip)? {
+        return Ok(Marked::Skipped(why));
+    }
     let st = status::task_status(&tx, id)?;
     if matches!(st, Status::Done | Status::Canceled) {
         return Ok(Marked::Skipped(format!("it is already {st}")));
@@ -284,6 +299,32 @@ fn mark_done(
     }
     tx.commit()?;
     Ok(Marked::Closed(cross))
+}
+
+/// Why `c`, at `tip`, is an approved task still waiting for its build.
+fn unbuilt(
+    conn: &Connection,
+    repo: &Path,
+    trunk: &str,
+    c: &Candidate,
+    tip: &str,
+) -> Result<Option<String>> {
+    let (approved, start, base): (bool, Option<String>, Option<String>) = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM plan p JOIN plan_decision d ON d.plan_id = p.id
+                       WHERE p.task_id = t.id AND d.decision = 'approved'),
+                t.start_sha, t.base
+         FROM task t WHERE t.id = ?1",
+        params![c.id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let waiting =
+        approved && !detect::has_work(repo, trunk, start.as_deref(), base.as_deref(), tip);
+    Ok(waiting.then(|| {
+        format!(
+            "its plan is approved and {} has no commits of its own, so its build has not started",
+            c.branch
+        )
+    }))
 }
 
 /// Why a task in `st` is not marked done: a worker may be working, or the user owes an answer.

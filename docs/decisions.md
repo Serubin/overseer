@@ -1367,6 +1367,10 @@ except to add a `Superseded by` line.
   search; spr setups other than `git spr`; probes other than Linux's; running cleanup on a
   schedule; T-94's `sr answer`; investigation directories in worktrees and Bazel `bazel-*`
   symlinks (their own tasks).
+- **Superseded by:** D-37 in part: the sweep skips `check` tasks, and their worktrees are held as doc worktrees
+  are.
+- **Superseded by:** D-39 in part: the sweep skips an approved task whose branch has no commits of
+  its own.
 
 ## D-28: Stacked work: local bases, ordered stacks, one push as a native GitHub stack
 
@@ -1894,6 +1898,8 @@ except to add a `Superseded by` line.
   `auto` tasks are given the design.
 - **Superseded by:** D-37 in part: a task is now checked against its design, and a design with a doc is closed only by a passing
   whole-design check.
+- **Superseded by:** D-39 in part: a code fence in a design closes only on a matching one, and an unclosed one
+  is refused.
 
 ## D-35: A passing plan review approves a plan unless an interrupt rule applies
 
@@ -1946,6 +1952,7 @@ except to add a `Superseded by` line.
   recording deviations, the coordinator skill rewrite, moving a task to a newer design, undoing
   an automatic approval, and doc and stack gate plans.
 - **Superseded by:** D-37 in part: `sr task show` also lists what a design check found decided, and the check's deviations.
+- **Superseded by:** D-39 in part: sr replies only to a question that names the plan.
 
 ## D-36: A fresh agent decides at the failed-round limit, under a hard cap
 
@@ -1990,6 +1997,7 @@ except to add a `Superseded by` line.
   skill rewrite, a decider for doc and stack tasks, a configurable cap, turning the decider off,
   and moving a running task to the new flow.
 - **Superseded by:** D-37 in part: an unmet item of a task's design check is a failed round.
+- **Superseded by:** D-39 in part: what happens while a ruling is awaited at the cap or a decider is running.
 
 ## D-37: A fresh agent checks each task, then the whole design, before it counts as done
 
@@ -2044,6 +2052,7 @@ except to add a `Superseded by` line.
 - **Out of scope:** The coordinator skill rewrite, opening follow-up tasks for unmet items,
   accepting an unmet item as met, holding a push that updates a pushed stack, checks for `misc`
   and doc tasks, sandboxing reruns, and a setting that turns the checks off.
+- **Superseded by:** D-39 in part: when a met check, a landing and a part left to a running checker count.
 
 ## D-38: The coordinator only brings the user what needs them
 
@@ -2081,3 +2090,53 @@ except to add a `Superseded by` line.
   a yes. The tests prove the skill's commands and stages exist, not that a model follows it.
 - **Out of scope:** New `sr` commands, stages, settings or migrations; rewritten steps in the
   check report; worker templates and the web UI.
+- **Superseded by:** D-39 in part: a contradicted decision is asked about once, and `awaiting_replan` asks nothing.
+
+## D-39: The known leftovers of the design-approval stack are fixed
+
+- **Date:** 2026-12-19
+- **Decision:** No new stage, setting, command or migration, and the design of D-34 to D-38 does
+  not change. Supersedes D-27, D-34, D-35, D-36, D-37 and D-38 in part (see their `Superseded by`
+  lines).
+  - **Design docs.** A code fence closes only on the same character, at least as long, with
+    nothing after it. Text around a fenced block stays part of its item, a separate paragraph
+    ends the item, and a fence that never closes is refused.
+  - **Landings.** A merged PR, or a fully merged spr set, lands a task only if its base is the
+    trunk. A PR with no known base does not count. The content test and `--confirm-landed` are
+    unchanged.
+  - **A met request.** A check counts only while the task's derived stage is past it and its tip,
+    when readable, is the checked commit; else the design is `waiting` for a new check.
+  - **A part left late.** `sr check submit` refuses a report once if another task left a part to
+    this one after its checker started, prints the part, and takes the next report.
+  - **The plan question** is the first question since the revision that names its sha256 (7 or
+    more characters), or names `r<n>` and asks for approval. Any other question is the user's,
+    and `sr` sends its own message to the dispatch.
+  - **A ruling at the cap.** While r2 is undecided, the task waits at `awaiting_adjudication`
+    and the adjudicator rules against r1. Its fix is recorded and does not amend r1. Once r2 is
+    approved, HEAD has left the gate's commit, or three adjudicators ended without a ruling, no
+    ruling can come: the gate counts as failed and the text says why. `sr task advance` records
+    a moved HEAD and starts no worker; tracked files changed at the same HEAD refuse the start
+    and change nothing. Below the cap, a gate on a replaced plan does not hold the approved one.
+  - **A running decider** holds a newer approved plan at `deciding_round` until it ends.
+  - **Contradicted decisions** are asked about once and the answer is kept with `sr note`.
+    `awaiting_replan` asks nothing.
+  - **The sweep** skips a task whose plan is approved and whose branch has no commits of its own.
+  - **Smaller rules.** A whole-design check voided by a reassembly is replaced by
+    `sr design check`. `plan request-changes` carries an owed replan. A reworded validation step
+    closes without a quote only if the latest gate's plan still has its text.
+- **Corrections to earlier entries.**
+  - D-34: a task from before designs prints `design     none (added before designs)`.
+  - D-37 also superseded D-27 in part.
+  - D-38: the coordinator also ends its turn when there is nothing for it to do: a member
+    waiting for the others, a pushed stack or a closed task.
+- **Why:** Each was a known gap where a task could be marked done or met wrongly, stop with no
+  command able to move it, or answer the wrong question.
+- **Trade-offs accepted:** A planner that asks for approval without naming the revision now
+  reaches the user. A part left to a running checker costs one refused report. A ruling at the
+  cap on a replaced plan changes no plan.
+- **Threat model:** As D-35 to D-37. Worker text stays untrusted: parts and reasons are nonced in
+  specs and hook text, escaped when printed, and never an approval. Matching a question only
+  routes a message.
+- **Out of scope:** The sweep and `merged` watches still count a PR merged into another branch
+  (D-27, D-29). A PR landing does not check for commits after the merged head. The plan's
+  VALIDATION parser still toggles on any fence. Stored rows are not repaired.

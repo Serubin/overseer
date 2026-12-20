@@ -233,13 +233,13 @@ fn candidates(
                 else {
                     continue;
                 };
-                // An untouched branch is an ancestor of the trunk; it must not read as finished
-                // work.
-                let own = match start_sha.as_deref() {
-                    Some(s) => s != tip,
-                    None => has_own_commits(repo, base.as_deref(), &tip).unwrap_or(false),
-                };
-                if !own {
+                if !has_work(
+                    Path::new(&repo.path),
+                    &repo.trunk,
+                    start_sha.as_deref(),
+                    base.as_deref(),
+                    &tip,
+                ) {
                     continue;
                 }
                 tip
@@ -305,13 +305,27 @@ fn uses_pipeline(conn: &Connection, id: i64) -> Result<bool> {
     Ok(pipeline::uses_pipeline(&kind, legacy))
 }
 
+/// Whether the branch at `tip` holds work of the task's own. An untouched branch is an ancestor
+/// of the trunk and must not read as finished work.
+pub(crate) fn has_work(
+    path: &Path,
+    trunk: &str,
+    start_sha: Option<&str>,
+    base: Option<&str>,
+    tip: &str,
+) -> bool {
+    match start_sha {
+        Some(s) => s != tip,
+        None => has_own_commits(path, trunk, base, tip).unwrap_or(false),
+    }
+}
+
 /// For a task with no recorded start (begun before D-13): whether `tip` is provably not on
 /// its base or the trunk as last fetched, so it carries commits of its own. Reads no network.
-fn has_own_commits(repo: &Repo, base: Option<&str>, tip: &str) -> Result<bool> {
-    let path = Path::new(&repo.path);
+fn has_own_commits(path: &Path, trunk: &str, base: Option<&str>, tip: &str) -> Result<bool> {
     let tip = raw_commit(path, tip)?;
     let scratch = Scratch::new(path)?;
-    for b in [Some(repo.trunk.as_str()), base].into_iter().flatten() {
+    for b in [Some(trunk), base].into_iter().flatten() {
         for r in [
             format!("refs/remotes/origin/{b}"),
             format!("refs/heads/{b}"),

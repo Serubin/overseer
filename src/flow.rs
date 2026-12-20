@@ -21,7 +21,7 @@ use crate::pipeline::{
     self, MAX_PLAN_BYTES, PipelineFacts, ReviewReport, Role, RoundRules, Stage, StepOutcome,
     ValidationReport,
 };
-use crate::relay::{self, Delivery};
+use crate::relay::{self, About, Delivery};
 use crate::rounds::{self, Allowed};
 use crate::stack;
 use crate::status::{self, Status};
@@ -178,6 +178,15 @@ impl PlanRow {
         self.decision
             .as_ref()
             .is_some_and(|d| d.decision == "approved")
+    }
+
+    /// The subject of a message about this revision.
+    pub(crate) fn about(&self) -> About<'_> {
+        About::Plan {
+            rev: self.revision,
+            sha: &self.sha256,
+            after: self.event_id,
+        }
     }
 
     pub(crate) fn info(&self) -> spec::PlanInfo<'_> {
@@ -1536,7 +1545,8 @@ pub fn plan_decide(
     } else {
         format!(
             "Plan revision {rev} (sha256 {short}): the user requested changes. Revise the plan \
-             and resubmit it with \"sr plan submit\", then ask again. Requested changes: {}",
+             and resubmit it with \"sr plan submit\", then ask again, naming the new revision and its \
+             sha256. Requested changes: {}",
             note.unwrap_or("")
         )
     };
@@ -1544,15 +1554,49 @@ pub fn plan_decide(
         Some(f) => format!("{text}\n\n{f}"),
         None => text,
     };
+    // A replan still owed goes with the changes, or the author would patch the old plan.
+    let replan = match rounds::replan_block(&ctx.conn, id, &review_facts)? {
+        Some((rev, sha, block)) if !approve => Some(spec::render_replan(&spec::ReplanInfo {
+            rev,
+            sha: &sha,
+            block: &block,
+        })?),
+        _ => None,
+    };
+    let text = match &replan {
+        Some(r) => format!("{text}\n\n{r}"),
+        None => text,
+    };
     let mut relayed = true;
-    let sent = if t.kind == "stack" {
+    // An author told now would build before the decision; `advance` relays it afterwards.
+    let held = approve
+        && !planner
+        && t.kind != "stack"
+        && pipeline::derive_stage(&pipeline::load(&ctx.conn, id)?) == Some(Stage::DecidingRound);
+    if held {
+        let why = format!("r{rev}: held until the round decision");
+        store::add_event(
+            &ctx.conn,
+            id,
+            None,
+            "plan_relay_failed",
+            "sr",
+            Some(&why),
+            None,
+        )?;
+        outln!(
+            "the build waits for the round decision; `sr task advance {}` relays the approval after it",
+            t.task_ref
+        );
+    }
+    let sent = if t.kind == "stack" || held {
         Ok(Delivery::NotRunning)
     } else {
         relay::deliver(
             ctx,
             &t,
             p.attempt_id,
-            p.event_id,
+            p.about(),
             &format!(
                 "sr: {} plan r{rev} {}",
                 t.task_ref,
@@ -1561,7 +1605,13 @@ pub fn plan_decide(
             &text,
         )
     };
-    let not_running = matches!(sent, Ok(Delivery::NotRunning));
+    let not_running = !held && matches!(sent, Ok(Delivery::NotRunning));
+    if replan.is_some()
+        && let Ok(d) = &sent
+        && !matches!(d, Delivery::NotRunning)
+    {
+        rounds::record_sent(&ctx.conn, &t, p.attempt_id, rev, &d.describe())?;
+    }
     match sent {
         Ok(Delivery::Answered(qid)) => outln!("relayed to the builder as the answer to Q-{qid}"),
         Ok(Delivery::NotRunning) => {}
@@ -1621,7 +1671,9 @@ pub fn plan_decide(
     }
     if approve && planner && relayed {
         let facts = pipeline::load(&ctx.conn, id)?;
-        if let Some(stage @ Stage::StuckRoundLimit) = pipeline::derive_stage(&facts) {
+        if let Some(stage @ (Stage::StuckRoundLimit | Stage::DecidingRound)) =
+            pipeline::derive_stage(&facts)
+        {
             outln!(
                 "the build waits: {}",
                 next_action(&ctx.conn, &t, &facts, stage)?
@@ -1723,53 +1775,9 @@ fn amendment_decided(
     Ok(())
 }
 
-/// The builder's open question asked after it submitted `p`, while it still runs.
+/// The builder's open question about `p`, while it still runs.
 fn open_plan_question(conn: &Connection, p: &PlanRow) -> Result<Option<(i64, String)>> {
-    open_first_question_after(conn, p.attempt_id, p.event_id)
-}
-
-/// The first question `attempt` asked after event `after`, while it still runs: its id, Orca
-/// message id and whether it is open. Later ones are about something else.
-pub(crate) fn first_question_after(
-    conn: &Connection,
-    attempt: Option<i64>,
-    after: i64,
-) -> Result<Option<(i64, String, bool)>> {
-    let Some(aid) = attempt else {
-        return Ok(None);
-    };
-    let running = conn
-        .query_row(
-            "SELECT outcome, orca_state, liveness FROM attempt WHERE id = ?1",
-            params![aid],
-            |r| status::AttemptFacts::from_columns(r, 0),
-        )?
-        .is_running();
-    if !running {
-        return Ok(None);
-    }
-    Ok(conn
-        .query_row(
-            "SELECT q.id, q.orca_message_id, q.answer IS NULL FROM question q
-             WHERE q.attempt_id = ?1 AND q.kind = 'question' AND q.orca_message_id IS NOT NULL
-               AND EXISTS (SELECT 1 FROM task_event e WHERE e.attempt_id = q.attempt_id
-                           AND e.kind = 'question' AND e.orca_message_id = q.orca_message_id
-                           AND e.id > ?2)
-             ORDER BY q.id LIMIT 1",
-            params![aid, after],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?)
-}
-
-pub(crate) fn open_first_question_after(
-    conn: &Connection,
-    attempt: Option<i64>,
-    after: i64,
-) -> Result<Option<(i64, String)>> {
-    Ok(first_question_after(conn, attempt, after)?
-        .filter(|(_, _, open)| *open)
-        .map(|(qid, msg, _)| (qid, msg)))
+    relay::open_question(conn, p.attempt_id, p.about())
 }
 
 /// The open question `attempt` asked after event `after`, while it still runs, with its Orca
@@ -2167,7 +2175,7 @@ fn relay_approval(ctx: &mut Ctx, t: &TaskRow) -> Result<bool> {
         ctx,
         t,
         plan.attempt_id,
-        plan.event_id,
+        plan.about(),
         &format!("sr: {} plan r{} approved", t.task_ref, plan.revision),
         &text,
     )
@@ -2207,7 +2215,11 @@ fn resend_changes(ctx: &mut Ctx, t: &TaskRow) -> Result<()> {
         ctx,
         t,
         owed.attempt,
-        owed.after,
+        About::Plan {
+            rev: owed.rev,
+            sha: &owed.sha,
+            after: owed.after,
+        },
         &format!("sr: {} plan r{} changes requested", t.task_ref, owed.rev),
         &owed.text,
     )
@@ -2233,6 +2245,9 @@ fn resend_changes(ctx: &mut Ctx, t: &TaskRow) -> Result<()> {
         Some(&format!("r{}: {}", owed.rev, sent.describe())),
         None,
     )?;
+    if owed.text.contains("<<<SR-REPLAN-") {
+        rounds::record_sent(&ctx.conn, t, owed.attempt, owed.rev, &sent.describe())?;
+    }
     outln!(
         "{} plan r{} changes {}",
         t.task_ref,

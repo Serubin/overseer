@@ -23,7 +23,7 @@ pub(crate) fn open_plan_question_id(conn: &Connection, task_id: i64) -> Result<O
     let Some(p) = plan_row(conn, task_id, None)? else {
         return Ok(None);
     };
-    Ok(flow::open_first_question_after(conn, p.attempt_id, p.event_id)?.map(|(qid, _)| qid))
+    Ok(relay::open_question(conn, p.attempt_id, p.about())?.map(|(qid, _)| qid))
 }
 
 /// Whether the revision must pass a plan review before it can be approved.
@@ -261,7 +261,7 @@ pub(crate) fn send_findings(
         ctx,
         t,
         plan.attempt_id,
-        plan.event_id,
+        plan.about(),
         &format!(
             "sr: {} plan review findings of r{}",
             t.task_ref, plan.revision

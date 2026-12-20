@@ -322,7 +322,9 @@ A request with no design doc becomes its own design, and starts without waiting:
 
 ### `misc` tasks
 
-A `misc` task has no stage or check, so the result is the user's to see. On `worker_done`, read
+A `misc` task has no stage or check, so the result is the user's to see. A `misc` member of a
+stack is the exception to what you then ask: only whether the result stands or another worker
+changes it. It takes no `sr task done` and no push question, since the stack closes and pushes it. On `worker_done`, read
 `sr task show T-n` and show what the worker did, the commit and branch, test results and any
 discrepancy with its report. Then ask: done, another worker with changes, or push if there are
 commits. Run `sr task done` only on their answer; [automatic done](#tasks-that-close-themselves)
@@ -352,7 +354,8 @@ mention it.
 | `planning`, `plan_reviewing`, `building`, `reviewing`, `validating`, `adjudicating`, `design_checking`, `deciding_round`, `gating`, `writing` | a worker is running: end your turn |
 | `awaiting_plan_review`, `plan_review_incomplete` | `sr task advance` |
 | `plan_review_failed` | look for a [contradicted decision](#contradicted-decisions), then `sr task advance` |
-| `awaiting_round_decision`, `round_decision_incomplete`, `awaiting_replan` | look for a [contradicted decision](#contradicted-decisions), then `sr task advance` ([round limits](#round-limits)) |
+| `awaiting_round_decision`, `round_decision_incomplete` | look for a [contradicted decision](#contradicted-decisions), then `sr task advance` ([round limits](#round-limits)) |
+| `awaiting_replan` | `sr task advance`: the decision is already made ([round limits](#round-limits)) |
 | `awaiting_build`, `awaiting_review`, `review_incomplete` | `sr task advance` |
 | `review_failed` | look for a [contradicted decision](#contradicted-decisions), then `sr task advance` |
 | `awaiting_validation`, `validation_incomplete`, `validation_failed` | `sr task advance`; see [suspect flags](#validation-gate) |
@@ -370,7 +373,7 @@ mention it.
 | `plan_approval` | ask ([repos that keep plan approval](#repos-that-keep-plan-approval)) |
 | `doc_approval` | ask ([Doc tasks](#doc-tasks)) |
 | `step_invalid` | ask ([validation gate](#validation-gate)) |
-| `stuck_round_limit`, `stuck_plan_review_limit`, `stuck_no_verdict` | ask ([round limits](#round-limits)) |
+| `stuck_round_limit`, `stuck_plan_review_limit`, `stuck_no_verdict` | look for a [contradicted decision](#contradicted-decisions), then ask ([round limits](#round-limits)) |
 | `gate_approval` | ask ([stacks](#stacks)) |
 | `ready` | show the check and ask about push and PR; a stack task shows its push plan ([stacks](#stacks)) |
 
@@ -383,6 +386,15 @@ the log in `sr decisions show T-3`. If a `contradicted` row's evidence, or such 
 the **plan**, do not advance. Show the decision's key, the user's quoted words and the reviewer's
 evidence, and ask: revise the plan, or drop the entry as mis-mined? A row that cites only the
 code is a normal kickback.
+
+Ask about each one once. After every answer, record the decision's key, the review's dispatch
+and what the user said:
+
+```sh
+sr note T-3 "contradicted decision <key>, review <dispatch>: <answer>"
+```
+
+Do not ask again about a key you noted for that review, nor about one that was dropped.
 
 - **Revise, plan not yet approved:** `sr plan request-changes T-3 --rev <n> --sha <sha>
   "$(cat changes.md)"` with the user's words.

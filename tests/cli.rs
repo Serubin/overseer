@@ -3588,6 +3588,12 @@ impl<'a> Pipe<'a> {
     }
 
     fn ask(&mut self, dispatch: &str, text: &str) -> String {
+        // A plan question names the revision's hash, as the worker templates require.
+        let text = &match text.starts_with("Plan ") {
+            true => plan_hash(self.env, dispatch)
+                .map_or_else(|| text.to_owned(), |sha| format!("{text} (sha256 {sha})")),
+            false => text.to_owned(),
+        };
         self.msg += 1;
         let id = format!("msg_q{}", self.msg);
         let mut q = question(&id, dispatch, text);
@@ -3627,6 +3633,18 @@ impl<'a> Pipe<'a> {
         let t = self.env.task("T-1");
         t["pipeline"]["stage"].as_str().unwrap_or("-").to_owned()
     }
+}
+
+/// The first 12 characters of the newest revision the dispatch's attempt submitted.
+fn plan_hash(env: &Env, dispatch: &str) -> Option<String> {
+    let conn = rusqlite::Connection::open(&env.db).unwrap();
+    conn.query_row(
+        "SELECT substr(p.sha256, 1, 12) FROM plan p JOIN attempt a ON a.task_id = p.task_id
+         WHERE a.orca_dispatch_id = ?1 ORDER BY p.id DESC LIMIT 1",
+        [dispatch],
+        |r| r.get(0),
+    )
+    .ok()
 }
 
 fn starts(env: &Env) -> Vec<String> {
@@ -4076,7 +4094,7 @@ fn request_changes_needs_a_new_revision_and_approval() {
     fs::write(&plan, PLAN_MD).unwrap();
     let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
     let sha = out.split("sha256 ").nth(1).unwrap()[..12].to_owned();
-    let q = p.ask("ctx_fake1", "approve?");
+    let q = p.ask("ctx_fake1", "Plan r1, approve?");
     assert!(
         env.sr_err(&[
             "plan",
@@ -4799,7 +4817,7 @@ fn plan_changes_with_the_builder_ended_is_todo() {
     fs::write(&plan, PLAN_MD).unwrap();
     let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
     let sha = out.split("sha256 ").nth(1).unwrap()[..12].to_owned();
-    p.ask("ctx_fake1", "approve?");
+    p.ask("ctx_fake1", "Plan r1, approve?");
     env.sr(&[
         "plan",
         "request-changes",
@@ -11798,7 +11816,7 @@ fn spr_task(env: &Env, ids: &[&str]) -> (PathBuf, Vec<String>) {
 
 fn pr_json(number: u32, state: &str, head: &str) -> Value {
     json!({"number": number, "state": state, "url": format!("https://example.invalid/pr/{number}"),
-           "isCrossRepository": false, "headRefOid": head})
+           "isCrossRepository": false, "headRefOid": head, "baseRefName": "main"})
 }
 
 fn spr_head(env: &Env, branch: &str, id: &str, prs: Vec<Value>) {
@@ -25580,4 +25598,583 @@ fn skill_commands_exist() {
         }
     }
     assert!(checked > 60, "only {checked} commands found");
+}
+
+// ---- leftovers of the design-approval stack (D-39) ----------------------------------------
+
+/// Submits `body` as the design of a fresh doc task.
+fn design_submitted(env: &Env, body: &str) -> Output {
+    let out = env.sr(&[
+        "task",
+        "add",
+        "A design",
+        "--kind",
+        "doc",
+        "--design-doc",
+        "--brief",
+        "Write the design.",
+    ]);
+    let id = out.lines().next().unwrap().trim().to_owned();
+    env.sr(&["task", "start", &id]);
+    let n = starts(env).len();
+    let mut p = Pipe::new(env, &id);
+    p.live(&format!("ctx_fake{n}"), "term_w");
+    let file = write_doc(env, &format!("design-{}.md", &id[2..]), body);
+    doc_submit(&p, &file)
+}
+
+#[test]
+fn design_doc_items_keep_text_around_code_blocks() {
+    let env = setup(true);
+    env.init();
+    let head = DESIGN_MD.split("1. First").next().unwrap();
+    let items = "1. one runs:\n   ```\n   ~~~\n   ```\n2. run\n\n```\nsr x\n```\nand see ok\n\
+                 3. three\n\nA closing note.\n\n```\nUNRELATED\n```\n";
+    approved_design(&env, &format!("{head}{items}"), &[]);
+    let v: Value = serde_json::from_str(&env.sr(&["design", "show", "T-1", "--json"])).unwrap();
+    let texts: Vec<&str> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["one runs: ~~~", "run sr x and see ok", "three"]);
+
+    let e = refused(&design_submitted(
+        &env,
+        &format!("{DESIGN_MD}\n```\nnever closed\n"),
+    ));
+    assert!(e.contains("never closes"), "{e}");
+}
+
+#[test]
+fn whole_design_check_ignores_a_pr_merged_into_another_branch() {
+    let env = setup(true);
+    design_with(&env, &["1,2,3"]);
+    let mut p = Pipe::new(&env, "T-2");
+    built_and_checked(&env, &mut p, "T-2", &[1, 2, 3]);
+    git(&p.wt, &["push", "-q", "origin", "sr/t-2"]);
+    let mut pr = pr_json(31, "MERGED", &tip_of(&env, 2));
+    pr["baseRefName"] = json!("release");
+    branch_prs(&env, 2, vec![pr.clone()]);
+    env.sr(&["task", "done", "T-2"]);
+    let shown = design_shown(&env);
+    assert!(!shown.contains("design check: check due"), "{shown}");
+    assert!(shown.contains("merged into release"), "{shown}");
+
+    pr["baseRefName"] = json!("main");
+    branch_prs(&env, 2, vec![pr]);
+    let shown = design_shown(&env);
+    assert!(shown.contains("design check: check due"), "{shown}");
+}
+
+#[test]
+fn request_design_is_not_met_after_its_work_moved_on() {
+    let env = setup(true);
+    env.design_checks();
+    env.init();
+    env.sr(&[
+        "task",
+        "add",
+        "Parser",
+        "--kind",
+        "build",
+        "--request",
+        "Fix the parser.",
+        "--goal",
+        "Fix the parser",
+        "--done",
+        "It parses",
+    ]);
+    let mut p = Pipe::new(&env, "T-1");
+    built_and_checked(&env, &mut p, "T-1", &[1]);
+    assert!(design_shown(&env).contains("design check: met"));
+    p.commit("more.rs");
+    let shown = design_shown(&env);
+    assert!(shown.contains("design check: waiting"), "{shown}");
+    assert!(shown.contains("needs a new one"), "{shown}");
+    env.sr(&["task", "advance", "T-1"]);
+    let shown = design_shown(&env);
+    assert!(shown.contains("design check: waiting"), "{shown}");
+}
+
+#[test]
+fn task_check_running_checker_is_told_of_a_part_left_to_it() {
+    let env = setup(true);
+    design_with(&env, &["1", "1"]);
+    let mut p = Pipe::new(&env, "T-2");
+    through_gate(&env, &mut p, "T-2");
+    through_gate(&env, &mut p, "T-3");
+    p.wt = wt_named(&env, "T-3");
+    let second = advance_task(&env, &mut p, "T-3", "term_c3");
+
+    let mut row = met_row(1, "T-2.rs");
+    row["left_to"] = json!("T-3");
+    row["reason"] = json!("LEFT-PART the error path is left");
+    run_check(&env, &mut p, "T-2", &[row]);
+
+    p.wt = wt_named(&env, "T-3");
+    let report = report_of(&[met_row(1, "T-3.rs")]);
+    let out = p.submit("check", &second, &report);
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    let e = refused(&out);
+    assert!(
+        said.contains("<<<SR-LEFT-") && said.contains("LEFT-PART"),
+        "{said}"
+    );
+    assert!(e.contains("refused once"), "{e}");
+    ok(&p.submit("check", &second, &report));
+}
+
+#[test]
+fn task_check_no_part_is_left_to_a_task_that_reported_met() {
+    let env = setup(true);
+    design_with(&env, &["1", "1"]);
+    let mut p = Pipe::new(&env, "T-2");
+    through_gate(&env, &mut p, "T-2");
+    through_gate(&env, &mut p, "T-3");
+    p.wt = wt_named(&env, "T-3");
+    let second = advance_task(&env, &mut p, "T-3", "term_c3");
+    // Its worker_done is not in yet, so its checker still reads as running.
+    ok(&p.submit("check", &second, &report_of(&[met_row(1, "T-3.rs")])));
+
+    p.wt = wt_named(&env, "T-2");
+    let first = advance_task(&env, &mut p, "T-2", "term_c2");
+    let mut row = met_row(1, "T-2.rs");
+    row["left_to"] = json!("T-3");
+    let e = refused(&p.submit("check", &first, &report_of(&[row])));
+    assert!(e.contains("T-3 already passed its design check"), "{e}");
+}
+
+#[test]
+fn plan_question_must_name_the_plan() {
+    let env = auto_env(REVIEW_SPLIT);
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_p");
+    let sha = submit_plan(&env, &p, PLAN_MD);
+    p.ask("ctx_fake1", "Which of the two parsers is in production?");
+    assert_eq!(p.stage(), "awaiting_plan_review");
+    assert_eq!(waiting_of(&env), ("waiting".to_owned(), 1));
+
+    // Its own plan question stays with sr.
+    let env = auto_env(REVIEW_SPLIT);
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_p");
+    submit_plan(&env, &p, PLAN_MD);
+    p.ask("ctx_fake1", &format!("Submitted {}; go on?", &sha[..7]));
+    assert_eq!(waiting_of(&env).1, 0);
+}
+
+#[test]
+fn round_hard_cap_waits_for_a_ruling_while_a_newer_plan_is_undecided() {
+    for (report, ruling, stage) in [
+        (FAIL_FIRST, RULED_REAL, "stuck_round_limit"),
+        (REFUSED_GATE, WAIVE_REFUSED, "plan_approval"),
+    ] {
+        let env = setup(true);
+        env.sr(&["config", "set", "adjudicate.enabled", "true"]);
+        let mut p = Pipe::new(&env, "T-1");
+        fourth_is_a_gate(&env, &mut p, report);
+        submit_plan(&env, &p, PLAN_MD_R2);
+        assert_eq!(p.stage(), "awaiting_adjudication");
+        assert_ne!(status_of(&env, "T-1"), "waiting");
+        let a = advance_worker(&env, &mut p, "term_a");
+        assert_eq!(p.stage(), "adjudicating");
+        ok(&p.submit("adjudicate", &a, ruling));
+        p.done(&a, "succeeded", false);
+        assert_eq!(p.stage(), stage);
+    }
+}
+
+#[test]
+fn round_gate_on_a_replaced_plan_does_not_hold_the_new_one() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    failed_gate(&env, &mut p, FAIL_FIRST);
+    assert_eq!(p.stage(), "awaiting_adjudication");
+    let sha = submit_plan(&env, &p, PLAN_MD_R2);
+    approve_rev(&env, 2, &sha);
+    assert_eq!(p.stage(), "awaiting_build");
+    advance_worker(&env, &mut p, "term_b2");
+    assert_eq!(p.stage(), "building");
+}
+
+#[test]
+fn round_ruling_wait_ends_when_head_leaves_the_gate_commit() {
+    // A newer plan waits at the cap.
+    let env = setup(true);
+    env.sr(&["config", "set", "adjudicate.enabled", "true"]);
+    let mut p = Pipe::new(&env, "T-1");
+    fourth_is_a_gate(&env, &mut p, FAIL_FIRST);
+    submit_plan(&env, &p, PLAN_MD_R2);
+    p.commit("moved.rs");
+    let started = starts(&env).len();
+    let out = env.sr(&["task", "advance", "T-1"]);
+    assert!(out.contains("HEAD moved"), "{out}");
+    assert_eq!(starts(&env).len(), started);
+    assert_eq!(p.stage(), "stuck_round_limit");
+    let e = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(e.contains("never ruled on: HEAD moved"), "{e}");
+
+    // The plan in force: below the cap, then at it. A wrong step of the gate left behind is
+    // not asked about.
+    for report in [FAIL_FIRST, INVALID_AND_FAIL] {
+        let env = setup(true);
+        let mut p = Pipe::new(&env, "T-1");
+        failed_gate(&env, &mut p, report);
+        p.commit("moved.rs");
+        env.sr(&["task", "advance", "T-1"]);
+        assert_eq!(p.stage(), "awaiting_review");
+
+        let env = setup(true);
+        env.sr(&["config", "set", "adjudicate.enabled", "true"]);
+        let mut p = Pipe::new(&env, "T-1");
+        fourth_is_a_gate(&env, &mut p, report);
+        p.commit("moved.rs");
+        env.sr(&["task", "advance", "T-1"]);
+        assert_eq!(p.stage(), "stuck_round_limit");
+    }
+
+    // Changed files alone: nothing is recorded, and restoring them lets the ruling start.
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    failed_gate(&env, &mut p, FAIL_FIRST);
+    fs::write(p.wt.join("one.rs"), "changed\n").unwrap();
+    let e = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(e.contains("one.rs") && e.contains("Restore"), "{e}");
+    assert!(db_events(&env, "head_moved").is_empty());
+    git(&p.wt, &["checkout", "-q", "--", "one.rs"]);
+    advance_worker(&env, &mut p, "term_a");
+    assert_eq!(p.stage(), "adjudicating");
+}
+
+#[test]
+fn skill_asks_once_about_a_contradicted_decision() {
+    let skill = include_str!("../skills/overseer-coordinator/SKILL.md");
+    let replan = skill
+        .lines()
+        .find(|l| l.starts_with('|') && l.contains("`awaiting_replan`"))
+        .unwrap();
+    assert!(!replan.contains("contradicted"), "{replan}");
+    assert!(
+        skill.contains("sr note T-3 \"contradicted decision <key>, review <dispatch>: <answer>\""),
+        "the answer is not recorded"
+    );
+    assert!(skill.contains("Do not ask again"));
+}
+
+#[test]
+fn round_decision_holds_a_newer_approved_plan() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    at_round_decision(&env, &mut p, &failing(&[FIND_A]), &failing(&[FIND_B]));
+    let decider = advance_worker(&env, &mut p, "term_d");
+    let sha = submit_plan(&env, &p, PLAN_MD_R2);
+    approve_rev(&env, 2, &sha);
+    assert_eq!(p.stage(), "deciding_round");
+    env.sr_err(&["task", "advance", "T-1"]);
+    ok(&decide(&env, &p, &decider, &retry("r1.1", FIND_A)));
+    p.done(&decider, "succeeded", false);
+    assert_eq!(p.stage(), "awaiting_build");
+}
+
+#[test]
+fn sweep_apply_keeps_an_approved_task_with_no_commits() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved(&env, &mut p);
+    p.done("ctx_fake1", "succeeded", false);
+    fs::write(env.root.join("prs_sr_t-1.json"), "[]").unwrap();
+    let out = env.sr(&["task", "sweep", "--apply"]);
+    assert!(out.contains("its build has not started"), "{out}");
+    assert!(events_of(&env, "T-1", "done").is_empty(), "{out}");
+    assert!(p.wt.exists());
+}
+
+#[test]
+fn whole_design_check_replaces_one_voided_by_reassembly() {
+    let env = setup(true);
+    let mut p = stacked_design(&env);
+    let (old, _) = start_design_check(&env, &mut p);
+    move_trunk(&env, "later.rs", "later\n");
+    for d in (1..=starts(&env).len()).map(|n| format!("ctx_fake{n}")) {
+        p.workers.insert(
+            d.clone(),
+            json!({"dispatchId": d, "state": "succeeded", "liveness": "exited"}),
+        );
+    }
+    p.flush();
+    assemble_and_gate(&env, &mut p, "T-4");
+    let shown = design_shown(&env);
+    assert!(!shown.contains("design check: checking"), "{shown}");
+    let (new, _) = start_design_check(&env, &mut p);
+    assert_ne!(old, new);
+    assert_eq!(status_of(&env, &old), "canceled");
+}
+
+#[test]
+fn plan_request_changes_carries_an_owed_replan() {
+    let env = review_env(REVIEW_SPLIT);
+    let mut p = Pipe::new(&env, "T-1");
+    plan_round_decision(&env, &mut p);
+    decided(&env, &mut p, REPLAN);
+    assert_eq!(p.stage(), "awaiting_replan");
+    let plan = env.task("T-1")["pipeline"]["plan"]["sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sent = replies(&env).len();
+    env.sr(&[
+        "plan",
+        "request-changes",
+        "T-1",
+        "--rev",
+        "2",
+        "--sha",
+        &plan[..12],
+        "Smaller steps.",
+    ]);
+    let reply = replies(&env)[sent].clone();
+    assert!(
+        reply.contains("<<<SR-REPLAN-") && reply.contains("Smaller steps."),
+        "{reply}"
+    );
+    let told = events_of(&env, "T-1", "plan_findings_sent");
+    assert!(told.last().unwrap().starts_with("replan of r2"), "{told:?}");
+}
+
+/// The compaction text of the worker on `terminal`.
+fn compacted(env: &Env, p: &Pipe, terminal: &str) -> String {
+    let vars = [("ORCA_TERMINAL_HANDLE", terminal)];
+    ok(&run_hook(
+        env,
+        "session-start",
+        &p.wt,
+        &compact_input(&p.wt, "compact"),
+        &vars,
+    ))
+}
+
+#[test]
+fn compaction_says_why_a_plan_is_replaced() {
+    let env = auto_env(REVIEW_SPLIT);
+    let mut p = Pipe::new(&env, "T-1");
+    auto_submitted(&env, &mut p);
+    review_round(&env, &mut p, "ctx_fake2", &auto_report(&[]).to_string());
+    env.sr(&["task", "advance", "T-1"]);
+    let builder = last_dispatch(&env);
+    p.live(&builder, "term_b");
+    review_of(&env, &mut p, &builder, &failing(&[FIND_A]));
+    another_round(&env, &mut p, &failing(&[FIND_A]));
+    let decider = advance_worker(&env, &mut p, "term_d");
+    submit_plan(&env, &p, PLAN_MD_R2);
+    p.ask("ctx_fake1", "Plan r2 ready");
+    let reviewer = advance_worker(&env, &mut p, "term_pr");
+    ok(&decide(&env, &p, &decider, REPLAN));
+    p.done(&decider, "succeeded", false);
+    ok(&p.submit("review", &reviewer, &auto_report(&[]).to_string()));
+    p.done(&reviewer, "succeeded", false);
+    env.sr(&["task", "advance", "T-1"]);
+    let context = compacted(&env, &p, "term_p");
+    assert!(context.contains("r2 is to be replaced"), "{context}");
+    assert!(context.contains("REPLAN-REASON"), "{context}");
+    assert!(context.contains("sr task show T-1"), "{context}");
+}
+
+#[test]
+fn compaction_names_an_open_interrupt() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved(&env, &mut p);
+    ok(&raise(&p, "ctx_fake1", "only_user", "needs a phone"));
+    let context = compacted(&env, &p, "term_b");
+    assert!(context.contains("Interrupt I-1 is open"), "{context}");
+    assert!(context.contains("wait for the answer"), "{context}");
+    assert!(
+        context.contains("Once the interrupt is answered, finish with"),
+        "{context}"
+    );
+}
+
+#[test]
+fn task_check_accepts_a_line_of_a_non_ascii_file() {
+    let env = setup(true);
+    move_trunk(&env, "café.rs", "a line of the café\n");
+    let mut p = Pipe::new(&env, "T-1");
+    let d = at_task_check(&env, &mut p);
+    let report = report_of(&[
+        json!({"item": 1, "status": "met", "reason": "done", "evidence": [
+        {"kind": "line", "path": "café.rs", "line": 1, "quote": "a line of the café"}]}),
+    ]);
+    ok(&p.submit("check", &d, &report));
+}
+
+#[test]
+fn task_show_prints_deviations_and_choices_once() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let d = at_task_check(&env, &mut p);
+    let report = json!({"items": [met_row(1, "one.rs")],
+        "deviations": [{"what": "DEVIATION-X", "by": "builder"}],
+        "choices": [{"what": "CHOICE-Y", "by": "builder"}]});
+    ok(&p.submit("check", &d, &report.to_string()));
+    p.done(&d, "succeeded", false);
+    let shown = env.sr(&["task", "show", "T-1"]);
+    for text in ["DEVIATION-X", "CHOICE-Y"] {
+        assert_eq!(shown.matches(text).count(), 1, "{text}: {shown}");
+    }
+}
+
+/// `dispatch` raises interrupt `n` and asks about it; the user answers. Returns the output.
+fn interrupted_and_answered(env: &Env, p: &mut Pipe, dispatch: &str, n: u32) -> String {
+    ok(&raise(p, dispatch, "only_user", "needs a phone"));
+    p.ask(dispatch, &format!("I-{n}: which phone?"));
+    env.sr(&["interrupt", "answer", &format!("I-{n}"), "the red one"])
+}
+
+/// T-1 with its reviewer ctx_fake2 live, after the builder's own interrupt.
+fn builder_then_reviewer(env: &Env, p: &mut Pipe) -> [String; 2] {
+    planned_and_approved(env, p);
+    let builder = interrupted_and_answered(env, p, "ctx_fake1", 1);
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    advance_worker(env, p, "term_r");
+    let reviewer = interrupted_and_answered(env, p, "ctx_fake2", 2);
+    [builder, reviewer]
+}
+
+#[test]
+fn interrupt_answer_names_the_worker_it_went_to() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let [builder, reviewer] = builder_then_reviewer(&env, &mut p);
+    assert!(builder.contains("sent to the builder"), "{builder}");
+    assert!(reviewer.contains("sent to the reviewer"), "{reviewer}");
+}
+
+#[test]
+fn interrupt_answer_closes_the_question_that_asked_it() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    builder_then_reviewer(&env, &mut p);
+    let open = "SELECT count(*) FROM question WHERE answer IS NULL";
+    assert_eq!(count_of(&env, open), 0);
+    assert_eq!(
+        count_of(&env, "SELECT count(*) FROM wait WHERE closed_at IS NULL"),
+        0
+    );
+}
+
+/// Copies a row of `table` under new values, for a state no command sequence reaches.
+fn copy_row(conn: &rusqlite::Connection, table: &str, id: i64, set: &str) -> i64 {
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE copy AS SELECT * FROM {table} WHERE id = {id};
+         UPDATE copy SET id = (SELECT max(id) + 1 FROM {table}), {set};
+         INSERT INTO {table} SELECT * FROM copy;
+         DROP TABLE copy;"
+    ))
+    .unwrap();
+    conn.query_row(&format!("SELECT max(id) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn round_decide_is_refused_at_the_cap() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    at_round_decision(&env, &mut p, &failing(&[FIND_A]), &failing(&[FIND_B]));
+    let decider = advance_worker(&env, &mut p, "term_d");
+    // Two more failures land while it runs.
+    let conn = db(&env);
+    let (verdict, attempt, event): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT id, attempt_id, event_id FROM verdict ORDER BY id LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    for n in 0..2 {
+        let a = copy_row(
+            &conn,
+            "attempt",
+            attempt,
+            &format!("orca_dispatch_id = 'ctx_copy{n}', orca_task_id = 'task_copy{n}'"),
+        );
+        let e = copy_row(&conn, "task_event", event, "orca_message_id = NULL");
+        copy_row(
+            &conn,
+            "verdict",
+            verdict,
+            &format!("attempt_id = {a}, event_id = {e}"),
+        );
+    }
+    drop(conn);
+    let e = refused(&decide(&env, &p, &decider, &retry("r3.1", FIND_A)));
+    assert!(e.contains("at the cap"), "{e}");
+    assert_eq!(decisions_recorded(&env), 0);
+}
+
+#[test]
+fn round_decide_is_rejected_when_the_worktree_changed() {
+    for commit in [true, false] {
+        let env = setup(true);
+        let mut p = Pipe::new(&env, "T-1");
+        at_round_decision(&env, &mut p, &failing(&[FIND_A]), &failing(&[FIND_B]));
+        let decider = advance_worker(&env, &mut p, "term_d");
+        if commit {
+            p.commit("extra.rs");
+        } else {
+            let tracked = git(&p.wt, &["ls-files", "c*.rs"]);
+            fs::write(p.wt.join(tracked.lines().next().unwrap()), "changed\n").unwrap();
+        }
+        let e = refused(&decide(&env, &p, &decider, &retry("r1.1", FIND_A)));
+        assert!(e.contains("decision rejected"), "{e}");
+        assert_eq!(decisions_recorded(&env), 0);
+    }
+}
+
+#[test]
+fn round_limits_stop_waiting_when_adjudication_is_turned_off() {
+    let env = setup(true);
+    env.sr(&["config", "set", "adjudicate.enabled", "true"]);
+    let mut p = Pipe::new(&env, "T-1");
+    fourth_is_a_gate(&env, &mut p, FAIL_FIRST);
+    assert_eq!(p.stage(), "awaiting_adjudication");
+    env.sr(&["config", "set", "adjudicate.enabled", "false"]);
+    assert_eq!(p.stage(), "stuck_round_limit");
+}
+
+#[test]
+fn plan_reviewer_is_given_the_decision_log() {
+    let env = auto_env(REVIEW_SPLIT);
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&[
+        "decisions",
+        "add",
+        "T-1",
+        "--quote",
+        "LOGGED-DECISION never poll the server",
+        "--reason",
+        "said in chat",
+    ]);
+    auto_submitted(&env, &mut p);
+    env.sr(&["task", "advance", "T-1"]);
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(spec.contains("LOGGED-DECISION"), "{spec}");
+}
+
+#[test]
+fn stop_hook_allows_a_worker_waiting_on_an_interrupt() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved(&env, &mut p);
+    let vars = [("ORCA_TERMINAL_HANDLE", "term_b")];
+    let input = json!({"session_id": "s", "cwd": p.wt}).to_string();
+    let before = ok(&stop_hook(&env, &p.wt, &input, &vars));
+    assert!(before.contains("block"), "{before}");
+    ok(&raise(&p, "ctx_fake1", "only_user", "needs a phone"));
+    let after = ok(&stop_hook(&env, &p.wt, &input, &vars));
+    assert!(!after.contains("block"), "{after}");
 }

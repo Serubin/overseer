@@ -278,6 +278,8 @@ pub struct Pr {
     pub url: String,
     /// The commit the PR's head branch is at.
     pub head_oid: Option<String>,
+    /// The branch it merges into.
+    pub base: Option<String>,
 }
 
 impl Pr {
@@ -1010,6 +1012,43 @@ impl Gate {
         })
     }
 
+    /// The merged PR that put the work at `tip` on `trunk`: the branch's, or one of an spr set
+    /// merged there whole. `Err` names a PR that merged elsewhere.
+    pub fn merged_into(&self, tip: &str, trunk: &str) -> Result<Option<String>, String> {
+        // A failed per-commit lookup must not hide the branch's own merged PR.
+        let prs = self.task_prs(tip).unwrap_or_else(|_| TaskPrs {
+            branch: self.branch_pr_list().unwrap_or_default(),
+            commits: Vec::new(),
+        });
+        let into = |p: &Pr| p.merged() && p.base.as_deref() == Some(trunk);
+        if let Some(p) = prs.branch.iter().find(|p| into(p)) {
+            return Ok(Some(p.url.clone()));
+        }
+        if prs.has_spr()
+            && prs.commits.iter().all(|c| {
+                c.prs
+                    .iter()
+                    .any(|p| into(p) && p.head_oid.as_deref() == Some(c.sha.as_str()))
+            })
+            && let Some(p) = prs.commits.iter().find_map(|c| c.covering())
+        {
+            return Ok(Some(p.url.clone()));
+        }
+        let merged = prs
+            .branch
+            .iter()
+            .chain(prs.commits.iter().filter_map(|c| c.covering()))
+            .find(|p| p.merged() && !into(p));
+        match merged {
+            Some(p) => Err(format!(
+                "PR {} merged into {}, not into {trunk}",
+                p.url,
+                p.base.as_deref().unwrap_or("an unknown branch")
+            )),
+            None => Ok(None),
+        }
+    }
+
     /// Same-repo PRs from the task's remote branch.
     pub fn branch_pr_list(&self) -> Result<Vec<Pr>, PrError> {
         self.branch_prs().clone()
@@ -1261,7 +1300,7 @@ fn list_prs(repo: &Path, gh_repo: &str, head: &str, deadline: Option<Instant>) -
         "--state",
         "all",
         "--json",
-        "number,state,url,isCrossRepository,headRefOid",
+        "number,state,url,isCrossRepository,headRefOid,baseRefName",
         "--limit",
         "20",
     ]);
@@ -1286,6 +1325,10 @@ fn list_prs(repo: &Path, gh_repo: &str, head: &str, deadline: Option<Instant>) -
                     .get("headRefOid")
                     .and_then(Value::as_str)
                     .map(str::to_ascii_lowercase),
+                base: p
+                    .get("baseRefName")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
             })
         })
         .collect())

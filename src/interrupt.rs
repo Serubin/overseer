@@ -9,7 +9,7 @@ use crate::app::{CrossWorkspace, Ctx, check_workspace, record_cross, require_tas
 use crate::design::escape;
 use crate::flow::{self, load_task, require_open};
 use crate::pipeline::{self, Role};
-use crate::relay::{self, Delivery};
+use crate::relay::{self, About, Delivery};
 use crate::status::AttemptFacts;
 use crate::store;
 
@@ -441,7 +441,7 @@ pub fn answer(ctx: &mut Ctx, name: &str, text: &str, confirm: Option<&str>) -> R
         ctx,
         &t,
         i.attempt_id,
-        i.event_id,
+        About::Since(i.event_id),
         &format!("sr: {} I-{id} answered", t.task_ref),
         &message,
     ) {
@@ -450,16 +450,19 @@ pub fn answer(ctx: &mut Ctx, name: &str, text: &str, confirm: Option<&str>) -> R
             t.task_ref
         ),
         Ok(d) => {
+            // `raised_by` is `<role>:<dispatch>`.
+            let role = i.raised_by.split(':').next().unwrap_or_default();
+            let how = d.describe_to(&role.replace('_', " "));
             store::add_event(
                 &ctx.conn,
                 t.id,
                 i.attempt_id,
                 "interrupt_relayed",
                 "sr",
-                Some(&format!("I-{id} {}", d.describe())),
+                Some(&format!("I-{id} {how}")),
                 None,
             )?;
-            outln!("I-{id} {}", d.describe());
+            outln!("I-{id} {how}");
         }
         Err(e) => errln!(
             "sr: warning: the answer is recorded, but relaying it failed: {e:#}\nRerun the same \

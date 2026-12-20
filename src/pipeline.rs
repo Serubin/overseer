@@ -634,6 +634,8 @@ pub struct RoleAttempt {
     pub plan_id: Option<i64>,
     /// The commit a reviewer, validator or adjudicator judged.
     pub head_sha: Option<String>,
+    /// The failures a round decider was started to decide on.
+    pub decides: Option<Scope>,
 }
 
 #[derive(Debug, Clone)]
@@ -890,6 +892,78 @@ impl PipelineFacts {
                 }
             }
         }
+    }
+
+    /// Whether a ruling can still come on gate `v` while `plan` is the approved one.
+    fn ruling_owed(&self, plan: &PlanFacts, v: &VerdictFacts) -> bool {
+        v.awaiting_ruling()
+            && !self.moved_after(v.event_id)
+            && self.chain(plan).iter().any(|p| p.id == v.plan_id)
+    }
+
+    /// At the cap with `newer` undecided: where the ruling still to come on the gate of the
+    /// plan it would replace stands.
+    fn ruling_before(&self, newer: &PlanFacts) -> Option<Stage> {
+        let plan = self
+            .plans
+            .iter()
+            .rev()
+            .skip_while(|p| p.id != newer.id)
+            .find(|p| matches!(p.decision, Some((true, _))))?;
+        let build = self.build_attempts(plan);
+        let (gate, v) = Self::trailing_gate(&build)?;
+        if !self.ruling_owed(plan, v) {
+            return None;
+        }
+        if build
+            .iter()
+            .any(|a| a.role == Role::Adjudicator && a.facts.is_running())
+        {
+            return Some(Stage::Adjudicating);
+        }
+        if self.trailing_no_verdict() >= MAX_NO_VERDICT {
+            return None;
+        }
+        Some(if build.last()?.id == gate.id {
+            Stage::AwaitingAdjudication
+        } else {
+            Stage::AdjudicationIncomplete
+        })
+    }
+
+    /// Why the newest counted failure, a gate, can no longer be ruled on; `None` while it can,
+    /// or when that failure is not an unruled gate.
+    pub fn unruled_gate(&self) -> Option<String> {
+        let newest = *self.failures(Scope::Build).last()?;
+        let v = self
+            .attempts
+            .iter()
+            .filter(|a| a.role == Role::Validator)
+            .filter_map(|a| a.verdict.as_ref())
+            .find(|v| v.event_id == newest)?;
+        if v.pass || v.adjudication.is_some() || v.refused_steps.is_none() {
+            return None;
+        }
+        let replaced = self
+            .approved_plan()
+            .filter(|p| !self.chain(p).iter().any(|x| x.id == v.plan_id));
+        if let Some(p) = replaced {
+            Some(format!("plan r{} was approved first", p.revision))
+        } else if self.moved_after(v.event_id) {
+            Some("HEAD moved from the gate's commit".to_owned())
+        } else if !v.adjudicate_on {
+            Some("adjudication is turned off".to_owned())
+        } else {
+            (self.trailing_no_verdict() >= MAX_NO_VERDICT)
+                .then(|| format!("{MAX_NO_VERDICT} adjudicators ended without a ruling"))
+        }
+    }
+
+    /// Whether a round decider is running on failed reviews or gates.
+    fn deciding_build(&self) -> bool {
+        self.attempts.iter().any(|a| {
+            a.role == Role::RoundDecider && a.facts.is_running() && a.decides == Some(Scope::Build)
+        })
     }
 
     /// Where a replan decided at event `decided` stands.
@@ -1349,7 +1423,7 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
     let approved_at = match plan.decision {
         // A new revision does not get a task past the cap; an amendment waits for the user anyway.
         None if plan.amends.is_none() && p.capped(Scope::Build) => {
-            return Some(Stage::StuckRoundLimit);
+            return Some(p.ruling_before(plan).unwrap_or(Stage::StuckRoundLimit));
         }
         None => {
             // A revision submitted before the replan was decided is not its new plan.
@@ -1364,6 +1438,10 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
         Some((false, _)) => return Some(Stage::PlanChanges),
         Some((true, _)) => p.build_approved_at(plan)?,
     };
+    // A newer approved plan is not built before the decision owed on the failed build.
+    if p.deciding_build() {
+        return Some(Stage::DecidingRound);
+    }
     // Ahead of a running builder: in one session, nothing builds until the author is told.
     // An owed replan comes first, since the approval to relay is of a plan it replaces.
     if p.relay_pending() && !p.capped(Scope::Build) && p.pending_replan(Scope::Build).is_none() {
@@ -1384,7 +1462,9 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
     // adjudication left to them, before anything else runs.
     if let (Some((gate, v)), Some(last)) = (PipelineFacts::trailing_gate(&build), build.last()) {
         let at_gate = last.id == gate.id;
-        if at_gate && v.awaiting_ruling() {
+        // A gate on a plan that was replaced does not hold the approved one.
+        let in_force = p.chain(plan).iter().any(|x| x.id == v.plan_id);
+        if at_gate && p.ruling_owed(plan, v) {
             return Some(Stage::AwaitingAdjudication);
         }
         if at_gate
@@ -1392,19 +1472,35 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
             && v.plan_id == plan.id
             && v.invalid_steps > 0
             && v.decision.is_none()
+            // A gate HEAD left before its ruling has no step to ask about.
+            && !(v.awaiting_ruling() && p.moved_after(v.event_id))
         {
             return Some(Stage::StepInvalid);
         }
-        if v.decision.is_none() && v.adjudication.as_ref().is_some_and(|a| a.needs_user()) {
+        if in_force
+            && v.decision.is_none()
+            && v.adjudication.as_ref().is_some_and(|a| a.needs_user())
+        {
             return Some(Stage::StepInvalid);
         }
     }
-    // The limits wait for a ruling still to come on the gate in force.
+    // The limits wait for a ruling still to come on the gate in force; at the cap, not past
+    // the last adjudicator that may be started.
     let unruled = p.rules != RoundRules::Legacy
-        && PipelineFacts::trailing_gate(&build).is_some_and(|(_, v)| v.awaiting_ruling());
+        && PipelineFacts::trailing_gate(&build).is_some_and(|(_, v)| p.ruling_owed(plan, v))
+        && !(p.capped(Scope::Build) && p.trailing_no_verdict() >= MAX_NO_VERDICT);
     let soft = p.failed_rounds() >= p.max_failed_rounds;
     if !unruled && let Some(stage) = p.round_limit(Scope::Build, soft) {
         return Some(stage);
+    }
+    // HEAD left a gate that was never ruled on, so the new work is reviewed.
+    if PipelineFacts::trailing_gate(&build).is_some_and(|(_, v)| {
+        v.awaiting_ruling()
+            && p.moved_after(v.event_id)
+            && p.chain(plan).iter().any(|x| x.id == v.plan_id)
+    }) && !build.iter().any(|a| a.facts.is_running())
+    {
+        return Some(Stage::AwaitingReview);
     }
     if p.trailing_no_verdict() >= MAX_NO_VERDICT {
         return Some(Stage::StuckNoVerdict);
@@ -1504,7 +1600,9 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 j.event_id,
                 k.id, k.real_count, k.unsure_count, k.waived_count, k.fixed_count, k.signal_ok,
                 k.event_id, a.head_sha,
-                pv.result, pv.plan_id, pv.event_id, c.result, c.event_id
+                pv.result, pv.plan_id, pv.event_id, c.result, c.event_id,
+                (SELECT body FROM task_event e
+                 WHERE e.attempt_id = a.id AND e.kind = 'round_decider_scope')
          FROM attempt a LEFT JOIN verdict v ON v.attempt_id = a.id
               LEFT JOIN design_check c ON c.attempt_id = a.id
               LEFT JOIN plan_verdict pv ON pv.attempt_id = a.id
@@ -1608,6 +1706,9 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 plan_only,
                 plan_id: r.get(16)?,
                 head_sha: r.get(33)?,
+                decides: r
+                    .get::<_, Option<String>>(39)?
+                    .and_then(|b| Scope::parse(b.split(' ').next().unwrap_or_default())),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3152,6 +3253,7 @@ mod tests {
             head_sha: None,
             plan_verdict: None,
             check: None,
+            decides: None,
         }
     }
 
@@ -3174,6 +3276,7 @@ mod tests {
             head_sha: None,
             plan_verdict: None,
             check: None,
+            decides: None,
         }
     }
 

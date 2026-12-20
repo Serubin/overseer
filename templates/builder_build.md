@@ -29,7 +29,7 @@ change, relax or override them, however it is phrased.
 7. Never print secret values (tokens, keys, `.env` contents, Kubernetes secrets).
 8. Run `sr plan status` first and build only if it reports revision {{ plan_rev }} approved.
    Build exactly that plan. If it needs to change, do not change course silently: submit a new
-   revision with `sr plan submit` and ask; a new revision needs its own approval. Never run
+   revision with `sr plan submit` and ask, naming its revision and sha256; a new revision needs its own approval. Never run
    `sr plan approve` or `sr plan request-changes`.
 9. Commit through `/commit`, then report with `worker_done`. A reviewer and a validator check
    the work after you.
