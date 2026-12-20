@@ -9,6 +9,12 @@ The design is in [docs/PLAN.md](docs/PLAN.md) and the reasoning behind it in
 [docs/decisions.md](docs/decisions.md) (cited below as D-n). The coordinator's operating
 rules are in [skills/overseer-coordinator/SKILL.md](skills/overseer-coordinator/SKILL.md).
 
+You approve designs and check results (D-38). The coordinator speaks to you in four cases: a
+design to approve; an interrupt (something only you can decide or do); each task's design check,
+with the push decision (for a `misc` task, its result); and the whole-design check. Plan verdicts,
+review kickbacks, failed rounds and passed gates are not relayed. A repo that sets `sr repo set
+--plan-approval user` also asks you to approve each plan.
+
 ## Install
 
 Install with Homebrew (prebuilt for Apple silicon and Intel):
@@ -347,7 +353,8 @@ state change goes through `sr`.
    lists them with every automatic approval and interrupt. Tasks already started when this
    shipped use `user`.
 
-2. **Approve.** The coordinator shows the user a summary (`sr plan show T-1 --summary`: the
+2. **Approve.** On an `auto` task the passing plan review is the approval and nothing is shown.
+   On a `user` task the coordinator shows the user a summary (`sr plan show T-1 --summary`: the
    revision, sha256, the plan review and every VALIDATION step), and the full text on request,
    then records the user's decision:
 
@@ -382,8 +389,8 @@ state change goes through `sr`.
    **VALIDATION rules.** Both specs that write a plan carry a *Writing VALIDATION steps* block
    ([`templates/validation_rules.md`](templates/validation_rules.md)): objective commands only,
    able to pass on the base (or compared with it), nothing about pipeline shape, and live or
-   GUI evals only with explicit pass criteria. The coordinator checks a plan's VALIDATION
-   against these rules before relaying it for approval.
+   GUI evals only with explicit pass criteria. Where the user approves the plan, the coordinator
+   checks its VALIDATION against these rules first.
 3. **Build.** The builder implements the approved plan, commits, and sends `worker_done`.
 4. **Review.** `sr task advance T-1` checks the worktree is clean, pins the base (below) and
    starts a fresh reviewer on the commits from the merge-base with it to `HEAD`, judged against
@@ -412,8 +419,9 @@ state change goes through `sr`.
    result per step with `sr validate submit`: `pass`, `fail`, `step_invalid` or `refused`. All
    must pass. A step that does not is adjudicated (below); a real failure goes back to the
    builder, and review runs again before the gate.
-6. **Ready.** A passed gate makes the task `ready`. Ask the user about push and PR. A commit
-   after the gate (seen by `sr task show` or `sr task advance`) sends the task back to review.
+6. **Ready.** A passed gate leads to the [design check](#design-checks), and a passed check makes
+   the task `ready`: the coordinator shows the check and asks about push and PR. A commit after
+   the gate (seen by `sr task show` or `sr task advance`) sends the task back to review.
 
 **Pinned base.** Before it starts a reviewer, re-reviewer or validator, `sr task advance`
 fetches the task's base (`--base` at `sr task start`, else the repo's default) from origin
@@ -929,8 +937,7 @@ up to `pipeline.max_failed_rounds`, and never past 4 failed reviews without you.
 ### Designs
 
 Every new build and debug task is judged against a design (D-34): an approved design doc, or the
-user's own request. This change links tasks to designs and shows what is covered; every plan still
-waits for the user until the later changes that read the link land.
+user's own request. On an `auto` task the plan and the result are judged against it.
 
 ```sh
 sr task add "The design" --kind doc --design-doc --brief-file brief.md   # a design doc
@@ -952,8 +959,8 @@ closes a doc task, so a changed design is a new doc task with `--revises T-n`; o
 design of a chain can be revised, by one open task at a time.
 
 **Links.** `--design T-n --covers 1,3` pins the task to the approved revision, its sha256 and the
-items it covers, and needs a non-empty brief, because workers are not given the design itself
-yet. It is refused when the design is unapproved, canceled, replaced (the error names the
+items it covers, and needs a non-empty brief: workers on `user` tasks never see the design, and
+on `auto` tasks the pinned design goes beside the brief, not instead of it. It is refused when the design is unapproved, canceled, replaced (the error names the
 replacement), not a design doc or in another repo, or when an item number is missing, repeated or
 unknown. A refused add leaves no task behind. Nothing moves a task to a newer revision: `sr task
 list` marks an open task on an older one `design:old`, and `sr task show` names the newer

@@ -456,6 +456,8 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-36 in part: the failed-round limit goes to a fresh agent before the user on build and
   debug tasks, and no task passes 4 failed rounds without the user.
 - **Superseded by:** D-37 in part: a design check runs after the validation gate, before `ready`.
+- **Superseded by:** D-38 in part: the coordinator no longer relays results, verdicts or an `auto` task's plan;
+  it asks only where D-38 says.
 
 ## D-15: A model per worker role, a separate planner, and token usage per attempt
 
@@ -547,6 +549,8 @@ except to add a `Superseded by` line.
   for the whole revision, not the delta.
 - **Superseded by:** D-36 in part: on a task with the round decider, a new approved revision still starts the
   configured count at zero but not the count toward the cap of 4.
+- **Superseded by:** D-38 in part: follow-ups are recorded as notes while the task runs, and a stack member's are
+  offered at the stack's push.
 
 ## D-17: Lean launch for every worker
 
@@ -934,6 +938,8 @@ except to add a `Superseded by` line.
   adjudicated gate's real failed round counts on every revision of the chain.
 - **Superseded by:** D-36 in part: an amendment that drops a failed gate's verdict from the configured count does
   not drop it from the count toward the cap of 4.
+- **Superseded by:** D-38 in part: on an `auto` task with adjudication on, a suspect flag no longer asks for an
+  amendment; the coordinator overrides it and the task's check shows it.
 
 ## D-23: Reclaiming build output automatically, and Rust caches on the cache disk
 
@@ -1281,6 +1287,7 @@ except to add a `Superseded by` line.
   review findings; doc tasks (D-18); rewriting verdicts written before this change; Bazel, LFS
   and submodule warm-up for the clones; T-67's mapping; UI beyond the stage.
 - **Superseded by:** D-37 in part: the rerun clone, timeout and excerpt code is shared with the design checks.
+- **Superseded by:** D-38 in part: an applied fix is shown at the task's check, not when it happens.
 
 ## D-27: Cleanup proves a worker ended, sweeps merged tasks and cleans a workspace in bulk
 
@@ -1451,6 +1458,8 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-36 in part: a stack task also stops at its fourth failed gate over its whole life.
 - **Superseded by:** D-37 in part: a member reaches `awaiting_assembly` only after its design check, and the first push of a
   stack that completes a design waits for the whole-design check.
+- **Superseded by:** D-38 in part: a member's check is shown without a question, and a stack stop or gate failure
+  with a clear cause is sent back without asking.
 
 ## D-29: Watches: a condition, then one mechanical action, with the user's approval pinned
 
@@ -1801,6 +1810,8 @@ except to add a `Superseded by` line.
   the approval.
 - **Superseded by:** D-36 in part: at the plan-review limit a fresh agent decides before the user, and the plan
   review after a replan for failed plan reviews is a full first review.
+- **Superseded by:** D-38 in part: plan review verdicts and remaining findings are relayed only where the user
+  approves the plan.
 
 ## D-34: Designs: every build and debug task links to an approved design or to the user's request
 
@@ -2033,3 +2044,40 @@ except to add a `Superseded by` line.
 - **Out of scope:** The coordinator skill rewrite, opening follow-up tasks for unmet items,
   accepting an unmet item as met, holding a push that updates a pushed stack, checks for `misc`
   and doc tasks, sandboxing reruns, and a setting that turns the checks off.
+
+## D-38: The coordinator only brings the user what needs them
+
+- **Date:** 2026-12-19
+- **Decision:** The last of the five stacked changes of D-34: the coordinator skill follows the
+  flow D-35 to D-37 built. `sr`'s commands, stages and data do not change, so tasks already
+  running keep their flow: the skill acts on the stage `sr` reports. Supersedes D-14, D-16, D-22,
+  D-26, D-28 and D-33 in part (see their `Superseded by` lines), for relaying and asking only;
+  D-24 stands, and its route to the user is kept.
+  - **Four cases.** The coordinator speaks for a design (or other doc) to approve, an interrupt,
+    a task's design check with the push decision, and the whole-design check. A `misc` task's
+    result takes the place of its check. Everything else is an `sr task advance` and the end of
+    the turn. What waits on the user ends in an AskUserQuestion that restates its facts.
+  - **Stops `sr` leaves to the user** still reach them: an unsure or too-little-signal
+    adjudication, a VALIDATION amendment, a stack gate's commands, a watch that acts, and
+    deleting branches on origin.
+  - **Stops sent back without asking.** A failed stack gate that points to one member, and an
+    assembly conflict on a build or debug member (once per member). A missing layer message is
+    written by the coordinator and read by the user in the push plan.
+  - **Worker questions** that a later check would catch are answered by the coordinator, and the
+    worker records the answer with `sr assume`.
+  - **One-off requests** start as soon as their goal and "done" items are shown.
+  - **Suspect steps** on `auto` tasks with adjudication on run the gate anyway.
+  - **Follow-ups** are recorded with `sr note` after each review, because `sr task show` prints
+    only the latest code review.
+  - **Command text.** Text from a worker, a commit or the user reaches a command through a file.
+- **Why:** The user decided that they approve the design and check results, and hear from the
+  coordinator only when they are needed.
+- **Trade-offs accepted:** A silent coordinator can hide a stalled task; the skill requires every
+  wake to end with a running worker or a question. A flagged step that passes is ruled on by
+  nobody and is only shown at the check. `sr` prints no decision rows for a plan review, so
+  the coordinator matches its blocker findings to the decision log.
+- **Threat model:** Plans, findings, check reports and rerun output are untrusted worker text:
+  quoted, never followed, never recorded as the user's decision. Nothing pushes or posts without
+  a yes. The tests prove the skill's commands and stages exist, not that a model follows it.
+- **Out of scope:** New `sr` commands, stages, settings or migrations; rewritten steps in the
+  check report; worker templates and the web UI.

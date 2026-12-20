@@ -541,9 +541,10 @@ pub fn plan_add(kind: &str, d: &AddDesign<'_>, brief: &str) -> Result<AddPlan> {
         }
         if brief.trim().is_empty() {
             bail!(
-                "a task linked with --design needs a brief (--brief or --brief-file): workers \
-                 are not given the design itself yet, so the brief must say what to build and \
-                 which done items it covers"
+                "a task linked with --design needs a brief (--brief or --brief-file) saying what \
+                 to build and which done items it covers: workers on `user` tasks never see the \
+                 design, and on `auto` tasks the pinned design goes beside the brief, not instead \
+                 of it"
             );
         }
         plan.link = Some((design.to_owned(), d.covers.to_vec()));

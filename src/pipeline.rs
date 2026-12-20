@@ -5530,4 +5530,32 @@ mod tests {
             assert!(v.counts_for_life(), "adjudication {on}");
         }
     }
+
+    #[test]
+    fn skill_covers_every_stage() {
+        // `as_str` matches every variant, so its arms are the full list.
+        let (_, source) = include_str!("pipeline.rs")
+            .split_once("impl Stage {")
+            .unwrap();
+        let (as_str, _) = source.split_once("pub fn label").unwrap();
+        use std::collections::BTreeSet;
+        let stages: BTreeSet<&str> = as_str
+            .lines()
+            .filter(|l| l.contains("Stage::"))
+            .filter_map(|l| l.split('"').nth(1))
+            .collect();
+        let (_, skill) = include_str!("../skills/overseer-coordinator/SKILL.md")
+            .split_once("### Pipeline by stage\n")
+            .unwrap();
+        let listed: BTreeSet<&str> = skill
+            .split("\n#")
+            .next()
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("| `"))
+            .flat_map(|l| l.split('|').nth(1).unwrap().split('`').skip(1).step_by(2))
+            .collect();
+        assert!(stages.len() > 40, "{stages:?}");
+        assert_eq!(listed, stages);
+    }
 }

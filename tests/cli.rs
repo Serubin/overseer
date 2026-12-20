@@ -22359,7 +22359,7 @@ fn design_link_without_a_brief_is_refused() {
         }
         let err = env.sr_plain_err(&args);
         assert!(
-            err.contains("needs a brief") && err.contains("not given the design itself"),
+            err.contains("needs a brief") && err.contains("never see the design"),
             "{err}"
         );
     }
@@ -25461,4 +25461,123 @@ fn whole_design_check_is_refused_from_a_worker() {
         let e = refused(&env.sr_in(&env.repo, args, &[("SR_TASK", "T-2")]));
         assert!(e.contains("refusing"), "{e}");
     }
+}
+
+/// The code spans and fenced lines of a Markdown file, comments cut and wrapped spans joined.
+fn code_snippets(markdown: &str) -> Vec<String> {
+    let (mut fenced, mut prose, mut out) = (false, String::new(), Vec::new());
+    for line in markdown.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        } else if fenced {
+            out.push(line.split(" # ").next().unwrap().to_owned());
+        } else {
+            prose.push_str(line);
+            prose.push('\n');
+        }
+    }
+    out.extend(prose.split('`').skip(1).step_by(2).map(str::to_owned));
+    out.iter()
+        .flat_map(|s| s.split("; "))
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+fn long_flags(snippet: &str) -> impl Iterator<Item = String> + '_ {
+    snippet.split_whitespace().filter_map(|word| {
+        let name: String = word
+            .trim_start_matches(['[', '('])
+            .strip_prefix("--")?
+            .chars()
+            .take_while(|c| c.is_ascii_lowercase() || *c == '-')
+            .collect();
+        (!name.is_empty()).then(|| format!("--{name}"))
+    })
+}
+
+fn sr_help(path: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_sr"))
+        .args(path)
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "the skill names `sr {}`",
+        path.join(" ")
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn sr_flags(path: &[&str], out: &mut std::collections::BTreeSet<String>) {
+    let help = sr_help(path);
+    out.extend(long_flags(&help));
+    let commands = help.split_once("Commands:\n").map_or("", |(_, c)| c);
+    for line in commands.lines().take_while(|l| l.starts_with("  ")) {
+        let name = line.split_whitespace().next().unwrap();
+        if name != "help" && !line.starts_with("   ") {
+            sr_flags(&[path, &[name]].concat(), out);
+        }
+    }
+}
+
+#[test]
+fn skill_commands_exist() {
+    let skill = include_str!("../skills/overseer-coordinator/SKILL.md");
+    let mut any = std::collections::BTreeSet::new();
+    sr_flags(&[], &mut any);
+    let word = |w: &&str| {
+        w.starts_with(|c: char| c.is_ascii_lowercase())
+            && w.chars()
+                .all(|c| c.is_ascii_lowercase() || c == '-' || c == '|')
+    };
+    let mut checked = 0;
+    for snippet in code_snippets(skill) {
+        // `sr watch list | show W-1` names two commands of one group.
+        let mut group = None;
+        for part in snippet.split(" | ") {
+            let mut words = part.split_whitespace();
+            let first = words.next().unwrap_or("");
+            let path: Vec<&str> = match (first, group) {
+                ("sr", _) => words.take_while(word).collect(),
+                (_, Some(g)) => [g]
+                    .into_iter()
+                    .chain(part.split_whitespace().take_while(word))
+                    .collect(),
+                _ => {
+                    if !["gh", "git", "orca"].contains(&first) {
+                        for flag in long_flags(part) {
+                            // `--update-refs` is git's.
+                            assert!(
+                                any.contains(&flag) || flag == "--update-refs",
+                                "no sr command has {flag}: {part}"
+                            );
+                        }
+                    }
+                    continue;
+                }
+            };
+            group = path.first().copied();
+            let mut paths = vec![Vec::new()];
+            for alternatives in &path {
+                paths = paths
+                    .iter()
+                    .flat_map(|p: &Vec<&str>| {
+                        alternatives
+                            .split('|')
+                            .map(move |a| [p.as_slice(), &[a]].concat())
+                    })
+                    .collect();
+            }
+            for path in paths {
+                let help = sr_help(&path);
+                let known: Vec<String> = long_flags(&help).collect();
+                for flag in long_flags(part) {
+                    assert!(known.contains(&flag), "`{part}`: no {flag}");
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 60, "only {checked} commands found");
 }

@@ -106,24 +106,25 @@ the latest attempt succeeded (D-9) or a build/debug task is in review or its val
 2. **Workgraph.** Blocking edges with cycle detection, automatic dependency waits,
    `sr ready`, `sr graph`, UI DAG, overlap warnings from each task's touched paths.
 3. **Kinds, decisions, done.** Build and debug tasks build only from a user-approved plan
-   (D-14). Build tasks are done on merge. Debug and misc are done on proposal plus optional user
+   (D-14; on `auto` tasks a passing plan review is the approval, D-35). Build tasks are done on merge. Debug and misc are done on proposal plus optional user
    confirmation. `sr decision add`, `sr decisions T-n`.
    Pipeline (D-14, superseding D-10's review flow): the builder plans first and stores a
-   plan with a VALIDATION section; the user approves that exact revision through the
-   coordinator; the builder builds; a fresh reviewer reviews until clean; a fresh validator
-   runs every VALIDATION step; a pass makes the task `ready` and the coordinator asks about
-   push and PR. `sr task advance` takes each step. At the failed-round limit a fresh agent
+   plan with a VALIDATION section; a plan review approves it, or on a `user` task the user does;
+   the builder builds; a fresh reviewer reviews until clean; a fresh validator runs every
+   VALIDATION step; a pass leads to the design check (D-37), and only a passed check makes the
+   task `ready`, when the coordinator asks about push and PR. `sr task advance` takes each step. At the failed-round limit a fresh agent
    decides, and no task passes its fourth failed round without the user (D-36).
    Designs (D-34, the first of five stacked changes toward fewer interrupts): every new build and
    debug task links to an approved design doc or carries the user's request as its design, and
-   `sr design list|show` report which "done" items no task covers. Later change: the coordinator
-   skill.
+   `sr design list|show` report which "done" items no task covers.
    Automatic approval (D-35, the second): a passing plan review approves an `auto` task's plan
    unless an interrupt rule applies.
    Round decision (D-36, the third): a fresh agent chooses retry, replan or ask the user at the
    failed-round limit, under a hard cap of 4.
    Design checks (D-37, the fourth): a fresh agent judges each task's result against its design
    after the gate, then the whole design with `sr design check`; only that closes a design.
+   Coordinator skill (D-38, the fifth): the coordinator speaks to the user for a design, an
+   interrupt, a task's check and the whole-design check, and advances everything else silently.
 4. **Freshness and cleanup.** `sr sync` reports behind/ahead for every active worktree and
    non-main coordinator workspace, rebases only idle clean conflict-free worktrees, otherwise
    messages the worker or asks the user. Runs on coordinator wake and on an Orca automation.
