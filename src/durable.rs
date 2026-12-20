@@ -364,7 +364,8 @@ fn fill(f: &mut std::fs::File, buf: &mut [u8], p: &Path) -> Result<usize, String
     Ok(n)
 }
 
-#[cfg(test)]
+// APFS refuses a name that is not UTF-8.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::ffi::OsStr;

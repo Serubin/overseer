@@ -5034,6 +5034,34 @@ mod tests {
         assert_eq!(verdicts(&conn), 1);
     }
 
+    /// The part of the next test that needs no such file.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_non_utf8_path_is_printed_byte_for_byte() {
+        let name = b"bad\xff.rs".to_vec();
+        let c = TrackedChanges {
+            in_head: vec![name.clone()],
+            new: vec![name.clone()],
+        };
+        let msg = refusal_message(&c, "/wt", &"a".repeat(40), Role::Validator);
+        let cmds: Vec<&str> = msg
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.contains("git -C"))
+            .collect();
+        assert_eq!(cmds.len(), 2, "{msg}");
+        for cmd in cmds {
+            let script = format!("git() {{ for a; do :; done; printf %s \"$a\"; }}; {cmd}");
+            let out = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert_eq!(out.stdout, name, "{cmd}");
+        }
+    }
+
+    // APFS refuses a name that is not UTF-8.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_non_utf8_path_is_restored_by_the_printed_command() {
         let name = OsStr::from_bytes(b"bad\xff.rs");

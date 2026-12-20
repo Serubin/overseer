@@ -154,7 +154,7 @@ const FAKE_GIT_SPR: &str = r#"#!/bin/sh
 printf '%s | %s\n' "$*" "$PWD" >> "$FAKE_DIR/spr.log"
 if [ -f "$FAKE_DIR/spr_fail" ]; then echo "spr: boom" >&2; exit 1; fi
 if [ "$1" = merge ] && [ -f "$FAKE_DIR/spr_merges" ]; then
-  for n in $(cat "$FAKE_DIR/spr_merges"); do sed -i 's/"OPEN"/"MERGED"/' "$FAKE_DIR/pr_$n.json"; done
+  for n in $(cat "$FAKE_DIR/spr_merges"); do f="$FAKE_DIR/pr_$n.json"; sed 's/"OPEN"/"MERGED"/' "$f" > "$f.new" && mv "$f.new" "$f"; done
 fi
 exit 0
 "#;
@@ -403,6 +403,8 @@ impl Env {
             .env("SR_GIT_SPR", self.root.join("git-spr"))
             .env("GIT_SSH_COMMAND", git_ssh_command(&self.root))
             .env("SR_DETECT_MAX", "0")
+            // The default second can run out on a busy machine, leaving a task unchecked.
+            .env("SR_HINT_BUDGET_MS", "600000")
             .env("SR_CONFIG", self.root.join("config.toml"))
             .env("PATH", path_without_sccache())
             .env_remove("XDG_CONFIG_HOME")
@@ -11481,14 +11483,32 @@ impl Env {
     }
 }
 
+/// The body of `Sleeper`'s process on macOS; passes at once in a normal run.
+#[cfg(target_os = "macos")]
+#[test]
+fn sleeper_process() {
+    if std::env::var_os("SR_TEST_SLEEPER").is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
 /// A `sleep` kept alive for a test, killed on drop.
 struct Sleeper(std::process::Child);
 
 impl Sleeper {
     fn spawn(handle: Option<&str>, cwd: &Path) -> Sleeper {
-        let mut c = Command::new("sleep");
-        c.arg("60")
-            .current_dir(cwd)
+        let mut c = Command::new("/bin/sleep");
+        c.arg("60");
+        #[cfg(target_os = "macos")]
+        if let Some(h) = handle {
+            // macOS can hide the environment of a system binary such as /bin/sleep.
+            let exe = cwd.join("sleep");
+            fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+            c = Command::new(exe);
+            c.args(["--exact", "sleeper_process"])
+                .env("SR_TEST_SLEEPER", h);
+        }
+        c.current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -13531,7 +13551,8 @@ fn durable_root(env: &Env) -> PathBuf {
 /// `cp -rP` of `investigations/x` into `to`, creating `to`.
 fn copy_out(wt: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
-    let ok = Command::new("cp")
+    // Homebrew's cp clones on APFS, and a clone keeps the source's birth time.
+    let ok = Command::new("/bin/cp")
         .arg("-rP")
         .arg(wt.join("investigations/x"))
         .arg(to)

@@ -1345,9 +1345,10 @@ of any kind are ignored.
 #### When a worker counts as ended (D-27)
 
 Orca cannot prove that the processes of a worker's terminal are gone, so sr looks itself. On
-Linux it scans `/proc` once per command for processes of your user that carry
+Linux and macOS it scans once per command for processes of your user that carry
 `ORCA_TERMINAL_HANDLE=<the worker's terminal>` in their environment, or whose working directory
-is the task's worktree or below it. The processes of the sccache binary sr sets up for Rust
+is the task's worktree or below it. Linux is read from `/proc`, macOS through libproc and
+sysctl. The processes of the sccache binary sr sets up for Rust
 workers are ignored. The scan proves absence only when it can see Orca's terminal processes: it
 must find a process (sr's own counts) whose `ORCA_RUNTIME_SOURCE_INCARNATION` is the runtime id
 Orca's `terminal show` answered with. Run `sr` in an Orca terminal of the same runtime; from
@@ -1382,7 +1383,9 @@ When the probe is inconclusive, the old rules apply and the hold says why:
 
 A long-running daemon a worker started (a Gradle or Bazel server) keeps its worktree as its
 working directory and so blocks cleanup until it exits; the hold names it. A process that
-clears its environment and leaves the worktree is not seen.
+clears its environment and leaves the worktree is not seen. With System Integrity Protection on,
+macOS can also hide the environment of a system binary such as `/bin/zsh`, so one left running
+outside the worktree is missed.
 
 #### Clean up a whole workspace
 
