@@ -35,6 +35,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0024_round_decision.sql"),
     include_str!("migrations/0025_design_check.sql"),
     include_str!("migrations/0026_design_stacks.sql"),
+    include_str!("migrations/0027_stack_merged.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.

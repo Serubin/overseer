@@ -228,6 +228,27 @@ pub fn latest_complete(conn: &Connection, stack_id: i64) -> Result<Option<Comple
     .transpose()
 }
 
+/// Assembly `n` of the stack, when it is complete.
+pub(crate) fn complete_n(conn: &Connection, stack_id: i64, n: i64) -> Result<Option<Complete>> {
+    let trunk_sha: Option<String> = conn
+        .query_row(
+            "SELECT trunk_sha FROM stack_assembly
+             WHERE stack_id = ?1 AND n = ?2 AND state = 'complete'",
+            params![stack_id, n],
+            |r| r.get(0),
+        )
+        .optional()?;
+    trunk_sha
+        .map(|trunk_sha| {
+            Ok(Complete {
+                n,
+                trunk_sha,
+                layers: layers_of(conn, stack_id, n)?,
+            })
+        })
+        .transpose()
+}
+
 pub(crate) fn pending_of(conn: &Connection, stack_id: i64) -> Result<Option<(i64, String)>> {
     Ok(conn
         .query_row(
@@ -1455,7 +1476,9 @@ pub fn assemble_cmd(
             st.carrier
         );
     }
-    if stack::is_pushed(&ctx.conn, st.id)? {
+    if st.is_design() {
+        stack::refuse_unfinished_push(&ctx.conn, &st)?;
+    } else if stack::is_pushed(&ctx.conn, st.id)? {
         bail!(
             "stack {name} is pushed; re-assembly after a push is a later change (T-149 section \
              10), so `sr stack assemble` is refused"
@@ -1832,6 +1855,8 @@ pub struct DesignConflict {
     /// Its changes conflict, as against being empty, foreign or without a usable base.
     pub conflict: bool,
     pub report: String,
+    /// The task's passed commit that was not applied.
+    pub tip: Option<String>,
     /// The commit the task was applied on: the layer below it, or the trunk.
     pub parent: String,
     /// The layers below it in that build, as (task, source tip).
@@ -1869,6 +1894,14 @@ impl Slot {
         match self {
             Slot::Carry(l) | Slot::Update(l, _) => l.task,
             Slot::New(i) => i.task,
+        }
+    }
+
+    /// The passed commit the slot would apply, when it applies one.
+    fn tip(&self) -> Option<String> {
+        match self {
+            Slot::Update(_, i) | Slot::New(i) => Some(i.tip.clone()),
+            Slot::Carry(_) => None,
         }
     }
 }
@@ -2013,10 +2046,14 @@ impl DesignBuild<'_> {
             .last()
             .map_or(self.trunk_sha.as_str(), |l| l.sha.as_str());
         let parent_tree = tree_of(self.s, parent)?;
-        let branch = stack::layer_branch(self.st.id, name, position, task);
         let old = match slot {
             Slot::Carry(l) | Slot::Update(l, _) => Some(l),
             Slot::New(_) => None,
+        };
+        // A task keeps its layer's branch, and so its PR, through every later assembly.
+        let branch = match old {
+            Some(l) => l.branch.clone(),
+            None => stack::layer_branch(self.st.id, name, position, task),
         };
         let input = match slot {
             Slot::Update(_, i) | Slot::New(i) => Some(i),
@@ -2334,6 +2371,7 @@ fn build_design(
                             joined: true,
                             conflict,
                             report,
+                            tip: slot.tip(),
                             parent: parent_of(&layers),
                             below: below_of(&layers),
                         }));
@@ -2346,6 +2384,7 @@ fn build_design(
                     joined: true,
                     conflict,
                     report,
+                    tip: slot.tip(),
                     parent: parent_of(&layers),
                     below: below_of(&layers),
                 }));
@@ -2373,6 +2412,7 @@ fn build_design(
                     joined: false,
                     conflict,
                     report,
+                    tip: Some(m.tip.clone()),
                     parent,
                     below: below_of(&layers),
                 });
@@ -2497,7 +2537,7 @@ impl<'a> ReplayIn<'a> {
     }
 }
 
-fn is_ancestor_in(s: &Scratch, a: &str, b: &str) -> Result<bool> {
+pub(crate) fn is_ancestor_in(s: &Scratch, a: &str, b: &str) -> Result<bool> {
     let (code, _) = s.git(
         &["merge-base", "--is-ancestor", "--end-of-options", a, b],
         &[0, 1],
@@ -2976,6 +3016,7 @@ fn send_one(
         .into_iter()
         .find(|b| b.how == stack::BaseHow::Merged);
     if newest.is_none_or(|b| b.commit != commit) {
+        keep_ref(repo, st.id, &commit)?;
         stack::record_base(
             &ctx.conn,
             st,
@@ -3015,15 +3056,24 @@ fn send_one(
 /// positions follow the layers.
 fn record_design_intent(
     conn: &mut Connection,
+    repo: &Path,
     st: &Stack,
     trunk_sha: &str,
     layers: &mut [LayerRow],
 ) -> Result<i64> {
+    // The commits only the database names keep a ref before it records them.
+    for l in layers.iter() {
+        keep_ref(repo, st.id, &l.merge_base)?;
+        keep_ref(repo, st.id, &l.sha)?;
+    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    stack::refuse_unfinished_push(&tx, st)?;
     let members = stack::layer_members(&tx, st.id)?;
-    if stack::is_pushed(&tx, st.id)?
-        || pending_of(&tx, st.id)?.is_some()
-        || layers.iter().any(|l| !members.contains(&l.task))
+    let merged = stack::merged_tasks(&tx, st.id)?;
+    if pending_of(&tx, st.id)?.is_some()
+        || layers
+            .iter()
+            .any(|l| !members.contains(&l.task) || merged.contains(&l.task))
     {
         bail!(
             "stack {} changed while sr was assembling it; nothing was recorded. Rerun \
@@ -3072,6 +3122,130 @@ fn record_design_intent(
     Ok(n)
 }
 
+/// Records that the assembly left a passed commit out for a reason other than a conflict, so
+/// the stage does not wait for it to join.
+fn record_left_out(conn: &Connection, run: &DesignRun) {
+    for c in run.conflicts.iter().filter(|c| !c.conflict) {
+        let Some(tip) = &c.tip else { continue };
+        let reason = c.report.lines().next().unwrap_or_default();
+        let body = format!("{tip} {reason}");
+        let latest: Option<String> = conn
+            .query_row(
+                "SELECT body FROM task_event WHERE task_id = ?1 AND kind = 'stack_left_out'
+                 ORDER BY id DESC LIMIT 1",
+                params![c.task],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        if latest.as_deref() == Some(body.as_str()) {
+            continue;
+        }
+        if let Err(e) = store::add_event(
+            conn,
+            c.task,
+            None,
+            "stack_left_out",
+            "sr",
+            Some(&body),
+            None,
+        ) {
+            errln!(
+                "sr: warning: could not record that T-{} was left out: {e:#}",
+                c.task
+            );
+        }
+    }
+}
+
+/// Keeps `sha` reachable under `refs/sr/keep/s<id>/`, so a commit only the database names
+/// survives `git gc`. Local only; sr never pushes it.
+pub(crate) fn keep_ref(repo: &Path, stack_id: i64, sha: &str) -> Result<()> {
+    let name = format!("refs/sr/keep/s{stack_id}/{sha}");
+    git_no_hooks(repo, &["update-ref", "-m", "sr keep", &name, sha], "")
+        .with_context(|| format!("keeping {sha} under {name}"))
+}
+
+/// Deletes every keep ref of the stack; a failure is reported, never fatal.
+pub(crate) fn drop_keep_refs(repo: &Path, stack_id: i64) {
+    let prefix = format!("refs/sr/keep/s{stack_id}/");
+    let Ok(out) = git::run(repo, &["for-each-ref", "--format=%(refname)", &prefix]) else {
+        return;
+    };
+    for name in out.lines().filter(|l| l.starts_with(&prefix)) {
+        if let Err(e) = git_no_hooks(repo, &["update-ref", "-d", name], "") {
+            errln!("sr: warning: could not delete {name}: {e:#}");
+        }
+    }
+}
+
+/// After a push, an assembly that changes exactly one joined task must leave the top as the old
+/// top plus that task's fix; otherwise it stops with nothing moved.
+fn fix_only_stop(
+    s: &Scratch,
+    st: &Stack,
+    old: &[LayerRow],
+    layers: &[LayerRow],
+    old_trunk: &str,
+    used_trunk: &str,
+) -> Result<Option<Stop>> {
+    if old_trunk != used_trunk
+        || old.len() != layers.len()
+        || old.iter().zip(layers).any(|(a, b)| a.task != b.task)
+    {
+        return Ok(None);
+    }
+    let changed: Vec<usize> = (0..old.len())
+        .filter(|i| old[*i].source_tip != layers[*i].source_tip)
+        .collect();
+    let [i] = changed.as_slice() else {
+        return Ok(None);
+    };
+    let (Some(old_top), Some(new_top)) = (old.last(), layers.last()) else {
+        return Ok(None);
+    };
+    if top_is_old_top_plus_fix(
+        s,
+        &old_top.sha,
+        &old[*i].source_tip,
+        &layers[*i].source_tip,
+        &new_top.tree,
+    )? {
+        return Ok(None);
+    }
+    let task = layers[*i].task;
+    Ok(Some(Stop {
+        task,
+        report: format!(
+            "assembly of stack {} stopped at T-{task} (position {} of {}): after the push, the \
+             files at the top would not be the old top ({}) plus its fix ({}..{}), so nothing \
+             moved. Send T-{task} back with `sr stack send-back {} T-{task}` to make its fix a \
+             change that applies to the old top as it is",
+            st.name,
+            layers[*i].position,
+            layers.len(),
+            short(&old_top.sha),
+            short(&old[*i].source_tip),
+            short(&layers[*i].source_tip),
+            st.name
+        ),
+    }))
+}
+
+/// Whether merging the task's change (`old_source_tip` to `new_tip`) into `old_top` is clean and
+/// gives `new_top_tree`.
+fn top_is_old_top_plus_fix(
+    s: &Scratch,
+    old_top: &str,
+    old_source_tip: &str,
+    new_tip: &str,
+    new_top_tree: &str,
+) -> Result<bool> {
+    Ok(s.merge_tree(old_top, new_tip, Some(old_source_tip))?
+        .as_deref()
+        == Some(new_top_tree))
+}
+
 /// Assembles a design stack from the members that have passed their checks, keeping the layers
 /// of the latest assembly, then sends the tasks that conflict back to their builders. Nothing
 /// is written when there is nothing new.
@@ -3081,8 +3255,19 @@ pub fn assemble_design(
     st: &Stack,
     opts: &DesignOptions,
 ) -> Result<DesignRun> {
+    stack::refuse_unfinished_push(&ctx.conn, st)?;
+    if let Some(sync) = crate::push::sync_merged(&ctx.conn, repo, st)?
+        && !sync.stops.is_empty()
+    {
+        bail!(
+            "stack {} was not assembled; nothing was changed:\n  - {}",
+            st.name,
+            sync.stops.join("\n  - ")
+        );
+    }
     let mut resumed = resume_merges(ctx, st, opts.agent)?;
     let mut run = assemble_design_stack(ctx, repo, st, opts)?;
+    record_left_out(&ctx.conn, &run);
     send_conflicts(ctx, repo, st, &mut run, opts.agent)?;
     resumed.append(&mut run.notes);
     run.notes = resumed;
@@ -3096,7 +3281,12 @@ fn assemble_design_stack(
     opts: &DesignOptions,
 ) -> Result<DesignRun> {
     require_git_version(repo)?;
-    let members = stack::layer_members(&ctx.conn, st.id)?;
+    // A task whose PR merged is on the trunk: it is not a member to assemble, and its layer goes.
+    let merged = stack::merged_tasks(&ctx.conn, st.id)?;
+    let members: Vec<i64> = stack::layer_members(&ctx.conn, st.id)?
+        .into_iter()
+        .filter(|m| !merged.contains(m))
+        .collect();
     let latest = latest_complete(&ctx.conn, st.id)?;
     let mut run = DesignRun {
         outcome: None,
@@ -3119,16 +3309,18 @@ fn assemble_design_stack(
         }
     }
     let has_origin = flow::load_task(&ctx.conn, st.carrier)?.remote.is_some();
-    let trunk_sha = match (&latest, opts.fetch) {
+    let old: Vec<LayerRow> = latest
+        .as_ref()
+        .map(|l| l.layers.clone())
+        .unwrap_or_default();
+    // A merge recorded since the latest assembly needs the trunk that holds its work.
+    let merged_in_old = old.iter().any(|l| merged.contains(&l.task));
+    let trunk_sha = match (&latest, opts.fetch || merged_in_old) {
         (Some(l), false) => l.trunk_sha.clone(),
         _ => trunk_commit(repo, st, has_origin)?,
     };
     let ident = committer_ident(repo)?;
     let sign = wants_signing(repo)?;
-    let old: Vec<LayerRow> = latest
-        .as_ref()
-        .map(|l| l.layers.clone())
-        .unwrap_or_default();
     let old_trunk = latest
         .as_ref()
         .map_or(trunk_sha.clone(), |l| l.trunk_sha.clone());
@@ -3223,13 +3415,20 @@ fn assemble_design_stack(
         }
         Err(c) => {
             // A task already in the stack cannot be applied: its layer and the ones above stay.
-            used_trunk = old_trunk.clone();
+            used_trunk = if merged_in_old {
+                trunk_sha.clone()
+            } else {
+                old_trunk.clone()
+            };
             run.notes.push(format!(
                 "T-{} is already in the stack and cannot be applied: {}",
                 c.task, c.report
             ));
             run.conflicts.push(c);
-            if old.iter().any(|l| !members.contains(&l.task)) {
+            if old
+                .iter()
+                .any(|l| !members.contains(&l.task) && !merged.contains(&l.task))
+            {
                 run.notes.push(
                     "the latest assembly still holds the layer of a canceled task, so nothing is \
                      assembled until the conflict is resolved"
@@ -3237,8 +3436,12 @@ fn assemble_design_stack(
                 );
                 return Ok(run);
             }
-            let fb = mk(old_trunk.clone(), newer_than(&old_trunk)?);
-            let carried: Vec<Slot> = old.iter().map(|l| Slot::Carry(l.clone())).collect();
+            let fb = mk(used_trunk.clone(), newer_than(&used_trunk)?);
+            let carried: Vec<Slot> = old
+                .iter()
+                .filter(|l| !merged.contains(&l.task))
+                .map(|l| Slot::Carry(l.clone()))
+                .collect();
             let new = if opts.take_new_in_fallback {
                 fresh
             } else {
@@ -3288,8 +3491,15 @@ fn assemble_design_stack(
     if layers.is_empty() {
         return Ok(run);
     }
+    if stack::is_pushed(&ctx.conn, st.id)?
+        && let Some(stop) = fix_only_stop(&s, st, &old, &layers, &old_trunk, &used_trunk)?
+    {
+        record_stop(&ctx.conn, st, &stop)?;
+        run.outcome = Some(Outcome::Stopped(stop));
+        return Ok(run);
+    }
     let out = finish_run(&mut ctx.conn, repo, st, &used_trunk, layers, |c, l| {
-        record_design_intent(c, st, &used_trunk, l)
+        record_design_intent(c, repo, st, &used_trunk, l)
     })?;
     run.outcome = Some(out);
     Ok(run)
@@ -4383,5 +4593,55 @@ mod tests {
     #[test]
     fn histories_keep_each_task_to_its_own_changes() {
         super::histories::run_histories();
+    }
+
+    #[test]
+    fn fix_after_push_stops_unless_top_is_old_top_plus_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        git(d, &["init", "-q", "-b", "main"]);
+        fs::write(d.join("base.txt"), "base\n").unwrap();
+        git(d, &["add", "-A"]);
+        git(d, &["commit", "-q", "-m", "base"]);
+        // The task's old source tip adds a.txt; the layer above it adds b.txt.
+        fs::write(d.join("a.txt"), "a\n").unwrap();
+        git(d, &["add", "-A"]);
+        git(d, &["commit", "-q", "-m", "a"]);
+        let old_tip = git(d, &["rev-parse", "HEAD"]);
+        fs::write(d.join("b.txt"), "b\n").unwrap();
+        git(d, &["add", "-A"]);
+        git(d, &["commit", "-q", "-m", "b"]);
+        let old_top = git(d, &["rev-parse", "HEAD"]);
+        // The fix adds fix.txt to the task's own branch.
+        git(d, &["checkout", "-q", "-b", "fix", &old_tip]);
+        fs::write(d.join("fix.txt"), "fix\n").unwrap();
+        git(d, &["add", "-A"]);
+        git(d, &["commit", "-q", "-m", "fix"]);
+        let new_tip = git(d, &["rev-parse", "HEAD"]);
+        let tree_with = |extra: &[(&str, &str)]| {
+            git(d, &["checkout", "-q", "--detach", &old_top]);
+            for (f, t) in extra {
+                fs::write(d.join(f), t).unwrap();
+            }
+            git(d, &["add", "-A"]);
+            git(d, &["write-tree"])
+        };
+        let s = Scratch::new(d).unwrap();
+        let plus_fix = tree_with(&[("fix.txt", "fix\n")]);
+        assert!(top_is_old_top_plus_fix(&s, &old_top, &old_tip, &new_tip, &plus_fix).unwrap());
+        // A top with another change, a whitespace difference in the fix, or none of it all stop.
+        let extra = tree_with(&[("fix.txt", "fix\n"), ("extra.txt", "x\n")]);
+        assert!(!top_is_old_top_plus_fix(&s, &old_top, &old_tip, &new_tip, &extra).unwrap());
+        let blank = tree_with(&[("fix.txt", "fix \n")]);
+        assert!(!top_is_old_top_plus_fix(&s, &old_top, &old_tip, &new_tip, &blank).unwrap());
+        let unchanged = git(d, &["rev-parse", &format!("{old_top}^{{tree}}")]);
+        assert!(!top_is_old_top_plus_fix(&s, &old_top, &old_tip, &new_tip, &unchanged).unwrap());
+        // A fix that conflicts with what the old top holds is not a clean merge.
+        git(d, &["checkout", "-q", "--detach", &old_top]);
+        fs::write(d.join("fix.txt"), "other\n").unwrap();
+        git(d, &["add", "-A"]);
+        git(d, &["commit", "-q", "-m", "other"]);
+        let clashing = git(d, &["rev-parse", "HEAD"]);
+        assert!(!top_is_old_top_plus_fix(&s, &clashing, &old_tip, &new_tip, &plus_fix).unwrap());
     }
 }

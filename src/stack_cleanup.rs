@@ -353,6 +353,183 @@ fn delete_on_origin(repo: &Path, l: &PushedLayer) -> Result<Deleted, String> {
     ))
 }
 
+/// What `close_if_landed` did.
+pub(crate) enum Closing {
+    /// Not an open design stack with a finished push.
+    NotApplicable,
+    /// The stack's members and its task were recorded done.
+    Closed,
+    /// Something is still open or unknown; the text says what.
+    Waiting(String),
+    /// A PR was closed without merging: only the user can decide what that means.
+    NeedsUser(String),
+}
+
+/// Closes an open pushed design stack when every member's work is on the fetched trunk and
+/// GitHub shows no open PR of it (D-43): each member and the stack task are recorded done in one
+/// transaction, then cleanup runs. A failed GitHub read leaves everything open.
+pub(crate) fn close_if_landed(ctx: &mut Ctx, repo: &Path, st: &Stack) -> Result<Closing> {
+    if !st.is_design() || stack::is_closed(&ctx.conn, st)? {
+        return Ok(Closing::NotApplicable);
+    }
+    let rows = push::push_rows(&ctx.conn, st.id)?;
+    let Some(last) = rows.last() else {
+        return Ok(Closing::NotApplicable);
+    };
+    if !last.complete() {
+        return Ok(Closing::Waiting(
+            "its latest push is not finished".to_owned(),
+        ));
+    }
+    let wait = |why: String| Ok(Closing::Waiting(why));
+    let sync = match push::sync_merged(&ctx.conn, repo, st) {
+        Ok(Some(s)) => s,
+        Ok(None) => return Ok(Closing::NotApplicable),
+        Err(e) => return wait(format!("{e:#}")),
+    };
+    if !sync.closed_unmerged.is_empty() {
+        return Ok(Closing::NeedsUser(format!(
+            "{} closed without merging; sr never reopens a PR",
+            sync.closed_unmerged
+                .iter()
+                .map(|n| format!("PR #{n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    if !sync.stops.is_empty() {
+        return wait(sync.stops.join("; "));
+    }
+    if let Some(p) = sync.prs.iter().find(|p| p.open) {
+        return wait(format!("PR #{} is open", p.number));
+    }
+    let members = stack::layer_members(&ctx.conn, st.id)?;
+    if members.is_empty() {
+        return Ok(Closing::NotApplicable);
+    }
+    let merged = stack::merged_tasks(&ctx.conn, st.id)?;
+    let by_branch = push::recorded_shas(&ctx.conn, st)?;
+    let tracking = format!("refs/remotes/origin/{}", st.trunk);
+    for m in members.iter().filter(|m| !merged.contains(m)) {
+        let Some(layer) = assemble::layers_of(&ctx.conn, st.id, last.assembly)?
+            .into_iter()
+            .find(|l| l.task == *m)
+        else {
+            return wait(format!("T-{m} is not in a pushed layer"));
+        };
+        if crate::gate::passed_head(&ctx.conn, *m)?.as_deref() != Some(layer.source_tip.as_str()) {
+            return wait(format!("T-{m} has work its pushed layer does not hold"));
+        }
+        let sha = by_branch.get(&layer.branch).unwrap_or(&layer.sha);
+        match cleanup::unlanded(repo, &tracking, sha)? {
+            None => {}
+            Some(why) => return wait(format!("T-{m}'s work is not on the trunk: {why}")),
+        }
+    }
+    let ids: Vec<i64> = members
+        .iter()
+        .copied()
+        .filter(|m| {
+            !matches!(
+                status::task_status(&ctx.conn, *m),
+                Ok(Status::Done | Status::Canceled)
+            )
+        })
+        .collect();
+    let tx = ctx.conn.unchecked_transaction()?;
+    for m in &ids {
+        store::add_event(
+            &tx,
+            *m,
+            None,
+            "done",
+            "sr",
+            Some("stack: its work is on the trunk and its PR is closed"),
+            None,
+        )?;
+    }
+    store::add_event(
+        &tx,
+        st.carrier,
+        None,
+        "done",
+        "sr",
+        Some("stack: every member's work is on the trunk and no PR is open"),
+        None,
+    )?;
+    tx.commit()?;
+    let mut all = ids.clone();
+    all.push(st.carrier);
+    let fresh = ctx.sync(None);
+    for id in &all {
+        outln!("T-{id} done (its work is on the trunk)");
+        crate::rerun::remove_task_scratch(&ctx.conn, *id);
+        let report = cleanup::run(
+            &ctx.conn,
+            &ctx.orca,
+            *id,
+            &cleanup::Options {
+                keep_worktree: false,
+                orca_state_fresh: fresh,
+                worker_ended: false,
+                rerun_workspace: None,
+                deadline: None,
+                to_stderr: false,
+                expect_tip: None,
+                scan: cleanup::ScanCell::default(),
+                remote_layers: false,
+                stack_task: false,
+            },
+        );
+        if !report.failed.is_empty() {
+            errln!(
+                "sr: warning: cleanup of T-{id} failed at {}; {}",
+                report.failed.join(", "),
+                report.next_step(&format!("sr task cleanup T-{id}"))
+            );
+        }
+    }
+    assemble::drop_keep_refs(repo, st.id);
+    crate::watch::on_done(ctx, &all);
+    Ok(Closing::Closed)
+}
+
+/// For `sr task list`, offline: an open pushed design stack whose members' pushed work is all on
+/// the local trunk ref. It reads git only; GitHub's view is left to `sr stack show`.
+pub(crate) fn landed_note(conn: &Connection, carrier: i64, repo: &Path) -> Result<Option<String>> {
+    let Some(st) = stack::of_carrier(conn, carrier)?.filter(Stack::is_design) else {
+        return Ok(None);
+    };
+    if stack::is_closed(conn, &st)? || !stack::is_pushed(conn, st.id)? {
+        return Ok(None);
+    }
+    let members = stack::layer_members(conn, st.id)?;
+    if members.is_empty() {
+        return Ok(None);
+    }
+    let merged = stack::merged_tasks(conn, st.id)?;
+    let shas = push::recorded_shas(conn, &st)?;
+    let rows = push::push_rows(conn, st.id)?;
+    let Some(last) = rows.iter().rev().find(|r| r.complete()) else {
+        return Ok(None);
+    };
+    let layers = assemble::layers_of(conn, st.id, last.assembly)?;
+    let tracking = format!("refs/heads/{}", st.trunk);
+    for m in members.iter().filter(|m| !merged.contains(m)) {
+        let Some(l) = layers.iter().find(|l| l.task == *m) else {
+            return Ok(None);
+        };
+        let sha = shas.get(&l.branch).unwrap_or(&l.sha);
+        if cleanup::unlanded(repo, &tracking, sha)?.is_some() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(format!(
+        "on the trunk, PRs not confirmed; run `sr stack show {}`",
+        st.name
+    )))
+}
+
 /// The `layers` step: deletes the local layer refs whose layer meets the repo's rule, each only
 /// at the sha it was assembled at. `shared` is a gate the cleanup already built for the stack.
 pub(crate) fn layers(
@@ -565,6 +742,8 @@ mod tests {
             open,
             merged,
             head_ref: head.to_owned(),
+            head_sha: String::new(),
+            base_ref: String::new(),
         }
     }
 

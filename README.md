@@ -579,7 +579,8 @@ confusion and prompt injection, not a worker set on forging an approval.
 Tasks that build on one another go in a stack: an ordered, named group in one workspace. A
 stack has its own task (kind `stack`, title `Stack <name>`), which closes on its own once the
 stack is pushed and the repo's done-when is met ([Merging a stack](#merging-a-stack)), or with
-`sr task cancel`. `sr stack assemble` builds one squashed branch per member (below) and the repo gate
+`sr task cancel`. A design stack's task closes only when its work is on the trunk and no PR is
+open (D-43). `sr stack assemble` builds one squashed branch per member (below) and the repo gate
 checks the result ([The gate](#the-gate)); `sr stack push` then puts it on GitHub as one stack
 ([Pushing a stack](#pushing-a-stack)). `add`,
 `move`, `remove`, `list` and `show` keep the order and read local git only (no fetch, no
@@ -613,7 +614,7 @@ sr stack cleanup pr-groups [--keep-remote]   # after it closed: layer refs, merg
   not started. A design stack's task starts from the top of its latest assembly, else the trunk. An explicit `--base`, `--base-local` or `--after` is used as given, and `sr
   stack show` flags it with `base is not the predecessor`.
 - On a canceled or done stack, `add` and `move` are refused and `remove` is allowed. Once a
-  stack's branches are pushed, layers are fixed. `add`, `move`, `remove`, `send-back`, `push`
+  stack's branches are pushed, layers are fixed (a design stack can still be fixed and updated, D-43). `add`, `move`, `remove`, `send-back`, `push`
   and `task add --stack` are refused from a worker.
 - **A design's stack.** `sr task add` of a build or debug task linked to a design doc puts it in
   that design's open stack (`design-t<n>`, kind `design`), creating it for the first task; an
@@ -640,7 +641,7 @@ task is neither done nor canceled):
   for a design stack's tasks), or cancel the stack task to abandon the stack; its members then
   behave as tasks outside a stack.
 - `sr task cancel` on a member is refused while another member is built on it, and once the
-  stack is pushed. Otherwise it cancels the task and takes it out of the stack, renumbering
+  stack is pushed (in a design stack, once the member's own layer was pushed). Otherwise it cancels the task and takes it out of the stack, renumbering
   the positions.
 - `sr stack send-back <name> T-n --file note.md` sends a build or debug member at
   `awaiting_assembly` back to its builder with the note (UTF-8, 1 byte to 64 KiB), through the
@@ -701,7 +702,7 @@ without an origin the local trunk is used).
 - `sr stack show` prints `assembled: yes (assembly n, top <sha>)` and its JSON carries
   `assembly` (`n`, `state`, `trunk_sha` and each layer's `position`, `task`, `branch`, `sha`,
   `source_tip`, `merge_base`; `null` before the first). Assembly needs git 2.40 or later.
-- After a push, `sr stack assemble` is refused; re-assembly after a push is a later change.
+- After a push, `sr stack assemble` is refused for a by-hand stack. A design stack is assembled again (D-43): merged tasks drop out, a send-back fix lands in its own commit in its layer, and the next `sr stack push` updates its PRs.
 - It stops before writing anything when the stack has no gate, and while a gate validator or
   adjudicator of the stack task is running (it would move the worktree under it).
 
@@ -833,7 +834,8 @@ sr stack push pr-groups --sha 3f2a9c0b71d4
   `--force-with-lease` at the sha sr pushed before, so a cascading rebase is allowed but
   nothing anyone else pushed is replaced. No PR is created and nothing is linked again. Origin
   holding anything else (another sha, another branch under the prefix) stops it before anything
-  is written. Producing that assembly is a later change.
+  is written. A design stack (D-43) also opens a PR for each new task on top, links every open PR
+  again, and accepts GitHub's rebase of an open PR's branch.
 - sr never opens a PR outside the stack, never requests reviewers, and never runs `gh stack
   rebase`, `push`, `sync`, `submit`, `modify`, `init` or `add`. `sr stack show` adds the pushed
   assembly, the GitHub stack number and each layer's PR number from the database.
@@ -864,7 +866,8 @@ repo's `done_when` ([Close a task](#close-a-task)) it is done when:
 The top having landed always meets `pushed` and `pr` too. A layer someone pushed to on origin
 (or that GitHub's "Rebase stack" rewrote) is not at its pushed sha, so the rule is unmet; once
 the user decides the stack is done anyway, `sr task done T-n` closes the stack task by hand,
-allowed only once it is `pushed` (earlier it says so and names `sr task cancel`).
+allowed only once it is `pushed` (earlier it says so and names `sr task cancel`). A design
+stack's task is never closed by hand: `sr task done` is refused and points to `sr stack show`.
 
 **Automatic done** ([Automatic done](#automatic-done)) probes a stack task only at stage
 `pushed`, under the same budget, cache and `done_check` events as any task: a stack that is
@@ -1750,7 +1753,8 @@ in that run) and no process whose working directory is inside it. Anything else 
 
 Tasks in an sr stack are refused for `merge`, `rebase`, `pr-ready` and `merged`: sr pushes and
 closes a stack itself (D-28). Use `--when done <task> --then notify` or `--then start T-m`; a
-member is marked done when its stack's push closes it.
+member is marked done when its stack's push closes it (a design stack's members close with the
+stack, D-43).
 
 Every evaluation outcome that changes, and every claim, action and transition, is a `watch_event`
 (`sr watch show`); acting watches also add a `watch_fired` or `watch_needs_attention` task event.

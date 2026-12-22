@@ -267,6 +267,10 @@ fn pushed_top(conn: &Connection, id: i64) -> Result<Option<String>> {
     let Some(stack) = crate::stack::of_carrier(conn, id)? else {
         return Ok(None);
     };
+    // A design stack closes only through `sr watch --once` and `sr stack show` (D-43).
+    if stack.is_design() {
+        return Ok(None);
+    }
     Ok(crate::push::stack_pushed(conn, &stack)?
         .ok()
         .map(|p| p.top().to_owned()))

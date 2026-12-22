@@ -451,13 +451,26 @@ fn stack_of(conn: &Connection, id: i64, kind: &str) -> Result<Option<String>> {
     }))
 }
 
-fn refuse_stacked(why: &str, spec_cond: Cond, source: i64) -> anyhow::Error {
+/// Whether `id` is the stack task or a member of a design stack.
+fn in_design_stack(conn: &Connection, id: i64) -> bool {
+    let carried = crate::stack::of_carrier(conn, id).ok().flatten();
+    let member = crate::stack::stack_of(conn, id).ok().flatten();
+    carried.or(member).is_some_and(|s| s.is_design())
+}
+
+fn refuse_stacked(why: &str, spec_cond: Cond, source: i64, design: bool) -> anyhow::Error {
     anyhow::anyhow!(
         "{why}. sr pushes a stack itself as one GitHub stack and closes it itself, so a {} watch \
          does not apply to it. Use `sr watch add --when done T-{source} --then notify` (or \
-         `--then start T-m`): a member is marked done when its stack's push closes it, and the \
-         stack task closes by its own done-when",
-        spec_cond.cli()
+         `--then start T-m`): {}",
+        spec_cond.cli(),
+        if design {
+            "a design stack's members and its task close together once all the work is on the \
+             trunk and no PR is open, at `sr watch --once` or `sr stack show`"
+        } else {
+            "a member is marked done when its stack's push closes it, and the stack task closes \
+             by its own done-when"
+        }
     )
 }
 
@@ -524,7 +537,12 @@ fn build_pin(conn: &Connection, ws: i64, spec: &Spec, lim: &Limits) -> Result<Pi
         Cond::Done => {}
         Cond::PrReady | Cond::Merged => {
             if let Some(why) = stack_of(conn, spec.source, &src.kind)? {
-                return Err(refuse_stacked(&why, spec.cond, spec.source));
+                return Err(refuse_stacked(
+                    &why,
+                    spec.cond,
+                    spec.source,
+                    in_design_stack(conn, spec.source),
+                ));
             }
             if matches!(src.kind.as_str(), "doc" | "stack" | "check") {
                 bail!(
@@ -712,7 +730,12 @@ fn rebase_pin(
         bail!("T-{t} is in another workspace");
     }
     if let Some(why) = stack_of(conn, t, &tf.kind)? {
-        return Err(refuse_stacked(&why, spec.cond, spec.source));
+        return Err(refuse_stacked(
+            &why,
+            spec.cond,
+            spec.source,
+            in_design_stack(conn, t),
+        ));
     }
     if matches!(tf.kind.as_str(), "doc" | "stack" | "check") {
         bail!("T-{t} is a {} task; there is nothing to rebase", tf.kind);
@@ -2200,6 +2223,7 @@ pub fn once(ctx: &mut Ctx, workspace: Option<&str>) -> Result<()> {
             Step::Idle => {}
         }
     }
+    attention += close_landed_stacks(ctx, ws);
     let synced = crate::basesync::run(ctx, ws, &lim);
     if let Err(e) = &synced {
         errln!("sr: warning: base sync failed: {e:#}");
@@ -2217,6 +2241,50 @@ pub fn once(ctx: &mut Ctx, workspace: Option<&str>) -> Result<()> {
         bail!("{attention} watch(es) need attention; `sr watch list`");
     }
     Ok(())
+}
+
+/// Closes each open pushed design stack whose work has landed and whose PRs are closed (D-43).
+/// A PR closed without merging counts as needing attention; a failed GitHub read leaves the
+/// stack open.
+fn close_landed_stacks(ctx: &mut Ctx, ws: Option<i64>) -> usize {
+    let stacks: Vec<(i64, String)> = ctx
+        .conn
+        .prepare(
+            "SELECT s.carrier_task_id, w.path FROM stack s JOIN workspace w ON w.id = s.workspace_id
+             WHERE s.kind = 'design' AND (?1 IS NULL OR s.workspace_id = ?1)
+               AND EXISTS (SELECT 1 FROM stack_push p WHERE p.stack_id = s.id
+                           AND p.pr_numbers IS NOT NULL)
+               AND NOT EXISTS (SELECT 1 FROM task_event e WHERE e.task_id = s.carrier_task_id
+                               AND e.kind IN ('done', 'canceled'))
+             ORDER BY s.id",
+        )
+        .and_then(|mut q| {
+            q.query_map(params![ws], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()
+        })
+        .unwrap_or_default();
+    let mut attention = 0;
+    for (id, path) in stacks {
+        let st = match crate::stack::of_carrier(&ctx.conn, id) {
+            Ok(Some(st)) => st,
+            _ => continue,
+        };
+        match crate::stack_cleanup::close_if_landed(ctx, Path::new(&path), &st) {
+            Ok(crate::stack_cleanup::Closing::NeedsUser(why)) => {
+                errln!("sr: stack {} needs you: {why}", st.name);
+                attention += 1;
+            }
+            Ok(crate::stack_cleanup::Closing::Waiting(why)) => {
+                errln!("sr: stack {} stays open: {why}", st.name)
+            }
+            Ok(_) => {}
+            Err(e) => errln!(
+                "sr: warning: could not check whether stack {} landed: {e:#}",
+                st.name
+            ),
+        }
+    }
+    attention
 }
 
 /// A watch left in `firing` past the action limit means the watcher died mid-action.

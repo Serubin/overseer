@@ -43,6 +43,9 @@ pub struct TaskRow {
     /// offline hint (D-27); `None` when it holds neither or has not been checked.
     pub cleanup_eligible: Option<bool>,
     pub cleanup_hint: Option<String>,
+    /// What `sr task list` can say about an open pushed design stack's task without GitHub.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stack_note: Option<String>,
     /// The stack the task belongs to, or that it carries; `None` for a task outside every stack.
     pub stack: Option<StackRef>,
     /// Watches that read or act on the task: live ones, and those fired in the last 24 hours.
@@ -211,6 +214,7 @@ pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow
                     closed_event_id,
                     cleanup_eligible: None,
                     cleanup_hint: None,
+                    stack_note: None,
                     stack: stack_ref(conn, id)?,
                     watches: watches.remove(&id).unwrap_or_default(),
                     plan_approval: approval,

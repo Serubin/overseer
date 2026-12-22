@@ -15,7 +15,9 @@ use serde_json::Value;
 
 use crate::app::Ctx;
 use crate::assemble::{self, Complete, LayerRow};
-use crate::done::{DoneWhen, Gate, PushedLayer, StackPushed, gh_bin, gh_hosts, origin_gh_repo};
+use crate::done::{
+    ApiPr, DoneWhen, Gate, PushedLayer, StackPushed, gh_bin, gh_hosts, origin_gh_repo,
+};
 use crate::pipeline::{self, Stage};
 use crate::stack::{self, Stack};
 use crate::status::{self, Status};
@@ -208,7 +210,7 @@ pub fn build_plan(input: &PlanInput) -> Result<Plan> {
     let n = input.layers.len();
     let mut layers = Vec::new();
     for l in &input.layers {
-        let (title, body) = if input.kind == Kind::First {
+        let (title, body) = if l.previous.is_none() {
             let (t, b) = pr_text(&l.message, l.position, n, &input.stack);
             if let Err(why) = check_text(&t, &b) {
                 bail!(
@@ -371,9 +373,10 @@ pub enum Case {
     /// Origin already has the approved shas: the git push is skipped.
     Rerun,
     First,
-    /// `changes`: `(branch, new sha, previously pushed sha)` for the layers that moved.
+    /// `changes`: `(branch, new sha, lease)` for the layers that moved; a layer on a branch
+    /// origin does not have yet has no lease and is created.
     Update {
-        changes: Vec<(String, String, String)>,
+        changes: Vec<(String, String, Option<String>)>,
     },
 }
 
@@ -462,9 +465,78 @@ pub fn classify(
     let changes = layers
         .iter()
         .filter(|(b, s)| prev.shas.get(b) != Some(s))
-        .map(|(b, s)| (b.clone(), s.clone(), prev.shas[b].clone()))
+        .map(|(b, s)| (b.clone(), s.clone(), Some(prev.shas[b].clone())))
         .collect();
     Ok(Case::Update { changes })
+}
+
+/// [`classify`] for a design stack after its first push (D-43). `layers` are the open layers,
+/// `prev` the latest pushed sha of every branch an earlier push recorded, `merged` the branches
+/// whose PR is recorded merged and `accepted` the origin heads that are GitHub's rebase of the
+/// recorded commit. Origin may hold a merged layer's branch at any sha, or not at all.
+pub fn classify_design(
+    remote: &BTreeMap<String, String>,
+    layers: &[(String, String)],
+    approved: bool,
+    prev: &BTreeMap<String, String>,
+    merged: &BTreeSet<String>,
+    accepted: &BTreeMap<String, String>,
+) -> std::result::Result<Case, Vec<String>> {
+    let want: Vec<(&str, &str)> = layers
+        .iter()
+        .map(|(b, s)| (b.as_str(), s.as_str()))
+        .collect();
+    if approved && mismatch_lines(&want, remote).is_empty() {
+        return Ok(Case::Rerun);
+    }
+    let mut lines = Vec::new();
+    let mut changes = Vec::new();
+    let mut new_below = false;
+    for (b, sha) in layers {
+        match (remote.get(b), prev.get(b)) {
+            (Some(h), Some(rec)) if h == rec || accepted.get(b) == Some(h) => {
+                if new_below {
+                    lines.push(format!("{b}: an existing layer cannot sit above a new one"));
+                }
+                if h != sha {
+                    changes.push((b.clone(), sha.clone(), Some(h.clone())));
+                }
+            }
+            (Some(h), Some(rec)) => lines.push(format!(
+                "{b}: expected {rec}, origin has {h}, which is not GitHub's rebase of it"
+            )),
+            (None, Some(rec)) => lines.push(format!(
+                "{b}: expected {rec}, origin has absent; an open layer's branch is gone"
+            )),
+            (Some(h), None) => lines.push(format!(
+                "{b}: origin already has it at {h}; someone else owns the name, or it is a \
+                 partial state sr did not create"
+            )),
+            (None, None) => {
+                new_below = true;
+                changes.push((b.clone(), sha.clone(), None));
+            }
+        }
+    }
+    let ours: BTreeSet<&str> = layers.iter().map(|(b, _)| b.as_str()).collect();
+    for (b, h) in remote {
+        if !ours.contains(b.as_str()) && !prev.contains_key(b) {
+            lines.push(format!("{b}: expected absent, origin has {h}"));
+        }
+    }
+    for b in prev.keys() {
+        if !ours.contains(b.as_str()) && !merged.contains(b) {
+            lines.push(format!(
+                "{b}: an earlier push made it, it is not in this assembly and its PR is not \
+                 recorded merged"
+            ));
+        }
+    }
+    if lines.is_empty() {
+        Ok(Case::Update { changes })
+    } else {
+        Err(lines)
+    }
 }
 
 /// The `git push` arguments for `changes` `(branch, new sha, lease)`: a create-only lease when
@@ -552,7 +624,7 @@ pub struct PushRow {
 }
 
 impl PushRow {
-    fn complete(&self) -> bool {
+    pub(crate) fn complete(&self) -> bool {
         self.pushed_at.is_some() && self.prs.is_some() && self.gh_stack.is_some()
     }
 }
@@ -662,7 +734,10 @@ pub(crate) fn member_gate(
         .and_then(|s| s.get(&layer.branch))
         .cloned()
         .unwrap_or_else(|| layer.sha.clone());
-    Ok(Some(Gate::stacked_member(repo, layer, &pushed, deadline)))
+    let landed_on = m.stack.is_design().then_some(m.stack.trunk.as_str());
+    Ok(Some(Gate::stacked_member(
+        repo, layer, &pushed, landed_on, deadline,
+    )))
 }
 
 /// What a stack task's gate is built from: the stack's pushed layers, or why it has none.
@@ -681,12 +756,23 @@ pub(crate) fn stack_pushed(
     stack: &Stack,
 ) -> Result<std::result::Result<StackPushed, String>> {
     let never = || format!("stack {} was never pushed", stack.name);
-    let Some(complete) =
-        assemble::latest_complete(conn, stack.id)?.filter(|c| !c.layers.is_empty())
+    let rows = push_rows(conn, stack.id)?;
+    // A design stack changes after its push: what it pushed is its latest complete push, not
+    // an assembly nobody has pushed yet.
+    let latest = if stack.is_design() {
+        match rows.iter().rev().find(|r| r.complete()) {
+            Some(r) => assemble::complete_n(conn, stack.id, r.assembly)?,
+            None => None,
+        }
+    } else {
+        None
+    };
+    let Some(complete) = latest
+        .or(assemble::latest_complete(conn, stack.id)?)
+        .filter(|c| !c.layers.is_empty())
     else {
         return Ok(Err(never()));
     };
-    let rows = push_rows(conn, stack.id)?;
     let Some(row) = rows
         .iter()
         .rev()
@@ -771,6 +857,304 @@ pub(crate) fn stack_gate(
     )))))
 }
 
+// ---- a pushed design stack after its push ------------------------------------------------------
+
+/// The latest pushed sha and PR of every layer branch the stack's complete pushes recorded.
+fn recorded_by_branch(
+    conn: &Connection,
+    stack: &Stack,
+    rows: &[PushRow],
+) -> Result<BTreeMap<String, Previous>> {
+    let mut out = BTreeMap::new();
+    for r in rows.iter().filter(|r| r.complete()) {
+        let layers = assemble::layers_of(conn, stack.id, r.assembly)?;
+        let prs = r.prs.clone().unwrap_or_default();
+        if prs.len() != layers.len() {
+            bail!(
+                "the push of assembly {} recorded {} PR(s) for {} layer(s)",
+                r.assembly,
+                prs.len(),
+                layers.len()
+            );
+        }
+        for (l, pr) in layers.iter().zip(prs) {
+            let sha = r
+                .shas
+                .as_ref()
+                .and_then(|s| s.get(&l.branch))
+                .cloned()
+                .unwrap_or_else(|| l.sha.clone());
+            out.insert(l.branch.clone(), Previous { sha, pr });
+        }
+    }
+    Ok(out)
+}
+
+/// The latest pushed sha of every layer branch the stack's complete pushes recorded.
+pub(crate) fn recorded_shas(conn: &Connection, st: &Stack) -> Result<BTreeMap<String, String>> {
+    let rows = push_rows(conn, st.id)?;
+    Ok(recorded_by_branch(conn, st, &rows)?
+        .into_iter()
+        .map(|(b, p)| (b, p.sha))
+        .collect())
+}
+
+/// The PR of every task a complete push opened one for; a later push wins.
+pub(crate) fn recorded_prs_by_task(conn: &Connection, st: &Stack) -> Result<BTreeMap<i64, i64>> {
+    let mut out = BTreeMap::new();
+    for r in push_rows(conn, st.id)?.iter().filter(|r| r.complete()) {
+        let layers = assemble::layers_of(conn, st.id, r.assembly)?;
+        for (l, pr) in layers.iter().zip(r.prs.clone().unwrap_or_default()) {
+            out.insert(l.task, pr);
+        }
+    }
+    Ok(out)
+}
+
+/// What reading a pushed design stack's PRs on GitHub found.
+pub(crate) struct Sync {
+    /// GitHub's list for the stack, bottom first.
+    pub prs: Vec<ApiPr>,
+    /// `(task, PR)` whose merge this read recorded.
+    pub recorded: Vec<(i64, i64)>,
+    /// Why nothing may be assembled or pushed.
+    pub stops: Vec<String>,
+    /// PRs closed without merging, which need the user.
+    pub closed_unmerged: Vec<i64>,
+}
+
+/// Reads the PRs of the latest complete push of design stack `st` with one Stacks API call and
+/// records each merge GitHub reports whose work is on the fetched trunk (D-43). `None` for any
+/// other stack, or before a push completed. A failed read is an error: nothing may go on without
+/// knowing what merged.
+pub(crate) fn sync_merged(conn: &Connection, repo: &Path, st: &Stack) -> Result<Option<Sync>> {
+    if !st.is_design() {
+        return Ok(None);
+    }
+    let rows = push_rows(conn, st.id)?;
+    let Some(last) = rows.iter().rev().find(|r| r.complete()) else {
+        return Ok(None);
+    };
+    let gh_stack = last.gh_stack.unwrap_or_default();
+    let by_branch = recorded_by_branch(conn, st, &rows)?;
+    let mut task_of: BTreeMap<i64, (i64, String, String)> = BTreeMap::new();
+    for r in rows.iter().filter(|r| r.complete()) {
+        let layers = assemble::layers_of(conn, st.id, r.assembly)?;
+        for (l, pr) in layers.iter().zip(r.prs.clone().unwrap_or_default()) {
+            if let Some(p) = by_branch.get(&l.branch) {
+                task_of.insert(pr, (l.task, l.branch.clone(), p.sha.clone()));
+            }
+        }
+    }
+    let repo_s = origin_gh_repo(repo, Some(Instant::now() + Duration::from_secs(30)))
+        .context("resolving origin for gh")?;
+    let gh = GhRepo::parse(&repo_s)?;
+    let prs = match crate::done::read_stack_api(repo, &gh, gh_stack, None) {
+        Ok(p) => p,
+        Err(crate::done::StackApiError::Gone(w)) => bail!(
+            "GitHub stack #{gh_stack} is gone ({w}), so sr cannot tell which PRs merged; nothing \
+             was changed"
+        ),
+        Err(crate::done::StackApiError::Failed(w)) => bail!(
+            "could not read GitHub stack #{gh_stack}: {w}; sr cannot tell which PRs merged, so \
+             nothing was changed. Rerun when GitHub answers"
+        ),
+    };
+    let mut out = Sync {
+        prs,
+        recorded: Vec::new(),
+        stops: Vec::new(),
+        closed_unmerged: Vec::new(),
+    };
+    let has_origin = flow::load_task(conn, st.carrier)?.remote.is_some();
+    let mut trunk_fetched = false;
+    for (pr, (task, branch, sha)) in &task_of {
+        if stack::merged_pr(conn, st.id, *task)?.is_some() {
+            continue;
+        }
+        let Some(p) = out.prs.iter().find(|p| p.number == *pr).cloned() else {
+            out.stops.push(format!(
+                "PR #{pr} of {branch} is not in GitHub stack #{gh_stack}"
+            ));
+            continue;
+        };
+        if p.head_ref != *branch {
+            out.stops.push(format!(
+                "PR #{pr} is from {}, not {branch}",
+                assemble::escape(&p.head_ref)
+            ));
+            continue;
+        }
+        if p.open {
+            continue;
+        }
+        if !p.merged {
+            out.closed_unmerged.push(*pr);
+            out.stops.push(format!(
+                "PR #{pr} ({branch}) was closed without merging; that needs the user, and sr \
+                 never reopens or closes a PR"
+            ));
+            continue;
+        }
+        if p.base_ref != st.trunk {
+            out.stops.push(format!(
+                "PR #{pr} ({branch}) merged into {}, not the trunk {}, so its work is not on \
+                 the trunk",
+                assemble::escape(&p.base_ref),
+                st.trunk
+            ));
+            continue;
+        }
+        if !trunk_fetched {
+            assemble::trunk_commit(repo, st, has_origin)?;
+            trunk_fetched = true;
+        }
+        let tracking = format!("refs/remotes/origin/{}", st.trunk);
+        match crate::cleanup::unlanded(repo, &tracking, sha)? {
+            Some(why) => out.stops.push(format!(
+                "PR #{pr} ({branch}) is merged on GitHub, but its work ({}) is not on \
+                 origin/{}: {why}",
+                assemble::short(sha),
+                st.trunk
+            )),
+            None => {
+                conn.execute(
+                    "INSERT INTO stack_merged(stack_id, task_id, pr_number, head_sha)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        st.id,
+                        task,
+                        pr,
+                        if p.head_sha.len() >= 7 {
+                            &p.head_sha
+                        } else {
+                            sha
+                        }
+                    ],
+                )?;
+                store::add_event(
+                    conn,
+                    st.carrier,
+                    None,
+                    "stack_merged",
+                    "sr",
+                    Some(&format!(
+                        "T-{task}: PR #{pr} merged, its work is on origin/{}",
+                        st.trunk
+                    )),
+                    None,
+                )?;
+                out.recorded.push((*task, *pr));
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Whether `head` is GitHub's rebase of the recorded commit `recorded`: one parent `P` that is
+/// the trunk, an ancestor of it or `below` (the accepted head of the open layer under it), the
+/// recorded change applied onto `P` by a clean `merge-tree` giving exactly `head`'s tree, and
+/// `recorded`'s message, author name and author email. The tree test is exact, with no
+/// whitespace or other normalisation.
+fn is_rebase_of(
+    s: &cleanup::Scratch,
+    head: &str,
+    recorded: &str,
+    trunk: &str,
+    below: Option<&str>,
+) -> Result<bool> {
+    let parents = |c: &str| -> Result<Vec<String>> {
+        let (_, out) = s.git(
+            &["rev-list", "--parents", "-n", "1", "--end-of-options", c],
+            &[0],
+        )?;
+        Ok(out.split_whitespace().skip(1).map(str::to_owned).collect())
+    };
+    let (hp, rp) = (parents(head)?, parents(recorded)?);
+    let ([p], [rbase]) = (hp.as_slice(), rp.as_slice()) else {
+        return Ok(false);
+    };
+    let on_trunk = p == trunk || assemble::is_ancestor_in(s, p, trunk)?;
+    if !on_trunk && below != Some(p.as_str()) {
+        return Ok(false);
+    }
+    let Some(tree) = s.merge_tree(p, recorded, Some(rbase))? else {
+        return Ok(false);
+    };
+    let (_, head_tree) = s.git(&["rev-parse", &format!("{head}^{{tree}}")], &[0])?;
+    if tree != head_tree {
+        return Ok(false);
+    }
+    let (a, b) = (
+        assemble::commit_info(s, head)?,
+        assemble::commit_info(s, recorded)?,
+    );
+    Ok(a.message == b.message && a.name == b.name && a.email == b.email)
+}
+
+/// The origin heads of open layers that differ from the recorded sha and are GitHub's rebase of
+/// it (see [`is_rebase_of`]), by branch. Anything else is left for `classify_design` to stop on.
+fn accepted_heads(
+    repo: &Path,
+    st: &Stack,
+    layers: &[(String, String)],
+    remote: &BTreeMap<String, String>,
+    prev: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    let moved: Vec<&(String, String)> = layers
+        .iter()
+        .filter(|(b, _)| match (remote.get(b), prev.get(b)) {
+            (Some(h), Some(rec)) => h != rec,
+            _ => false,
+        })
+        .collect();
+    if moved.is_empty() {
+        return Ok(out);
+    }
+    let trunk = assemble::trunk_commit(repo, st, true)?;
+    let scratch = cleanup::Scratch::new(repo)?;
+    let mut below: Option<String> = None;
+    for (b, _) in layers {
+        let head = remote.get(b).cloned();
+        if let (Some(h), Some(rec)) = (&head, prev.get(b))
+            && h != rec
+        {
+            fetch_head(repo, st, b, h)?;
+            if is_rebase_of(&scratch, h, rec, &trunk, below.as_deref())? {
+                out.insert(b.clone(), h.clone());
+            }
+        }
+        below = head;
+    }
+    Ok(out)
+}
+
+/// Brings origin's `branch`, which must be at `head`, into the local object store through a
+/// temporary ref.
+fn fetch_head(repo: &Path, st: &Stack, branch: &str, head: &str) -> Result<()> {
+    let tmp = format!("refs/sr/tmp/s{}/check", st.id);
+    let spec = format!("+refs/heads/{branch}:{tmp}");
+    let (ok, _, err) = git::fetch_by(
+        repo,
+        &["fetch", "--quiet", "--no-tags", "origin", &spec],
+        &[&tmp],
+        Some(Instant::now() + Duration::from_secs(READ_SECS)),
+    )?;
+    let at = assemble::ref_value(repo, &tmp)?;
+    let _ = assemble::git_no_hooks(repo, &["update-ref", "-d", &tmp], "");
+    if !ok {
+        bail!(
+            "could not fetch origin's {branch} to check it: {}",
+            assemble::escape(&err)
+        );
+    }
+    if at.as_deref() != Some(head) {
+        bail!("origin's {branch} moved while sr was checking it; rerun");
+    }
+    Ok(())
+}
+
 // ---- reading local state ----------------------------------------------------------------------
 
 /// The message of commit `sha`, read without replace refs.
@@ -802,8 +1186,8 @@ struct Loaded {
     stage: Option<Stage>,
 }
 
-/// A design stack's push closes its members and a pushed stack cannot be assembled again yet,
-/// so it waits for every task to join and for a second layer.
+/// A design stack's first push waits for every task to join and for a second layer; later
+/// pushes carry what has joined.
 fn refuse_incomplete_design(conn: &Connection, st: &Stack, complete: &Complete) -> Result<()> {
     if !st.is_design() || stack::is_pushed(conn, st.id)? {
         return Ok(());
@@ -815,8 +1199,7 @@ fn refuse_incomplete_design(conn: &Connection, st: &Stack, complete: &Complete) 
     if !unjoined.is_empty() {
         bail!(
             "stack {} is not complete, so it is not pushed: {}. `sr task advance T-{}` takes \
-             them in as they finish; a push closes the members and a pushed stack cannot be \
-             assembled again yet",
+             them in as they finish; the first push waits for every task",
             st.name,
             unjoined
                 .iter()
@@ -863,6 +1246,19 @@ fn load(ctx: &mut Ctx, w: &stack::Where, st: &Stack, strict: bool) -> Result<Loa
         );
     };
     refuse_incomplete_design(&ctx.conn, st, &complete)?;
+    if st.is_design() {
+        for l in &complete.layers {
+            if let Some((pr, _)) = stack::merged_pr(&ctx.conn, st.id, l.task)? {
+                bail!(
+                    "T-{}'s PR #{pr} is merged, so assembly {} is out of date; run `sr stack \
+                     assemble {}`, which leaves it out",
+                    l.task,
+                    complete.n,
+                    st.name
+                );
+            }
+        }
+    }
     if git::origin_url(&w.repo).is_none() {
         bail!(
             "the repo has no origin remote; `sr stack push` pushes the layers to origin and opens \
@@ -879,6 +1275,12 @@ fn load(ctx: &mut Ctx, w: &stack::Where, st: &Stack, strict: bool) -> Result<Loa
         .find(|r| r.assembly < complete.n && r.pushed_at.is_some());
     let kind = before.map_or(Kind::First, |r| Kind::Update { from: r.assembly });
     let n = complete.layers.len();
+    // A design stack finds a layer's earlier PR by its branch, since merged layers leave it.
+    let by_branch = if st.is_design() && before.is_some() {
+        recorded_by_branch(&ctx.conn, st, &rows)?
+    } else {
+        BTreeMap::new()
+    };
     let mut layers = Vec::new();
     for (i, l) in complete.layers.iter().enumerate() {
         let base = if i == 0 {
@@ -888,6 +1290,7 @@ fn load(ctx: &mut Ctx, w: &stack::Where, st: &Stack, strict: bool) -> Result<Loa
         };
         let previous = match before {
             None => None,
+            Some(_) if st.is_design() => by_branch.get(&l.branch).cloned(),
             Some(r) => {
                 let sha = r.shas.as_ref().and_then(|s| s.get(&l.branch)).cloned();
                 let pr = r.prs.as_ref().and_then(|p| p.get(i)).copied();
@@ -904,7 +1307,7 @@ fn load(ctx: &mut Ctx, w: &stack::Where, st: &Stack, strict: bool) -> Result<Loa
                 }
             }
         };
-        let message = if kind == Kind::First {
+        let message = if previous.is_none() {
             commit_message(&w.repo, &l.sha)?
         } else {
             String::new()
@@ -1172,10 +1575,54 @@ fn link(dir: &Path, repo: &GhRepo, trunk: &str, urls: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Each open PR of the plan must target the plan's base, from its own branch; GitHub not
+/// retargeting the lowest open PR after a merge shows up here. sr never edits a PR.
+fn check_bases(prs: &[ApiPr], layers: &[PlanLayer], trunk: &str) -> Result<()> {
+    let mut problems = Vec::new();
+    for l in layers {
+        let Some(p) = &l.previous else { continue };
+        let Some(api) = prs.iter().find(|a| a.number == p.pr) else {
+            problems.push(format!("PR #{} is not in GitHub's stack", p.pr));
+            continue;
+        };
+        if api.base_ref != l.base {
+            problems.push(format!(
+                "PR #{} ({}) targets {}, and the plan expects {}{}",
+                p.pr,
+                l.branch,
+                assemble::escape(&api.base_ref),
+                l.base,
+                if l.base == trunk {
+                    " (GitHub has not retargeted it after the merge below)"
+                } else {
+                    ""
+                }
+            ));
+        }
+    }
+    if problems.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "a PR does not target what the plan expects, so nothing was pushed:\n  - {}\nsr never \
+         edits a PR: retarget it on GitHub, then rerun with the same --sha",
+        problems.join("\n  - ")
+    )
+}
+
 /// Checks through the API that the PRs form one stack in order at the expected bases and heads;
 /// returns the GitHub stack number.
-fn verify(dir: &Path, repo: &GhRepo, layers: &[PlanLayer], prs: &[i64]) -> Result<i64> {
+fn verify(
+    dir: &Path,
+    repo: &GhRepo,
+    layers: &[PlanLayer],
+    prs: &[i64],
+    merged_below: bool,
+    previous_stack: Option<i64>,
+) -> Result<i64> {
     let n = layers.len() as i64;
+    // A design stack's merged PRs stay below its open ones; one open PR is not in a stack.
+    let alone = merged_below && n == 1;
     let mut problems = Vec::new();
     let mut numbers = BTreeSet::new();
     for (l, pr) in layers.iter().zip(prs) {
@@ -1190,16 +1637,33 @@ fn verify(dir: &Path, repo: &GhRepo, layers: &[PlanLayer], prs: &[i64]) -> Resul
         let base = v.pointer("/base/ref").and_then(Value::as_str).unwrap_or("");
         let head = v.pointer("/head/sha").and_then(Value::as_str).unwrap_or("");
         let mut bad = Vec::new();
-        if num.is_none() {
-            bad.push("it is not in a stack".to_owned());
-        }
-        if pos != Some(l.position) || size != Some(n) {
-            bad.push(format!(
-                "stack position {}/{} instead of {}/{n}",
-                pos.map_or("?".to_owned(), |p| p.to_string()),
-                size.map_or("?".to_owned(), |p| p.to_string()),
-                l.position
-            ));
+        if !alone {
+            if num.is_none() {
+                bad.push("it is not in a stack".to_owned());
+            }
+            let want = if merged_below {
+                size.filter(|sz| *sz >= n).map(|sz| sz - n + l.position)
+            } else {
+                Some(l.position)
+            };
+            let size_ok = if merged_below {
+                size.is_some_and(|sz| sz >= n)
+            } else {
+                size == Some(n)
+            };
+            if pos != want || !size_ok {
+                bad.push(format!(
+                    "stack position {}/{} instead of {}/{}",
+                    pos.map_or("?".to_owned(), |p| p.to_string()),
+                    size.map_or("?".to_owned(), |p| p.to_string()),
+                    want.unwrap_or(l.position),
+                    if merged_below {
+                        size.unwrap_or(n).to_string()
+                    } else {
+                        n.to_string()
+                    }
+                ));
+            }
         }
         if base != l.base {
             bad.push(format!(
@@ -1229,6 +1693,15 @@ fn verify(dir: &Path, repo: &GhRepo, layers: &[PlanLayer], prs: &[i64]) -> Resul
     if numbers.len() > 1 {
         problems.push(format!("the PRs report different stacks: {numbers:?}"));
     }
+    // One open PR left: GitHub keeps it in the stack above its merged PRs; if it reports none,
+    // the stack the earlier push recorded is the one to read later.
+    if alone && problems.is_empty() {
+        return numbers
+            .into_iter()
+            .next()
+            .or(previous_stack)
+            .context("GitHub reported no stack number and no earlier push recorded one");
+    }
     if !problems.is_empty() {
         bail!(
             "GitHub does not show the PRs as one stack as planned (nothing was undone):\n  - {}\n\
@@ -1240,6 +1713,36 @@ fn verify(dir: &Path, repo: &GhRepo, layers: &[PlanLayer], prs: &[i64]) -> Resul
         .into_iter()
         .next()
         .context("GitHub reported no stack number")
+}
+
+/// Every PR GitHub lists in the stack besides the pushed ones must be one of the stack's own PRs
+/// recorded merged: nothing of anyone else's sits below.
+fn check_below(
+    dir: &Path,
+    repo: &GhRepo,
+    number: i64,
+    pushed: &[i64],
+    merged: &[i64],
+) -> Result<()> {
+    let listed = match crate::done::read_stack_api(dir, repo, number, None) {
+        Ok(p) => p,
+        Err(crate::done::StackApiError::Gone(w) | crate::done::StackApiError::Failed(w)) => {
+            bail!("could not read GitHub stack #{number} to check what is below the PRs: {w}")
+        }
+    };
+    let strangers: Vec<String> = listed
+        .iter()
+        .filter(|p| !pushed.contains(&p.number) && !merged.contains(&p.number))
+        .map(|p| format!("#{}", p.number))
+        .collect();
+    if strangers.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "GitHub stack #{number} holds {} besides the PRs sr pushed and the ones recorded merged \
+         (nothing was undone); sr did not record this push",
+        strangers.join(", ")
+    )
 }
 
 // ---- the command ------------------------------------------------------------------------------
@@ -1390,8 +1893,9 @@ pub fn push_cmd(
         return Ok(());
     }
 
-    // The first push of a stack that completes a design waits for that design's check (D-37).
-    let holds = if plan.kind == Kind::First && approved.is_none() {
+    // A push of a stack that completes a design waits for that design's check (D-37): the
+    // first one, and every later one of a design stack, whose PRs are ready.
+    let holds = if (plan.kind == Kind::First || st.is_design()) && approved.is_none() {
         crate::check::push_holds(&ctx.conn, st.id)?
     } else {
         Vec::new()
@@ -1488,19 +1992,86 @@ pub fn push_cmd(
         .find(|r| r.assembly < n && r.pushed_at.is_some());
     let recorded = before.and_then(|r| r.shas.clone().map(|shas| Recorded { shas }));
     let pushed_before = l.rows.iter().any(|r| r.pushed_at.is_some());
-    let case = match classify(
-        &remote,
-        &layers,
-        approved.is_some(),
-        pushed_before,
-        recorded.as_ref(),
-    ) {
-        Ok(c) => c,
-        Err(lines) => bail!(
-            "origin is not in the state this push expects; nothing was written:\n  - {}",
-            lines.join("\n  - ")
-        ),
+    // A design stack after its first push: GitHub says what merged and what each PR targets
+    // before anything is compared with origin or sent.
+    let sync = if plan.kind == Kind::First {
+        None
+    } else {
+        sync_merged(&ctx.conn, &w.repo, &st)?
     };
+    if let Some(sync) = &sync {
+        if !sync.stops.is_empty() {
+            bail!(
+                "stack {name} was not pushed; nothing was sent:\n  - {}",
+                sync.stops.join("\n  - ")
+            );
+        }
+        if !sync.recorded.is_empty() {
+            bail!(
+                "{} merged on GitHub, so assembly {n} is out of date; run `sr stack assemble \
+                 {name}`, which leaves {} out. Nothing was pushed",
+                sync.recorded
+                    .iter()
+                    .map(|(t, pr)| format!("T-{t} (PR #{pr})"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                if sync.recorded.len() == 1 {
+                    "it"
+                } else {
+                    "them"
+                }
+            );
+        }
+    }
+    let case = if st.is_design() && plan.kind != Kind::First {
+        let by_branch = recorded_by_branch(&ctx.conn, &st, &l.rows)?;
+        let prev: BTreeMap<String, String> = by_branch
+            .iter()
+            .map(|(b, p)| (b.clone(), p.sha.clone()))
+            .collect();
+        let merged_branches: BTreeSet<String> = stack::merged_tasks(&ctx.conn, st.id)?
+            .into_iter()
+            .flat_map(|t| {
+                by_branch
+                    .keys()
+                    .filter(move |b| b.ends_with(&format!("-t-{t}")))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let accepted = accepted_heads(&w.repo, &st, &layers, &remote, &prev)?;
+        match classify_design(
+            &remote,
+            &layers,
+            approved.is_some(),
+            &prev,
+            &merged_branches,
+            &accepted,
+        ) {
+            Ok(c) => c,
+            Err(lines) => bail!(
+                "origin is not in the state this push expects; nothing was written:\n  - {}",
+                lines.join("\n  - ")
+            ),
+        }
+    } else {
+        match classify(
+            &remote,
+            &layers,
+            approved.is_some(),
+            pushed_before,
+            recorded.as_ref(),
+        ) {
+            Ok(c) => c,
+            Err(lines) => bail!(
+                "origin is not in the state this push expects; nothing was written:\n  - {}",
+                lines.join("\n  - ")
+            ),
+        }
+    };
+    if let Some(sync) = &sync {
+        check_bases(&sync.prs, &plan.layers, &st.trunk)?;
+    }
 
     if let Some(words) = words {
         crate::check::record_override(&ctx.conn, st.carrier, &holds, words)?;
@@ -1559,12 +2130,7 @@ pub fn push_cmd(
                 format!("created {} branch(es)", layers.len()),
             ),
             Case::Update { changes } => (
-                push_args(
-                    &changes
-                        .iter()
-                        .map(|(b, s, old)| (b.clone(), s.clone(), Some(old.clone())))
-                        .collect::<Vec<_>>(),
-                ),
+                push_args(changes),
                 format!("{} of {} branch(es) replaced", changes.len(), layers.len()),
             ),
         };
@@ -1578,7 +2144,7 @@ pub fn push_cmd(
             &w.repo,
             &row,
             &l.complete,
-            plan.kind == Kind::First,
+            plan.kind == Kind::First && !st.is_design(),
             &how,
         )?;
         for t in &kept {
@@ -1591,59 +2157,82 @@ pub fn push_cmd(
         crate::watch::on_done(ctx, &closed);
     }
 
-    // Steps 2 and 3: the PRs, bottom up, then the link (first push only).
-    let urls_and_numbers: Vec<i64> = match &plan.kind {
-        Kind::First => {
-            let mut numbers = Vec::new();
-            for layer in &plan.layers {
-                let existing = existing_prs(&w.repo, &l.repo, &layer.branch)?;
-                match choose_pr(&existing, layer).map_err(|e| anyhow!(e))? {
-                    PrAction::Reuse(p) => {
-                        outln!(
-                            "layer {}: reusing PR #{} ({})",
-                            layer.position,
-                            p.number,
-                            p.url
-                        );
-                        numbers.push(p.number);
-                    }
-                    PrAction::Create => {
-                        let num = create_pr(&w.repo, &l.repo, layer)?;
-                        store::add_event(
-                            &ctx.conn,
-                            st.carrier,
-                            None,
-                            "stack_pr_opened",
-                            "sr",
-                            Some(&format!(
-                                "layer {}: PR #{num} {}",
-                                layer.position,
-                                l.repo.pr_url(num)
-                            )),
-                            None,
-                        )?;
-                        outln!(
-                            "layer {}: opened PR #{num} ({})",
-                            layer.position,
-                            l.repo.pr_url(num)
-                        );
-                        numbers.push(num);
-                    }
-                }
-            }
-            let urls: Vec<String> = numbers.iter().map(|n| l.repo.pr_url(*n)).collect();
-            link(&w.repo, &l.repo, &plan.trunk, &urls)?;
-            numbers
+    // Steps 2 and 3: the PRs, bottom up (an existing layer keeps its own), then the link.
+    let mut numbers = Vec::new();
+    let mut opened = false;
+    for layer in &plan.layers {
+        if let Some(p) = &layer.previous {
+            numbers.push(p.pr);
+            continue;
         }
-        Kind::Update { .. } => plan
-            .layers
-            .iter()
-            .filter_map(|x| x.previous.as_ref().map(|p| p.pr))
-            .collect(),
-    };
+        let existing = existing_prs(&w.repo, &l.repo, &layer.branch)?;
+        match choose_pr(&existing, layer).map_err(|e| anyhow!(e))? {
+            PrAction::Reuse(p) => {
+                outln!(
+                    "layer {}: reusing PR #{} ({})",
+                    layer.position,
+                    p.number,
+                    p.url
+                );
+                numbers.push(p.number);
+            }
+            PrAction::Create => {
+                let num = create_pr(&w.repo, &l.repo, layer)?;
+                store::add_event(
+                    &ctx.conn,
+                    st.carrier,
+                    None,
+                    "stack_pr_opened",
+                    "sr",
+                    Some(&format!(
+                        "layer {}: PR #{num} {}",
+                        layer.position,
+                        l.repo.pr_url(num)
+                    )),
+                    None,
+                )?;
+                outln!(
+                    "layer {}: opened PR #{num} ({})",
+                    layer.position,
+                    l.repo.pr_url(num)
+                );
+                numbers.push(num);
+            }
+        }
+        opened = true;
+    }
+    // GitHub links two or more PRs; one left open is a plain PR.
+    if opened && numbers.len() > 1 {
+        let urls: Vec<String> = numbers.iter().map(|n| l.repo.pr_url(*n)).collect();
+        link(&w.repo, &l.repo, &plan.trunk, &urls)?;
+    }
+    let urls_and_numbers = numbers;
 
     // Step 4: GitHub's own answer.
-    let stack_number = verify(&w.repo, &l.repo, &plan.layers, &urls_and_numbers)?;
+    let later_push = st.is_design() && plan.kind != Kind::First;
+    let previous_stack = l
+        .rows
+        .iter()
+        .rev()
+        .find(|r| r.complete())
+        .and_then(|r| r.gh_stack);
+    let stack_number = verify(
+        &w.repo,
+        &l.repo,
+        &plan.layers,
+        &urls_and_numbers,
+        later_push,
+        previous_stack,
+    )?;
+    if later_push {
+        check_below(
+            &w.repo,
+            &l.repo,
+            stack_number,
+            &urls_and_numbers,
+            &stack::merged_prs(&ctx.conn, st.id)?,
+        )?;
+    }
 
     // Step 5: record.
     let tx = ctx
@@ -2019,8 +2608,8 @@ mod tests {
             classify(&at_old, &layers2(), false, true, Some(&prev)),
             Ok(Case::Update {
                 changes: vec![
-                    ("p/1".into(), "n1".into(), "o1".into()),
-                    ("p/2".into(), "n2".into(), "o2".into())
+                    ("p/1".into(), "n1".into(), Some("o1".into())),
+                    ("p/2".into(), "n2".into(), Some("o2".into()))
                 ]
             })
         );
@@ -2032,7 +2621,7 @@ mod tests {
         assert_eq!(
             classify(&at_old, &same2, false, true, Some(&prev)),
             Ok(Case::Update {
-                changes: vec![("p/1".into(), "n1".into(), "o1".into())]
+                changes: vec![("p/1".into(), "n1".into(), Some("o1".into()))]
             })
         );
         // Origin moved, a branch is missing, another branch exists, the layers differ.
@@ -2143,5 +2732,68 @@ mod tests {
                 "{what}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn classify_design_takes_new_branches_only_above_and_merged_ones_at_any_sha() {
+        let m = |v: &[(&str, &str)]| -> BTreeMap<String, String> {
+            v.iter().map(|(a, b)| ((*a).into(), (*b).into())).collect()
+        };
+        let layers = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter().map(|(a, b)| ((*a).into(), (*b).into())).collect()
+        };
+        let none = BTreeSet::new();
+        let prev = m(&[("a", "a1"), ("b", "b1")]);
+        // A merged layer's branch may be absent or anywhere; the open one is at its record.
+        let merged: BTreeSet<String> = ["a".to_owned()].into();
+        let ok = classify_design(
+            &m(&[("b", "b1")]),
+            &layers(&[("b", "b2"), ("c", "c1")]),
+            false,
+            &prev,
+            &merged,
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            ok,
+            Ok(Case::Update {
+                changes: vec![
+                    ("b".into(), "b2".into(), Some("b1".into())),
+                    ("c".into(), "c1".into(), None)
+                ]
+            })
+        );
+        // A new branch below an existing one, an unknown head and a vanished open branch stop.
+        for (remote, want) in [
+            (
+                m(&[("a", "a1"), ("b", "b1")]),
+                layers(&[("n", "n1"), ("a", "a1")]),
+            ),
+            (
+                m(&[("a", "a1"), ("b", "zz")]),
+                layers(&[("a", "a1"), ("b", "b1")]),
+            ),
+            (m(&[("a", "a1")]), layers(&[("a", "a1"), ("b", "b1")])),
+        ] {
+            assert!(
+                classify_design(&remote, &want, false, &prev, &none, &BTreeMap::new()).is_err(),
+                "{remote:?} {want:?}"
+            );
+        }
+        // An accepted rebase of an open layer's head becomes the lease.
+        let accepted = m(&[("b", "b9")]);
+        assert_eq!(
+            classify_design(
+                &m(&[("a", "a1"), ("b", "b9")]),
+                &layers(&[("a", "a1"), ("b", "b2")]),
+                false,
+                &prev,
+                &none,
+                &accepted
+            ),
+            Ok(Case::Update {
+                changes: vec![("b".into(), "b2".into(), Some("b9".into()))]
+            })
+        );
     }
 }

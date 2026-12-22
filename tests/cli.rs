@@ -17968,7 +17968,7 @@ if [ "$1" = api ]; then
     if [ -f "$S/no_stacks" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
     echo '[]'; exit 0 ;;
   */stacks/*)
-    if [ -f "$S/stack_gone" ] || [ ! -f "$S/stack" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
+    if [ "${ep##*/}" != 7 ] || [ -f "$S/stack_gone" ] || [ ! -f "$S/stack" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
     if [ -f "$S/stack_error" ]; then echo "gh: HTTP 500" >&2; exit 1; fi
     items=""
     for n in $(cat "$S/stack"); do
@@ -18063,6 +18063,7 @@ if [ "$1 $2" = "stack link" ]; then
   echo "GH_REPO=$GH_REPO" > "$S/link_env"
   if [ -f "$S/link_misorder" ]; then rev=""; for x in $nums; do rev="$x $rev"; done; nums=$rev; fi
   echo $nums > "$S/stack"
+  [ -f "$S/extra_below" ] && echo "$(cat "$S/extra_below") $nums" > "$S/stack"
   exit 0
 fi
 echo "fake gh: unexpected: $*" >&2; exit 2
@@ -29192,5 +29193,840 @@ fn design_stack_conflict_resolved_task_merges_a_lower_fix_by_hand() {
     assert_eq!(
         changed_between(&env, &layers[0].1, &layers[1].1),
         ["T-4.rs", "again.rs", "shared.rs"]
+    );
+}
+
+// ---- a design stack is fixed and updated after its push (T-327) ------------------------------
+
+const DS: &str = "design-t1";
+
+/// `(plan text, sha256)` of the design stack's push plan.
+fn design_plan(env: &Env) -> (String, String) {
+    let text = ok(&gh_sr(env, &["stack", "show", DS, "--push-plan"]));
+    let sha = text
+        .lines()
+        .find_map(|l| l.strip_prefix("sha256 "))
+        .unwrap()
+        .to_owned();
+    (text, sha)
+}
+
+/// Pushes the design stack under the plan as it is now, overriding the whole-design check.
+fn design_push(env: &Env) -> Output {
+    let (_, sha) = design_plan(env);
+    gh_sr(
+        env,
+        &[
+            "stack",
+            "push",
+            DS,
+            "--sha",
+            &sha[..12],
+            "--despite-design-check",
+            "USER-WORDS ship it",
+        ],
+    )
+}
+
+/// T-2 and T-4 joined, the gate passed, and the stack pushed as PRs #101 and #102.
+fn pushed_design(env: &Env) -> Pipe<'_> {
+    install_gh_stack(env);
+    // Every `sr` call of these tests sees the stateful gh: assembly reads the stack's PRs.
+    fs::copy(env.root.join("gh-stack"), env.root.join("gh")).unwrap();
+    design_with_tasks(env, &["1", "2"]);
+    give_gate(env);
+    let mut p = Pipe::new(env, "T-2");
+    built_and_checked(env, &mut p, "T-2", &[1]);
+    built_and_checked(env, &mut p, "T-4", &[2]);
+    run_design_gate(env, &mut p, "T-3", "1", PASS_ONE);
+    assert_eq!(stage_of(env, "T-3"), "ready");
+    ok(&design_push(env));
+    assert_eq!(stage_of(env, "T-3"), "pushed");
+    p
+}
+
+/// The branch and sha of every layer of the latest complete assembly, bottom first.
+fn layer_branches(env: &Env) -> Vec<(String, String)> {
+    db(env)
+        .prepare(
+            "SELECT branch, sha FROM stack_layer
+             WHERE stack_id = 1
+               AND assembly = (SELECT max(n) FROM stack_assembly
+                               WHERE stack_id = 1 AND state = 'complete')
+             ORDER BY position",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// Sends `task` back after the push and finishes its fix (`fix-<tag>.rs`), through its checks.
+fn fix_after_push(env: &Env, p: &mut Pipe, task: &str, tag: &str) {
+    fix_task(env, p, task, tag);
+}
+
+#[test]
+fn design_stack_send_back_after_push_squashes_the_fix_into_its_layer() {
+    let env = setup(true);
+    let mut p = pushed_design(&env);
+    let before = layer_branches(&env);
+    let layers_before = latest_layers(&env, 1);
+    fix_after_push(&env, &mut p, "T-2", "2b");
+    assert_eq!(stage_of(&env, "T-3"), "assembling");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    let after = layer_branches(&env);
+    let layers_after = latest_layers(&env, 1);
+    assert_eq!(after[0].0, before[0].0, "the branch name is kept");
+    assert_eq!(after[1].0, before[1].0);
+    assert_ne!(layers_after[0].1, layers_before[0].1);
+    assert!(layer_has(&env, &layers_after[0].1, "fix-2b.rs"));
+    // The fix is part of the layer's own commit: one commit above the trunk.
+    let trunk = git(&env.repo, &["rev-parse", "origin/main"]);
+    let count = git(
+        &env.repo,
+        &[
+            "rev-list",
+            "--count",
+            &format!("{trunk}..{}", layers_after[0].1),
+        ],
+    );
+    assert_eq!(count.trim(), "1");
+    assert_eq!(stage_of(&env, "T-3"), "ready");
+}
+
+/// The author, email and message of a commit.
+fn who_and_what(env: &Env, sha: &str) -> String {
+    git(&env.repo, &["log", "-1", "--format=%an|%ae|%B", sha])
+}
+
+/// A new task covering design item `item`, built and checked, joined to the design's stack.
+fn new_design_task(env: &Env, p: &mut Pipe, task: &str, item: &str) {
+    build_on(env, "T-1", item);
+    built_and_checked(env, p, task, &[item.parse().unwrap()]);
+}
+
+#[test]
+fn design_stack_fix_after_push_keeps_layers_above_and_their_authors() {
+    let env = setup(true);
+    let mut p = pushed_design(&env);
+    let before = latest_layers(&env, 1);
+    let (above_before, below_before) = (
+        who_and_what(&env, &before[1].1),
+        who_and_what(&env, &before[0].1),
+    );
+    fix_after_push(&env, &mut p, "T-2", "2b");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    let after = latest_layers(&env, 1);
+    assert_ne!(
+        after[1].1, before[1].1,
+        "the layer above is rebuilt on the new one"
+    );
+    assert_eq!(who_and_what(&env, &after[1].1), above_before);
+    assert_eq!(who_and_what(&env, &after[0].1), below_before);
+    assert_eq!(
+        changed_between(&env, &after[0].1, &after[1].1),
+        ["T-4.rs"],
+        "the layer above holds only its own change"
+    );
+    assert!(layer_has(&env, &after[1].1, "fix-2b.rs"));
+}
+
+#[test]
+fn design_stack_push_update_keeps_prs_and_adds_one_for_a_new_task() {
+    let env = setup(true);
+    let mut p = pushed_design(&env);
+    let before = layer_branches(&env);
+    let titles: Vec<String> = [101, 102]
+        .iter()
+        .map(|n| ghs(&env, &format!("pr_{n}.title")))
+        .collect();
+    new_design_task(&env, &mut p, "T-5", "3");
+    assert_eq!(stage_of(&env, "T-3"), "assembling");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    let (plan, sha) = design_plan(&env);
+    assert!(plan.contains("kind: update of assembly 1"), "{plan}");
+    assert!(
+        plan.contains("existing; title and body are not changed"),
+        "{plan}"
+    );
+    // The new top would sit under ready PRs and open another: the design check holds it.
+    let (writes, origin) = (gh_writes(&env), origin_layers(&env));
+    let e = refused(&gh_sr(&env, &["stack", "push", DS, "--sha", &sha[..12]]));
+    assert!(e.contains("completes design T-1"), "{e}");
+    assert_eq!(gh_writes(&env), writes);
+    assert_eq!(origin_layers(&env), origin);
+    let out = ok(&design_push(&env));
+    assert!(out.contains("opened PR #103"), "{out}");
+    let after = layer_branches(&env);
+    assert_eq!(
+        after[..2],
+        before[..],
+        "the first two layers keep branch and commit"
+    );
+    assert_eq!(after.len(), 3);
+    let creates: Vec<String> = gh_log(&env)
+        .lines()
+        .filter(|l| l.starts_with("gh pr create"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(creates.len(), 3, "{creates:?}");
+    assert_eq!(
+        ghs(&env, "stack").split_whitespace().collect::<Vec<_>>(),
+        ["101", "102", "103"]
+    );
+    let now: Vec<String> = [101, 102]
+        .iter()
+        .map(|n| ghs(&env, &format!("pr_{n}.title")))
+        .collect();
+    assert_eq!(now, titles, "an existing PR is never edited");
+    assert_eq!(ghs(&env, "pr_103.base"), after[1].0);
+    let rows = push_rows_db(&env);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].2.as_deref(), Some("[101,102,103]"));
+    assert_eq!(stage_of(&env, "T-3"), "pushed");
+}
+
+/// GitHub merges PR `n` whose layer commit is `sha` into the trunk: origin's and the local
+/// `main` take it, and the fake gh reports the PR merged.
+fn github_merges(env: &Env, n: i64, sha: &str) {
+    git(&env.repo, &["merge", "-q", "--ff-only", sha]);
+    git(&env.repo, &["push", "-q", "origin", "main"]);
+    fs::write(env.root.join("ghs").join(format!("pr_{n}.state")), "MERGED").unwrap();
+}
+
+fn ghs_write(env: &Env, file: &str, text: &str) {
+    fs::write(env.root.join("ghs").join(file), text).unwrap();
+}
+
+fn merged_rows(env: &Env) -> Vec<(i64, i64)> {
+    db(env)
+        .prepare("SELECT task_id, pr_number FROM stack_merged ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// Finishes a started gate with a pass.
+fn pass_started_gate(env: &Env, p: &mut Pipe, tag: &str) {
+    let v = last_dispatch(env);
+    p.wt = wt_named(env, "T-3");
+    p.live(&v, &format!("term_g{tag}"));
+    ok(&p.submit("validate", &v, PASS_ONE));
+    p.done(&v, "succeeded", false);
+}
+
+#[test]
+fn design_stack_push_after_fix_sends_nothing_before_the_gate_passes() {
+    let env = setup(true);
+    let mut p = pushed_design(&env);
+    fix_after_push(&env, &mut p, "T-2", "2b");
+    env.sr(&["task", "advance", "T-3"]);
+    assert_eq!(stage_of(&env, "T-3"), "gating");
+    let (writes, layers) = (gh_writes(&env), origin_layers(&env));
+    let (_, sha) = design_plan(&env);
+    let e = refused(&gh_sr(&env, &["stack", "push", DS, "--sha", &sha[..12]]));
+    assert!(
+        e.contains("not ready to push") && e.contains("gating"),
+        "{e}"
+    );
+    assert_eq!(gh_writes(&env), writes);
+    assert_eq!(origin_layers(&env), layers);
+    pass_started_gate(&env, &mut p, "2");
+    ok(&design_push(&env));
+    assert_ne!(origin_layers(&env), layers, "the pass lets the update go");
+    assert_eq!(
+        gh_writes(&env),
+        writes,
+        "no PR was created and nothing was linked again"
+    );
+}
+
+#[test]
+fn design_stack_push_after_fix_stops_on_an_unknown_head() {
+    let env = setup(true);
+    let mut p = pushed_design(&env);
+    let layers = layer_branches(&env);
+    fix_after_push(&env, &mut p, "T-2", "2b");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    // Someone pushes another commit to the first layer's branch.
+    let trunk = git(&env.repo, &["rev-parse", "main"]);
+    let tree = git(
+        &env.repo,
+        &["rev-parse", &format!("{}^{{tree}}", layers[0].1)],
+    );
+    let other = git(
+        &env.repo,
+        &["commit-tree", "-p", &trunk, "-m", "someone else", &tree],
+    );
+    git(
+        &env.repo,
+        &[
+            "push",
+            "-q",
+            "--force",
+            "origin",
+            &format!("{other}:refs/heads/{}", layers[0].0),
+        ],
+    );
+    let (writes, origin) = (gh_writes(&env), origin_layers(&env));
+    let e = refused(&design_push(&env));
+    assert!(
+        e.contains(&layers[0].0) && e.contains("not GitHub's rebase"),
+        "{e}"
+    );
+    assert_eq!(gh_writes(&env), writes);
+    assert_eq!(origin_layers(&env), origin);
+    assert_eq!(push_rows_db(&env).len(), 1, "no push row was written");
+}
+
+#[test]
+fn design_stack_fix_after_a_lower_pr_merged_leaves_it_out() {
+    let env = setup(true);
+    let mut p = pushed_design(&env);
+    let before = layer_branches(&env);
+    github_merges(&env, 101, &before[0].1);
+    fix_task(&env, &mut p, "T-4", "4b");
+    assert_eq!(stage_of(&env, "T-3"), "assembling");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    assert_eq!(merged_rows(&env), [(2, 101)]);
+    let layers = latest_layers(&env, 1);
+    assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [4]);
+    assert_eq!(
+        layer_branches(&env)[0].0,
+        before[1].0,
+        "T-4 keeps its branch"
+    );
+    assert_eq!(
+        git(&env.repo, &["rev-parse", &format!("{}^", layers[0].1)]),
+        git(&env.repo, &["rev-parse", "origin/main"]),
+        "the layer sits on the fetched trunk"
+    );
+    assert!(layer_has(&env, &layers[0].1, "fix-4b.rs"));
+    // The merged layer's origin branch is left alone.
+    assert!(origin_layers(&env).contains(&before[0]));
+    assert_eq!(status_of(&env, "T-2"), "ready");
+}
+
+#[test]
+fn design_stack_push_sends_nothing_when_a_pr_base_was_not_retargeted() {
+    let env = setup(true);
+    let mut p = pushed_design(&env);
+    let before = layer_branches(&env);
+    github_merges(&env, 101, &before[0].1);
+    fix_task(&env, &mut p, "T-4", "4b");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    let (writes, origin) = (gh_writes(&env), origin_layers(&env));
+    let e = refused(&design_push(&env));
+    assert!(
+        e.contains("PR #102") && e.contains(&before[0].0) && e.contains("plan expects main"),
+        "{e}"
+    );
+    assert_eq!(gh_writes(&env), writes);
+    assert_eq!(origin_layers(&env), origin);
+    // Once GitHub retargets it the push goes, with no link for a single open PR.
+    ghs_write(&env, "pr_102.base", "main");
+    let out = ok(&design_push(&env));
+    assert!(out.contains("pushed"), "{out}");
+    let layers = layer_branches(&env);
+    assert!(origin_layers(&env).contains(&layers[0]));
+    assert_eq!(gh_writes(&env), writes, "no PR created, no link");
+    assert_eq!(push_rows_db(&env).len(), 2);
+}
+
+#[test]
+fn design_stack_push_after_a_merge_whose_branch_was_deleted() {
+    let env = setup(true);
+    let mut p = pushed_design(&env);
+    let before = layer_branches(&env);
+    github_merges(&env, 101, &before[0].1);
+    ghs_write(&env, "pr_102.base", "main");
+    git(
+        &env.repo,
+        &["push", "-q", "origin", "--delete", &before[0].0],
+    );
+    fix_task(&env, &mut p, "T-4", "4b");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    ok(&design_push(&env));
+    let layers = layer_branches(&env);
+    assert_eq!(
+        origin_layers(&env),
+        [layers[0].clone()],
+        "only the open layer is on origin"
+    );
+    assert_eq!(stage_of(&env, "T-3"), "pushed");
+}
+
+/// GitHub rebases open PR #102 onto the trunk after #101 merged: `branch` becomes the recorded
+/// commit `recorded` cherry-picked onto `main`, with `touch` applied before the commit is amended.
+fn github_rebases(env: &Env, branch: &str, recorded: &str, touch: Option<(&str, &str)>) -> String {
+    let wt = env.root.join("rebase-wt");
+    git(
+        &env.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+    git(&wt, &["cherry-pick", recorded]);
+    if let Some((file, text)) = touch {
+        fs::write(wt.join(file), text).unwrap();
+        git(&wt, &["add", "-A"]);
+        git(&wt, &["commit", "-q", "--amend", "--no-edit"]);
+    }
+    let head = git(&wt, &["rev-parse", "HEAD"]);
+    git(
+        &env.repo,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
+    git(
+        &env.repo,
+        &[
+            "push",
+            "-q",
+            "--force",
+            "origin",
+            &format!("{head}:refs/heads/{branch}"),
+        ],
+    );
+    head
+}
+
+/// #101 merged, the trunk moved on, and GitHub rebased #102; T-4 passed unchanged since.
+fn merged_below_and_rebased(
+    env: &Env,
+    p: &mut Pipe,
+    touch: Option<(&str, &str)>,
+) -> (Vec<(String, String)>, String) {
+    let before = layer_branches(env);
+    github_merges(env, 101, &before[0].1);
+    move_trunk(env, "later.rs", "later\n");
+    let head = github_rebases(env, &before[1].0, &before[1].1, touch);
+    ghs_write(env, "pr_102.base", "main");
+    env.sr(&["task", "advance", "T-3"]);
+    pass_started_gate(env, p, "2");
+    (before, head)
+}
+
+#[test]
+fn design_stack_push_accepts_githubs_rebase_of_an_open_pr() {
+    let env = setup(true);
+    let mut p = pushed_design(&env);
+    let (_, head) = merged_below_and_rebased(&env, &mut p, None);
+    assert_eq!(stage_of(&env, "T-3"), "ready");
+    ok(&design_push(&env));
+    let layers = layer_branches(&env);
+    assert_eq!(layers.len(), 1);
+    assert!(origin_layers(&env).contains(&layers[0]));
+    assert_ne!(
+        layers[0].1, head,
+        "the layer is sr's own commit on the trunk"
+    );
+    assert_eq!(
+        gh_log(&env).matches("gh pr create").count(),
+        2,
+        "no PR was opened"
+    );
+    assert_eq!(push_rows_db(&env).len(), 2);
+}
+
+#[test]
+fn design_stack_push_refuses_a_rebased_head_with_another_change() {
+    let env = setup(true);
+    let mut p = pushed_design(&env);
+    let (before, _) = merged_below_and_rebased(&env, &mut p, Some(("extra.rs", "extra\n")));
+    let (writes, origin) = (gh_writes(&env), origin_layers(&env));
+    let e = refused(&design_push(&env));
+    assert!(
+        e.contains(&before[1].0) && e.contains("not GitHub's rebase"),
+        "{e}"
+    );
+    assert_eq!(gh_writes(&env), writes);
+    assert_eq!(origin_layers(&env), origin);
+    // A whitespace-only difference is another change too.
+    let trunk_head = github_rebases(
+        &env,
+        &before[1].0,
+        &before[1].1,
+        Some(("T-4.rs", "T-4.rs \n")),
+    );
+    let e = refused(&design_push(&env));
+    assert!(e.contains("not GitHub's rebase"), "{e}");
+    assert!(
+        origin_layers(&env)
+            .iter()
+            .any(|(b, s)| *b == before[1].0 && *s == trunk_head)
+    );
+    assert_eq!(gh_writes(&env), writes);
+    assert_eq!(push_rows_db(&env).len(), 1);
+}
+
+#[test]
+fn design_stack_advance_after_push_assembles_a_fix_and_a_new_task() {
+    let env = setup(true);
+    let mut p = pushed_design(&env);
+    fix_after_push(&env, &mut p, "T-2", "2b");
+    new_design_task(&env, &mut p, "T-5", "3");
+    let out = env.sr(&["task", "advance", "T-3"]);
+    assert!(out.contains("assembly 2"), "{out}");
+    let layers = latest_layers(&env, 1);
+    assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [2, 4, 5]);
+    assert!(layer_has(&env, &layers[0].1, "fix-2b.rs"));
+    assert!(layer_has(&env, &layers[2].1, "T-5.rs"));
+    assert_eq!(stage_of(&env, "T-3"), "gating");
+}
+
+#[test]
+fn design_stack_fix_after_a_merge_assembles_on_the_fetched_trunk() {
+    let env = setup(true);
+    let mut p = pushed_design(&env);
+    let before = layer_branches(&env);
+    github_merges(&env, 101, &before[0].1);
+    move_trunk(&env, "later.rs", "later\n");
+    fix_task(&env, &mut p, "T-4", "4b");
+    env.sr(&["task", "advance", "T-3"]);
+    let trunk: String = db(&env)
+        .query_row(
+            "SELECT trunk_sha FROM stack_assembly WHERE stack_id = 1 AND n = 2",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(trunk, git(&env.repo, &["rev-parse", "origin/main"]));
+    let layers = latest_layers(&env, 1);
+    assert!(layer_has(&env, &layers[0].1, "later.rs"));
+    assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [4]);
+}
+
+#[test]
+fn design_stack_cancel_after_push_cancels_pushed_members() {
+    let env = setup(true);
+    let _p = pushed_design(&env);
+    let before = layer_branches(&env);
+    github_merges(&env, 101, &before[0].1);
+    env.sr(&["stack", "show", DS]);
+    assert_eq!(merged_rows(&env), [(2, 101)]);
+    // A task of the design that never joined a push is freed.
+    build_on(&env, "T-1", "3");
+    let calls = gh_log(&env).lines().count();
+    let out = env.sr(&["task", "cancel", "T-3"]);
+    assert!(
+        out.contains("T-2 done") && out.contains("T-4 canceled"),
+        "{out}"
+    );
+    assert!(
+        out.contains("close #102 on GitHub") && !out.contains("#101"),
+        "{out}"
+    );
+    assert_eq!(gh_log(&env).lines().count(), calls, "no GitHub call");
+    assert_eq!(status_of(&env, "T-2"), "done");
+    assert_eq!(status_of(&env, "T-4"), "canceled");
+    assert_eq!(status_of(&env, "T-3"), "canceled");
+    assert_eq!(gh_writes(&env).len(), 3, "sr closed no PR");
+}
+
+#[test]
+fn design_stack_interrupted_push_stays_pushing_until_finished() {
+    let env = setup(true);
+    let mut p = pushed_design(&env);
+    new_design_task(&env, &mut p, "T-5", "3");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    // The third PR cannot be created: the branches go out and the push stays unfinished.
+    ghs_write(&env, "fail_create_3", "");
+    let e = refused(&design_push(&env));
+    assert!(e.contains("gh pr create for layer 3"), "{e}");
+    assert_eq!(stage_of(&env, "T-3"), "pushing");
+    let note = env.root.join("note.md");
+    fs::write(&note, "fix\n").unwrap();
+    let again = |env: &Env| {
+        for args in [
+            &[
+                "stack",
+                "send-back",
+                DS,
+                "T-2",
+                "--file",
+                note.to_str().unwrap(),
+            ][..],
+            &["task", "advance", "T-3"][..],
+            &["stack", "assemble", DS][..],
+        ] {
+            let e = refused(&gh_sr(env, args));
+            assert!(
+                e.contains("finish the push first") || e.contains("pushed but its PRs"),
+                "{args:?}: {e}"
+            );
+        }
+        assert_eq!(assembly_count(env, 1), 2);
+    };
+    again(&env);
+    // A newer trunk changes nothing.
+    move_trunk(&env, "later.rs", "later\n");
+    again(&env);
+    assert_eq!(stage_of(&env, "T-3"), "pushing");
+    std::fs::remove_file(env.root.join("ghs/fail_create_3")).unwrap();
+    let (_, sha) = design_plan(&env);
+    ok(&gh_sr(&env, &["stack", "push", DS, "--sha", &sha[..12]]));
+    assert_eq!(stage_of(&env, "T-3"), "pushed");
+}
+
+#[test]
+fn design_stack_stays_open_until_its_work_is_on_the_trunk() {
+    let env = setup(true);
+    let _p = pushed_design(&env);
+    let layers = layer_branches(&env);
+    env.sr(&["watch", "--once"]);
+    env.sr(&["stack", "show", DS]);
+    assert_ne!(status_of(&env, "T-3"), "done");
+    // The work is on the trunk, but PR #102 still reads open: nothing closes.
+    github_merges(&env, 101, &layers[0].1);
+    github_merges(&env, 102, &layers[1].1);
+    fs::write(env.root.join("ghs/pr_102.state"), "OPEN").unwrap();
+    let out = gh_sr(&env, &["stack", "show", DS]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("PR #102 is open"));
+    assert_ne!(status_of(&env, "T-3"), "done");
+    assert!(git(&env.repo, &["for-each-ref", "refs/sr/keep"]).contains("refs/sr/keep/s1/"));
+    // A worker's `stack show` neither reads GitHub nor closes.
+    ghs_write(&env, "pr_102.state", "MERGED");
+    let calls = gh_log(&env).lines().count();
+    env.sr_in(&env.repo, &["stack", "show", DS], &[("SR_TASK", "T-2")]);
+    assert_eq!(gh_log(&env).lines().count(), calls);
+    assert_ne!(status_of(&env, "T-3"), "done");
+    // The coordinator's `stack show` closes the members and the stack task together.
+    ghs_write(&env, "pr_102.base", "main");
+    let out = env.sr(&["stack", "show", DS]);
+    assert!(out.contains("T-3 done"), "{out}");
+    for t in ["T-2", "T-3", "T-4"] {
+        assert_eq!(status_of(&env, t), "done", "{t}");
+    }
+    assert_eq!(git(&env.repo, &["for-each-ref", "refs/sr/keep"]), "");
+}
+
+#[test]
+fn design_stack_task_list_makes_no_gh_call_and_names_stack_show() {
+    let env = setup(true);
+    let _p = pushed_design(&env);
+    let layers = layer_branches(&env);
+    git(&env.repo, &["merge", "-q", "--ff-only", &layers[1].1]);
+    fs::write(env.root.join("gh.log"), "").unwrap();
+    let out = env.sr(&["task", "list"]);
+    assert!(
+        out.contains("on the trunk, PRs not confirmed; run `sr stack show design-t1`"),
+        "{out}"
+    );
+    assert_eq!(gh_log(&env), "", "task list read GitHub");
+    assert_ne!(status_of(&env, "T-3"), "done", "task list closed nothing");
+    let json = env.sr(&["task", "list", "--json"]);
+    assert!(json.contains("PRs not confirmed"), "{json}");
+}
+
+#[test]
+fn design_stack_pr_closed_unmerged_needs_the_user() {
+    let env = setup(true);
+    let _p = pushed_design(&env);
+    let layers = layer_branches(&env);
+    github_merges(&env, 101, &layers[0].1);
+    ghs_write(&env, "pr_102.state", "CLOSED");
+    let out = env.sr_in(&env.repo, &["watch", "--once"], &[]);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("PR #102 closed without merging"), "{err}");
+    assert!(err.contains("need attention"), "{err}");
+    for t in ["T-2", "T-3", "T-4"] {
+        assert_ne!(status_of(&env, t), "done", "{t}");
+    }
+    let out = env.sr_in(&env.repo, &["stack", "show", DS], &[]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("needs you"));
+}
+
+#[test]
+fn design_stack_unpushed_task_can_be_canceled_after_a_push() {
+    let env = setup(true);
+    let _p = pushed_design(&env);
+    build_on(&env, "T-1", "3");
+    env.sr(&["task", "cancel", "T-5"]);
+    assert_eq!(status_of(&env, "T-5"), "canceled");
+    let e = env.sr_err(&["task", "cancel", "T-2"]);
+    assert!(e.contains("layer is in a push"), "{e}");
+    assert_ne!(status_of(&env, "T-2"), "canceled");
+}
+
+#[test]
+fn design_stack_task_that_merged_its_after_tasks_fix_can_be_canceled() {
+    let env = setup(true);
+    design_with_tasks(&env, &["1", "2"]); // T-2, stack task T-3, T-4
+    env.sr(&["task", "start", "T-2"]);
+    commit_in(&wt_of(&env, 2), "two.rs");
+    env.sr(&["task", "start", "T-4", "--after", "T-2"]);
+    commit_in(&wt_of(&env, 4), "four.rs");
+    // T-2 is fixed and T-4, started after it, merges the fix in.
+    commit_in(&wt_of(&env, 2), "two-fix.rs");
+    git(&wt_of(&env, 4), &["merge", "-q", "--no-edit", "sr/t-2"]);
+    env.sr(&["task", "cancel", "T-4"]);
+    assert_eq!(status_of(&env, "T-4"), "canceled");
+    assert_eq!(members_of(&env, DS), ["T-2"]);
+}
+
+#[test]
+fn design_stack_left_out_task_does_not_hold_the_stage() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    built_and_checked(&env, &mut p, "T-4", &[2]);
+    // T-4 merges two branches at once, which assembly cannot place.
+    let w4 = wt_of(&env, 4);
+    let top = git(&w4, &["rev-parse", "HEAD"]);
+    for side in ["side-a", "side-b"] {
+        git(&w4, &["checkout", "-q", "-b", side, &top]);
+        commit_in(&w4, &format!("{side}.rs"));
+    }
+    git(&w4, &["checkout", "-q", "sr/t-4"]);
+    git(
+        &w4,
+        &[
+            "merge", "-q", "--no-ff", "-m", "octopus", "side-a", "side-b",
+        ],
+    );
+    repass(&env, &mut p, "T-4", "4b");
+    env.sr(&["task", "advance", "T-3"]);
+    let layers = latest_layers(&env, 1);
+    assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [2]);
+    let left = events_of(&env, "T-4", "stack_left_out");
+    assert_eq!(left.len(), 1, "{left:?}");
+    let head = git(&w4, &["rev-parse", "HEAD"]);
+    assert!(left[0].starts_with(&format!("{head} ")), "{left:?}");
+    assert_ne!(
+        stage_of(&env, "T-3"),
+        "assembling",
+        "the left-out task holds nothing"
+    );
+    let shown = env.sr(&["stack", "show", DS]);
+    assert!(
+        shown.contains("T-4") && shown.contains("not_finished"),
+        "{shown}"
+    );
+    // Advancing again records nothing new.
+    env.sr_in(&env.repo, &["task", "advance", "T-3"], &[]);
+    assert_eq!(events_of(&env, "T-4", "stack_left_out").len(), 1);
+}
+
+#[test]
+fn design_stack_keeps_sr_created_bases_through_gc() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    env.sr(&["task", "advance", "T-3"]);
+    // A task that starts from the assembled top records that commit as its base.
+    start_with(&env, "T-4", &[]);
+    let rows: Vec<(String, String)> = db(&env)
+        .prepare("SELECT commit_sha, how FROM stack_base ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(!rows.is_empty());
+    let kept = git(
+        &env.repo,
+        &["for-each-ref", "--format=%(refname)", "refs/sr/keep"],
+    );
+    for (sha, _) in &rows {
+        assert!(
+            kept.contains(&format!("refs/sr/keep/s1/{sha}")),
+            "{sha}: {kept}"
+        );
+    }
+    // The layers' merge bases are kept too.
+    let layers: Vec<String> = db(&env)
+        .prepare("SELECT merge_base FROM stack_layer")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    for sha in layers {
+        assert!(
+            kept.contains(&format!("refs/sr/keep/s1/{sha}")),
+            "{sha}: {kept}"
+        );
+    }
+    git(&env.repo, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&env.repo, &["gc", "-q", "--prune=now"]);
+    for (sha, _) in &rows {
+        assert!(
+            git_try(&env.repo, &["cat-file", "-e", sha]),
+            "{sha} was collected"
+        );
+    }
+    // Canceling the stack closes it and deletes the refs.
+    env.sr(&["task", "cancel", "T-3"]);
+    assert_eq!(git(&env.repo, &["for-each-ref", "refs/sr/keep"]), "");
+}
+
+#[test]
+fn by_hand_stack_send_back_after_push_is_still_refused() {
+    let env = setup(true);
+    let _p = ready_stack(&env);
+    let (_, sha) = push_plan(&env);
+    ok(&push_with(&env, &sha));
+    let note = env.root.join("note.md");
+    fs::write(&note, "fix\n").unwrap();
+    let e = env.sr_err(&[
+        "stack",
+        "send-back",
+        "s",
+        "T-1",
+        "--file",
+        note.to_str().unwrap(),
+    ]);
+    assert!(e.contains("pushed"), "{e}");
+}
+
+#[test]
+fn design_stack_one_open_pr_push_keeps_the_github_stack_number() {
+    let env = setup(true);
+    let mut p = pushed_design(&env);
+    let before = layer_branches(&env);
+    github_merges(&env, 101, &before[0].1);
+    ghs_write(&env, "pr_102.base", "main");
+    fix_task(&env, &mut p, "T-4", "4b");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    ok(&design_push(&env));
+    let rows = push_rows_db(&env);
+    assert_eq!(rows[1].3, Some(7), "the stack GitHub reports, not 0");
+    // Later commands still read that stack: a rebuild goes through, and the close works.
+    fix_task(&env, &mut p, "T-4", "4c");
+    run_design_gate(&env, &mut p, "T-3", "3", PASS_ONE);
+    let layers = layer_branches(&env);
+    github_merges(&env, 102, &layers[0].1);
+    let out = env.sr(&["stack", "show", DS]);
+    assert!(out.contains("T-3 done"), "{out}");
+}
+
+#[test]
+fn design_stack_push_refuses_a_foreign_pr_below_its_own() {
+    let env = setup(true);
+    let mut p = pushed_design(&env);
+    new_design_task(&env, &mut p, "T-5", "3");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    // Someone else's open PR sits at the bottom of the GitHub stack once the PRs are linked.
+    ghs_write(&env, "extra_below", "900");
+    ghs_write(&env, "pr_900.head", "other/branch");
+    ghs_write(&env, "pr_900.base", "main");
+    ghs_write(&env, "pr_900.state", "OPEN");
+    let e = refused(&design_push(&env));
+    assert!(e.contains("#900") && e.contains("recorded merged"), "{e}");
+    assert_eq!(push_rows_db(&env).len(), 2);
+    assert_eq!(
+        push_rows_db(&env)[1].2,
+        None,
+        "the push is not recorded as complete"
     );
 }
