@@ -19673,7 +19673,7 @@ fn green() -> Value {
 /// What `gh pr view` and `gh pr checks --required` print for PR `number`.
 fn pr_files(env: &Env, number: u32, state: &str, head: &str, decision: &str, checks: Value) {
     let view = json!({"state": state, "reviewDecision": decision, "headRefOid": head,
-                      "isCrossRepository": false,
+                      "isCrossRepository": false, "isDraft": false,
                       "url": format!("https://example.invalid/pr/{number}")});
     fs::write(env.root.join(format!("pr_{number}.json")), view.to_string()).unwrap();
     fs::write(
@@ -19681,6 +19681,14 @@ fn pr_files(env: &Env, number: u32, state: &str, head: &str, decision: &str, che
         checks.to_string(),
     )
     .unwrap();
+}
+
+/// Turns what `gh pr view` prints for PR `number` into a draft, or back.
+fn pr_is_draft(env: &Env, number: u32, draft: bool) {
+    let path = env.root.join(format!("pr_{number}.json"));
+    let mut v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    v["isDraft"] = json!(draft);
+    fs::write(path, v.to_string()).unwrap();
 }
 
 /// T-1 with two spr commits and two open, approved PRs (#11, #12) whose checks pass; the fake
@@ -20594,6 +20602,99 @@ fn watch_notify() {
         .unwrap();
     assert_eq!(applied, 1);
     assert_eq!(env.task("T-1")["events"], before);
+}
+
+#[test]
+fn watch_pr_ready_waits_on_a_draft() {
+    let (env, _wt, _) = merge_fixture();
+    env.set_workers(json!([
+        {"dispatchId": "ctx_fake1", "taskId": "task_fake1", "state": "succeeded", "liveness": "exited"},
+    ]));
+    env.sr(&[
+        "watch", "add", "--when", "pr-ready", "T-1", "--then", "notify",
+    ]);
+    pr_is_draft(&env, 11, true);
+    ok(&once(&env));
+    assert_eq!(wstate(&env, "W-1"), "pending");
+    let evals = wevents(&env, "W-1", "evaluated");
+    assert!(
+        evals.last().unwrap().contains("#11: draft") && !evals.last().unwrap().contains("#12"),
+        "{evals:?}"
+    );
+    assert!(sends(&env).is_empty());
+    pr_is_draft(&env, 11, false);
+    ok(&once(&env));
+    assert_eq!(wstate(&env, "W-1"), "fired");
+    assert_eq!(sends(&env).len(), 1);
+}
+
+#[test]
+fn watch_pr_ready_reads_a_missing_draft_field_as_a_draft() {
+    let (env, _wt, _) = merge_fixture();
+    env.sr(&[
+        "watch", "add", "--when", "pr-ready", "T-1", "--then", "notify",
+    ]);
+    for n in [11, 12] {
+        let path = env.root.join(format!("pr_{n}.json"));
+        let mut v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("isDraft");
+        fs::write(path, v.to_string()).unwrap();
+    }
+    ok(&once(&env));
+    assert_eq!(wstate(&env, "W-1"), "pending");
+    assert!(
+        wevents(&env, "W-1", "evaluated")
+            .last()
+            .unwrap()
+            .contains("draft")
+    );
+}
+
+/// T-2 and T-4 of a design built and checked, the stack task T-3 not yet advanced.
+fn design_before_assembly(env: &Env) -> Pipe<'_> {
+    install_gh_stack(env);
+    fs::copy(env.root.join("gh-stack"), env.root.join("gh")).unwrap();
+    design_with_tasks(env, &["1", "2,3"]);
+    give_gate(env);
+    let mut p = Pipe::new(env, "T-2");
+    built_and_checked(env, &mut p, "T-2", &[1]);
+    built_and_checked(env, &mut p, "T-4", &[2, 3]);
+    p
+}
+
+#[test]
+fn watch_done_fires_when_a_design_task_joins() {
+    let env = setup(true);
+    let _p = design_before_assembly(&env);
+    env.sr(&["watch", "add", "--when", "done", "T-2", "--then", "notify"]);
+    ok(&gh_sr(&env, &["watch", "--once"]));
+    assert_eq!(wstate(&env, "W-1"), "pending", "T-2 has not joined yet");
+    assert!(sends(&env).is_empty());
+    let out = ok(&gh_sr(&env, &["task", "advance", "T-3"]));
+    assert!(out.contains("assembled stack design-t1"), "{out}");
+    assert_eq!(wstate(&env, "W-1"), "fired");
+    assert_eq!(sends(&env).len(), 1, "{:?}", sends(&env));
+    assert!(
+        wevents(&env, "W-1", "fired")[0].contains("T-2 joined stack design-t1 (assembly 1)"),
+        "{:?}",
+        wevents(&env, "W-1", "fired")
+    );
+    assert_ne!(status_of(&env, "T-2"), "done");
+}
+
+#[test]
+fn watch_done_on_a_design_task_fires_at_the_timer() {
+    let env = setup(true);
+    let _p = design_before_assembly(&env);
+    ok(&gh_sr(&env, &["task", "advance", "T-3"]));
+    // The watch comes after the join, so nothing was there to fire at the join.
+    env.sr(&["watch", "add", "--when", "done", "T-4", "--then", "notify"]);
+    assert_eq!(wstate(&env, "W-1"), "pending");
+    assert!(sends(&env).is_empty());
+    ok(&gh_sr(&env, &["watch", "--once"]));
+    assert_eq!(wstate(&env, "W-1"), "fired");
+    assert_eq!(sends(&env).len(), 1);
+    assert_ne!(status_of(&env, "T-4"), "done");
 }
 
 #[test]
@@ -30921,4 +31022,273 @@ fn no_drafts_second_branch_only_push_and_new_top_layer() {
             && links[1].contains("pull/103"),
         "{links:?}"
     );
+}
+
+// ---- a PR marked ready by hand, and done watches at the join (T-329) ---------------------------
+
+/// What a command printed, both streams.
+fn both(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// A person marks PR `n` ready on GitHub.
+fn mark_ready_by_hand(env: &Env, n: i64) {
+    fs::remove_file(env.root.join(format!("ghs/pr_{n}.draft"))).unwrap();
+}
+
+/// [`design_at_ready`] pushed as drafts #101 and #102, the whole-design check not yet met.
+fn drafted_design_unchecked(env: &Env) -> Pipe<'_> {
+    let p = design_at_ready(env);
+    ok(&gh_sr(env, &["task", "advance", "T-3"]));
+    assert_eq!(stage_of(env, "T-3"), "pushed");
+    assert!(is_draft(env, 101) && is_draft(env, 102));
+    p
+}
+
+fn by_hand_events(env: &Env) -> Vec<String> {
+    events_of(env, "T-3", "stack_ready_by_hand")
+}
+
+#[test]
+fn watch_once_reports_a_pr_marked_ready_by_hand() {
+    let env = setup(true);
+    let _p = drafted_design_unchecked(&env);
+    let writes = gh_writes(&env);
+    let calls = gh_log(&env);
+    mark_ready_by_hand(&env, 101);
+    let out = gh_sr(&env, &["watch", "--once"]);
+    let text = both(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("stack design-t1 needs you: PR #101 marked ready outside sr")
+            && text.contains("has not passed on assembly 1")
+            && text.contains("sr stack ready design-t1 --undo")
+            && text.contains("--despite-design-check"),
+        "{text}"
+    );
+    assert!(!text.contains("#102"), "{text}");
+    // A second run reports it again and records it once.
+    assert_eq!(gh_sr(&env, &["watch", "--once"]).status.code(), Some(1));
+    assert_eq!(by_hand_events(&env), ["#101 on assembly 1, check not met"]);
+    // Nothing on GitHub changed, and only reads were made.
+    assert_eq!(gh_writes(&env), writes);
+    let new_calls = gh_log(&env)[calls.len()..].to_owned();
+    for bad in [
+        "gh pr edit",
+        "gh pr create",
+        "gh pr ready",
+        "gh stack",
+        "git push",
+    ] {
+        assert!(!new_calls.contains(bad), "{bad}: {new_calls}");
+    }
+    assert!(!is_draft(&env, 101));
+    // The flag shows with no GitHub call.
+    let before = gh_log(&env).lines().count();
+    let list = env.sr(&["task", "list"]);
+    assert!(list.contains("marked ready outside sr"), "{list}");
+    assert_eq!(status_of(&env, "T-3"), "needs_attention");
+    assert_eq!(gh_log(&env).lines().count(), before, "no gh call to tell");
+    let shown = gh_sr(&env, &["stack", "show", DS]);
+    assert!(
+        both(&shown).contains("marked ready outside sr"),
+        "{}",
+        both(&shown)
+    );
+    // The orca status went to the workspace's run, once.
+    let told = sends(&env)
+        .into_iter()
+        .filter(|l| l.contains("marked ready outside sr"))
+        .count();
+    assert_eq!(told, 1, "{:?}", sends(&env));
+}
+
+#[test]
+fn watch_once_hand_marked_flag_clears_after_undo() {
+    let env = setup(true);
+    let _p = drafted_design_unchecked(&env);
+    mark_ready_by_hand(&env, 102);
+    assert_eq!(gh_sr(&env, &["watch", "--once"]).status.code(), Some(1));
+    assert_eq!(status_of(&env, "T-3"), "needs_attention");
+    let out = ok(&gh_sr(&env, &["stack", "ready", DS, "--undo"]));
+    assert!(out.contains("turned #102 back to draft"), "{out}");
+    assert_ne!(status_of(&env, "T-3"), "needs_attention");
+    assert!(!env.sr(&["task", "list"]).contains("outside sr"));
+    ok(&gh_sr(&env, &["watch", "--once"]));
+    assert_eq!(by_hand_events(&env).len(), 1);
+    // A person marks it again: that is a new report.
+    mark_ready_by_hand(&env, 102);
+    assert_eq!(gh_sr(&env, &["watch", "--once"]).status.code(), Some(1));
+    assert_eq!(by_hand_events(&env).len(), 2);
+    // A PR turned back by hand clears the record at the next run.
+    fs::write(env.root.join("ghs/pr_102.draft"), "").unwrap();
+    ok(&gh_sr(&env, &["watch", "--once"]));
+    assert_ne!(status_of(&env, "T-3"), "needs_attention");
+    assert_eq!(
+        events_of(&env, "T-3", "stack_ready_by_hand_cleared").len(),
+        1
+    );
+}
+
+#[test]
+fn watch_once_hand_marked_with_the_check_met_suggests_ready() {
+    let env = setup(true);
+    let _p = drafted_design(&env);
+    mark_ready_by_hand(&env, 101);
+    mark_ready_by_hand(&env, 102);
+    let out = gh_sr(&env, &["watch", "--once"]);
+    let text = both(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("PR #101, #102 marked ready outside sr")
+            && text.contains("check passed on assembly 1")
+            && text.contains("`sr stack ready design-t1`")
+            && text.contains("--undo"),
+        "{text}"
+    );
+    assert!(!text.contains("--despite-design-check"), "{text}");
+    // Going ahead through `sr stack ready` clears the flag.
+    let (_, sha) = ready_plan(&env);
+    ok(&ready_with(&env, &sha));
+    assert_ne!(status_of(&env, "T-3"), "needs_attention");
+    ok(&gh_sr(&env, &["watch", "--once"]));
+}
+
+#[test]
+fn watch_once_ignores_prs_sr_marked_ready() {
+    let env = setup(true);
+    let _p = drafted_design(&env);
+    let (_, sha) = ready_plan(&env);
+    ok(&ready_with(&env, &sha));
+    assert!(!is_draft(&env, 101) && !is_draft(&env, 102));
+    let text = both(&ok_both(&env));
+    assert!(!text.contains("outside sr"), "{text}");
+    assert!(by_hand_events(&env).is_empty());
+}
+
+/// `sr watch --once` with the stateful gh, which must exit 0.
+fn ok_both(env: &Env) -> Output {
+    let out = gh_sr(env, &["watch", "--once"]);
+    assert!(out.status.success(), "{}", both(&out));
+    out
+}
+
+#[test]
+fn watch_once_ignores_a_partial_ready_run() {
+    let env = setup(true);
+    let _p = drafted_design(&env);
+    let (_, sha) = ready_plan(&env);
+    // The run marks #101 ready and stops at #102.
+    ghs_write(&env, "fail_ready_102", "");
+    assert_ne!(ready_with(&env, &sha).status.code(), Some(0));
+    assert!(!is_draft(&env, 101) && is_draft(&env, 102));
+    let text = both(&ok_both(&env));
+    assert!(!text.contains("outside sr"), "{text}");
+    assert!(by_hand_events(&env).is_empty());
+}
+
+#[test]
+fn watch_once_ignores_a_no_drafts_repo() {
+    let env = setup(true);
+    let _p = branches_only_design(&env);
+    let (_, sha) = ready_plan(&env);
+    ok(&ready_with(&env, &sha));
+    assert!(!env.root.join("ghs/pr_101.draft").exists());
+    let text = both(&ok_both(&env));
+    assert!(!text.contains("outside sr"), "{text}");
+    assert!(by_hand_events(&env).is_empty());
+}
+
+#[test]
+fn watch_once_names_an_unfinished_undo_not_a_hand_mark() {
+    let env = setup(true);
+    let _p = drafted_design(&env);
+    let (_, sha) = ready_plan(&env);
+    ok(&ready_with(&env, &sha));
+    ghs_write(&env, "fail_ready_101", "");
+    assert_ne!(
+        gh_sr(&env, &["stack", "ready", DS, "--undo"]).status.code(),
+        Some(0)
+    );
+    let out = gh_sr(&env, &["watch", "--once"]);
+    let text = both(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("sr did not finish turning its PRs back to draft")
+            && text.contains("sr stack ready design-t1 --undo"),
+        "{text}"
+    );
+    assert!(!text.contains("outside sr"), "{text}");
+    assert!(by_hand_events(&env).is_empty());
+}
+
+#[test]
+fn watch_once_ignores_a_ready_push_from_before_drafts() {
+    let env = setup(true);
+    let _p = drafted_design_unchecked(&env);
+    // A push of the old way opened its PRs ready, and no `sr stack ready` row exists.
+    let conn = db(&env);
+    conn.execute_batch("DROP TRIGGER stack_push_results_once")
+        .unwrap();
+    conn.execute("UPDATE stack_push SET pr_mode = 'ready'", [])
+        .unwrap();
+    mark_ready_by_hand(&env, 101);
+    mark_ready_by_hand(&env, 102);
+    let text = both(&ok_both(&env));
+    assert!(!text.contains("outside sr"), "{text}");
+    assert!(by_hand_events(&env).is_empty());
+}
+
+#[test]
+fn watch_once_a_failed_github_read_changes_nothing() {
+    let env = setup(true);
+    let _p = drafted_design_unchecked(&env);
+    mark_ready_by_hand(&env, 101);
+    assert_eq!(gh_sr(&env, &["watch", "--once"]).status.code(), Some(1));
+    // The PR is gone from the fake's view: the read fails, the record stays, nothing counts.
+    fs::rename(
+        env.root.join("ghs/pr_101.head"),
+        env.root.join("ghs/pr_101.head.off"),
+    )
+    .unwrap();
+    let out = gh_sr(&env, &["watch", "--once"]);
+    let text = both(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("could not check stack design-t1"), "{text}");
+    assert_eq!(by_hand_events(&env).len(), 1);
+    assert!(events_of(&env, "T-3", "stack_ready_by_hand_cleared").is_empty());
+}
+
+#[test]
+fn canceled_design_stack_fires_done_watches_of_merged_members() {
+    let env = setup(true);
+    let _p = pushed_design(&env);
+    let before = layer_branches(&env);
+    github_merges(&env, 101, &before[0].1);
+    env.sr(&["stack", "show", DS]);
+    assert_eq!(merged_rows(&env), [(2, 101)]);
+    env.sr(&["watch", "add", "--when", "done", "T-2", "--then", "notify"]);
+    assert_eq!(wstate(&env, "W-1"), "pending");
+    env.sr(&["task", "cancel", "T-3"]);
+    assert_eq!(status_of(&env, "T-2"), "done");
+    assert_eq!(wstate(&env, "W-1"), "fired");
+    assert_eq!(sends(&env).len(), 1, "{:?}", sends(&env));
+}
+
+#[test]
+fn task_list_warns_without_timer_for_a_pushed_design_stack() {
+    let env = setup(true);
+    let _p = pushed_design(&env);
+    let list = env.sr(&["task", "list"]);
+    assert!(
+        list.contains("run only from `sr watch --once`, which never ran"),
+        "{list}"
+    );
+    ok(&gh_sr(&env, &["watch", "--once"]));
+    let list = env.sr(&["task", "list"]);
+    assert!(!list.contains("run only from `sr watch --once`"), "{list}");
 }

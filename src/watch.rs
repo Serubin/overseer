@@ -458,6 +458,30 @@ fn in_design_stack(conn: &Connection, id: i64) -> bool {
     carried.or(member).is_some_and(|s| s.is_design())
 }
 
+/// The design stack `id` has a layer in, and the first confirmed assembly that held it. A stack
+/// whose task was canceled has freed its members, so it no longer counts.
+fn joined_stack(conn: &Connection, id: i64) -> Result<Option<(String, i64)>> {
+    let row: Option<(String, i64, i64)> = conn
+        .query_row(
+            "SELECT s.name, s.carrier_task_id, MIN(l.assembly)
+             FROM stack_layer l
+             JOIN stack s ON s.id = l.stack_id
+             JOIN stack_member m ON m.stack_id = s.id AND m.task_id = l.task_id
+             JOIN stack_assembly a ON a.stack_id = l.stack_id AND a.n = l.assembly
+             WHERE l.task_id = ?1 AND s.kind = 'design' AND a.state = 'complete'
+             GROUP BY s.id",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((name, carrier, n)) if status::task_status(conn, carrier)? != Status::Canceled => {
+            Some((name, n))
+        }
+        _ => None,
+    })
+}
+
 fn refuse_stacked(why: &str, spec_cond: Cond, source: i64, design: bool) -> anyhow::Error {
     anyhow::anyhow!(
         "{why}. sr pushes a stack itself as one GitHub stack and closes it itself, so a {} watch \
@@ -465,8 +489,9 @@ fn refuse_stacked(why: &str, spec_cond: Cond, source: i64, design: bool) -> anyh
          `--then start T-m`): {}",
         spec_cond.cli(),
         if design {
-            "a design stack's members and its task close together once all the work is on the \
-             trunk and no PR is open, at `sr watch --once` or `sr stack show`"
+            "a design task's `done` watch fires when the task joins its stack, and the stack's \
+             members and its task close together once all the work is on the trunk and no PR is \
+             open, at `sr watch --once` or `sr stack show`"
         } else {
             "a member is marked done when its stack's push closes it, and the stack task closes \
              by its own done-when"
@@ -1356,10 +1381,14 @@ fn eval_inner(ctx: &Ctx, w: &Watch, pin: &Pin, lim: &Limits) -> Result<Eval> {
                     )));
                 }
             }
-            Ok(if src.status == Status::Done {
-                Eval::Met(format!("T-{} is done", w.source))
-            } else {
-                Eval::NotMet(format!("T-{} is {}", w.source, src.status))
+            if src.status == Status::Done {
+                return Ok(Eval::Met(format!("T-{} is done", w.source)));
+            }
+            Ok(match joined_stack(conn, w.source)? {
+                Some((name, n)) => {
+                    Eval::Met(format!("T-{} joined stack {name} (assembly {n})", w.source))
+                }
+                None => Eval::NotMet(format!("T-{} is {}", w.source, src.status)),
             })
         }
         Cond::PrReady => eval_pr_ready(w, pin, &h, &src, lim, conn),
@@ -1438,6 +1467,9 @@ fn eval_pr_ready(
     let mut why = Vec::new();
     for r in &reviews {
         let n = r.view.number;
+        if r.view.draft {
+            why.push(format!("#{n}: draft"));
+        }
         match r.view.review_decision.as_deref() {
             Some("APPROVED") => {}
             Some(d) => why.push(format!("#{n}: review {d}")),
@@ -2223,6 +2255,7 @@ pub fn once(ctx: &mut Ctx, workspace: Option<&str>) -> Result<()> {
             Step::Idle => {}
         }
     }
+    attention += report_hand_marked(ctx, ws, &lim);
     attention += close_landed_stacks(ctx, ws);
     let synced = crate::basesync::run(ctx, ws, &lim);
     if let Err(e) = &synced {
@@ -2241,6 +2274,96 @@ pub fn once(ctx: &mut Ctx, workspace: Option<&str>) -> Result<()> {
         bail!("{attention} watch(es) need attention; `sr watch list`");
     }
     Ok(())
+}
+
+/// Reports each open pushed design stack whose PRs a person marked ready, or whose turn-back to
+/// draft did not finish. Changes nothing on GitHub; a failed read leaves the record as it was.
+fn report_hand_marked(ctx: &mut Ctx, ws: Option<i64>, lim: &Limits) -> usize {
+    let stacks: Vec<(i64, String)> = ctx
+        .conn
+        .prepare(
+            "SELECT s.carrier_task_id, r.path FROM stack s
+             JOIN workspace w ON w.id = s.workspace_id JOIN repo r ON r.id = w.repo_id
+             WHERE s.kind = 'design' AND (?1 IS NULL OR s.workspace_id = ?1)
+               AND EXISTS (SELECT 1 FROM stack_push p WHERE p.stack_id = s.id
+                           AND p.completed_at IS NOT NULL)
+               AND NOT EXISTS (SELECT 1 FROM task_event e WHERE e.task_id = s.carrier_task_id
+                               AND e.kind IN ('done', 'canceled'))
+             ORDER BY s.id",
+        )
+        .and_then(|mut q| {
+            q.query_map(params![ws], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()
+        })
+        .unwrap_or_default();
+    let mut attention = 0;
+    for (id, path) in stacks {
+        let st = match crate::stack::of_carrier(&ctx.conn, id) {
+            Ok(Some(st)) => st,
+            _ => continue,
+        };
+        let found = match crate::ready::hand_marked(ctx, Path::new(&path), &st) {
+            Ok(f) => f,
+            Err(e) => {
+                errln!(
+                    "sr: warning: could not check stack {} for PRs marked ready by hand: {e:#}",
+                    st.name
+                );
+                continue;
+            }
+        };
+        let fresh = match crate::ready::record_hand_marked(&ctx.conn, &st, found.as_ref()) {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                errln!(
+                    "sr: warning: could not record the report on stack {}: {e:#}",
+                    st.name
+                );
+                false
+            }
+        };
+        let Some(found) = found else { continue };
+        let text = found.text(&st.name);
+        errln!("sr: {text}");
+        attention += 1;
+        if fresh && let Err(e) = tell_run(ctx, st.workspace_id, &st.name, &text, lim) {
+            errln!(
+                "sr: warning: could not tell the coordinator about stack {}: {e:#}",
+                st.name
+            );
+            let _ = task_event(
+                &ctx.conn,
+                st.carrier,
+                "stack_ready_by_hand_notify_failed",
+                &clean(&format!("{e:#}"), 600),
+            );
+        }
+    }
+    attention
+}
+
+/// One Orca status to the workspace's run.
+fn tell_run(ctx: &Ctx, workspace: i64, stack: &str, text: &str, lim: &Limits) -> Result<()> {
+    let run: Option<String> = ctx.conn.query_row(
+        "SELECT orca_run_id FROM workspace WHERE id = ?1",
+        params![workspace],
+        |r| r.get(0),
+    )?;
+    let run = run.context("the workspace has no Orca run; rerun `sr init`")?;
+    let subject = format!("sr: stack {stack} has PRs marked ready outside sr");
+    let args = [
+        "orchestration",
+        "send",
+        "--to",
+        &format!("run:{run}"),
+        "--type",
+        "status",
+        "--subject",
+        &subject,
+        "--body",
+        &clean(text, 500),
+    ];
+    ctx.orca.run_by(args, lim.call_deadline()).map(|_| ())
 }
 
 /// Closes each open pushed design stack whose work has landed and whose PRs are closed (D-43).
@@ -2413,6 +2536,13 @@ pub fn stale_timer_line(conn: &Connection, ws: Option<i64>) -> Result<Option<Str
         "SELECT EXISTS (SELECT 1 FROM watch w WHERE w.state = 'pending'
                           AND w.condition IN ('pr_ready', 'merged')
                           AND (?1 IS NULL OR w.workspace_id = ?1))
+             OR EXISTS (SELECT 1 FROM stack s
+                        WHERE s.kind = 'design' AND (?1 IS NULL OR s.workspace_id = ?1)
+                          AND EXISTS (SELECT 1 FROM stack_push p WHERE p.stack_id = s.id
+                                      AND p.completed_at IS NOT NULL)
+                          AND NOT EXISTS (SELECT 1 FROM task_event e
+                                          WHERE e.task_id = s.carrier_task_id
+                                            AND e.kind IN ('done', 'canceled')))
              OR EXISTS (SELECT 1 FROM repo r WHERE r.sync_base = 1
                           AND (?1 IS NULL OR r.id = (SELECT repo_id FROM workspace WHERE id = ?1)))",
         params![ws],
@@ -2424,8 +2554,9 @@ pub fn stale_timer_line(conn: &Connection, ws: Option<i64>) -> Result<Option<Str
     Ok(match heartbeat(conn)? {
         Some((age, _)) if age <= 600.0 => None,
         last => Some(format!(
-            "sr: pending pr-ready or merged watches and base sync run only from `sr watch --once`, \
-             which {}; run it from a timer (README, \"Watches\")",
+            "sr: pending pr-ready or merged watches, base sync, and closing a pushed design stack \
+             or reporting its PRs marked ready by hand run only from `sr watch --once`, which {}; \
+             run it from a timer (README, \"Watches\")",
             last.map_or_else(
                 || "never ran".to_owned(),
                 |(age, _)| format!("last ran {} ago", ago(age))

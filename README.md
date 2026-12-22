@@ -582,7 +582,8 @@ stack is pushed and the repo's done-when is met ([Merging a stack](#merging-a-st
 `sr task cancel`. A design stack's task closes only when its work is on the trunk and no PR is
 open (D-43). `sr stack assemble` builds one squashed branch per member (below) and the repo gate
 checks the result ([The gate](#the-gate)); `sr stack push` then puts it on GitHub as one stack
-([Pushing a stack](#pushing-a-stack)). `add`,
+([Pushing a stack](#pushing-a-stack)). A design's stack is built and pushed by `sr task advance`
+and opens draft PRs ([A design's stack](#a-designs-stack)). `add`,
 `move`, `remove`, `list` and `show` keep the order and read local git only (no fetch, no
 network).
 
@@ -623,9 +624,9 @@ sr stack cleanup pr-groups [--keep-remote]   # after it closed: layer refs, merg
   ([The gate](#the-gate)), and a task that conflicts with the work already assembled is sent
   back to its builder mid-merge. `sr stack remove`, `move`, `--stack <other>` with `--design`,
   `sr task done` and `--base` or `--base-local` on `sr task start` are refused for its tasks;
-  `sr task cancel` works until the push. `sr stack push` is refused while a task has not
-  joined, and for a single layer. `sr stack show` and `list` name the design and whether each
-  task is `joined`, `ready_to_join` or `not_finished`.
+  `sr task cancel` works until the push. `sr stack show` and `list` name the design and whether
+  each task is `joined`, `ready_to_join` or `not_finished`. What happens from the push to
+  "ready" is under [A design's stack](#a-designs-stack); never run `git spr` on a stack.
 
 A member's lifecycle differs from a task outside a stack while its stack is open (its stack
 task is neither done nor canceled):
@@ -749,8 +750,9 @@ of any task's gate.
   validator on the top layer; at `awaiting_adjudication` it starts the adjudicator; at
   `assembling`, `gate_approval`, `plan_changes`, `gating`, `adjudicating` and `gate_failed` it
   refuses and says what is missing (the members it waits on, the approval, the running
-  dispatch, the failed steps). At `ready` it prints `ready to push` and any waived steps, and
-  names `sr stack show <name> --push-plan`; do not push layer branches or open PRs by hand.
+  dispatch, the failed steps). At `ready` of a by-hand stack it prints `ready to push` and any
+  waived steps, and names `sr stack show <name> --push-plan`; at `ready` of a design stack it
+  pushes the draft PRs (below). Do not push layer branches or open PRs by hand.
   Before it starts the gate, every member must still be ready at its assembled commit (on a
   design stack, the ones that joined), the stack worktree must be clean and at the top, and no `sr validate suspect` flag may be open.
 - **The pin.** The validator compares against the trunk commit the assembly was built on, not a
@@ -775,9 +777,10 @@ of any task's gate.
 
 #### Pushing a stack
 
-Pushing is one step with one approval, and it is the only place sr writes a stack to GitHub: it
-creates the layer branches on origin, opens one PR per layer and links them as one native
-GitHub stack. The user merges it on GitHub, as a stack.
+Pushing is one step, and it is the only place sr writes a stack to GitHub: it creates the layer
+branches on origin, opens one PR per layer and links them as one native GitHub stack. The user
+merges it on GitHub, as a stack. A by-hand stack's push needs the user's approval, below; a
+design's stack is pushed as drafts with none ([A design's stack](#a-designs-stack)).
 
 ```sh
 sr stack show pr-groups --push-plan    # prints the plan and its sha256
@@ -843,6 +846,68 @@ sr stack push pr-groups --sha 3f2a9c0b71d4
 `sr task list` shows `stack:<name>#<k>/<n>` (`stack:<name>:fix-of-T-<k>` for a fix, `stack:<name>`
 on the stack task) and `sr task list --json` and `sr task show --json` carry a `stack` object,
 `null` for a task outside every stack. The status page shows a `stack <name> · k/n` chip.
+
+#### A design's stack
+
+The flow of a design's stack, from its first task to "ready" (D-42 to D-45). The commands are
+the same as above; what differs is who is asked and when.
+
+```sh
+sr task advance <stack task>              # joins finished tasks, runs the gate, pushes draft PRs
+sr stack send-back <name> T-n --file note.md   # a fix after the push, then advance again
+sr design check T-5                       # the whole-design check, once every task joined
+sr stack ready <name>                     # prints the check and each PR; writes nothing
+sr stack ready <name> --sha <hex>         # marks the PRs ready, on the user's yes
+sr stack ready <name> --undo              # turns open ready PRs back to draft
+```
+
+- **Joining.** Each task joins at the next `sr task advance <stack task>` after it passed its
+  checks, as one commit (signed when signing is on) with its own message and author, while others still run. A task
+  that conflicts with the work already assembled goes back to its builder with that work
+  merged in; its review, gate and check run again. A task's own changes are its branch
+  against the same branch replayed with its own commits changing nothing, not git's merge
+  base, which a rewritten lower commit would make wrong. A history with a root commit, a merge
+  of three or more parents or a merge of unrelated histories leaves the task out of the
+  assembly with a message. Failed gates count since the last passed one.
+- **Drafts, with no question.** Once the gate passed, the same command pushes one draft PR per
+  joined task, a design of one task included (a plain PR; GitHub links two or more). Every
+  design push is a draft push: it needs no sha, and approving the design covers it. A fix
+  after the push is sent back like any member; the next push squashes it into that task's
+  commit, updates the same PRs and leaves their text alone. A push first turns every open PR
+  back to draft if any is ready, and sends nothing if one stays ready. Merged PRs are final,
+  and GitHub's rebase of the PRs above one is accepted when the change, message and author are
+  the same.
+- **Ready, on the user's yes.** `sr design check` runs once every task joined and the gate
+  passed. `sr stack ready <name>` prints its result and each open PR's number, commit, title
+  and body as GitHub holds them, with a sha256; `--sha` marks every open PR ready, links them
+  and refuses unless the check passed on the assembly the PRs hold. `--despite-design-check
+  "<their words>"` goes with `sr stack ready --sha`, not `sr stack push`: it records the words,
+  covers one assembly and leaves the design open. A new task or revision makes the check due
+  again and flags the stack (`needs_attention`) until `sr stack ready <name> --undo`.
+- **Marked ready by hand.** `sr watch --once` reports an open PR of a pushed design stack that
+  is ready though sr did not mark it, and changes nothing on GitHub (D-45). It exits 1, records a
+  `stack_ready_by_hand` event once per new set of PRs, sends the coordinator one Orca status and
+  flags the stack in `sr task list` and `sr stack show` with no GitHub call. The coordinator asks
+  the user whether to turn the PRs back to draft (`sr stack ready <name> --undo`) or go ahead
+  (`sr stack ready <name>`, with `--despite-design-check` only on their word when the check has
+  not passed). `--undo`, `sr stack ready --sha` and the next push's turn-back clear the flag.
+  Not reported: PRs of a `sr stack ready` run on the pushed assembly, finished or not, and PRs
+  of a push from before drafts. An undo that did not finish is named as that, with
+  `sr stack ready <name> --undo` to rerun it.
+- **A repo that refuses drafts** gets the branches and no PRs until `sr stack ready` opens them,
+  ready, with the text it printed. Once PRs are open they cannot go back to draft: a fix needs
+  the sha of `sr stack show <name> --push-plan`, which names the PRs that stay ready and says the
+  check has not passed on the new commits; the push updates those PRs, opens none and marks none.
+  The stack stays flagged until the check passes on the new top and a later `sr stack ready`
+  succeeds, and `--undo` changes nothing there and says why. Nothing is reported as marked by
+  hand in such a repo.
+- **Closing.** The stack and its tasks close only when all the work is on the trunk and no PR is
+  open, at `sr watch --once` or `sr stack show <name>` (not `--json`, which neither reads GitHub
+  nor closes). `sr task list` never reads GitHub; it says when the work is on the trunk and the
+  PRs are not confirmed, and warns when `sr watch --once` has not run for ten minutes. A PR
+  closed without merging needs the user.
+- **Not `git spr`.** Never run `git spr` on a stack's branches or its tasks' worktrees: it
+  would open a second set of PRs, force-push without a lease and skip the gate.
 
 #### Merging a stack
 
@@ -1030,7 +1095,10 @@ If a task is done but `sr` cannot find its work on the trunk, `sr design show T-
 **Ready.** A design stack's PRs open as drafts and need no check. `sr stack ready <name>` prints
 the check and the exact PR text with a sha256, and `--sha` marks the PRs ready only once the check
 has passed on the pushed assembly. `--despite-design-check "<your words>"` does it anyway for
-that assembly, records the words and leaves the design open.
+that assembly, records the words and leaves the design open. A PR marked ready by hand before the
+check passed is reported by `sr watch --once`, and the coordinator asks you whether to turn it
+back to draft (`sr stack ready <name> --undo`) or go ahead without the check; sr never decides
+that for you ([A design's stack](#a-designs-stack)).
 
 ```sh
 sr check show T-7            # rows, evidence, deviations, files the plan does not name; --json
@@ -1482,6 +1550,14 @@ merges. The `pr` rule is also met when every commit of the task (at most 20) car
 exactly that commit. An amended commit, or one without a trailer, is not covered. An unmet
 verdict names both the remote reason and the landed one.
 
+Never run `git spr` on an sr stack, or in its tasks' worktrees: spr finds a PR only by a branch
+named `spr/<trunk>/<commit-id>`, so with sr's branch names it would open a second set of PRs,
+and it rebases onto the trunk, force-pushes without a lease, rewrites PR text and skips the gate.
+sr assembles, squashes fix-ups and pushes a stack itself. A one-off request's PR is the other
+way round: it opens ready after your yes, and if its work changes after that, turn the PR back to
+draft (`gh pr ready <n> --undo`) before pushing again, and mark it ready again only after the
+task's check and your yes.
+
 ### Reclaim disk space
 
 Build output of tasks that are never closed, or whose worktree cleanup keeps, adds up (tens of
@@ -1715,8 +1791,8 @@ cannot create, re-arm, cancel or run one (refused like `sr plan approve`).
 
 | `--when` | Met when | Checked by | `--then` |
 |---|---|---|---|
-| `pr-ready T-n` | every PR of the task (the bottom K with `--count K`) is open, approved, and every required check is `pass` or `skipping`; at least one required check must be reported | `sr watch --once` | `merge` (`git spr merge` in the task's worktree) or `notify` |
-| `done T-n` | sr records T-n done | the command that records it; `--once` as a fallback | `start T-m` (`sr task start T-m`) or `notify` |
+| `pr-ready T-n` | every PR of the task (the bottom K with `--count K`) is open, not a draft, approved, and every required check is `pass` or `skipping`; at least one required check must be reported | `sr watch --once` | `merge` (`git spr merge` in the task's worktree) or `notify` |
+| `done T-n` | sr records T-n done; for a design's task, also when it joins its stack (it has a layer in a confirmed assembly) | the command that records it or assembles the stack; `--once` as a fallback | `start T-m` (`sr task start T-m`) or `notify` |
 | `merged T-n` | every PR of the task is merged, or its work is on the trunk (what `sr task sweep` counts) | `sr watch --once` | `rebase T-m` or `notify` |
 
 ```sh
@@ -1755,8 +1831,10 @@ in that run) and no process whose working directory is inside it. Anything else 
 
 Tasks in an sr stack are refused for `merge`, `rebase`, `pr-ready` and `merged`: sr pushes and
 closes a stack itself (D-28). Use `--when done <task> --then notify` or `--then start T-m`; a
-member is marked done when its stack's push closes it (a design stack's members close with the
-stack, D-43).
+member is marked done when its stack's push closes it. A design stack's members close with the
+stack (D-43), so a `done` watch on one fires earlier, at the join: when `sr task advance <stack
+task>` assembles it (or the next `sr watch --once`), which is when a task that starts from the
+assembly can start. It stays met if the task is later sent back for a fix.
 
 Every evaluation outcome that changes, and every claim, action and transition, is a `watch_event`
 (`sr watch show`); acting watches also add a `watch_fired` or `watch_needs_attention` task event.
@@ -1778,11 +1856,13 @@ on each card.
 #### The timer
 
 `pr-ready` and `merged` watches, and base sync, are checked only by `sr watch --once`; ordinary
-`sr` commands never evaluate them. It refuses a worker, ingests Orca first and changes nothing
-(exit 1) if Orca cannot be read, evaluates every pending watch in every workspace
-(`--workspace` narrows), runs base sync, records a heartbeat, and exits 1 if any watch needs
-attention. `sr watch list` and `sr ui` show "watcher last ran 3m ago (ok)", and `sr task list`
-warns when a watch or base sync needs the timer and it last ran over 10 minutes ago. sr never
+`sr` commands never evaluate them. It also closes a pushed design stack whose work has landed and
+reports a PR of one that was marked ready by hand ([A design's stack](#a-designs-stack)). It
+refuses a worker, ingests Orca first and changes nothing (exit 1) if Orca cannot be read,
+evaluates every pending watch in every workspace (`--workspace` narrows), runs base sync, records
+a heartbeat, and exits 1 if any watch or stack needs attention. `sr watch list` and `sr ui` show "watcher last ran 3m ago (ok)", and `sr task list`
+warns when a watch, base sync or a pushed design stack needs the timer and it last ran over 10
+minutes ago. sr never
 installs it. A user systemd timer mirrors the `sr gc` one (see
 [Scheduled fallback](#scheduled-fallback) for `orca.bin`):
 
