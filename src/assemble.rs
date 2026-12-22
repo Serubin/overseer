@@ -19,11 +19,14 @@ use crate::stack::{self, Stack};
 use crate::status::{self, Status};
 use crate::{flow, git, store};
 
+#[cfg(test)]
+mod histories;
+
 /// How long the trunk fetch may take.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// Conflicting paths and foreign commits listed in a report before "and N more".
-const MAX_PATHS: usize = 50;
-const MAX_COMMITS: usize = 5;
+pub(crate) const MAX_PATHS: usize = 50;
+pub(crate) const MAX_COMMITS: usize = 5;
 /// Subjects that mark a commit as noise rather than a layer's lead message.
 const SKIPPED: [&str; 5] = ["fixup!", "squash!", "fixup:", "review-response:", "Merge "];
 
@@ -197,6 +200,14 @@ pub(crate) fn layers_of(conn: &Connection, stack_id: i64, n: i64) -> Result<Vec<
         .collect::<rusqlite::Result<_>>()?)
 }
 
+/// Every layer the stack ever had, as (task, commit).
+pub(crate) fn all_layers(conn: &Connection, stack_id: i64) -> Result<Vec<(i64, String)>> {
+    Ok(conn
+        .prepare("SELECT task_id, sha FROM stack_layer WHERE stack_id = ?1")?
+        .query_map(params![stack_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// The latest `complete` assembly of the stack.
 pub fn latest_complete(conn: &Connection, stack_id: i64) -> Result<Option<Complete>> {
     let row: Option<(i64, String)> = conn
@@ -217,7 +228,7 @@ pub fn latest_complete(conn: &Connection, stack_id: i64) -> Result<Option<Comple
     .transpose()
 }
 
-fn pending_of(conn: &Connection, stack_id: i64) -> Result<Option<(i64, String)>> {
+pub(crate) fn pending_of(conn: &Connection, stack_id: i64) -> Result<Option<(i64, String)>> {
     Ok(conn
         .query_row(
             "SELECT n, trunk_sha FROM stack_assembly WHERE stack_id = ?1 AND state = 'pending'
@@ -244,7 +255,7 @@ fn previous_sha(conn: &Connection, stack_id: i64, branch: &str) -> Result<Option
 
 // ---- git helpers ---------------------------------------------------------------------------
 
-fn ref_value(repo: &Path, refname: &str) -> Result<Option<String>> {
+pub(crate) fn ref_value(repo: &Path, refname: &str) -> Result<Option<String>> {
     let (ok, out) = git::run_status(
         repo,
         &[
@@ -260,7 +271,7 @@ fn ref_value(repo: &Path, refname: &str) -> Result<Option<String>> {
 }
 
 /// `git <args>` in `repo` with hooks off, `stdin` fed; an error carries git's stderr.
-fn git_no_hooks(repo: &Path, args: &[&str], stdin: &str) -> Result<()> {
+pub(crate) fn git_no_hooks(repo: &Path, args: &[&str], stdin: &str) -> Result<()> {
     let mut child = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -288,7 +299,7 @@ fn git_no_hooks(repo: &Path, args: &[&str], stdin: &str) -> Result<()> {
     Ok(())
 }
 
-fn trunk_shas(repo: &Path, trunk: &str) -> Result<Vec<String>> {
+pub(crate) fn trunk_shas(repo: &Path, trunk: &str) -> Result<Vec<String>> {
     stack::trunk_refs(repo, trunk)
         .iter()
         .map(|r| raw_commit(repo, r))
@@ -362,7 +373,7 @@ fn require_git_version(repo: &Path) -> Result<()> {
     Ok(())
 }
 
-fn merge_bases(s: &Scratch, a: &str, b: &str) -> Result<Vec<String>> {
+pub(crate) fn merge_bases(s: &Scratch, a: &str, b: &str) -> Result<Vec<String>> {
     let (_, out) = s.git(&["merge-base", "--all", "--end-of-options", a, b], &[0, 1])?;
     Ok(out
         .lines()
@@ -371,7 +382,7 @@ fn merge_bases(s: &Scratch, a: &str, b: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-fn tree_of(s: &Scratch, commit: &str) -> Result<String> {
+pub(crate) fn tree_of(s: &Scratch, commit: &str) -> Result<String> {
     Ok(s.git(&["rev-parse", &format!("{commit}^{{tree}}")], &[0])?
         .1)
 }
@@ -403,14 +414,14 @@ fn own_commits(
         .collect())
 }
 
-struct CommitInfo {
-    name: String,
-    email: String,
-    date: String,
-    message: String,
+pub(crate) struct CommitInfo {
+    pub name: String,
+    pub email: String,
+    pub date: String,
+    pub message: String,
 }
 
-fn commit_info(s: &Scratch, sha: &str) -> Result<CommitInfo> {
+pub(crate) fn commit_info(s: &Scratch, sha: &str) -> Result<CommitInfo> {
     let (_, out) = s.git_raw(
         &[
             "log",
@@ -450,7 +461,7 @@ fn sr_task_lines(message: &str) -> usize {
 
 /// `message` with exactly one `sr-task: T-<task>` trailer, or `None` when other `sr-task` lines
 /// survive outside the trailer block (a forged one in the body).
-fn with_trailer(s: &Scratch, message: &str, task: i64) -> Result<Option<String>> {
+pub(crate) fn with_trailer(s: &Scratch, message: &str, task: i64) -> Result<Option<String>> {
     let (_, out) = s.git_raw(
         &[
             "interpret-trailers",
@@ -467,7 +478,7 @@ fn with_trailer(s: &Scratch, message: &str, task: i64) -> Result<Option<String>>
     Ok((sr_task_lines(&out) == 1).then_some(out))
 }
 
-fn is_noise(message: &str) -> bool {
+pub(crate) fn is_noise(message: &str) -> bool {
     let subject = message.lines().next().unwrap_or_default();
     message.trim().is_empty() || SKIPPED.iter().any(|p| subject.starts_with(p))
 }
@@ -547,7 +558,7 @@ fn bases(s: &Scratch, p: &Prepared) -> Result<std::result::Result<Vec<String>, S
     Ok(Ok(out))
 }
 
-fn describe_commit(s: &Scratch, sha: &str) -> String {
+pub(crate) fn describe_commit(s: &Scratch, sha: &str) -> String {
     let subject = s
         .git(&["log", "-1", "--format=%s", "--end-of-options", sha], &[0])
         .map(|(_, o)| o)
@@ -720,7 +731,7 @@ fn build_with(s: &Scratch, repo: &Path, p: &Prepared, bases: &[String]) -> Resul
 /// Commits `tree` on `parent`. Unsigned in the scratch repo; with signing, in the real repo so
 /// the user's own signing setup applies.
 #[allow(clippy::too_many_arguments)]
-fn commit_layer(
+pub(crate) fn commit_layer(
     s: &Scratch,
     repo: &Path,
     tree: &str,
@@ -845,7 +856,7 @@ type RefNow = (String, Option<String>);
 
 /// Reads each layer ref and says which one is at a value that is neither the layer's sha, the
 /// previous complete assembly's sha for that name, nor absent.
-fn check_refs(
+pub(crate) fn check_refs(
     repo: &Path,
     conn: &Connection,
     stack_id: i64,
@@ -1048,7 +1059,7 @@ pub fn resolve_pending(conn: &mut Connection, repo: &Path, stack: &Stack) -> Res
     }
 }
 
-fn record_stop(conn: &Connection, stack: &Stack, stop: &Stop) -> Result<()> {
+pub(crate) fn record_stop(conn: &Connection, stack: &Stack, stop: &Stop) -> Result<()> {
     let limit = crate::pipeline::MAX_REPORT_BYTES;
     let mut body = stop.report.clone();
     if body.len() > limit {
@@ -1105,31 +1116,46 @@ pub fn run_assembly(conn: &mut Connection, repo: &Path, p: &Prepared) -> Result<
         }
         return Ok(Outcome::UpToDate(done));
     }
-    let mut layers = match build_with(&s, repo, p, &found)? {
+    let layers = match build_with(&s, repo, p, &found)? {
         Built::Layers(l) => l,
         Built::Stop(stop) => {
             record_stop(conn, &p.stack, &stop)?;
             return Ok(Outcome::Stopped(stop));
         }
     };
-    if let Err(moved) = check_refs(repo, conn, p.stack.id, &layers)? {
+    finish_run(conn, repo, &p.stack, &p.trunk_sha, layers, |c, l| {
+        record_intent(c, p, l)
+    })
+}
+
+/// Steps 2 to 4 of an assembly whose layers are built: the refs are checked, the intent
+/// recorded by `record`, the refs written, the assembly confirmed and the stale refs swept.
+pub(crate) fn finish_run(
+    conn: &mut Connection,
+    repo: &Path,
+    stack: &Stack,
+    trunk_sha: &str,
+    mut layers: Vec<LayerRow>,
+    record: impl FnOnce(&mut Connection, &mut [LayerRow]) -> Result<i64>,
+) -> Result<Outcome> {
+    if let Err(moved) = check_refs(repo, conn, stack.id, &layers)? {
         bail!(
             "{}; sr will not overwrite it. Move or delete that ref, then rerun \
              `sr stack assemble {}`",
             moved.text(None),
-            p.stack.name
+            stack.name
         );
     }
-    let n = record_intent(conn, p, &mut layers)?;
-    if let Err(e) = write_refs(repo, conn, p.stack.id, &layers).and_then(|r| match r {
+    let n = record(conn, &mut layers)?;
+    if let Err(e) = write_refs(repo, conn, stack.id, &layers).and_then(|r| match r {
         Ok(()) => Ok(()),
         Err(m) => bail!("{}", m.text(Some(n))),
     }) {
         // The recovery rule decides: adopt if no ref is at a third value, else abandon.
-        return match resolve_pending(conn, repo, &p.stack) {
+        return match resolve_pending(conn, repo, stack) {
             Ok(Pending::Abandoned(text)) => bail!(text),
             Ok(Pending::Adopted(n)) => {
-                let done = latest_complete(conn, p.stack.id)?.context("adopted assembly")?;
+                let done = latest_complete(conn, stack.id)?.context("adopted assembly")?;
                 debug_assert_eq!(done.n, n);
                 Ok(Outcome::Assembled(done))
             }
@@ -1137,11 +1163,11 @@ pub fn run_assembly(conn: &mut Connection, repo: &Path, p: &Prepared) -> Result<
             Err(again) => Err(again.context(format!("{e:#}"))),
         };
     }
-    confirm(conn, &p.stack, n, &p.trunk_sha, &layers, None)?;
-    sweep_stale(conn, repo, &p.stack, n)?;
+    confirm(conn, stack, n, trunk_sha, &layers, None)?;
+    sweep_stale(conn, repo, stack, n)?;
     Ok(Outcome::Assembled(Complete {
         n,
-        trunk_sha: p.trunk_sha.clone(),
+        trunk_sha: trunk_sha.to_owned(),
         layers,
     }))
 }
@@ -1192,7 +1218,7 @@ pub fn stop_report_for(conn: &Connection, stack: &Stack, task: i64) -> Result<Op
 
 // ---- the command ----------------------------------------------------------------------------
 
-fn parse_leads(members: &[i64], specs: &[String]) -> Result<HashMap<i64, String>> {
+pub(crate) fn parse_leads(members: &[i64], specs: &[String]) -> Result<HashMap<i64, String>> {
     let mut out = HashMap::new();
     for spec in specs {
         let (task, path) = spec
@@ -1322,7 +1348,7 @@ pub(crate) fn check_member(
 
 /// Tasks of the stack's repo that are canceled, or open and not layer members of this stack,
 /// with a branch to check.
-fn foreign_tasks(
+pub(crate) fn foreign_tasks(
     conn: &Connection,
     repo: &Path,
     stack: &Stack,
@@ -1366,7 +1392,7 @@ fn foreign_tasks(
 }
 
 /// The trunk commit assembly builds on: fetched, with an origin, else the local branch.
-fn trunk_commit(repo: &Path, stack: &Stack, has_origin: bool) -> Result<String> {
+pub(crate) fn trunk_commit(repo: &Path, stack: &Stack, has_origin: bool) -> Result<String> {
     crate::flow::check_base_name(repo, &stack.trunk)?;
     let trunk = &stack.trunk;
     if !has_origin {
@@ -1448,6 +1474,34 @@ pub fn assemble_cmd(
         bail!("stack {name} has no layer members; add some with `sr stack add {name} T-n...`");
     }
     let lead_texts = parse_leads(&members, leads)?;
+    if st.is_design() {
+        let run = assemble_design(
+            ctx,
+            &w.repo,
+            &st,
+            &DesignOptions {
+                leads: &lead_texts,
+                agent: "claude",
+                fetch: true,
+                take_new_in_fallback: true,
+            },
+        )?;
+        if let Some(n) = adopted {
+            outln!("adopted assembly {n} after an interrupted assembly");
+        }
+        if run.outcome.is_some() {
+            for note in &run.notes {
+                outln!("note: {note}");
+            }
+        }
+        let Some(outcome) = run.outcome else {
+            bail!(
+                "stack {name} has nothing to assemble yet; nothing was written:\n  - {}",
+                run.notes.join("\n  - ")
+            );
+        };
+        return finish_outcome(ctx, &w.repo, &st, &gate, outcome);
+    }
 
     let mut inputs = Vec::new();
     let mut problems = Vec::new();
@@ -1479,6 +1533,19 @@ pub fn assemble_cmd(
     if let Some(n) = adopted {
         outln!("adopted assembly {n} after an interrupted assembly");
     }
+    finish_outcome(ctx, &w.repo, &st, &gate, outcome)
+}
+
+/// What `sr stack assemble` does once an assembly is complete: say what happened, write the
+/// gate plan and set up the stack task's worktree.
+pub(crate) fn finish_outcome(
+    ctx: &mut Ctx,
+    repo: &Path,
+    st: &Stack,
+    gate: &crate::gate::Resolved,
+    outcome: Outcome,
+) -> Result<()> {
+    let name = st.name.as_str();
     let done = match outcome {
         Outcome::Stopped(stop) => bail!("{}", stop.report),
         Outcome::UpToDate(done) => {
@@ -1509,7 +1576,7 @@ pub fn assemble_cmd(
             done
         }
     };
-    let plan = crate::gate::ensure_plan(&mut ctx.conn, &st, &gate).with_context(|| {
+    let plan = crate::gate::ensure_plan(&mut ctx.conn, st, gate).with_context(|| {
         format!(
             "assembly {} is complete, but the gate plan was not written; rerun `sr stack \
              assemble {name}` to retry",
@@ -1517,7 +1584,7 @@ pub fn assemble_cmd(
         )
     })?;
     let stage = pipeline::derive_stage(&pipeline::load(&ctx.conn, st.carrier)?);
-    outln!("{}", crate::gate::plan_lines(&st, &plan, stage));
+    outln!("{}", crate::gate::plan_lines(st, &plan, stage));
     if plan.file_unrecorded {
         outln!(
             "note: the gate file's text equals the current gate, so no revision was written and \
@@ -1525,7 +1592,7 @@ pub fn assemble_cmd(
              stack's own gate"
         );
     }
-    ensure_stack_worktree(ctx, &w.repo, &st, &done).with_context(|| {
+    ensure_stack_worktree(ctx, repo, st, &done).with_context(|| {
         format!(
             "assembly {} is complete, but the stack task's worktree is not set up; rerun \
              `sr stack assemble {name}` to retry",
@@ -1536,7 +1603,7 @@ pub fn assemble_cmd(
 
 /// Refuses while a validator or adjudicator of the stack task runs: assembly would move the
 /// worktree under it.
-fn refuse_while_gating(conn: &Connection, stack: &Stack) -> Result<()> {
+pub(crate) fn refuse_while_gating(conn: &Connection, stack: &Stack) -> Result<()> {
     let facts = pipeline::load(conn, stack.carrier)?;
     let Some(running) = facts.attempts.iter().rev().find(|a| a.facts.is_running()) else {
         return Ok(());
@@ -1754,6 +1821,1480 @@ impl From<&Complete> for AssemblyJson {
     }
 }
 
+// ---- design stacks --------------------------------------------------------------------------
+
+/// A task whose work an assembly of a design stack could not apply.
+#[derive(Debug, Clone)]
+pub struct DesignConflict {
+    pub task: i64,
+    /// The task already has a layer in the latest assembly.
+    pub joined: bool,
+    /// Its changes conflict, as against being empty, foreign or without a usable base.
+    pub conflict: bool,
+    pub report: String,
+    /// The commit the task was applied on: the layer below it, or the trunk.
+    pub parent: String,
+    /// The layers below it in that build, as (task, source tip).
+    pub below: Vec<(i64, String)>,
+}
+
+/// What assembling a design stack did and left out.
+pub struct DesignRun {
+    /// `None` when nothing was assembled and there is no assembly to report.
+    pub outcome: Option<Outcome>,
+    pub notes: Vec<String>,
+    pub conflicts: Vec<DesignConflict>,
+    /// Members that are not in the result and not finished.
+    pub waiting: Vec<i64>,
+}
+
+pub struct DesignOptions<'a> {
+    pub leads: &'a HashMap<i64, String>,
+    /// The agent that starts a builder if its terminal is gone.
+    pub agent: &'a str,
+    /// Fetch the trunk; otherwise the last assembly's trunk commit is kept.
+    pub fetch: bool,
+    /// A fallback to carried layers still takes tasks that have not joined.
+    pub take_new_in_fallback: bool,
+}
+
+enum Slot {
+    Carry(LayerRow),
+    Update(LayerRow, Input),
+    New(Input),
+}
+
+impl Slot {
+    fn task(&self) -> i64 {
+        match self {
+            Slot::Carry(l) | Slot::Update(l, _) => l.task,
+            Slot::New(i) => i.task,
+        }
+    }
+}
+
+enum Applied {
+    Layer(LayerRow),
+    /// The task keeps its old layer: a tip with trunk work newer than the assembly's trunk.
+    Keep(String),
+    Failed {
+        conflict: bool,
+        report: String,
+    },
+}
+
+/// Everything one attempt to build a design stack's layers reads.
+struct DesignBuild<'a> {
+    s: &'a Scratch,
+    repo: &'a Path,
+    st: &'a Stack,
+    trunk_sha: String,
+    trunk: Vec<String>,
+    newer: HashSet<String>,
+    foreign: Vec<Foreign>,
+    after: HashMap<i64, i64>,
+    /// The stack's current members; a task started after one that left waits for nobody.
+    members: &'a [i64],
+    starts: HashMap<i64, String>,
+    recorded: HashMap<i64, Vec<stack::RecordedBase>>,
+    ident: &'a Ident,
+    sign: bool,
+    leads: &'a HashMap<i64, String>,
+    /// The latest assembly's layers, bottom first, and its trunk.
+    old: &'a [LayerRow],
+    old_trunk: &'a str,
+    /// Every layer the stack ever had, as (task, commit).
+    stack_layers: Vec<(i64, String)>,
+}
+
+fn rev_list(
+    s: &Scratch,
+    tip: &str,
+    excludes: &[String],
+    first_parent_oldest: bool,
+) -> Result<Vec<String>> {
+    let mut args = vec!["rev-list"];
+    if first_parent_oldest {
+        args.extend(["--first-parent", "--reverse"]);
+    }
+    let excluded: Vec<String> = excludes.iter().map(|r| format!("^{r}")).collect();
+    args.push("--end-of-options");
+    args.push(tip);
+    args.extend(excluded.iter().map(String::as_str));
+    let (_, out) = s.git(&args, &[0])?;
+    Ok(out
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+fn is_hygiene(problem: &str) -> bool {
+    problem.contains("uncommitted work") || problem.contains("is not its branch tip")
+}
+
+impl DesignBuild<'_> {
+    fn recorded_of(&self, task: i64) -> Vec<String> {
+        self.recorded
+            .get(&task)
+            .map(|v| v.iter().map(|b| b.commit.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    fn after_reaches(&self, mut task: i64, target: i64) -> bool {
+        for _ in 0..=self.after.len() {
+            match self.after.get(&task) {
+                Some(&p) if p == target => return true,
+                Some(&p) => task = p,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    fn old_below(&self, task: i64) -> Option<&str> {
+        let i = self.old.iter().position(|l| l.task == task)?;
+        Some(match i.checked_sub(1) {
+            Some(j) => self.old[j].sha.as_str(),
+            None => self.old_trunk,
+        })
+    }
+
+    fn replay(
+        &self,
+        task: i64,
+        tip: &str,
+        layers: &[LayerRow],
+    ) -> Result<std::result::Result<Replayed, String>> {
+        let below: Vec<(i64, String)> = layers
+            .iter()
+            .map(|l| (l.task, l.source_tip.clone()))
+            .collect();
+        replay_of(&ReplayIn::new(
+            self.s,
+            task,
+            tip,
+            &self.given_trunk(),
+            self.starts.get(&task).map(String::as_str),
+            self.recorded.get(&task).map_or(&[], Vec::as_slice),
+            &below,
+            &self.tips_of(layers.iter().map(|l| l.task)),
+            &self.stack_layers,
+        ))
+    }
+
+    fn given_trunk(&self) -> Vec<String> {
+        let mut t = self.trunk.clone();
+        t.push(self.trunk_sha.clone());
+        t
+    }
+
+    /// The tips the tasks' branches have now.
+    fn tips_of(&self, tasks: impl Iterator<Item = i64>) -> Vec<String> {
+        tasks
+            .filter_map(|t| self.foreign.iter().find(|f| f.task == t))
+            .map(|f| f.tip.clone())
+            .collect()
+    }
+
+    fn failed(task: i64, name: &str, conflict: bool, why: &str) -> Applied {
+        Applied::Failed {
+            conflict,
+            report: format!("assembly of stack {name} stopped at T-{task}: {why}"),
+        }
+    }
+
+    /// Applies one task on top of `layers`.
+    fn apply(&self, slot: &Slot, layers: &[LayerRow]) -> Result<Applied> {
+        let task = slot.task();
+        let name = self.st.name.as_str();
+        let position = layers.len() as i64 + 1;
+        let parent = layers
+            .last()
+            .map_or(self.trunk_sha.as_str(), |l| l.sha.as_str());
+        let parent_tree = tree_of(self.s, parent)?;
+        let branch = stack::layer_branch(self.st.id, name, position, task);
+        let old = match slot {
+            Slot::Carry(l) | Slot::Update(l, _) => Some(l),
+            Slot::New(_) => None,
+        };
+        let input = match slot {
+            Slot::Update(_, i) | Slot::New(i) => Some(i),
+            Slot::Carry(_) => None,
+        };
+
+        // What the layer is made of: the old layer carried over, or the task's own changes.
+        let (tree, source_tip, merge_base) = match (old, input) {
+            (Some(l), None) => {
+                let below = self.old_below(task).unwrap_or(self.old_trunk);
+                if parent == below && !self.leads.contains_key(&task) {
+                    return Ok(Applied::Layer(LayerRow {
+                        assembly: 0,
+                        position,
+                        branch,
+                        ..l.clone()
+                    }));
+                }
+                let tree = if parent == below {
+                    l.tree.clone()
+                } else {
+                    match self.s.merge_tree_report(parent, &l.sha, Some(below))? {
+                        Merged::Clean(t) => t,
+                        Merged::Conflict(paths) => {
+                            return Ok(Self::failed(
+                                task,
+                                name,
+                                true,
+                                &conflict_text(&paths, &[], position, parent, &l.sha, below),
+                            ));
+                        }
+                    }
+                };
+                (tree, l.source_tip.clone(), l.merge_base.clone())
+            }
+            (_, Some(m)) => {
+                let rep = match self.replay(task, &m.tip, layers)? {
+                    Ok(r) => r,
+                    Err(why) => return Ok(Self::failed(task, name, false, &why)),
+                };
+                if let Some(why) = self.newer_trunk(&m.tip)? {
+                    return Ok(match old {
+                        Some(_) => Applied::Keep(why),
+                        None => Self::failed(task, name, false, &why),
+                    });
+                }
+                if let Some(why) = self.foreign_work(task, &m.tip, layers)? {
+                    return Ok(Self::failed(task, name, false, &why));
+                }
+                let differ = unsettled_that_differ(self.s, parent, &m.tip, &rep.unsettled)?;
+                let tree = match self.s.merge_tree_report(parent, &m.tip, Some(&rep.base))? {
+                    Merged::Clean(t) if differ.is_empty() => t,
+                    merged => {
+                        let paths = match merged {
+                            Merged::Conflict(paths) => paths,
+                            Merged::Clean(_) => Vec::new(),
+                        };
+                        let paths: Vec<String> =
+                            paths.into_iter().filter(|p| !differ.contains(p)).collect();
+                        return Ok(Self::failed(
+                            task,
+                            name,
+                            true,
+                            &conflict_text(&paths, &differ, position, parent, &m.tip, &rep.base),
+                        ));
+                    }
+                };
+                (tree, m.tip.clone(), rep.base)
+            }
+            (None, None) => unreachable!("a slot has an old layer or a task input"),
+        };
+        if tree == parent_tree {
+            return Ok(Self::failed(
+                task,
+                name,
+                false,
+                &format!(
+                    "it adds nothing on top of layer {}: the merged tree is that layer's own. \
+                     Give T-{task} work, or cancel it with `sr task cancel T-{task}`",
+                    position - 1
+                ),
+            ));
+        }
+
+        let (message, author) = match (self.leads.get(&task), old) {
+            (Some(text), _) => (
+                text.clone(),
+                (
+                    self.ident.name.clone(),
+                    self.ident.email.clone(),
+                    self.ident.date.clone(),
+                ),
+            ),
+            (None, Some(l)) => {
+                let info = commit_info(self.s, &l.sha)?;
+                (info.message, (info.name, info.email, info.date))
+            }
+            (None, None) => {
+                match self.lead_commit(task, input.map_or("", |i| i.tip.as_str()), layers)? {
+                    Some(info) => (info.message, (info.name, info.email, info.date)),
+                    None => {
+                        return Ok(Self::failed(
+                            task,
+                            name,
+                            false,
+                            &format!(
+                                "every commit of its own is a fixup, squash, review-response or merge \
+                             commit, so there is no message for its layer. Pass `--lead-message \
+                             T-{task}=PATH` (a UTF-8 file) to `sr stack assemble {name}`"
+                            ),
+                        ));
+                    }
+                }
+            }
+        };
+        // A carried or updated layer's message holds its trailer already.
+        let message = if old.is_some() && !self.leads.contains_key(&task) {
+            Some(message)
+        } else {
+            with_trailer(self.s, &message, task)?
+        };
+        let Some(message) = message else {
+            return Ok(Self::failed(
+                task,
+                name,
+                false,
+                &format!(
+                    "its lead commit message holds an `sr-task:` line of its own, which sr's \
+                     trailer must be the only one of. Pass `--lead-message T-{task}=PATH` to `sr \
+                     stack assemble {name}` with a message without it"
+                ),
+            ));
+        };
+        let sha = commit_layer(
+            self.s, self.repo, &tree, parent, &message, &author, self.ident, self.sign,
+        )?;
+        Ok(Applied::Layer(LayerRow {
+            assembly: 0,
+            position,
+            task,
+            branch,
+            sha,
+            tree,
+            source_tip,
+            merge_base,
+        }))
+    }
+
+    /// Why a tip holding trunk commits newer than the assembly's trunk is not applied.
+    fn newer_trunk(&self, tip: &str) -> Result<Option<String>> {
+        if self.newer.is_empty() {
+            return Ok(None);
+        }
+        let held = rev_list(self.s, tip, std::slice::from_ref(&self.trunk_sha), false)?;
+        Ok(held.iter().any(|c| self.newer.contains(c)).then(|| {
+            format!(
+                "its branch holds trunk commits newer than the assembly's trunk ({}); run `sr \
+                 stack assemble {}` to bring the trunk in",
+                short(&self.trunk_sha),
+                self.st.name
+            )
+        }))
+    }
+
+    /// The first open or canceled task, not a layer below, whose own commits ride in `task`.
+    fn foreign_work(&self, task: i64, tip: &str, layers: &[LayerRow]) -> Result<Option<String>> {
+        let mut excluded = self.trunk.clone();
+        excluded.extend(self.recorded_of(task));
+        let own = rev_list(self.s, tip, &excluded, false)?;
+        let mut below: Vec<String> = Vec::new();
+        for l in layers {
+            below.push(l.source_tip.clone());
+            below.push(l.sha.clone());
+        }
+        for f in &self.foreign {
+            if f.task == task
+                || layers.iter().any(|l| l.task == f.task)
+                || self.after_reaches(f.task, task)
+            {
+                continue;
+            }
+            let mut theirs_excl = self.trunk.clone();
+            theirs_excl.push(f.start_sha.clone());
+            theirs_excl.extend(self.recorded_of(f.task));
+            theirs_excl.extend(below.iter().cloned());
+            let theirs: HashSet<String> = rev_list(self.s, &f.tip, &theirs_excl, false)?
+                .into_iter()
+                .collect();
+            let hits: Vec<&String> = own.iter().filter(|c| theirs.contains(*c)).collect();
+            if hits.is_empty() {
+                continue;
+            }
+            let shown: Vec<String> = hits
+                .iter()
+                .take(MAX_COMMITS)
+                .map(|c| describe_commit(self.s, c))
+                .collect();
+            let more = hits.len().saturating_sub(MAX_COMMITS);
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            return Ok(Some(format!(
+                "its commits include work of T-{}, which is {} and not a layer below it in this \
+                 build: {}{more}. Rebuild T-{task} without them, or let T-{} join first",
+                f.task,
+                if f.canceled { "canceled" } else { "open" },
+                shown.join("; "),
+                f.task
+            )));
+        }
+        Ok(None)
+    }
+
+    /// The first commit of the task's own that is not noise.
+    fn lead_commit(&self, task: i64, tip: &str, layers: &[LayerRow]) -> Result<Option<CommitInfo>> {
+        let mut excluded = self.trunk.clone();
+        excluded.extend(self.recorded_of(task));
+        excluded.extend(self.starts.get(&task).cloned());
+        for l in layers {
+            excluded.push(l.source_tip.clone());
+            excluded.push(l.sha.clone());
+        }
+        excluded.extend(self.tips_of(layers.iter().map(|l| l.task)));
+        excluded.extend(
+            self.stack_layers
+                .iter()
+                .filter(|(t, _)| *t != task)
+                .map(|(_, sha)| sha.clone()),
+        );
+        for c in rev_list(self.s, tip, &excluded, true)? {
+            let info = commit_info(self.s, &c)?;
+            if !is_noise(&info.message) {
+                return Ok(Some(info));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn conflict_text(
+    paths: &[String],
+    unsettled: &[String],
+    position: i64,
+    parent: &str,
+    other: &str,
+    base: &str,
+) -> String {
+    let list = |paths: &[String]| {
+        let mut listed: Vec<String> = paths
+            .iter()
+            .take(MAX_PATHS)
+            .map(|x| format!("  {}", escape(x)))
+            .collect();
+        if paths.len() > MAX_PATHS {
+            listed.push(format!("  and {} more", paths.len() - MAX_PATHS));
+        }
+        listed.join("\n")
+    };
+    let mut out = format!("its own changes conflict with layer {}.", position - 1);
+    if !paths.is_empty() {
+        out.push_str(&format!(
+            "\nconflicting paths ({}):\n{}",
+            paths.len(),
+            list(paths)
+        ));
+    }
+    if !unsettled.is_empty() {
+        out.push_str(&format!(
+            "\npaths sr could not settle, where the two sides differ ({}):\n{}",
+            unsettled.len(),
+            list(unsettled)
+        ));
+    }
+    out.push_str(&format!(
+        "\nsides: {} vs {} since {}",
+        short(parent),
+        short(other),
+        short(base)
+    ));
+    out
+}
+
+/// The design stack's layers in one attempt, or the joined task that could not be applied.
+fn build_design(
+    b: &DesignBuild,
+    slots: Vec<Slot>,
+    mut pending: Vec<Input>,
+    run: &mut DesignRun,
+) -> Result<std::result::Result<Vec<LayerRow>, DesignConflict>> {
+    let mut layers: Vec<LayerRow> = Vec::new();
+    let parent_of =
+        |layers: &[LayerRow]| layers.last().map_or(b.trunk_sha.clone(), |l| l.sha.clone());
+    let below_of = |layers: &[LayerRow]| -> Vec<(i64, String)> {
+        layers
+            .iter()
+            .map(|l| (l.task, l.source_tip.clone()))
+            .collect()
+    };
+    for slot in &slots {
+        match b.apply(slot, &layers)? {
+            Applied::Layer(l) => layers.push(l),
+            Applied::Keep(why) => {
+                run.notes.push(format!("T-{}: {why}", slot.task()));
+                let Slot::Update(old, _) = slot else {
+                    unreachable!("only an update is kept")
+                };
+                match b.apply(&Slot::Carry(old.clone()), &layers)? {
+                    Applied::Layer(l) => layers.push(l),
+                    Applied::Keep(_) => unreachable!("a carried layer is never kept"),
+                    Applied::Failed { conflict, report } => {
+                        return Ok(Err(DesignConflict {
+                            task: slot.task(),
+                            joined: true,
+                            conflict,
+                            report,
+                            parent: parent_of(&layers),
+                            below: below_of(&layers),
+                        }));
+                    }
+                }
+            }
+            Applied::Failed { conflict, report } => {
+                return Ok(Err(DesignConflict {
+                    task: slot.task(),
+                    joined: true,
+                    conflict,
+                    report,
+                    parent: parent_of(&layers),
+                    below: below_of(&layers),
+                }));
+            }
+        }
+    }
+    // New tasks join in the order added; one started after another waits for it.
+    loop {
+        let next = pending.iter().position(|m| match b.after.get(&m.task) {
+            Some(p) if b.members.contains(p) => {
+                layers.iter().any(|l| l.task == *p) && !b.waits_for_newer(m, *p, &layers)
+            }
+            _ => true,
+        });
+        let Some(i) = next else { break };
+        let m = pending.remove(i);
+        match b.apply(&Slot::New(m.clone()), &layers)? {
+            Applied::Layer(l) => layers.push(l),
+            Applied::Keep(why) => run.notes.push(format!("T-{}: {why}", m.task)),
+            Applied::Failed { conflict, report } => {
+                run.notes.push(format!("T-{} left out: {report}", m.task));
+                let parent = parent_of(&layers);
+                run.conflicts.push(DesignConflict {
+                    task: m.task,
+                    joined: false,
+                    conflict,
+                    report,
+                    parent,
+                    below: below_of(&layers),
+                });
+            }
+        }
+    }
+    for m in pending {
+        let why = match b.after.get(&m.task) {
+            Some(p) if b.members.contains(p) => {
+                format!("waits for T-{p}, which it started after, to join")
+            }
+            _ => "waits".to_owned(),
+        };
+        run.notes.push(format!("T-{} {why}", m.task));
+        run.waiting.push(m.task);
+    }
+    Ok(Ok(layers))
+}
+
+impl DesignBuild<'_> {
+    /// A task that holds commits of its `--after` task which that task's layer lacks waits.
+    fn waits_for_newer(&self, m: &Input, pred: i64, layers: &[LayerRow]) -> bool {
+        let Some(l) = layers.iter().find(|l| l.task == pred) else {
+            return true;
+        };
+        let Some(now) = self
+            .foreign
+            .iter()
+            .find(|f| f.task == pred)
+            .map(|f| f.tip.clone())
+        else {
+            return false;
+        };
+        if now == l.source_tip {
+            return false;
+        }
+        let Ok(newer) = git::run(self.repo, &["rev-list", &now, "--not", &l.source_tip]) else {
+            return true;
+        };
+        newer
+            .lines()
+            .any(|c| git::is_ancestor(self.repo, c, &m.tip).unwrap_or(false))
+    }
+}
+
+fn merge_head_path(wt: &Path) -> Result<std::path::PathBuf> {
+    let out = git::run(wt, &["rev-parse", "--git-path", "MERGE_HEAD"])?;
+    let path = std::path::PathBuf::from(out.trim());
+    Ok(if path.is_absolute() {
+        path
+    } else {
+        wt.join(path)
+    })
+}
+
+fn merge_head(wt: &Path) -> Result<Option<String>> {
+    Ok(std::fs::read_to_string(merge_head_path(wt)?)
+        .ok()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty()))
+}
+
+/// What stands in a base at a path `sr` could not settle.
+const UNSETTLED: &[u8] = b"sr: the base at this path could not be settled\n";
+/// Commits and merges a replay walks before it gives up on a branch.
+const MAX_REPLAY: usize = 5000;
+const MAX_REPLAY_MERGES: usize = 300;
+
+/// What the replay of one task's branch reads. Both the assembly and the conflict send-back
+/// build it, so they apply the same base.
+struct ReplayIn<'a> {
+    s: &'a Scratch,
+    task: i64,
+    tip: &'a str,
+    /// Commits that are not the task's own: the trunk, its start, its recorded bases, and the
+    /// branches of the layers below it, as they are now and as they were assembled.
+    given: Vec<String>,
+    /// The commits `sr` merged into the task.
+    merged_in: Vec<String>,
+    /// Every layer the stack ever had, as (task, commit).
+    layers: &'a [(i64, String)],
+}
+
+/// The base of a task's own changes, and the paths in it whose content `sr` could not settle.
+struct Replayed {
+    base: String,
+    unsettled: Vec<String>,
+}
+
+impl<'a> ReplayIn<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        s: &'a Scratch,
+        task: i64,
+        tip: &'a str,
+        trunk: &[String],
+        start: Option<&str>,
+        recorded: &[stack::RecordedBase],
+        below: &[(i64, String)],
+        tips: &[String],
+        layers: &'a [(i64, String)],
+    ) -> Self {
+        let mut given: Vec<String> = trunk.to_vec();
+        given.extend(start.map(str::to_owned));
+        given.extend(recorded.iter().map(|r| r.commit.clone()));
+        given.extend(below.iter().map(|(_, sha)| sha.clone()));
+        given.extend(tips.iter().cloned());
+        given.sort();
+        given.dedup();
+        ReplayIn {
+            s,
+            task,
+            tip,
+            given,
+            merged_in: recorded
+                .iter()
+                .filter(|r| r.how == stack::BaseHow::Merged)
+                .map(|r| r.commit.clone())
+                .collect(),
+            layers,
+        }
+    }
+}
+
+fn is_ancestor_in(s: &Scratch, a: &str, b: &str) -> Result<bool> {
+    let (code, _) = s.git(
+        &["merge-base", "--is-ancestor", "--end-of-options", a, b],
+        &[0, 1],
+    )?;
+    Ok(code == 0)
+}
+
+/// A commit nothing points at: the identity and date are fixed, so the same input is the same
+/// commit.
+fn commit_tree(s: &Scratch, tree: &str, parents: &[&str]) -> Result<String> {
+    let env = [
+        ("GIT_AUTHOR_NAME", "sr"),
+        ("GIT_AUTHOR_EMAIL", "sr@localhost"),
+        ("GIT_AUTHOR_DATE", "1700000000 +0000"),
+        ("GIT_COMMITTER_NAME", "sr"),
+        ("GIT_COMMITTER_EMAIL", "sr@localhost"),
+        ("GIT_COMMITTER_DATE", "1700000000 +0000"),
+    ];
+    let mut args = vec!["commit-tree", tree];
+    for p in parents {
+        args.extend(["-p", p]);
+    }
+    args.extend(["-m", "sr: the base of a task's own changes"]);
+    let (_, sha) = s.git_raw(&args, &env, None, &[0])?;
+    Ok(sha.trim().to_owned())
+}
+
+/// What `commit` holds at `path`, as git lists it (mode, type, object), or `None`.
+fn entry_at(s: &Scratch, commit: &str, path: &str) -> Result<Option<String>> {
+    let (_, out) = s.git_raw(&["ls-tree", "-z", commit, "--", path], &[], None, &[0])?;
+    Ok(out
+        .split('\0')
+        .filter_map(|e| e.split_once('\t'))
+        .find(|(_, p)| *p == path)
+        .map(|(meta, _)| meta.to_owned()))
+}
+
+fn is_tree(entry: &str) -> bool {
+    entry.split(' ').nth(1) == Some("tree")
+}
+
+/// The paths a merge of `ours` and `theirs` left conflicted, and the clash a file against a
+/// directory comes from, which git reports under another name.
+fn unsettled_paths(
+    s: &Scratch,
+    ours: &str,
+    theirs: &str,
+    conflicted: &[String],
+) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for p in conflicted {
+        out.push(p.clone());
+        let parts: Vec<&str> = p.split('/').collect();
+        for n in 1..parts.len() {
+            let q = parts[..n].join("/");
+            if let (Some(a), Some(b)) = (entry_at(s, ours, &q)?, entry_at(s, theirs, &q)?)
+                && is_tree(&a) != is_tree(&b)
+            {
+                out.push(q);
+            }
+        }
+        if entry_at(s, ours, p)?.is_none() && entry_at(s, theirs, p)?.is_none() {
+            let (dir, name) = p.rsplit_once('/').map_or(("", p.as_str()), |(d, n)| (d, n));
+            for (i, _) in name.match_indices('~') {
+                let q = if dir.is_empty() {
+                    name[..i].to_owned()
+                } else {
+                    format!("{dir}/{}", &name[..i])
+                };
+                if entry_at(s, ours, &q)?.is_some() || entry_at(s, theirs, &q)?.is_some() {
+                    out.push(q);
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    let all = out.clone();
+    out.retain(|p| {
+        !all.iter()
+            .any(|q| q != p && p.starts_with(&format!("{q}/")))
+    });
+    Ok(out)
+}
+
+/// `tree` with each path, and everything under it, replaced by the unsettled marker.
+fn with_unsettled(s: &Scratch, tree: &str, paths: &[String], marker: &str) -> Result<String> {
+    let dir = tempfile::tempdir().context("creating a scratch index")?;
+    let index = dir.path().join("index").to_string_lossy().into_owned();
+    let env = [("GIT_INDEX_FILE", index.as_str())];
+    s.git_raw(&["read-tree", tree], &env, None, &[0])?;
+    let zeros = "0".repeat(marker.len());
+    let mut info = String::new();
+    for p in paths {
+        let (_, held) = s.git_raw(
+            &["--literal-pathspecs", "ls-files", "-z", "--", p],
+            &env,
+            None,
+            &[0],
+        )?;
+        for old in held.split('\0').filter(|x| !x.is_empty()) {
+            info.push_str(&format!("0 {zeros}\t{old}\0"));
+        }
+        info.push_str(&format!("100644 {marker} 0\t{p}\0"));
+    }
+    s.git_raw(
+        &["update-index", "-z", "--index-info"],
+        &env,
+        Some(info.as_bytes()),
+        &[0],
+    )?;
+    Ok(s.git_raw(&["write-tree"], &env, None, &[0])?
+        .1
+        .trim()
+        .to_owned())
+}
+
+/// The paths of `base` that hold the unsettled marker.
+fn unsettled_in(s: &Scratch, base: &str, marker: &str) -> Result<Vec<String>> {
+    let (_, out) = s.git_raw(&["ls-tree", "-r", "-z", base], &[], None, &[0])?;
+    Ok(out
+        .split('\0')
+        .filter_map(|e| e.split_once('\t'))
+        .filter(|(meta, _)| meta.rsplit(' ').next() == Some(marker))
+        .map(|(_, p)| p.to_owned())
+        .collect())
+}
+
+/// The unsettled paths where `parent` and `tip` hold different things.
+fn unsettled_that_differ(
+    s: &Scratch,
+    parent: &str,
+    tip: &str,
+    paths: &[String],
+) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for p in paths {
+        if entry_at(s, parent, p)? != entry_at(s, tip, p)? {
+            out.push(p.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// The task's branch with its own commits changing nothing: the commit its own changes are
+/// applied from.
+///
+/// A commit with one parent replays to its parent's replay. A merge replays to git's merge of
+/// its parents' replays, or, when `sr` merged the second parent in, to that commit. A commit of
+/// another task built on one of the task's own layers replays to its own change only. A path a
+/// replayed merge conflicts on holds a marker, and is reported as unsettled.
+fn replay_of(r: &ReplayIn) -> Result<std::result::Result<Replayed, String>> {
+    let s = r.s;
+    let excluded: Vec<String> = r.given.iter().map(|g| format!("^{g}")).collect();
+    let mut args = vec!["rev-list", "--topo-order", "--reverse", "--parents"];
+    args.extend(["--end-of-options", r.tip]);
+    args.extend(excluded.iter().map(String::as_str));
+    let (_, listed) = s.git(&args, &[0])?;
+    if listed.lines().count() > MAX_REPLAY {
+        return Ok(Err(format!(
+            "its branch holds more than {MAX_REPLAY} commits of its own, which is too many to \
+             tell its own changes apart. Squash them into fewer commits"
+        )));
+    }
+    let own_layers: Vec<&str> = r
+        .layers
+        .iter()
+        .filter(|(t, _)| *t == r.task)
+        .map(|(_, sha)| sha.as_str())
+        .collect();
+    let other_layers: HashSet<&str> = r
+        .layers
+        .iter()
+        .filter(|(t, _)| *t != r.task)
+        .map(|(_, sha)| sha.as_str())
+        .collect();
+    // (commit, parents, whether it is another task's layer built on one of the task's own)
+    let mut walk: Vec<(&str, Vec<&str>, bool)> = Vec::new();
+    for line in listed.lines() {
+        let mut f = line.split(' ');
+        let Some(c) = f.next() else { continue };
+        let parents: Vec<&str> = f.collect();
+        if own_layers.contains(&c) {
+            walk.push((c, parents, false));
+        } else if other_layers.contains(c) {
+            let mut on_own = false;
+            for l in &own_layers {
+                if is_ancestor_in(s, l, c)? {
+                    on_own = true;
+                    break;
+                }
+            }
+            if on_own {
+                walk.push((c, parents, true));
+            }
+        } else {
+            walk.push((c, parents, false));
+        }
+    }
+
+    let marker = s
+        .git_raw(
+            &["hash-object", "-w", "--stdin"],
+            &[],
+            Some(UNSETTLED),
+            &[0],
+        )?
+        .1
+        .trim()
+        .to_owned();
+    let mut rep: HashMap<&str, String> = HashMap::new();
+    let mut marked: HashSet<String> = HashSet::new();
+    let mut merges = 0;
+    for (c, parents, on_own) in &walk {
+        let at = |p: &str| rep.get(p).cloned().unwrap_or_else(|| p.to_owned());
+        let next = if *on_own {
+            let [p] = parents.as_slice() else {
+                return Ok(Err(format!(
+                    "{} is a layer of the stack with {} parents, which is not one sr made",
+                    short(c),
+                    parents.len()
+                )));
+            };
+            let below = at(p);
+            let (tree, merged) = r.s.merge_tree_written(&below, c, Some(p))?;
+            let (tree, conflicted) = match merged {
+                Merged::Clean(t) => (t, false),
+                Merged::Conflict(paths) => {
+                    let paths = unsettled_paths(s, &below, c, &paths)?;
+                    (with_unsettled(s, &tree, &paths, &marker)?, true)
+                }
+            };
+            if !conflicted && tree == tree_of(s, &below)? {
+                below
+            } else {
+                let made = commit_tree(s, &tree, &[&below])?;
+                if conflicted || marked.contains(&below) {
+                    marked.insert(made.clone());
+                }
+                made
+            }
+        } else {
+            match parents.as_slice() {
+                [] => {
+                    return Ok(Err(format!(
+                        "its history holds a commit with no parent ({}), so there is nothing to \
+                         tell its own changes from. Rebuild the task on its start commit",
+                        short(c)
+                    )));
+                }
+                [p] => at(p),
+                [p1, p2] => {
+                    let r1 = at(p1);
+                    if r.merged_in.iter().any(|m| m == p2) {
+                        let tree = tree_of(s, p2)?;
+                        commit_tree(s, &tree, &[&r1, p2])?
+                    } else {
+                        let r2 = at(p2);
+                        if r1 == r2 || is_ancestor_in(s, &r2, &r1)? {
+                            r1
+                        } else if is_ancestor_in(s, &r1, &r2)? {
+                            r2
+                        } else {
+                            merges += 1;
+                            if merges > MAX_REPLAY_MERGES {
+                                return Ok(Err(format!(
+                                    "its branch holds more than {MAX_REPLAY_MERGES} merges of \
+                                     its own, which is too many to tell its own changes apart"
+                                )));
+                            }
+                            if merge_bases(s, &r1, &r2)?.is_empty() {
+                                return Ok(Err(format!(
+                                    "its merge {} joins two histories that share no commit, so \
+                                     its own changes cannot be told apart. Redo the merge on \
+                                     the task's start commit",
+                                    short(c)
+                                )));
+                            }
+                            let (tree, merged) = s.merge_tree_written(&r1, &r2, None)?;
+                            let (tree, conflicted) = match merged {
+                                Merged::Clean(t) => (t, false),
+                                Merged::Conflict(paths) => {
+                                    let paths = unsettled_paths(s, &r1, &r2, &paths)?;
+                                    (with_unsettled(s, &tree, &paths, &marker)?, true)
+                                }
+                            };
+                            let made = commit_tree(s, &tree, &[&r1, &r2])?;
+                            if conflicted || marked.contains(&r1) || marked.contains(&r2) {
+                                marked.insert(made.clone());
+                            }
+                            made
+                        }
+                    }
+                }
+                many => {
+                    return Ok(Err(format!(
+                        "its merge {} joins {} commits at once, which sr cannot replay. Redo it \
+                         as merges of two",
+                        short(c),
+                        many.len()
+                    )));
+                }
+            }
+        };
+        rep.insert(c, next);
+    }
+    let base = rep.get(r.tip).cloned().unwrap_or_else(|| r.tip.to_owned());
+    let unsettled = if marked.contains(&base) {
+        unsettled_in(s, &base, &marker)?
+    } else {
+        Vec::new()
+    };
+    Ok(Ok(Replayed { base, unsettled }))
+}
+
+/// Starts a merge of `commit` into the worktree's branch from `base`, and leaves it open for the
+/// builder to finish: conflicts, if any, stay in the files.
+fn open_merge(wt: &Path, base: &str, commit: &str, branch: &str) -> Result<()> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(["-c", "core.hooksPath=/dev/null", "merge-recursive", base])
+        .args(["--", "HEAD", commit])
+        .output()
+        .context("running git merge-recursive")?;
+    // 0 is a clean merge and 1 a conflicted one; both leave the index for the builder.
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        bail!(
+            "git merge-recursive failed: {}",
+            escape(String::from_utf8_lossy(&out.stderr).trim())
+        );
+    }
+    let head = merge_head_path(wt)?;
+    let dir = head.parent().context("the git directory of the worktree")?;
+    std::fs::write(&head, format!("{commit}\n")).context("writing MERGE_HEAD")?;
+    std::fs::write(
+        dir.join("MERGE_MSG"),
+        format!("Merge the stack's work ({}) into {branch}\n", short(commit)),
+    )
+    .context("writing MERGE_MSG")?;
+    // Git matches "no-ff" exactly; with a newline a parent already in HEAD is dropped.
+    std::fs::write(dir.join("MERGE_MODE"), "no-ff").context("writing MERGE_MODE")?;
+    Ok(())
+}
+
+fn at_assembly(conn: &Connection, task: i64) -> Result<bool> {
+    let facts = status::load_facts(conn, task)?;
+    if facts.attempts.iter().any(|a| a.is_running()) {
+        return Ok(false);
+    }
+    let stage = pipeline::derive_stage(&pipeline::load(conn, task)?);
+    Ok(stage == Some(Stage::AwaitingAssembly) && status::derive(&facts) == Status::Ready)
+}
+
+pub(crate) const MERGE_NOTE: &str = "Your work conflicts with what other tasks of the stack landed. A merge \
+    of that work is open in your worktree. Resolve it, keeping both sides' intent, commit it, and \
+    do not abort it or rebase. A path sr could not settle shows as a conflict between the two \
+    sides with no base text: resolve it from what both should hold.";
+
+/// A task whose merge was opened by an earlier run that stopped before its builder started gets
+/// its builder now, on the worktree as it is.
+fn resume_merges(ctx: &mut Ctx, st: &Stack, agent: &str) -> Result<Vec<String>> {
+    let mut notes = Vec::new();
+    for task in stack::layer_members(&ctx.conn, st.id)? {
+        let Some(row) = stack::recorded_bases(&ctx.conn, task)?
+            .into_iter()
+            .find(|b| b.how == stack::BaseHow::Merged)
+        else {
+            continue;
+        };
+        let t = flow::load_task(&ctx.conn, task)?;
+        let Ok(wt) = t.worktree() else { continue };
+        if merge_head(Path::new(wt))?.as_deref() != Some(row.commit.as_str())
+            || !at_assembly(&ctx.conn, task)?
+        {
+            continue;
+        }
+        match stack::send_back(
+            ctx,
+            st,
+            task,
+            MERGE_NOTE,
+            None,
+            agent,
+            Some(short(&row.commit)),
+        ) {
+            Ok(()) => notes.push(format!("T-{task} was sent back to finish its merge")),
+            Err(e) => notes.push(format!("T-{task} was not sent back: {e:#}")),
+        }
+    }
+    Ok(notes)
+}
+
+/// Sends each task that conflicted back with the stack's work merged into its worktree.
+fn send_conflicts(
+    ctx: &mut Ctx,
+    repo: &Path,
+    st: &Stack,
+    run: &mut DesignRun,
+    agent: &str,
+) -> Result<()> {
+    let latest = latest_complete(&ctx.conn, st.id)?.filter(|d| !d.layers.is_empty());
+    for c in run.conflicts.clone().iter().filter(|c| c.conflict) {
+        let line = match send_one(ctx, repo, st, c, latest.as_ref(), agent) {
+            Ok(line) => line,
+            Err(e) => format!("T-{} was not sent back: {e:#}", c.task),
+        };
+        run.notes.push(line);
+    }
+    Ok(())
+}
+
+fn send_one(
+    ctx: &mut Ctx,
+    repo: &Path,
+    st: &Stack,
+    c: &DesignConflict,
+    latest: Option<&Complete>,
+    agent: &str,
+) -> Result<String> {
+    let task = c.task;
+    if !at_assembly(&ctx.conn, task)? {
+        bail!("it is not at awaiting_assembly with no worker, so nothing is merged into it");
+    }
+    let t = flow::load_task(&ctx.conn, task)?;
+    let wt = Path::new(t.worktree()?).to_path_buf();
+    let wt_str = wt.to_string_lossy().into_owned();
+    let (tracked, untracked) = flow::changes(&wt_str)?;
+    if !tracked.is_empty() || !untracked.is_empty() || merge_head(&wt)?.is_some() {
+        bail!("its worktree is not clean, so nothing is merged into it");
+    }
+    // A new task merges the top of the assembly; a joined one the layer built below it.
+    let (commit, assembly) = match (c.joined, latest) {
+        (false, Some(d)) => (d.top().to_owned(), Some(d.n)),
+        _ => (
+            c.parent.clone(),
+            latest.and_then(|d| d.layers.iter().find(|l| l.sha == c.parent).map(|_| d.n)),
+        ),
+    };
+    let trunk = latest.map_or(c.parent.clone(), |d| d.trunk_sha.clone());
+    let scratch = Scratch::writing(repo)?;
+    let tip = git::run(&wt, &["rev-parse", "HEAD"])?.trim().to_owned();
+    let recorded = stack::recorded_bases(&ctx.conn, task)?;
+    let mut given_trunk = trunk_shas(repo, &st.trunk)?;
+    given_trunk.push(trunk);
+    let mut tips = Vec::new();
+    for (below, _) in &c.below {
+        let b = flow::load_task(&ctx.conn, *below)?;
+        if let Some(tip) = b
+            .branch
+            .as_deref()
+            .map(|b| stack::branch_tip(repo, b))
+            .transpose()?
+            .flatten()
+        {
+            tips.push(tip);
+        }
+    }
+    let layers = all_layers(&ctx.conn, st.id)?;
+    let rep = match replay_of(&ReplayIn::new(
+        &scratch,
+        task,
+        &tip,
+        &given_trunk,
+        t.start_sha.as_deref(),
+        &recorded,
+        &c.below,
+        &tips,
+        &layers,
+    ))? {
+        Ok(rep) => rep,
+        Err(why) => bail!("{why}"),
+    };
+    let base = rep.base;
+    let newest = stack::recorded_bases(&ctx.conn, task)?
+        .into_iter()
+        .find(|b| b.how == stack::BaseHow::Merged);
+    if newest.is_none_or(|b| b.commit != commit) {
+        stack::record_base(
+            &ctx.conn,
+            st,
+            task,
+            &commit,
+            assembly,
+            stack::BaseHow::Merged,
+        )?;
+        store::add_event(
+            &ctx.conn,
+            task,
+            None,
+            "stack_merge_in",
+            "sr",
+            Some(&format!("stack {}: {} merged in", st.name, short(&commit))),
+            None,
+        )?;
+    }
+    let branch = t.branch.clone().unwrap_or_default();
+    open_merge(&wt, &base, &commit, &branch)?;
+    stack::send_back(
+        ctx,
+        st,
+        task,
+        MERGE_NOTE,
+        Some(&c.report),
+        agent,
+        Some(short(&commit)),
+    )?;
+    Ok(format!(
+        "T-{task} was sent back with {} merged into its worktree",
+        short(&commit)
+    ))
+}
+
+/// `record_intent` for a design stack: every layer's task is still a member, and the member
+/// positions follow the layers.
+fn record_design_intent(
+    conn: &mut Connection,
+    st: &Stack,
+    trunk_sha: &str,
+    layers: &mut [LayerRow],
+) -> Result<i64> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let members = stack::layer_members(&tx, st.id)?;
+    if stack::is_pushed(&tx, st.id)?
+        || pending_of(&tx, st.id)?.is_some()
+        || layers.iter().any(|l| !members.contains(&l.task))
+    {
+        bail!(
+            "stack {} changed while sr was assembling it; nothing was recorded. Rerun \
+             `sr stack assemble {}`",
+            st.name,
+            st.name
+        );
+    }
+    let n: i64 = tx.query_row(
+        "SELECT coalesce(max(n), 0) + 1 FROM stack_assembly WHERE stack_id = ?1",
+        params![st.id],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO stack_assembly(stack_id, n, state, trunk_sha) VALUES (?1, ?2, 'pending', ?3)",
+        params![st.id, n, trunk_sha],
+    )?;
+    for l in layers.iter_mut() {
+        l.assembly = n;
+        tx.execute(
+            "INSERT INTO stack_layer(stack_id, assembly, position, task_id, branch, sha, tree,
+                                     source_tip, merge_base)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                st.id,
+                n,
+                l.position,
+                l.task,
+                l.branch,
+                l.sha,
+                l.tree,
+                l.source_tip,
+                l.merge_base
+            ],
+        )?;
+    }
+    let mut order: Vec<i64> = layers.iter().map(|l| l.task).collect();
+    let rest: Vec<i64> = members
+        .iter()
+        .filter(|m| !order.contains(m))
+        .copied()
+        .collect();
+    order.extend(rest);
+    stack::write_positions(&tx, st.id, &order)?;
+    tx.commit()?;
+    Ok(n)
+}
+
+/// Assembles a design stack from the members that have passed their checks, keeping the layers
+/// of the latest assembly, then sends the tasks that conflict back to their builders. Nothing
+/// is written when there is nothing new.
+pub fn assemble_design(
+    ctx: &mut Ctx,
+    repo: &Path,
+    st: &Stack,
+    opts: &DesignOptions,
+) -> Result<DesignRun> {
+    let mut resumed = resume_merges(ctx, st, opts.agent)?;
+    let mut run = assemble_design_stack(ctx, repo, st, opts)?;
+    send_conflicts(ctx, repo, st, &mut run, opts.agent)?;
+    resumed.append(&mut run.notes);
+    run.notes = resumed;
+    Ok(run)
+}
+
+fn assemble_design_stack(
+    ctx: &mut Ctx,
+    repo: &Path,
+    st: &Stack,
+    opts: &DesignOptions,
+) -> Result<DesignRun> {
+    require_git_version(repo)?;
+    let members = stack::layer_members(&ctx.conn, st.id)?;
+    let latest = latest_complete(&ctx.conn, st.id)?;
+    let mut run = DesignRun {
+        outcome: None,
+        notes: Vec::new(),
+        conflicts: Vec::new(),
+        waiting: Vec::new(),
+    };
+
+    let mut checked: HashMap<i64, Input> = HashMap::new();
+    for (i, id) in members.iter().enumerate() {
+        match check_member(ctx, repo, *id, i + 1, members.len())? {
+            Ok(input) => {
+                checked.insert(*id, input);
+            }
+            Err(bad) if !bad.is_empty() && bad.iter().all(|b| is_hygiene(b)) => {
+                run.notes
+                    .extend(bad.iter().map(|b| format!("left out: {b}")));
+            }
+            Err(_) => {}
+        }
+    }
+    let has_origin = flow::load_task(&ctx.conn, st.carrier)?.remote.is_some();
+    let trunk_sha = match (&latest, opts.fetch) {
+        (Some(l), false) => l.trunk_sha.clone(),
+        _ => trunk_commit(repo, st, has_origin)?,
+    };
+    let ident = committer_ident(repo)?;
+    let sign = wants_signing(repo)?;
+    let old: Vec<LayerRow> = latest
+        .as_ref()
+        .map(|l| l.layers.clone())
+        .unwrap_or_default();
+    let old_trunk = latest
+        .as_ref()
+        .map_or(trunk_sha.clone(), |l| l.trunk_sha.clone());
+
+    let s = Scratch::writing(repo)?;
+    let trunk = trunk_shas(repo, &st.trunk)?;
+    let newer_than = |base: &str| -> Result<HashSet<String>> {
+        let mut args = vec!["rev-list", "--end-of-options"];
+        let refs: Vec<&str> = trunk.iter().map(String::as_str).collect();
+        let excl = format!("^{base}");
+        if refs.is_empty() {
+            return Ok(HashSet::new());
+        }
+        args.extend(refs);
+        args.push(&excl);
+        let (_, out) = s.git(&args, &[0])?;
+        Ok(out
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect())
+    };
+    let newer = newer_than(&trunk_sha)?;
+    let mut tasks_seen: Vec<i64> = members.clone();
+    let foreign = foreign_tasks(&ctx.conn, repo, st, &[])?;
+    tasks_seen.extend(foreign.iter().map(|f| f.task));
+    let mut recorded = HashMap::new();
+    for t in &tasks_seen {
+        recorded.insert(*t, stack::recorded_bases(&ctx.conn, *t)?);
+    }
+    let after: HashMap<i64, i64> = ctx
+        .conn
+        .prepare("SELECT id, base_task_id FROM task WHERE base_task_id IS NOT NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let starts: HashMap<i64, String> = ctx
+        .conn
+        .prepare("SELECT id, start_sha FROM task WHERE start_sha IS NOT NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let stack_layers = all_layers(&ctx.conn, st.id)?;
+    let mk = |trunk_sha: String, newer: HashSet<String>| DesignBuild {
+        s: &s,
+        repo,
+        st,
+        trunk_sha,
+        trunk: trunk.clone(),
+        newer,
+        foreign: foreign.clone(),
+        after: after.clone(),
+        members: &members,
+        starts: starts.clone(),
+        recorded: recorded.clone(),
+        ident: &ident,
+        sign,
+        leads: opts.leads,
+        old: &old,
+        old_trunk: &old_trunk,
+        stack_layers: stack_layers.clone(),
+    };
+
+    let kept: Vec<&LayerRow> = old.iter().filter(|l| members.contains(&l.task)).collect();
+    let slots: Vec<Slot> = kept
+        .iter()
+        .map(|l| match checked.get(&l.task) {
+            Some(i) if i.tip != l.source_tip => Slot::Update((*l).clone(), i.clone()),
+            _ => Slot::Carry((*l).clone()),
+        })
+        .collect();
+    let joined: Vec<i64> = old.iter().map(|l| l.task).collect();
+    let fresh: Vec<Input> = members
+        .iter()
+        .filter(|m| !joined.contains(m))
+        .filter_map(|m| checked.get(m).cloned())
+        .collect();
+
+    let b = mk(trunk_sha.clone(), newer);
+    let mut attempt = DesignRun {
+        outcome: None,
+        notes: Vec::new(),
+        conflicts: Vec::new(),
+        waiting: Vec::new(),
+    };
+    let mut used_trunk = trunk_sha.clone();
+    let mut layers = match build_design(&b, slots, fresh.clone(), &mut attempt)? {
+        Ok(l) => {
+            run.notes.append(&mut attempt.notes);
+            run.conflicts.append(&mut attempt.conflicts);
+            run.waiting.append(&mut attempt.waiting);
+            l
+        }
+        Err(c) => {
+            // A task already in the stack cannot be applied: its layer and the ones above stay.
+            used_trunk = old_trunk.clone();
+            run.notes.push(format!(
+                "T-{} is already in the stack and cannot be applied: {}",
+                c.task, c.report
+            ));
+            run.conflicts.push(c);
+            if old.iter().any(|l| !members.contains(&l.task)) {
+                run.notes.push(
+                    "the latest assembly still holds the layer of a canceled task, so nothing is \
+                     assembled until the conflict is resolved"
+                        .to_owned(),
+                );
+                return Ok(run);
+            }
+            let fb = mk(old_trunk.clone(), newer_than(&old_trunk)?);
+            let carried: Vec<Slot> = old.iter().map(|l| Slot::Carry(l.clone())).collect();
+            let new = if opts.take_new_in_fallback {
+                fresh
+            } else {
+                Vec::new()
+            };
+            match build_design(&fb, carried, new, &mut run)? {
+                Ok(l) => l,
+                Err(c) => {
+                    run.notes.push(format!(
+                        "T-{} cannot be carried either: {}",
+                        c.task, c.report
+                    ));
+                    return Ok(run);
+                }
+            }
+        }
+    };
+    for (i, l) in layers.iter_mut().enumerate() {
+        l.position = i as i64 + 1;
+    }
+    let same = latest.as_ref().is_some_and(|d| {
+        d.trunk_sha == used_trunk
+            && d.layers.len() == layers.len()
+            && d.layers
+                .iter()
+                .zip(&layers)
+                .all(|(a, b)| a.task == b.task && a.sha == b.sha && a.branch == b.branch)
+    });
+    if let (true, Some(done)) = (same, latest.clone()) {
+        for l in &done.layers {
+            let now = ref_value(repo, &l.refname())?;
+            if now.as_deref() != Some(l.sha.as_str()) {
+                bail!(
+                    "stack {} is assembled (assembly {}), but {} is at {} instead of {}; reset or \
+                     delete the ref and rerun, or change a member so sr assembles again",
+                    st.name,
+                    done.n,
+                    l.refname(),
+                    now.as_deref().unwrap_or("nothing"),
+                    l.sha
+                );
+            }
+        }
+        run.outcome = Some(Outcome::UpToDate(done));
+        return Ok(run);
+    }
+    if layers.is_empty() {
+        return Ok(run);
+    }
+    let out = finish_run(&mut ctx.conn, repo, st, &used_trunk, layers, |c, l| {
+        record_design_intent(c, st, &used_trunk, l)
+    })?;
+    run.outcome = Some(out);
+    Ok(run)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1840,6 +3381,8 @@ mod tests {
                     name: "s".into(),
                     trunk: "main".into(),
                     carrier: 100,
+                    kind: crate::stack::Kind::Before,
+                    design_task_id: None,
                 },
                 dir,
                 conn,
@@ -2821,5 +4364,24 @@ mod tests {
         assert_eq!(escape("a\nb\t\u{1b}[0m"), "a\\nb\\t\\x1b[0m");
         assert_eq!(escape("x\u{202e}y"), "x\\u{202e}y");
         assert_eq!(escape("plain ünïcode"), "plain ünïcode");
+    }
+
+    #[test]
+    fn an_open_merge_keeps_a_commit_the_branch_holds_as_a_parent() {
+        let fx = Fx::new();
+        let first = fx.rev("main");
+        fx.write("x.txt", "x\n");
+        let second = fx.commit("feat(x): Add x");
+        fx.write("base.txt", "changed\n");
+        fx.commit("feat(y): Change base");
+        open_merge(fx.repo(), &first, &second, "main").unwrap();
+        git(fx.repo(), &["commit", "-q", "--no-edit"]);
+        let parents = git(fx.repo(), &["rev-list", "--parents", "-n1", "HEAD"]);
+        assert!(parents.contains(&second), "{parents}");
+    }
+
+    #[test]
+    fn histories_keep_each_task_to_its_own_changes() {
+        super::histories::run_histories();
     }
 }

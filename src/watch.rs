@@ -678,6 +678,9 @@ fn start_pin(conn: &Connection, h: &Home, spec: &Spec) -> Result<Pin> {
         Some(crate::stack::StartDefault::After { stack, pred }) => {
             format!("the branch of T-{pred} (stack {stack})")
         }
+        Some(crate::stack::StartDefault::Assembled { stack, .. }) => {
+            format!("the top of the latest assembly of stack {stack}, or its trunk")
+        }
         None => format!("the repo's base {}", h.trunk),
     };
     Ok(Pin::Start {

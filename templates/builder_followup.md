@@ -3,7 +3,7 @@ SR_TASK={{ task_ref }}
 # {{ task_ref }}: {{ title }} — {% if let Some(sb) = send_back %}fix what stack {{ sb.stack }} sent back{% else %}fix {{ source }} findings{% endif %}
 
 You are the Overseer builder for task {{ task_ref }} ({{ kind }}). Your task worktree is
-`{{ worktree }}` on branch `{{ branch }}`. {% if let Some(sb) = send_back %}The coordinator sent your work back from stack {{ sb.stack }}{% if let Some(pos) = sb.position %} (position {{ pos }}){% endif %}: fix what the note asks. Your work is against approved plan
+`{{ worktree }}` on branch `{{ branch }}`. {% if let Some(sb) = send_back %}The coordinator sent your work back from stack {{ sb.stack }}{% if let Some(pos) = sb.position %} (position {{ pos }}){% endif %}: fix what the note asks.{% if let Some(m) = sb.merging %} Overseer started a merge of `{{ m }}`, the stack's work from the other tasks, in your worktree and left it open: `git status` lists what conflicts. Resolve it keeping both sides' intent, commit it with `git commit`, and do not abort it, rebase or reset. A path Overseer could not settle shows as a conflict between the two sides with no base text: resolve it from what both should hold.{% endif %} Your work is against approved plan
 revision {{ plan_rev }} (sha256 `{{ plan_sha }}`).{% else %}The {{ source }} of your work against approved plan
 revision {{ plan_rev }} (sha256 `{{ plan_sha }}`) did not pass. Fix what it found.{% endif %}
 

@@ -11,7 +11,7 @@ use crate::assemble::{self, Complete};
 use crate::config::{self, ConfigRole, Overrides};
 use crate::flow::{self, PinSource, PinnedBase, TaskRow};
 use crate::pipeline::{
-    self, AssemblyFacts, MAX_REPORT_BYTES, MAX_STEPS, PipelineFacts, PushFacts, Role,
+    self, AssemblyFacts, DesignFacts, MAX_REPORT_BYTES, MAX_STEPS, PipelineFacts, PushFacts, Role,
     StackGateFacts, Stage,
 };
 use crate::stack::{self, Stack};
@@ -460,9 +460,17 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<StackGateFacts> {
         return Ok(StackGateFacts::default());
     };
     // An assembly always has a layer; one without is no assembly.
-    let Some(done) = assemble::latest_complete(conn, stack.id)?.filter(|d| !d.layers.is_empty())
-    else {
-        return Ok(StackGateFacts::default());
+    let latest = assemble::latest_complete(conn, stack.id)?.filter(|d| !d.layers.is_empty());
+    let design = if stack.is_design() && !stack::is_pushed(conn, stack.id)? {
+        Some(design_facts(conn, &stack, latest.as_ref())?)
+    } else {
+        None
+    };
+    let Some(done) = latest else {
+        return Ok(StackGateFacts {
+            design,
+            ..StackGateFacts::default()
+        });
     };
     let created_at: String = conn.query_row(
         "SELECT created_at FROM stack_assembly WHERE stack_id = ?1 AND n = ?2",
@@ -474,7 +482,9 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<StackGateFacts> {
     let mut waiting_on = Vec::new();
     // Once pushed the members are closed and the layers fixed, so they are not checked again.
     let pushed = stack::is_pushed(conn, stack.id)?;
-    if !pushed && members != layer_tasks {
+    if design.is_some() {
+        // A design stack's members join as they finish; the stage reads who has joined.
+    } else if !pushed && members != layer_tasks {
         for m in members.iter().filter(|m| !layer_tasks.contains(m)) {
             waiting_on.push((*m, format!("is not in assembly {}", done.n)));
         }
@@ -510,7 +520,81 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<StackGateFacts> {
         }),
         waiting_on,
         push,
+        design,
     })
+}
+
+/// The validated commit of `id` while it sits at `awaiting_assembly`, from the database alone.
+fn passed_head(conn: &Connection, id: i64) -> Result<Option<String>> {
+    let facts = pipeline::load(conn, id)?;
+    if pipeline::derive_stage(&facts) != Some(Stage::AwaitingAssembly) {
+        return Ok(None);
+    }
+    if status::derive(&status::load_facts(conn, id)?) != status::Status::Ready {
+        return Ok(None);
+    }
+    flow::validated_head(conn, id)
+}
+
+/// Who has joined a design stack's latest assembly, and what can join it now.
+fn design_facts(
+    conn: &Connection,
+    stack: &Stack,
+    latest: Option<&Complete>,
+) -> Result<DesignFacts> {
+    let members = stack::layer_members(conn, stack.id)?;
+    let layers = latest.map(|d| d.layers.as_slice()).unwrap_or_default();
+    let mut d = DesignFacts::default();
+    let (mut new_ready, mut out) = (false, false);
+    for m in &members {
+        let head = passed_head(conn, *m)?;
+        match (layers.iter().find(|l| l.task == *m), head) {
+            (Some(l), Some(h)) if h == l.source_tip => {}
+            (Some(_), Some(_)) => {
+                d.changed.push(*m);
+                d.passed.push(*m);
+                d.unjoined.push((
+                    *m,
+                    "passed at a new commit and is not in the assembly".into(),
+                ));
+            }
+            (Some(_), None) => {
+                d.fixing.push(*m);
+                d.unjoined.push((*m, "is being fixed".into()));
+                out |= conn
+                    .query_row(
+                        "SELECT note = ?2 FROM stack_send_back WHERE task_id = ?1
+                         ORDER BY id DESC LIMIT 1",
+                        params![m, assemble::MERGE_NOTE],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+            }
+            (None, Some(_)) => {
+                new_ready = true;
+                d.passed.push(*m);
+                d.unjoined
+                    .push((*m, "has passed and is not in an assembly yet".into()));
+            }
+            (None, None) => d.unjoined.push((*m, "is not finished".into())),
+        }
+    }
+    let canceled: Vec<i64> = layers
+        .iter()
+        .map(|l| l.task)
+        .filter(|t| !members.contains(t))
+        .collect();
+    d.every_joined_canceled =
+        !layers.is_empty() && layers.iter().all(|l| !members.contains(&l.task));
+    d.changed.extend(canceled.iter().copied());
+    let canceled_layer = !canceled.is_empty();
+    d.ready = if d.every_joined_canceled {
+        new_ready
+    } else {
+        (new_ready && !(out && canceled_layer)) || (!d.changed.is_empty() && !out)
+    };
+    Ok(d)
 }
 
 // ---- the gate report for send-back --------------------------------------------------------
@@ -696,6 +780,23 @@ pub(crate) fn next_action(
     let r = &t.task_ref;
     let name = stack::of_carrier(conn, t.id)?.map_or_else(|| "?".to_owned(), |s| s.name);
     Ok(match stage {
+        Stage::Assembling if facts.stack.as_ref().is_some_and(|s| s.design.is_some()) => {
+            let ready = facts
+                .stack
+                .as_ref()
+                .and_then(|s| s.design.as_ref())
+                .is_some_and(|d| d.ready);
+            if ready {
+                format!(
+                    "`sr task advance {r}` assembles what has passed its checks and starts the gate"
+                )
+            } else {
+                format!(
+                    "{}; `sr task advance {r}` assembles once a task can join",
+                    design_waiting(facts)
+                )
+            }
+        }
         Stage::Assembling => format!(
             "{}; run `sr stack assemble {name}`",
             assembling_reason(facts)
@@ -824,6 +925,9 @@ pub(crate) fn advance(
     let r = &t.task_ref;
     let stack = stack_of(&ctx.conn, t)?;
     let name = &stack.name;
+    if stack.is_design() && stage == Stage::Assembling {
+        return advance_design(ctx, t, facts, &stack, agent, despite_suspect, ov);
+    }
     match stage {
         Stage::Assembling => bail!(
             "{r} is a stack task and cannot start the gate: {}; then run `sr stack assemble {name}`",
@@ -896,11 +1000,146 @@ pub(crate) fn advance(
     }
 }
 
+fn unjoined_text(d: &DesignFacts) -> String {
+    d.unjoined
+        .iter()
+        .map(|(t, why)| format!("T-{t} {why}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Why a design stack's `assembling` has nothing to assemble yet.
+fn design_waiting(facts: &PipelineFacts) -> String {
+    let Some(d) = facts.stack.as_ref().and_then(|s| s.design.as_ref()) else {
+        return "no complete assembly".to_owned();
+    };
+    if d.every_joined_canceled && d.unjoined.is_empty() {
+        return "every task in the assembly was canceled and no task is left to join: add a \
+                task to the design, or cancel the stack task"
+            .to_owned();
+    }
+    if d.unjoined.is_empty() {
+        return "it has no task to take in yet".to_owned();
+    }
+    format!("it waits for {}", unjoined_text(d))
+}
+
+/// `sr task advance <stack task>` on a design stack that is `assembling`: it assembles the
+/// tasks that have passed their checks, then starts the gate once its plan is approved.
+fn advance_design(
+    ctx: &mut Ctx,
+    t: &TaskRow,
+    facts: &PipelineFacts,
+    stack: &Stack,
+    agent: &str,
+    despite_suspect: bool,
+    ov: &Overrides,
+) -> Result<()> {
+    let name = &stack.name;
+    let r = &t.task_ref;
+    stack::refuse_worker(ctx, "sr task advance on a stack task")?;
+    // No gate for the repo writes nothing: this fails before anything is assembled.
+    let gate = resolve(&ctx.conn, stack, None)?;
+    let design = facts
+        .stack
+        .as_ref()
+        .and_then(|s| s.design.as_ref())
+        .context("a design stack task has design facts")?;
+    let failed = pipeline::gate_failed_at_top(facts);
+    if failed && !design.fixing.is_empty() {
+        bail!(
+            "{r}: the gate failed and {} being fixed; nothing was assembled. {}",
+            design
+                .fixing
+                .iter()
+                .map(|t| format!("T-{t} is"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            "Run `sr task advance` again once it has passed its checks"
+        );
+    }
+    if !design.ready {
+        bail!("{r}: nothing was assembled: {}", design_waiting(facts));
+    }
+    let repo = repo_path(&ctx.conn, t.id)?;
+    match assemble::resolve_pending(&mut ctx.conn, &repo, stack)? {
+        assemble::Pending::Nothing => {}
+        assemble::Pending::Adopted(n) => {
+            outln!("adopted assembly {n} after an interrupted assembly");
+        }
+        assemble::Pending::Abandoned(text) => bail!(text),
+    }
+    let run = assemble::assemble_design(
+        ctx,
+        &repo,
+        stack,
+        &assemble::DesignOptions {
+            leads: &Default::default(),
+            agent,
+            fetch: facts.stack.as_ref().is_some_and(|s| s.assembly.is_none()),
+            take_new_in_fallback: !failed,
+        },
+    )?;
+    for note in &run.notes {
+        outln!("note: {note}");
+    }
+    let Some(outcome) = run.outcome else {
+        bail!(
+            "{r}: nothing was assembled:\n  - {}",
+            run.notes.join("\n  - ")
+        );
+    };
+    assemble::finish_outcome(ctx, &repo, stack, &gate, outcome)?;
+    let mut facts = pipeline::load(&ctx.conn, t.id)?;
+    // What this run could not take in (a task waiting for its predecessor, a dirty worktree)
+    // must not hold the gate back from the layers that did join.
+    if let Some(d) = facts.stack.as_mut().and_then(|s| s.design.as_mut()) {
+        d.ready = false;
+    }
+    if matches!(
+        pipeline::derive_stage(&facts),
+        Some(Stage::AwaitingGate | Stage::GateIncomplete)
+    ) {
+        let t = flow::load_task(&ctx.conn, t.id)?;
+        return start(ctx, &t, &facts, stack, agent, despite_suspect, ov);
+    }
+    outln!("stack {name} is assembled; `sr task show {r}` says what comes next");
+    Ok(())
+}
+
 /// The ready-to-push report for the stack task.
 pub(crate) fn print_ready(ctx: &Ctx, t: &TaskRow) -> Result<()> {
     let stack = stack_of(&ctx.conn, t)?;
     let done = assemble::latest_complete(&ctx.conn, stack.id)?
         .context("the stack task is ready but has no complete assembly")?;
+    let waiting = crate::gate::load_facts(&ctx.conn, t.id)?
+        .design
+        .filter(|d| !d.unjoined.is_empty());
+    if let Some(d) = waiting {
+        outln!(
+            "stack {} passed the gate at top {} (assembly {}), but it is not complete: {}. \
+             `sr task advance {}` takes them in as they finish; it is not ready to push.",
+            stack.name,
+            short(done.top()),
+            done.n,
+            unjoined_text(&d),
+            t.task_ref
+        );
+        return Ok(());
+    }
+    if stack.is_design() && done.layers.len() < 2 && !stack::is_pushed(&ctx.conn, stack.id)? {
+        outln!(
+            "stack {} passed the gate at top {} (assembly {}), but it has one layer, which is not \
+             a stack yet: it is not pushed until a second task has joined. To ship the task alone, \
+             cancel the stack task (`sr task cancel {}`): the task then finishes as a task outside a \
+             stack does.",
+            stack.name,
+            short(done.top()),
+            done.n,
+            t.task_ref
+        );
+        return Ok(());
+    }
     outln!(
         "stack {} passed the gate at top {} (assembly {}): ready to push. Show the user `sr stack \
          show {} --push-plan` verbatim, then `sr stack push {} --sha <sha shown>` on their yes; do \
@@ -948,13 +1187,27 @@ fn start(
     let repo = repo_path(&ctx.conn, t.id)?;
 
     // 1. The assembly is current with git. A pushed stack's members are closed and its layers
-    // fixed, so there is nothing to compare.
-    let members = if stack::is_pushed(&ctx.conn, stack.id)? {
+    // fixed, so there is nothing to compare. A design stack takes tasks as they finish: its
+    // layers only have to be the latest assembly's.
+    let members = if stack::is_pushed(&ctx.conn, stack.id)? || stack.is_design() {
         Vec::new()
     } else {
         stack::layer_members(&ctx.conn, stack.id)?
     };
     let mut problems = Vec::new();
+    if stack.is_design() {
+        for l in &done.layers {
+            let now = assemble::ref_value(&repo, &format!("refs/heads/{}", l.branch))?;
+            if now.as_deref() != Some(l.sha.as_str()) {
+                problems.push(format!(
+                    "{} is at {} instead of the assembled {}",
+                    l.branch,
+                    now.as_deref().map_or("nothing", short),
+                    short(&l.sha)
+                ));
+            }
+        }
+    }
     for (i, id) in members.iter().enumerate() {
         match assemble::check_member(ctx, &repo, *id, i + 1, members.len())? {
             Ok(input) => {
@@ -1047,6 +1300,8 @@ fn start(
             PinSource::NoOrigin
         },
         after: None,
+        assembly: None,
+        merged_in: false,
         at: created_at,
     };
 

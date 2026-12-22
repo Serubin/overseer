@@ -34,6 +34,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0023_auto_approval.sql"),
     include_str!("migrations/0024_round_decision.sql"),
     include_str!("migrations/0025_design_check.sql"),
+    include_str!("migrations/0026_design_stacks.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -1745,6 +1746,8 @@ mod tests {
                                               failure_event_id, event_id);
              ALTER TABLE task ADD COLUMN round_rules TEXT NOT NULL DEFAULT 'legacy';
              ALTER TABLE task ADD COLUMN result_check INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE stack ADD COLUMN kind TEXT NOT NULL DEFAULT 'before';
+             ALTER TABLE stack ADD COLUMN design_task_id INTEGER;
              CREATE TEMP TABLE design_check(id, task_id, attempt_id, result, event_id);",
         )
         .unwrap();
@@ -1753,7 +1756,9 @@ mod tests {
             "DROP TABLE temp.interrupt; DROP TABLE temp.interrupt_answer;
              DROP TABLE temp.round_decision; DROP TABLE temp.design_check;
              ALTER TABLE task DROP COLUMN round_rules;
-             ALTER TABLE task DROP COLUMN result_check;",
+             ALTER TABLE task DROP COLUMN result_check;
+             ALTER TABLE stack DROP COLUMN kind;
+             ALTER TABLE stack DROP COLUMN design_task_id;",
         )
         .unwrap();
         stages
@@ -2134,6 +2139,139 @@ mod tests {
         ] {
             assert!(conn.execute(refused, []).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn migration_0026_upgrades_a_live_database() {
+        let conn = open_memory_at(25).unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main'), ('/r2', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r'),
+                                                                   ('x::/r2', 2, '/r2');
+             INSERT INTO task(workspace_id, title, kind) VALUES
+               (1, 'Stack s', 'stack'), (1, 'a', 'build'), (1, 'b', 'build');
+             INSERT INTO task(workspace_id, title, kind, design_doc) VALUES
+               (1, 'design', 'doc', 1), (2, 'other repo design', 'doc', 1);
+             INSERT INTO stack(workspace_id, name, trunk, carrier_task_id) VALUES (1, 's', 'main', 1);
+             INSERT INTO stack_member(stack_id, task_id, position) VALUES (1, 2, 1), (1, 3, 2);
+             INSERT INTO stack_assembly(stack_id, n, state, trunk_sha) VALUES (1, 1, 'complete', 'aaaaaaa');
+             INSERT INTO stack_layer(stack_id, assembly, position, task_id, branch, sha, tree,
+                                     source_tip, merge_base)
+               VALUES (1, 1, 1, 2, 'sr/stack/s1-s/1-t-2', 'bbb', 'ccc', 'ddd', 'eee');",
+        )
+        .unwrap();
+        let layer = |conn: &Connection| -> Vec<String> {
+            conn.prepare("SELECT stack_id || ' ' || sha || ' ' || tree FROM stack_layer")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let members = |conn: &Connection| -> Vec<String> {
+            conn.prepare("SELECT stack_id || ' ' || task_id || ' ' || position FROM stack_member")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let (layers_before, members_before) = (layer(&conn), members(&conn));
+
+        apply(&conn, 26, MIGRATIONS[25]).unwrap();
+
+        assert_eq!(layer(&conn), layers_before);
+        assert_eq!(members(&conn), members_before);
+        let (kind, design): (String, Option<i64>) = conn
+            .query_row(
+                "SELECT kind, design_task_id FROM stack WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((kind.as_str(), design), ("before", None));
+        refuses(&conn, "UPDATE stack SET trunk = 'x'", "fixed once created");
+
+        // A design stack names a design doc task of its own repo; the others name none.
+        conn.execute_batch(
+            "INSERT INTO task(workspace_id, title, kind) VALUES (1, 'Stack d', 'stack');",
+        )
+        .unwrap();
+        for (kind, design, want) in [
+            ("design", "NULL", "names its design doc task"),
+            ("by_hand", "4", "only a design stack"),
+            ("design", "2", "design doc task of its own repo"),
+            ("design", "5", "design doc task of its own repo"),
+            ("bogus", "NULL", "CHECK"),
+        ] {
+            refuses(
+                &conn,
+                &format!(
+                    "INSERT INTO stack(workspace_id, name, trunk, carrier_task_id, kind,
+                                       design_task_id)
+                     VALUES (1, 'd', 'main', 6, '{kind}', {design})"
+                ),
+                want,
+            );
+        }
+        conn.execute(
+            "INSERT INTO stack(workspace_id, name, trunk, carrier_task_id, kind, design_task_id)
+             VALUES (1, 'd', 'main', 6, 'design', 4)",
+            [],
+        )
+        .unwrap();
+
+        // Recorded bases name a member of a design stack, and are append-only.
+        conn.execute(
+            "INSERT INTO task(workspace_id, title, kind) VALUES (1, 'c', 'build')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stack_member(stack_id, task_id, position) VALUES (2, 7, 1)",
+            [],
+        )
+        .unwrap();
+        refuses(
+            &conn,
+            "INSERT INTO stack_base(stack_id, task_id, commit_sha, how)
+             VALUES (1, 2, 'abcdef0', 'start')",
+            "belongs to a design stack",
+        );
+        refuses(
+            &conn,
+            "INSERT INTO stack_base(stack_id, task_id, commit_sha, how)
+             VALUES (2, 2, 'abcdef0', 'start')",
+            "names a member",
+        );
+        refuses(
+            &conn,
+            "INSERT INTO stack_base(stack_id, task_id, commit_sha, how)
+             VALUES (2, 7, 'abcdef0', 'rebased')",
+            "CHECK",
+        );
+        refuses(
+            &conn,
+            "INSERT INTO stack_base(stack_id, task_id, commit_sha, assembly, how)
+             VALUES (2, 7, 'abcdef0', 9, 'start')",
+            "FOREIGN KEY",
+        );
+        conn.execute(
+            "INSERT INTO stack_base(stack_id, task_id, commit_sha, how)
+             VALUES (2, 7, 'abcdef0', 'start')",
+            [],
+        )
+        .unwrap();
+        refuses(&conn, "UPDATE stack_base SET how = 'merged'", "append-only");
+        refuses(&conn, "DELETE FROM stack_base", "append-only");
+        let broken: Vec<String> = conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(broken.is_empty(), "{broken:?}");
     }
 
     /// A version 22 database: an unstarted task, one planning, one with a plan reviewer running,

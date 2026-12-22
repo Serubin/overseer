@@ -130,6 +130,21 @@ pub fn origin_lacks_branch(dir: &Path, name: &str, deadline: Instant) -> bool {
     output_by(&mut cmd, Some(deadline)).is_ok_and(|o| o.status.code() == Some(2))
 }
 
+/// Whether commit `ancestor` is reachable from `of`; a commit the repo does not have is not.
+pub fn is_ancestor(dir: &Path, ancestor: &str, of: &str) -> Result<bool> {
+    Ok(run_status(
+        dir,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            "--end-of-options",
+            ancestor,
+            of,
+        ],
+    )?
+    .0)
+}
+
 pub fn ref_exists(dir: &Path, r: &str) -> bool {
     run(
         dir,

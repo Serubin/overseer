@@ -365,7 +365,7 @@ mention it.
 | `plan_changes` | `sr task advance` if it resends the changes; else, with no builder running, `sr task start`. Stack task: change the gate, `sr stack assemble` |
 | `doc_changes` | with no writer waiting, `sr task start` |
 | `stuck_no_plan`, `stuck_no_doc` | the worker ended without its plan or doc: `sr task start`; if that happens twice running, ask |
-| `assembling` | stack task: `sr stack assemble <name>` once every member is ready |
+| `assembling` | stack task: `sr stack assemble <name>` once every member is ready; a design stack: `sr task advance` once one is |
 | `gate_failed`, `pushing` | [stops](#stops-that-sr-task-advance-cannot-move) |
 | `pushed` | the user merges it ([merging](#merging-and-cleaning-up-a-stack)) |
 | `awaiting_assembly` | stack member: show its [check](#the-task-check), ask nothing |
@@ -539,12 +539,15 @@ for it, and never push its branch or open a PR for it by hand (that stranded san
 `sr task done` is refused on a member while its stack is open, and nothing closes one
 automatically. `sr task cancel` is refused for a member another is built on and once the stack is
 pushed; to abandon a stack, cancel its stack task. `sr stack show <name>` shows progress.
+A design's tasks join its stack (`design-t<n>`) as `sr task add` creates them, and each joins its
+assembly as it finishes: run `sr task advance <stack task>`, not `sr stack assemble`. `sr stack
+remove`, `move` and `sr task done` are refused for them.
 
 To send a member back to its builder, write the note to a file and run
 `sr stack send-back <name> T-n --file note.md`; review and validation run again. If the task's
 HEAD moved after its gate, run `sr task advance` first. When every member is at
-`awaiting_assembly`, run `sr stack assemble <name>`: it builds the layer branches locally and
-pushes nothing.
+`awaiting_assembly` (on a design stack, when any is), run `sr stack assemble <name>`: it builds
+the layer branches locally and pushes nothing.
 
 **The gate.** Assembly needs one: the repo's (`sr repo set --gate "$(cat gate.txt)"`, set only on
 the user's word) or `--gate-file PATH` for that stack. It writes a gate plan for the stack task.

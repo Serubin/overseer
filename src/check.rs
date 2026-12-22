@@ -2670,6 +2670,19 @@ fn readiness(conn: &Connection, counted: &[i64]) -> Result<Readiness> {
             continue;
         };
         let stage = pipeline::derive_stage(&pipeline::load(conn, found.carrier)?);
+        // A design stack takes tasks as they finish, so a member may not have joined yet.
+        let design = crate::gate::load_facts(conn, found.carrier)?.design;
+        if let Some((_, why)) = design
+            .iter()
+            .flat_map(|d| d.unjoined.iter())
+            .find(|(t, _)| t == task)
+        {
+            waiting.push(format!(
+                "T-{task} has not joined stack {} at its current passed commit: it {why}",
+                found.name
+            ));
+            continue;
+        }
         if found.assembly.is_none()
             || !matches!(stage, Some(Stage::Ready | Stage::Pushing | Stage::Pushed))
         {

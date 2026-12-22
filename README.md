@@ -610,11 +610,21 @@ sr stack cleanup pr-groups [--keep-remote]   # after it closed: layer refs, merg
   are independent.
 - `sr task start` on a member with no base flag starts the bottom member from the stack's trunk
   and any other from the branch of the member below (`--after`), refusing while that member has
-  not started. An explicit `--base`, `--base-local` or `--after` is used as given, and `sr
+  not started. A design stack's task starts from the top of its latest assembly, else the trunk. An explicit `--base`, `--base-local` or `--after` is used as given, and `sr
   stack show` flags it with `base is not the predecessor`.
 - On a canceled or done stack, `add` and `move` are refused and `remove` is allowed. Once a
   stack's branches are pushed, layers are fixed. `add`, `move`, `remove`, `send-back`, `push`
   and `task add --stack` are refused from a worker.
+- **A design's stack.** `sr task add` of a build or debug task linked to a design doc puts it in
+  that design's open stack (`design-t<n>`, kind `design`), creating it for the first task; an
+  open stack from before this (unpushed) is used instead. Its tasks join as they finish: `sr
+  task advance <stack task>` assembles the ones that passed their checks and starts the gate
+  ([The gate](#the-gate)), and a task that conflicts with the work already assembled is sent
+  back to its builder mid-merge. `sr stack remove`, `move`, `--stack <other>` with `--design`,
+  `sr task done` and `--base` or `--base-local` on `sr task start` are refused for its tasks;
+  `sr task cancel` works until the push. `sr stack push` is refused while a task has not
+  joined, and for a single layer. `sr stack show` and `list` name the design and whether each
+  task is `joined`, `ready_to_join` or `not_finished`.
 
 A member's lifecycle differs from a task outside a stack while its stack is open (its stack
 task is neither done nor canceled):
@@ -626,8 +636,9 @@ task is neither done nor canceled):
 - A member is never closed automatically: automatic done skips it, and `sr task sweep` lists it
   as `stacked      closes with stack <name>` without looking up its PRs. This holds for misc
   members too, which have no pipeline stage.
-- `sr task done` on a member is refused. Take it out first with `sr stack remove`, or cancel the
-  stack task to abandon the stack; its members then behave as tasks outside a stack.
+- `sr task done` on a member is refused. Take it out first with `sr stack remove` (not allowed
+  for a design stack's tasks), or cancel the stack task to abandon the stack; its members then
+  behave as tasks outside a stack.
 - `sr task cancel` on a member is refused while another member is built on it, and once the
   stack is pushed. Otherwise it cancels the task and takes it out of the stack, renumbering
   the positions.
@@ -648,7 +659,8 @@ call is a 60 s fetch of `origin/<trunk>` (a failed fetch fails the command, neve
 without an origin the local trunk is used).
 
 - It runs only for an open, unpushed stack with at least one layer member, from the
-  coordinator. Every member must be ready and unchanged: a build or debug member at
+  coordinator. On a design stack it takes the members that are ready and leaves the others for a
+  later assembly. Otherwise every member must be ready and unchanged: a build or debug member at
   `awaiting_assembly` whose branch tip is its validated commit, a misc member whose latest
   attempt succeeded; each worktree clean and no worker running. A refusal names the member, its
   position and what to do (`sr task advance T-n`, or wait for its worker), and writes nothing
@@ -730,15 +742,16 @@ of any task's gate.
   and closes under the repo's done-when ([Merging a stack](#merging-a-stack)). It
   never has a builder or review stage: a re-assembly that moves
   the top means a new gate (`awaiting_gate`), never review, and failed gates count toward
-  `pipeline.max_failed_rounds` across assemblies, and stop for you at the fourth failed gate.
+  `pipeline.max_failed_rounds` across assemblies, and stop for you at the fourth failed gate. On a
+  design stack the count restarts after each passed gate.
 - **`sr task advance <stack task>`.** At `awaiting_gate` and `gate_incomplete` it starts a
   validator on the top layer; at `awaiting_adjudication` it starts the adjudicator; at
   `assembling`, `gate_approval`, `plan_changes`, `gating`, `adjudicating` and `gate_failed` it
   refuses and says what is missing (the members it waits on, the approval, the running
   dispatch, the failed steps). At `ready` it prints `ready to push` and any waived steps, and
   names `sr stack show <name> --push-plan`; do not push layer branches or open PRs by hand.
-  Before it starts the gate, every member must still be ready at its assembled commit, the
-  stack worktree must be clean and at the top, and no `sr validate suspect` flag may be open.
+  Before it starts the gate, every member must still be ready at its assembled commit (on a
+  design stack, the ones that joined), the stack worktree must be clean and at the top, and no `sr validate suspect` flag may be open.
 - **The pin.** The validator compares against the trunk commit the assembly was built on, not a
   fresh `origin/<trunk>`: nothing is fetched, so a trunk that moved since cannot change the
   gate. The attempt records it as `base_pin_sha`.

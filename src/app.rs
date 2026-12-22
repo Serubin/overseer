@@ -853,7 +853,9 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
     }
     let plan = crate::design::plan_add(kind, &design, brief)?;
     let ws = resolve_workspace(&ctx.conn, workspace)?;
+    // A task linked to a design doc joins that design's stack, which the transaction picks.
     let joining = stack
+        .filter(|_| plan.link.is_none())
         .map(|name| crate::stack::prepare_task_add(ctx, ws, name, kind))
         .transpose()?;
     // Resolved before the insert, so a failed resolve adds no task.
@@ -864,6 +866,12 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
         .conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let resolved = crate::design::resolve(&tx, ws, &plan)?;
+    let design_join = resolved
+        .link
+        .as_ref()
+        .filter(|(d, _)| d.origin == "doc")
+        .map(|(d, _)| crate::stack::plan_design_join(&tx, ws, d.task_id, stack))
+        .transpose()?;
     let plan_approval = if matches!(kind, "build" | "debug") {
         repo_of_workspace(&tx, ws)?.plan_approval
     } else {
@@ -908,12 +916,33 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
         .as_ref()
         .map(|s| crate::stack::append_new_task(&tx, s, id))
         .transpose()?;
+    let joined = design_join
+        .map(|j| crate::stack::apply_design_join(&tx, j, id))
+        .transpose()?;
     tx.commit()?;
     decisions::record_chat(&ctx.conn, id, "task add");
     outln!("T-{id}");
     crate::design::print_added(&ctx.conn, id)?;
     if let (Some(s), Some(p)) = (&joining, position) {
         outln!("stack {} (s{}), position {p}", s.name, s.id);
+    }
+    if let Some(j) = &joined {
+        if j.created {
+            outln!(
+                "stack {} (s{}), stack task T-{}, position {}",
+                j.stack.name,
+                j.stack.id,
+                j.stack.carrier,
+                j.position
+            );
+        } else {
+            outln!(
+                "stack {} (s{}), position {}",
+                j.stack.name,
+                j.stack.id,
+                j.position
+            );
+        }
     }
     if let Some(b) = &bound {
         bind::print_bound(&format!("T-{id}"), b);
@@ -1362,6 +1391,11 @@ pub fn task_finish(
     if let Some(w) = &waived {
         outln!("{w}");
     }
+    if kind == "canceled" && is_stack {
+        for line in crate::stack::freed_lines(&ctx.conn, id)? {
+            outln!("{line}");
+        }
+    }
     if kind == "done" {
         // Before cleanup can delete the branch whose work is looked for.
         if let Err(e) = crate::check::probe_landing(&ctx.conn, id, None) {
@@ -1745,6 +1779,13 @@ enum BaseChoice {
     Local(String),
     /// `--after`: the recorded branch of another task, nothing fetched.
     After { task: i64, branch: String },
+    /// A design stack's member: the top of the latest assembly, nothing fetched. `assembly` is
+    /// its number.
+    Assembled {
+        trunk: String,
+        commit: String,
+        assembly: i64,
+    },
 }
 
 impl BaseChoice {
@@ -1773,6 +1814,16 @@ fn resolve_base(
     repo: &Path,
     default_base: &str,
 ) -> Result<(BaseChoice, Option<String>, Option<String>)> {
+    if (args.base.is_some() || args.base_local.is_some())
+        && let Some(st) = crate::stack::open_design_stack_of(&ctx.conn, id)?
+    {
+        bail!(
+            "T-{id} is in design stack {}: it starts from the top of the latest assembly, or \
+             the trunk when there is none, so --base and --base-local are refused. To build on \
+             another member, use `--after T-n`",
+            st.name
+        );
+    }
     if let Some(name) = &args.base {
         flow::check_base_name(repo, name)?;
         return Ok((BaseChoice::Remote(name.clone()), None, None));
@@ -1786,11 +1837,41 @@ fn resolve_base(
     }
     if let Some(after) = &args.after {
         let pred = store::parse_task_id(after)?;
+        if let Some(st) = crate::stack::open_design_stack_of(&ctx.conn, id)?
+            && crate::stack::membership(&ctx.conn, pred)?.is_none_or(|m| m.stack.id != st.id)
+        {
+            bail!(
+                "T-{id} is in design stack {}; --after must name another member of it, and \
+                 T-{pred} is not one",
+                st.name
+            );
+        }
         let (choice, cross) =
             resolve_after(ctx, id, pred, args.confirm_workspace.as_deref(), repo)?;
         return Ok((choice, cross, None));
     }
     match crate::stack::start_default(&ctx.conn, id)? {
+        Some(crate::stack::StartDefault::Assembled {
+            stack,
+            trunk,
+            commit,
+            assembly,
+        }) => {
+            flow::check_base_name(repo, &trunk)?;
+            let note = format!(
+                "stack {stack}: the top of assembly {assembly} ({})",
+                crate::assemble::short(&commit)
+            );
+            Ok((
+                BaseChoice::Assembled {
+                    trunk,
+                    commit,
+                    assembly,
+                },
+                None,
+                Some(note),
+            ))
+        }
         None => Ok((BaseChoice::Default, None, None)),
         Some(crate::stack::StartDefault::Trunk { stack, trunk }) => {
             flow::check_base_name(repo, &trunk)?;
@@ -2734,6 +2815,7 @@ fn create_worktree(
         );
     }
     let (base, start_ref) = match choice {
+        BaseChoice::Assembled { trunk, commit, .. } => (trunk.as_str(), commit.clone()),
         BaseChoice::Local(name) => (name.as_str(), format!("refs/heads/{name}")),
         BaseChoice::After { branch, .. } => (branch.as_str(), format!("refs/heads/{branch}")),
         BaseChoice::Default | BaseChoice::Remote(_) => {
@@ -2796,6 +2878,26 @@ fn create_worktree(
          WHERE id = ?1",
         params![id, wt, branch, base, kind, base_task, start_sha],
     )?;
+    // A design stack's member remembers the assembled commit it started from, or the trunk's.
+    if let Some(st) = crate::stack::open_design_stack_of(&tx, id)?
+        && matches!(
+            choice,
+            BaseChoice::Default | BaseChoice::Remote(_) | BaseChoice::Assembled { .. }
+        )
+    {
+        let assembly = match choice {
+            BaseChoice::Assembled { assembly, .. } => Some(*assembly),
+            _ => None,
+        };
+        crate::stack::record_base(
+            &tx,
+            &st,
+            id,
+            &start_sha,
+            assembly,
+            crate::stack::BaseHow::Start,
+        )?;
+    }
     store::add_event(
         &tx,
         id,
