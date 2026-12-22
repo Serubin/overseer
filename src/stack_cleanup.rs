@@ -61,10 +61,11 @@ pub(crate) fn decide(
     }
     match pr {
         None => {
-            return keep(format!(
-                "PR #{} is not in GitHub stack #{}",
-                l.pr, s.gh_stack
-            ));
+            return keep(match (l.pr, s.gh_stack) {
+                (Some(n), Some(g)) => format!("PR #{n} is not in GitHub stack #{g}"),
+                (Some(n), None) => format!("PR #{n} could not be read"),
+                (None, _) => "it has no PR yet".to_owned(),
+            });
         }
         Some(p) if p.head_ref != l.branch => {
             return keep(format!(
@@ -216,7 +217,7 @@ fn remote_inner(
             return Ok(failed(match e {
                 crate::done::StackApiError::Gone(w) => format!(
                     "GitHub stack #{} is gone ({w}), so the PRs' states cannot be read",
-                    pushed.gh_stack
+                    pushed.gh_stack.unwrap_or_default()
                 ),
                 crate::done::StackApiError::Failed(w) => w.clone(),
             }));
@@ -230,7 +231,7 @@ fn remote_inner(
 
     let (mut deleted, mut errors, mut parts) = (0, 0, Vec::new());
     for l in &pushed.layers {
-        let pr = prs.iter().find(|p| p.number == l.pr);
+        let pr = prs.iter().find(|p| Some(p.number) == l.pr);
         let decision = decide(
             &pushed,
             l,
@@ -731,8 +732,8 @@ mod tests {
         StackPushed {
             name: "s".to_owned(),
             prefix: "sr/stack/s1-s/".to_owned(),
-            layers: vec![layer(1, 101, A), layer(2, 102, B)],
-            gh_stack: 7,
+            layers: vec![layer(1, Some(101), A), layer(2, Some(102), B)],
+            gh_stack: Some(7),
         }
     }
 
@@ -744,6 +745,7 @@ mod tests {
             head_ref: head.to_owned(),
             head_sha: String::new(),
             base_ref: String::new(),
+            draft: false,
         }
     }
 

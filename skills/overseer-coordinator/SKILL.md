@@ -509,8 +509,8 @@ like any other, and run `sr task cleanup` on it once its worker has ended. Then 
 of `sr check show T-5` and every "must not change" rule with its evidence, and its standing
 deviations and choices and its tasks'. An unmet item or a broken rule keeps the design open: ask
 whether to send a member back, add a task or revise the design (`--revises`). Only with the user's own
-words: `sr stack push <name> --sha <sha> --despite-design-check "$(cat words.txt)"` pushes
-anyway, and `sr design show T-5 --confirm-landed T-7` records that a task's work is on the trunk
+words: `sr stack ready <name> --sha <sha> --despite-design-check "$(cat words.txt)"` marks the
+PRs ready anyway, and `sr design show T-5 --confirm-landed T-7` records that a task's work is on the trunk
 when `sr` cannot see it.
 
 ### Repos that keep plan approval
@@ -563,7 +563,7 @@ again.
 text; do not summarize them). Ask whether to push, and only on a yes run
 `sr stack push <name> --sha <sha shown>` (12+ hex of the plan's last line). "Push it" is that
 yes, but pass the sha of the plan you showed; a re-assembly means showing it again. It creates
-the branches, opens one ready PR per layer with that text, links them as one GitHub stack and
+the branches, opens one ready PR per layer with that text (a design stack's open as drafts), links them as one GitHub stack and
 closes the members (a design stack's members stay open and close with the stack once the work
 is on the trunk and no PR is open). Report its output, including a member left open or a cleanup
 it could not finish (`sr task cleanup T-n`).

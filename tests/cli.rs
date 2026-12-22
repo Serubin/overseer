@@ -17952,7 +17952,9 @@ const FAKE_GH_STACK: &str = r#"#!/bin/sh
 printf 'gh %s\n' "$*" >> "$FAKE_DIR/gh.log"
 S="$FAKE_DIR/ghs"
 mkdir -p "$S"
-esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | awk 'BEGIN{ORS=""} NR>1{print "\\n"} {print}'; }
+CR=$(printf '\r')
+esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e "s/$CR/\\\\r/g" | awk 'BEGIN{ORS=""} NR>1{print "\\n"} {print}'; }
+isdraft() { if [ -f "$S/pr_$1.draft" ]; then echo true; else echo false; fi; }
 case "$1 $2" in
 "auth status")
   if [ -f "$S/hosts.json" ]; then cat "$S/hosts.json"; else echo '{"hosts":{"github.example":[]}}'; fi
@@ -17979,7 +17981,7 @@ if [ "$1" = api ]; then
         MERGED) state=closed; merged='"2026-12-11T00:00:00Z"' ;;
         *) state=closed; merged=null ;;
       esac
-      item=$(printf '{"number":%s,"state":"%s","merged_at":%s,"draft":false,"head":{"ref":"%s","sha":"%s"},"base":{"ref":"%s"}}' "$n" "$state" "$merged" "$head" "$sha" "$base")
+      item=$(printf '{"number":%s,"state":"%s","merged_at":%s,"draft":%s,"head":{"ref":"%s","sha":"%s"},"base":{"ref":"%s"}}' "$n" "$state" "$merged" "$(isdraft "$n")" "$head" "$sha" "$base")
       items="${items:+$items,}$item"
     done
     printf '{"number":7,"open":true,"base":{"ref":"main"},"pull_requests":[%s]}\n' "$items"
@@ -17995,7 +17997,13 @@ if [ "$1" = api ]; then
       for x in $(cat "$S/stack"); do size=$((size+1)); [ "$x" = "$n" ] && mine=$size; done
       [ "$mine" -gt 0 ] && stack="{\"number\":7,\"position\":$mine,\"size\":$size}"
     fi
-    printf '{"number":%s,"base":{"ref":"%s"},"head":{"sha":"%s"},"stack":%s}\n' "$n" "$base" "$sha" "$stack"
+    st=$(cat "$S/pr_$n.state" 2>/dev/null || echo OPEN)
+    case "$st" in
+      OPEN) state=open; merged=null ;;
+      MERGED) state=closed; merged='"2026-12-11T00:00:00Z"' ;;
+      *) state=closed; merged=null ;;
+    esac
+    printf '{"number":%s,"state":"%s","merged_at":%s,"draft":%s,"title":"%s","body":"%s","base":{"ref":"%s"},"head":{"ref":"%s","sha":"%s"},"stack":%s}\n' "$n" "$state" "$merged" "$(isdraft "$n")" "$(esc "$(cat "$S/pr_$n.title" 2>/dev/null)")" "$(esc "$(cat "$S/pr_$n.body" 2>/dev/null)")" "$base" "$head" "$sha" "$stack"
     exit 0 ;;
   esac
 fi
@@ -18024,18 +18032,21 @@ if [ "$1 $2" = "pr list" ]; then
     [ "$(cat "$f")" = "$head" ] || continue
     n=${f##*/pr_}; n=${n%.head}
     sha=$(git --git-dir="$FAKE_DIR/origin.git" rev-parse "refs/heads/$head" 2>/dev/null)
-    item=$(printf '{"number":%s,"state":"%s","url":"https://github.example/acme/widgets/pull/%s","baseRefName":"%s","headRefOid":"%s","title":"%s","body":"%s","isCrossRepository":false}' "$n" "$(cat "$S/pr_$n.state")" "$n" "$(cat "$S/pr_$n.base")" "$sha" "$(esc "$(cat "$S/pr_$n.title")")" "$(esc "$(cat "$S/pr_$n.body")")")
+    item=$(printf '{"number":%s,"state":"%s","url":"https://github.example/acme/widgets/pull/%s","baseRefName":"%s","headRefOid":"%s","title":"%s","body":"%s","isCrossRepository":false,"isDraft":%s}' "$n" "$(cat "$S/pr_$n.state")" "$n" "$(cat "$S/pr_$n.base")" "$sha" "$(esc "$(cat "$S/pr_$n.title")")" "$(esc "$(cat "$S/pr_$n.body")")" "$(isdraft "$n")")
     out="${out:+$out,}$item"
   done
   printf '%s\n' "[$out]"; exit 0
 fi
 if [ "$1 $2" = "pr create" ]; then
+  draft=""
   for a in "$@"; do case "$a" in
+    --draft) draft=1 ;;
     --head=*) head=${a#--head=} ;;
     --base=*) base=${a#--base=} ;;
     --title=*) title=${a#--title=} ;;
     --body-file=*) bf=${a#--body-file=} ;;
   esac; done
+  if [ -n "$draft" ] && [ -f "$S/no_drafts" ]; then echo "GraphQL: Draft pull requests are not supported in this repository. (createPullRequest)" >&2; exit 1; fi
   count=$(cat "$S/count" 2>/dev/null || echo 0)
   k=$((count+1))
   if [ -f "$S/fail_create_$k" ]; then echo "gh: HTTP 500" >&2; exit 1; fi
@@ -18045,8 +18056,21 @@ if [ "$1 $2" = "pr create" ]; then
   printf '%s' "$title" > "$S/pr_$n.title"
   cp "$bf" "$S/pr_$n.body"
   printf OPEN > "$S/pr_$n.state"
+  if [ -n "$draft" ]; then : > "$S/pr_$n.draft"; fi
   echo $k > "$S/count"
   echo "https://github.example/acme/widgets/pull/$n"
+  exit 0
+fi
+if [ "$1 $2" = "pr ready" ]; then
+  n=$3; undo=""
+  for a in "$@"; do [ "$a" = "--undo" ] && undo=1; done
+  if [ -f "$S/fail_ready_$n" ]; then echo "gh: HTTP 500" >&2; exit 1; fi
+  [ -f "$S/pr_$n.head" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+  if [ -n "$undo" ]; then
+    [ -f "$S/undo_noop" ] || : > "$S/pr_$n.draft"
+  else
+    rm -f "$S/pr_$n.draft"
+  fi
   exit 0
 fi
 if [ "$1 $2" = "stack link" ]; then
@@ -18099,7 +18123,11 @@ fn gh_log(env: &Env) -> String {
 fn gh_writes(env: &Env) -> Vec<String> {
     gh_log(env)
         .lines()
-        .filter(|l| l.starts_with("gh pr create") || l.starts_with("gh stack "))
+        .filter(|l| {
+            l.starts_with("gh pr create")
+                || l.starts_with("gh pr ready")
+                || l.starts_with("gh stack ")
+        })
         .map(str::to_owned)
         .collect()
 }
@@ -27994,8 +28022,9 @@ fn design_stack_gate_passed_waits_for_a_joined_conflict() {
     joined_conflict(&env, &mut p);
     assert_eq!(stage_of(&env, "T-3"), "ready");
     assert_eq!(status_of(&env, "T-3"), "waiting");
-    let out = env.sr(&["task", "advance", "T-3"]);
-    assert!(out.contains("T-4") && out.contains("not complete"), "{out}");
+    install_gh_stack(&env);
+    let out = ok(&gh_sr(&env, &["task", "advance", "T-3"]));
+    assert!(out.contains("opened draft PR"), "{out}");
     assert_eq!(assembly_count(&env, 1), 1, "nothing was assembled");
 }
 
@@ -28292,40 +28321,21 @@ fn old_stack_check_waits_for_its_own_gate() {
 }
 
 #[test]
-fn design_stack_gate_push_refuses_unjoined_tasks_and_a_single_layer() {
+fn design_stack_gate_push_takes_joined_tasks_while_others_run() {
     let env = setup(true);
+    install_gh_stack(&env);
     let mut p = design_stack_of_three(&env);
     built_and_checked(&env, &mut p, "T-2", &[1]);
     run_design_gate(&env, &mut p, "T-3", "1", PASS_ONE);
     assert_eq!(stage_of(&env, "T-3"), "ready");
-    let err = env.sr_err(&["stack", "show", "design-t1", "--push-plan"]);
-    assert!(
-        err.contains("is not complete") && err.contains("T-4 is not finished"),
-        "{err}"
-    );
-    let err = env.sr_err(&["stack", "push", "design-t1", "--sha", "0123456789ab"]);
-    assert!(err.contains("is not complete"), "{err}");
-    let out = env.sr(&["task", "advance", "T-3"]);
-    assert!(out.contains("it is not complete"), "{out}");
-
-    // Every other task canceled: one layer is not a stack.
-    env.sr(&["task", "cancel", "T-4"]);
-    env.sr(&["task", "cancel", "T-5"]);
-    let err = env.sr_err(&["stack", "show", "design-t1", "--push-plan"]);
-    assert!(
-        err.contains("one layer") && err.contains("sr task cancel T-3"),
-        "{err}"
-    );
-    let err = env.sr_err(&["stack", "push", "design-t1", "--sha", "0123456789ab"]);
-    assert!(
-        err.contains("one layer") && err.contains("sr task cancel T-3"),
-        "{err}"
-    );
-    let out = env.sr(&["task", "advance", "T-3"]);
-    assert!(
-        out.contains("one layer") && out.contains("sr task cancel T-3"),
-        "{out}"
-    );
+    // One task joined and two are running: the plan and the push carry the one.
+    let out = ok(&gh_sr(&env, &["stack", "show", "design-t1", "--push-plan"]));
+    assert!(out.contains("PRs open: draft"), "{out}");
+    assert!(!out.contains("is not complete"), "{out}");
+    let out = ok(&gh_sr(&env, &["task", "advance", "T-3"]));
+    assert!(out.contains("opened draft PR #101"), "{out}");
+    assert!(!gh_log(&env).contains("stack link"), "one PR is a plain PR");
+    assert_eq!(stage_of(&env, "T-3"), "pushed");
 }
 
 #[test]
@@ -29211,21 +29221,9 @@ fn design_plan(env: &Env) -> (String, String) {
     (text, sha)
 }
 
-/// Pushes the design stack under the plan as it is now, overriding the whole-design check.
+/// Pushes the design stack: draft PRs, no sha and no question (D-44).
 fn design_push(env: &Env) -> Output {
-    let (_, sha) = design_plan(env);
-    gh_sr(
-        env,
-        &[
-            "stack",
-            "push",
-            DS,
-            "--sha",
-            &sha[..12],
-            "--despite-design-check",
-            "USER-WORDS ship it",
-        ],
-    )
+    gh_sr(env, &["stack", "push", DS])
 }
 
 /// T-2 and T-4 joined, the gate passed, and the stack pushed as PRs #101 and #102.
@@ -29351,14 +29349,14 @@ fn design_stack_push_update_keeps_prs_and_adds_one_for_a_new_task() {
         plan.contains("existing; title and body are not changed"),
         "{plan}"
     );
-    // The new top would sit under ready PRs and open another: the design check holds it.
-    let (writes, origin) = (gh_writes(&env), origin_layers(&env));
-    let e = refused(&gh_sr(&env, &["stack", "push", DS, "--sha", &sha[..12]]));
-    assert!(e.contains("completes design T-1"), "{e}");
-    assert_eq!(gh_writes(&env), writes);
-    assert_eq!(origin_layers(&env), origin);
+    assert!(plan.contains("PRs open: draft"), "{plan}");
+    // Drafts need no design check and no yes; a given sha is still held to the plan.
+    let wrong = "0".repeat(12);
+    let e = refused(&gh_sr(&env, &["stack", "push", DS, "--sha", &wrong]));
+    assert!(e.contains("does not match"), "{e}");
+    let _ = sha;
     let out = ok(&design_push(&env));
-    assert!(out.contains("opened PR #103"), "{out}");
+    assert!(out.contains("opened draft PR #103"), "{out}");
     let after = layer_branches(&env);
     assert_eq!(
         after[..2],
@@ -29760,7 +29758,9 @@ fn design_stack_interrupted_push_stays_pushing_until_finished() {
         ] {
             let e = refused(&gh_sr(env, args));
             assert!(
-                e.contains("finish the push first") || e.contains("pushed but its PRs"),
+                e.contains("finish the push first")
+                    || e.contains("pushed but its PRs")
+                    || e.contains("gh pr create for layer 3"),
                 "{args:?}: {e}"
             );
         }
@@ -29772,8 +29772,7 @@ fn design_stack_interrupted_push_stays_pushing_until_finished() {
     again(&env);
     assert_eq!(stage_of(&env, "T-3"), "pushing");
     std::fs::remove_file(env.root.join("ghs/fail_create_3")).unwrap();
-    let (_, sha) = design_plan(&env);
-    ok(&gh_sr(&env, &["stack", "push", DS, "--sha", &sha[..12]]));
+    ok(&gh_sr(&env, &["task", "advance", "T-3"]));
     assert_eq!(stage_of(&env, "T-3"), "pushed");
 }
 
@@ -30028,5 +30027,898 @@ fn design_stack_push_refuses_a_foreign_pr_below_its_own() {
         push_rows_db(&env)[1].2,
         None,
         "the push is not recorded as complete"
+    );
+}
+
+// ---- a design's PRs open as drafts and `sr stack ready` marks them (T-328) ---------------------
+
+/// T-2 and T-4 joined and the gate passed, nothing pushed; the stateful gh is installed.
+fn design_at_ready(env: &Env) -> Pipe<'_> {
+    install_gh_stack(env);
+    fs::copy(env.root.join("gh-stack"), env.root.join("gh")).unwrap();
+    design_with_tasks(env, &["1", "2,3"]);
+    give_gate(env);
+    let mut p = Pipe::new(env, "T-2");
+    built_and_checked(env, &mut p, "T-2", &[1]);
+    built_and_checked(env, &mut p, "T-4", &[2, 3]);
+    run_design_gate(env, &mut p, "T-3", "1", PASS_ONE);
+    assert_eq!(stage_of(env, "T-3"), "ready");
+    p
+}
+
+/// [`design_at_ready`], then pushed as draft PRs #101 and #102, then the whole-design check met.
+fn drafted_design(env: &Env) -> Pipe<'_> {
+    let mut p = design_at_ready(env);
+    ok(&gh_sr(env, &["task", "advance", "T-3"]));
+    assert_eq!(stage_of(env, "T-3"), "pushed");
+    design_check_of(env, &mut p, &all_met("T-2.rs"));
+    assert!(design_shown(env).contains("design check: met"));
+    p
+}
+
+/// `(text, sha256)` of `sr stack ready`'s plan.
+fn ready_plan(env: &Env) -> (String, String) {
+    let text = ok(&gh_sr(env, &["stack", "ready", DS]));
+    let sha = text
+        .lines()
+        .find_map(|l| l.strip_prefix("sha256 "))
+        .unwrap()
+        .to_owned();
+    (text, sha)
+}
+
+fn ready_with(env: &Env, sha: &str) -> Output {
+    gh_sr(env, &["stack", "ready", DS, "--sha", &sha[..12]])
+}
+
+fn is_draft(env: &Env, n: i64) -> bool {
+    env.root.join(format!("ghs/pr_{n}.draft")).exists()
+}
+
+/// The gh calls that mark PRs ready or back.
+fn gh_ready_calls(env: &Env) -> Vec<String> {
+    gh_log(env)
+        .lines()
+        .filter(|l| l.starts_with("gh pr ready"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `(kind, by, assembly, done)` of every `stack_ready` row.
+fn ready_rows_db(env: &Env) -> Vec<(String, String, i64, bool)> {
+    db(env)
+        .prepare("SELECT kind, by, assembly, done_at IS NOT NULL FROM stack_ready ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn stack_links(env: &Env) -> Vec<String> {
+    gh_log(env)
+        .lines()
+        .filter(|l| l.starts_with("gh stack link"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn design_stack_pushes_drafts_without_sha() {
+    let env = setup(true);
+    let _p = design_at_ready(&env);
+    let out = ok(&gh_sr(&env, &["task", "advance", "T-3"]));
+    assert!(out.contains("PRs open: draft"), "{out}");
+    assert!(
+        out.contains("opened draft PR #101") && out.contains("opened draft PR #102"),
+        "{out}"
+    );
+    let creates: Vec<String> = gh_log(&env)
+        .lines()
+        .filter(|l| l.starts_with("gh pr create"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(creates.len(), 2, "{creates:?}");
+    assert!(creates.iter().all(|c| c.contains("--draft")), "{creates:?}");
+    assert_eq!(stack_links(&env).len(), 1);
+    assert!(gh_ready_calls(&env).is_empty());
+    assert!(is_draft(&env, 101) && is_draft(&env, 102));
+    assert_eq!(stage_of(&env, "T-3"), "pushed");
+    let row: (Option<String>, Option<i64>, String, bool) = db(&env)
+        .query_row(
+            "SELECT pr_numbers, gh_stack_number, pr_mode, completed_at IS NOT NULL
+             FROM stack_push",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        row,
+        (
+            Some("[101,102]".to_owned()),
+            Some(7),
+            "draft".to_owned(),
+            true
+        )
+    );
+}
+
+#[test]
+fn design_stack_of_one_is_a_plain_draft_pr() {
+    let env = setup(true);
+    install_gh_stack(&env);
+    fs::copy(env.root.join("gh-stack"), env.root.join("gh")).unwrap();
+    design_with_tasks(&env, &["1"]);
+    give_gate(&env);
+    let mut p = Pipe::new(&env, "T-2");
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    run_design_gate(&env, &mut p, "T-3", "1", PASS_ONE);
+    let out = ok(&gh_sr(&env, &["task", "advance", "T-3"]));
+    assert!(out.contains("opened draft PR #101"), "{out}");
+    assert!(stack_links(&env).is_empty(), "a stack of one is a plain PR");
+    assert_eq!(
+        push_rows_db(&env),
+        vec![(1, true, Some("[101]".to_owned()), None)]
+    );
+    let done: bool = db(&env)
+        .query_row("SELECT completed_at IS NOT NULL FROM stack_push", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(done);
+    assert_eq!(stage_of(&env, "T-3"), "pushed");
+    // A second task joins: the next push links both and records the stack.
+    new_design_task(&env, &mut p, "T-4", "2");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    let out = ok(&gh_sr(&env, &["task", "advance", "T-3"]));
+    assert!(out.contains("opened draft PR #102"), "{out}");
+    assert_eq!(stack_links(&env).len(), 1);
+    assert!(stack_links(&env)[0].contains("pull/101") && stack_links(&env)[0].contains("pull/102"));
+    assert_eq!(push_rows_db(&env)[1].3, Some(7));
+}
+
+#[test]
+fn design_push_refuses_despite_design_check() {
+    let env = setup(true);
+    let _p = design_at_ready(&env);
+    let err = refused(&gh_sr(
+        &env,
+        &[
+            "stack",
+            "push",
+            DS,
+            "--despite-design-check",
+            "USER-WORDS go",
+        ],
+    ));
+    assert!(
+        err.contains("sr stack ready design-t1 --despite-design-check"),
+        "{err}"
+    );
+    assert_eq!(push_rows_count(&env), 0);
+    assert!(gh_writes(&env).is_empty());
+}
+
+#[test]
+fn stack_ready_prints_plan_and_writes_nothing() {
+    let env = setup(true);
+    let _p = drafted_design(&env);
+    let writes = gh_writes(&env);
+    let (text, sha) = ready_plan(&env);
+    assert!(
+        text.starts_with("sr ready plan for stack design-t1 (s1), assembly 1\n"),
+        "{text}"
+    );
+    assert!(text.contains("design check: met"), "{text}");
+    assert!(
+        text.contains("layer 1 of 2:") && text.contains("PR: #101"),
+        "{text}"
+    );
+    assert!(text.contains("  title: T-2.rs\n"), "{text}");
+    assert!(
+        text.contains("PR #101: draft") && text.contains("PR #102: draft"),
+        "{text}"
+    );
+    let hashed = text.split("sha256 ").next().unwrap();
+    assert_eq!(sha, sr::sha256::hex(hashed.as_bytes()));
+    assert_eq!(gh_writes(&env), writes);
+    assert!(ready_rows_db(&env).is_empty());
+    assert!(is_draft(&env, 101) && is_draft(&env, 102));
+    assert_eq!(ready_plan(&env), (text, sha), "stable");
+}
+
+#[test]
+fn stack_ready_refuses_without_met_check() {
+    let env = setup(true);
+    let _p = design_at_ready(&env);
+    ok(&gh_sr(&env, &["task", "advance", "T-3"]));
+    let (_, sha) = ready_plan(&env);
+    let err = refused(&ready_with(&env, &sha));
+    assert!(err.contains("whole-design check did not pass"), "{err}");
+    assert!(gh_ready_calls(&env).is_empty());
+    assert!(ready_rows_db(&env).is_empty());
+    assert!(is_draft(&env, 101));
+}
+
+#[test]
+fn stack_ready_refuses_wrong_sha() {
+    let env = setup(true);
+    let _p = drafted_design(&env);
+    let (_, sha) = ready_plan(&env);
+    for given in [
+        "0".repeat(12),
+        sha[..11].to_owned(),
+        "zzzzzzzzzzzz".to_owned(),
+    ] {
+        let err = refused(&gh_sr(&env, &["stack", "ready", DS, "--sha", &given]));
+        assert!(
+            err.contains("does not match") || err.contains("at least 12 hex"),
+            "{err}"
+        );
+    }
+    assert!(gh_ready_calls(&env).is_empty());
+    assert!(ready_rows_db(&env).is_empty());
+}
+
+#[test]
+fn stack_ready_refuses_worker() {
+    let env = setup(true);
+    let _p = drafted_design(&env);
+    let (_, sha) = ready_plan(&env);
+    for args in [
+        vec!["stack", "ready", DS],
+        vec!["stack", "ready", DS, "--sha", &sha[..12]],
+        vec!["stack", "ready", DS, "--undo"],
+    ] {
+        let err = refused(&gh_sr_with(&env, &args, &[("SR_TASK", "T-2")]));
+        assert!(err.contains("sr stack ready"), "{err}");
+    }
+    assert!(gh_ready_calls(&env).is_empty());
+    assert!(ready_rows_db(&env).is_empty());
+}
+
+#[test]
+fn stack_ready_refuses_head_moved_on_github() {
+    let env = setup(true);
+    let _p = drafted_design(&env);
+    let layers = layer_branches(&env);
+    // Someone moved the second PR's branch on origin after sr pushed it.
+    git(
+        &env.root.join("origin.git"),
+        &[
+            "update-ref",
+            &format!("refs/heads/{}", layers[1].0),
+            &layers[0].1,
+        ],
+    );
+    let (_, sha) = ready_plan(&env);
+    let err = refused(&ready_with(&env, &sha));
+    assert!(err.contains("where sr pushed it"), "{err}");
+    assert!(gh_ready_calls(&env).is_empty());
+    assert!(ready_rows_db(&env).is_empty());
+}
+
+#[test]
+fn stack_ready_refuses_unpushed_assembly() {
+    let env = setup(true);
+    let mut p = drafted_design(&env);
+    new_design_task(&env, &mut p, "T-6", "3");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    let (_, sha) = ready_plan(&env);
+    let err = refused(&ready_with(&env, &sha));
+    assert!(err.contains("the latest assembly is 2"), "{err}");
+    assert!(gh_ready_calls(&env).is_empty());
+    assert!(ready_rows_db(&env).is_empty());
+}
+
+#[test]
+fn stack_ready_marks_every_open_pr_ready() {
+    let env = setup(true);
+    let _p = drafted_design(&env);
+    let (_, sha) = ready_plan(&env);
+    let out = ok(&ready_with(&env, &sha));
+    assert!(
+        out.contains("stack design-t1 is ready: #101, #102"),
+        "{out}"
+    );
+    assert!(!is_draft(&env, 101) && !is_draft(&env, 102));
+    let calls = gh_ready_calls(&env);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[0].contains("pr ready 101") && calls[1].contains("pr ready 102"));
+    assert_eq!(
+        ready_rows_db(&env),
+        vec![("ready".to_owned(), "coordinator".to_owned(), 1, true)]
+    );
+    assert_eq!(stack_links(&env).len(), 1, "already one stack as planned");
+    let n: Option<i64> = db(&env)
+        .query_row("SELECT gh_stack_number FROM stack_ready", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, Some(7));
+    // A rerun finds nothing left to mark.
+    ok(&ready_with(&env, &sha));
+    assert_eq!(gh_ready_calls(&env).len(), 2);
+}
+
+#[test]
+fn stack_ready_rerun_finishes_partial_run() {
+    let env = setup(true);
+    let _p = drafted_design(&env);
+    let (_, sha) = ready_plan(&env);
+    ghs_write(&env, "fail_ready_102", "");
+    let err = refused(&ready_with(&env, &sha));
+    assert!(err.contains("PR #102"), "{err}");
+    assert!(!is_draft(&env, 101) && is_draft(&env, 102));
+    assert_eq!(
+        ready_rows_db(&env),
+        vec![("ready".to_owned(), "coordinator".to_owned(), 1, false)]
+    );
+    fs::remove_file(env.root.join("ghs/fail_ready_102")).unwrap();
+    let (_, again) = ready_plan(&env);
+    assert_eq!(again, sha, "a partial run keeps the plan's sha");
+    ok(&ready_with(&env, &sha));
+    assert!(!is_draft(&env, 102));
+    let ones: Vec<String> = gh_ready_calls(&env)
+        .into_iter()
+        .filter(|c| c.contains("pr ready 101"))
+        .collect();
+    assert_eq!(ones.len(), 1, "the first PR is left alone");
+    assert_eq!(
+        ready_rows_db(&env),
+        vec![("ready".to_owned(), "coordinator".to_owned(), 1, true)]
+    );
+}
+
+#[test]
+fn stack_ready_despite_design_check_records_words_one_assembly() {
+    let env = setup(true);
+    let mut p = design_at_ready(&env);
+    ok(&gh_sr(&env, &["task", "advance", "T-3"]));
+    let (_, sha) = ready_plan(&env);
+    // Without the words the check holds it; the override needs --sha.
+    assert!(refused(&ready_with(&env, &sha)).contains("whole-design check"));
+    let err = refused(&gh_sr(
+        &env,
+        &[
+            "stack",
+            "ready",
+            DS,
+            "--despite-design-check",
+            "USER-WORDS go",
+        ],
+    ));
+    assert!(err.contains("goes with --sha"), "{err}");
+    ok(&gh_sr(
+        &env,
+        &[
+            "stack",
+            "ready",
+            DS,
+            "--sha",
+            &sha[..12],
+            "--despite-design-check",
+            "USER-WORDS go",
+        ],
+    ));
+    assert!(!is_draft(&env, 101) && !is_draft(&env, 102));
+    let words: String = db(&env)
+        .query_row("SELECT words FROM stack_ready", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(words, "USER-WORDS go");
+    let events: Vec<(i64, String, String)> = db(&env)
+        .prepare(
+            "SELECT task_id, actor, body FROM task_event
+             WHERE kind = 'design_check_ready_override' ORDER BY task_id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let tasks: Vec<i64> = events.iter().map(|e| e.0).collect();
+    assert_eq!(tasks, vec![2, 3, 4], "the carrier and each counted task");
+    assert!(
+        events
+            .iter()
+            .all(|e| e.1 == "user" && e.2.contains("USER-WORDS go"))
+    );
+    // The check is as it was: the design stays open.
+    assert!(design_shown(&env).contains("design check: check due"));
+    // A fix is pushed: the PRs go back to draft, and the words do not carry over.
+    fix_after_push(&env, &mut p, "T-2", "2b");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    ok(&gh_sr(&env, &["task", "advance", "T-3"]));
+    assert!(is_draft(&env, 101) && is_draft(&env, 102));
+    let (_, sha2) = ready_plan(&env);
+    let err = refused(&ready_with(&env, &sha2));
+    assert!(err.contains("whole-design check"), "{err}");
+    assert_eq!(gh_ready_calls(&env).len(), 4, "two ready, two back");
+}
+
+#[test]
+fn design_push_turns_ready_prs_back_first() {
+    let env = setup(true);
+    let mut p = drafted_design(&env);
+    let (_, sha) = ready_plan(&env);
+    ok(&ready_with(&env, &sha));
+    fix_after_push(&env, &mut p, "T-2", "2b");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    // The undo does not take: nothing is sent.
+    ghs_write(&env, "undo_noop", "");
+    let before = origin_layers(&env);
+    let creates = gh_log(&env).matches("gh pr create").count();
+    let err = refused(&gh_sr(&env, &["task", "advance", "T-3"]));
+    assert!(err.contains("still ready"), "{err}");
+    assert_eq!(origin_layers(&env), before, "origin is unchanged");
+    assert_eq!(gh_log(&env).matches("gh pr create").count(), creates);
+    assert_eq!(push_rows_db(&env).len(), 1);
+    assert!(gh_ready_calls(&env).iter().any(|c| c.contains("--undo")));
+    // Once it takes, the PRs go back first and the push follows.
+    fs::remove_file(env.root.join("ghs/undo_noop")).unwrap();
+    ok(&gh_sr(&env, &["task", "advance", "T-3"]));
+    assert!(is_draft(&env, 101) && is_draft(&env, 102));
+    assert_ne!(origin_layers(&env), before);
+    let kinds: Vec<(String, String)> = ready_rows_db(&env)
+        .into_iter()
+        .map(|r| (r.0, r.1))
+        .collect();
+    assert_eq!(kinds.last(), Some(&("undo".to_owned(), "push".to_owned())));
+    // A PR a person marked ready by hand goes back too.
+    fs::remove_file(env.root.join("ghs/pr_102.draft")).unwrap();
+    fix_task_in(&env, &mut p, DS, "T-4", "4b", &[2, 3]);
+    run_design_gate(&env, &mut p, "T-3", "3", PASS_ONE);
+    ok(&gh_sr(&env, &["task", "advance", "T-3"]));
+    assert!(is_draft(&env, 102));
+}
+
+#[test]
+fn stack_ready_undo_turns_back_without_push() {
+    let env = setup(true);
+    let _p = drafted_design(&env);
+    let (_, sha) = ready_plan(&env);
+    ok(&ready_with(&env, &sha));
+    let origin = origin_layers(&env);
+    let creates = gh_log(&env).matches("gh pr create").count();
+    for args in [
+        vec!["stack", "ready", DS, "--undo", "--sha", &sha[..12]],
+        vec![
+            "stack",
+            "ready",
+            DS,
+            "--undo",
+            "--despite-design-check",
+            "x",
+        ],
+    ] {
+        assert_ne!(gh_sr(&env, &args).status.code(), Some(0));
+    }
+    let out = ok(&gh_sr(&env, &["stack", "ready", DS, "--undo"]));
+    assert!(out.contains("turned #101, #102 back to draft"), "{out}");
+    assert!(is_draft(&env, 101) && is_draft(&env, 102));
+    assert_eq!(origin_layers(&env), origin);
+    assert_eq!(gh_log(&env).matches("gh pr create").count(), creates);
+    let rows = ready_rows_db(&env);
+    assert_eq!(
+        rows[1],
+        ("undo".to_owned(), "coordinator".to_owned(), 1, true)
+    );
+}
+
+#[test]
+fn new_task_flags_ready_stack_until_undo() {
+    let env = setup(true);
+    let mut p = drafted_design(&env);
+    let (_, sha) = ready_plan(&env);
+    ok(&ready_with(&env, &sha));
+    assert_eq!(status_of(&env, "T-3"), "waiting");
+    new_design_task(&env, &mut p, "T-6", "3");
+    assert_eq!(status_of(&env, "T-3"), "needs_attention");
+    let shown = env.sr(&["task", "show", "T-3"]);
+    assert!(shown.contains("sr stack ready design-t1 --undo"), "{shown}");
+    let calls = gh_log(&env).lines().count();
+    env.sr(&["task", "list"]);
+    assert_eq!(gh_log(&env).lines().count(), calls, "no gh call to tell");
+    ok(&gh_sr(&env, &["stack", "ready", DS, "--undo"]));
+    assert_ne!(status_of(&env, "T-3"), "needs_attention");
+    // A new revision flags a stack whose PRs were marked ready again, too.
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    ok(&gh_sr(&env, &["task", "advance", "T-3"]));
+    design_check_of(&env, &mut p, &all_met("T-2.rs"));
+    let (_, sha) = ready_plan(&env);
+    ok(&ready_with(&env, &sha));
+    assert_ne!(status_of(&env, "T-3"), "needs_attention");
+    approved_design(&env, DESIGN_V2_MD, &["--revises", "T-1"]);
+    assert_eq!(status_of(&env, "T-3"), "needs_attention");
+    ok(&gh_sr(&env, &["stack", "ready", DS, "--undo"]));
+    assert_ne!(status_of(&env, "T-3"), "needs_attention");
+}
+
+#[test]
+fn stack_ready_accepts_crlf_body_from_github() {
+    let env = setup(true);
+    let _p = drafted_design(&env);
+    // A person edited the body in the browser: GitHub returns it with CRLF.
+    let body = ghs(&env, "pr_101.body").replace('\n', "\r\n");
+    ghs_write(&env, "pr_101.body", &body);
+    let (text, sha) = ready_plan(&env);
+    assert!(!text.contains('\r'), "{text:?}");
+    assert!(text.contains("  | sr-task: T-2\n"), "{text}");
+    ok(&ready_with(&env, &sha));
+    assert!(!is_draft(&env, 101));
+}
+
+#[test]
+fn stack_ready_stops_before_marking_on_stranger_pr() {
+    let env = setup(true);
+    let _p = drafted_design(&env);
+    ghs_write(&env, "pr_900.head", "other/branch");
+    ghs_write(&env, "pr_900.base", "main");
+    ghs_write(&env, "pr_900.state", "OPEN");
+    ghs_write(&env, "stack", "900 101 102");
+    let (_, sha) = ready_plan(&env);
+    let e = refused(&ready_with(&env, &sha));
+    assert!(
+        e.contains("#900") && e.contains("nothing was undone"),
+        "{e}"
+    );
+    assert!(gh_ready_calls(&env).is_empty());
+    assert!(is_draft(&env, 101) && is_draft(&env, 102));
+}
+
+#[test]
+fn stack_ready_words_do_not_carry_to_a_changed_plan() {
+    let env = setup(true);
+    let _p = design_at_ready(&env);
+    ok(&gh_sr(&env, &["task", "advance", "T-3"]));
+    let (_, sha) = ready_plan(&env);
+    ghs_write(&env, "fail_ready_102", "");
+    let despite = [
+        "stack",
+        "ready",
+        DS,
+        "--sha",
+        &sha[..12],
+        "--despite-design-check",
+        "USER-WORDS go",
+    ];
+    refused(&gh_sr(&env, &despite));
+    fs::remove_file(env.root.join("ghs/fail_ready_102")).unwrap();
+    // The plan changes: a person edits the first PR's body on GitHub.
+    let body = format!("{}\nedited", ghs(&env, "pr_101.body"));
+    ghs_write(&env, "pr_101.body", &body);
+    let (_, changed) = ready_plan(&env);
+    assert_ne!(changed, sha);
+    let e = refused(&ready_with(&env, &changed));
+    assert!(e.contains("whole-design check"), "{e}");
+    assert!(is_draft(&env, 102));
+    let rows = ready_rows_db(&env);
+    assert_eq!(rows.len(), 1, "no new row without words: {rows:?}");
+}
+
+#[test]
+fn stack_ready_refuses_a_lone_carriage_return_in_a_body() {
+    let env = setup(true);
+    let _p = drafted_design(&env);
+    ghs_write(&env, "pr_101.body", "one\rtwo");
+    let err = refused(&gh_sr(&env, &["stack", "ready", DS]));
+    assert!(err.contains("carriage-return"), "{err}");
+}
+
+#[test]
+fn later_push_stops_before_sending_on_stranger_pr() {
+    let env = setup(true);
+    let mut p = pushed_design(&env);
+    new_design_task(&env, &mut p, "T-5", "3");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    // Someone else's open PR already sits in GitHub's stack.
+    ghs_write(&env, "pr_900.head", "other/branch");
+    ghs_write(&env, "pr_900.base", "main");
+    ghs_write(&env, "pr_900.state", "OPEN");
+    ghs_write(&env, "stack", "900 101 102");
+    let origin = origin_layers(&env);
+    let e = refused(&design_push(&env));
+    assert!(e.contains("#900") && e.contains("nothing was sent"), "{e}");
+    assert_eq!(origin_layers(&env), origin);
+    assert_eq!(push_rows_db(&env).len(), 1, "no new push row");
+    assert_eq!(gh_log(&env).matches("gh pr create").count(), 2);
+    assert_eq!(stage_of(&env, "T-3"), "ready");
+}
+
+#[test]
+fn one_pr_design_stack_closes_when_merged() {
+    let env = setup(true);
+    install_gh_stack(&env);
+    fs::copy(env.root.join("gh-stack"), env.root.join("gh")).unwrap();
+    design_with_tasks(&env, &["1"]);
+    give_gate(&env);
+    let mut p = Pipe::new(&env, "T-2");
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    run_design_gate(&env, &mut p, "T-3", "1", PASS_ONE);
+    ok(&gh_sr(&env, &["task", "advance", "T-3"]));
+    assert_eq!(stage_of(&env, "T-3"), "pushed");
+    assert!(stack_links(&env).is_empty());
+    env.sr(&["watch", "--once"]);
+    assert_ne!(status_of(&env, "T-3"), "done", "an open PR keeps it");
+    let layers = layer_branches(&env);
+    github_merges(&env, 101, &layers[0].1);
+    ghs_write(&env, "pr_101.base", "main");
+    env.sr(&["watch", "--once"]);
+    assert_eq!(status_of(&env, "T-3"), "done");
+    assert_eq!(status_of(&env, "T-2"), "done");
+    assert!(
+        gh_log(&env).contains("gh api --hostname github.example repos/acme/widgets/pulls/101"),
+        "the PR is read through the pulls API"
+    );
+}
+
+/// [`design_at_ready`] in a repo that refuses draft PRs, pushed as branches only, with the
+/// whole-design check met.
+fn branches_only_design(env: &Env) -> Pipe<'_> {
+    let mut p = design_at_ready(env);
+    ghs_write(env, "no_drafts", "");
+    let out = ok(&gh_sr(env, &["task", "advance", "T-3"]));
+    assert!(out.contains("refuses draft PRs"), "{out}");
+    assert_eq!(stage_of(env, "T-3"), "pushed");
+    design_check_of(env, &mut p, &all_met("T-2.rs"));
+    assert!(design_shown(env).contains("design check: met"));
+    p
+}
+
+fn pr_creates(env: &Env) -> Vec<String> {
+    gh_log(env)
+        .lines()
+        .filter(|l| l.starts_with("gh pr create"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn ready_prs_db(env: &Env) -> Vec<(String, i64)> {
+    db(env)
+        .prepare("SELECT branch, pr_number FROM stack_ready_pr ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn no_drafts_repo_pushes_branches_only() {
+    let env = setup(true);
+    let _p = branches_only_design(&env);
+    let layers = layer_branches(&env);
+    assert_eq!(origin_layers(&env), layers, "the branches are on origin");
+    assert!(!env.root.join("ghs/pr_101.head").exists(), "no PR is open");
+    let creates = pr_creates(&env);
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert!(creates[0].contains("--draft"));
+    let row: (Option<String>, Option<i64>, String, bool) = db(&env)
+        .query_row(
+            "SELECT pr_numbers, gh_stack_number, pr_mode, completed_at IS NOT NULL
+             FROM stack_push",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        row,
+        (
+            Some("[null,null]".to_owned()),
+            None,
+            "none".to_owned(),
+            true
+        )
+    );
+    // `sr stack ready` prints each PR it would open.
+    let (text, _) = ready_plan(&env);
+    assert!(
+        text.contains("PR: none yet; sr opens it, ready, with this text"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  base: main\n") && text.contains("  title: T-2.rs\n"),
+        "{text}"
+    );
+    assert!(pr_creates(&env).len() == 1, "the plan opens nothing");
+}
+
+#[test]
+fn no_drafts_ready_opens_prs_with_printed_text() {
+    let env = setup(true);
+    let _p = branches_only_design(&env);
+    let (text, sha) = ready_plan(&env);
+    let out = ok(&ready_with(&env, &sha));
+    assert!(
+        out.contains("opened PR #101") && out.contains("opened PR #102"),
+        "{out}"
+    );
+    let creates = pr_creates(&env);
+    assert_eq!(creates.len(), 3, "{creates:?}");
+    assert!(!creates[1].contains("--draft") && !creates[2].contains("--draft"));
+    assert_eq!(ghs(&env, "pr_101.title"), "T-2.rs");
+    assert_eq!(
+        ghs(&env, "pr_101.body"),
+        "sr-task: T-2\n\nLayer 1 of 2 of stack design-t1"
+    );
+    assert!(text.contains("  | Layer 1 of 2 of stack design-t1\n"));
+    assert_eq!(ghs(&env, "pr_102.base"), layer1_of(&env));
+    assert!(gh_ready_calls(&env).is_empty(), "nothing was a draft");
+    assert_eq!(stack_links(&env).len(), 1);
+    assert!(stack_links(&env)[0].contains("pull/101") && stack_links(&env)[0].contains("pull/102"));
+    assert_eq!(ready_prs_db(&env).len(), 2);
+    let n: Option<i64> = db(&env)
+        .query_row("SELECT gh_stack_number FROM stack_ready", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, Some(7));
+    // The push row is never rewritten.
+    assert_eq!(push_rows_db(&env)[0].2.as_deref(), Some("[null,null]"));
+}
+
+fn layer1_of(env: &Env) -> String {
+    layer_branches(env)[0].0.clone()
+}
+
+#[test]
+fn no_drafts_ready_rerun_finishes_partial_open() {
+    let env = setup(true);
+    let _p = branches_only_design(&env);
+    let (_, sha) = ready_plan(&env);
+    ghs_write(&env, "fail_create_2", "");
+    let err = refused(&ready_with(&env, &sha));
+    assert!(err.contains("gh pr create"), "{err}");
+    assert_eq!(ready_prs_db(&env).len(), 1, "the first PR is recorded");
+    assert_eq!(
+        ready_rows_db(&env),
+        vec![("ready".to_owned(), "coordinator".to_owned(), 1, false)]
+    );
+    assert!(stack_links(&env).is_empty());
+    fs::remove_file(env.root.join("ghs/fail_create_2")).unwrap();
+    let (_, again) = ready_plan(&env);
+    assert_eq!(again, sha, "a partial open keeps the plan's sha");
+    ok(&ready_with(&env, &sha));
+    assert_eq!(ready_prs_db(&env).len(), 2);
+    assert_eq!(
+        pr_creates(&env).len(),
+        1 + 2 + 1,
+        "the first PR is not opened twice"
+    );
+    assert_eq!(stack_links(&env).len(), 1);
+    assert_eq!(
+        ready_rows_db(&env),
+        vec![("ready".to_owned(), "coordinator".to_owned(), 1, true)]
+    );
+}
+
+#[test]
+fn no_drafts_undo_changes_nothing() {
+    let env = setup(true);
+    let _p = branches_only_design(&env);
+    let (_, sha) = ready_plan(&env);
+    ok(&ready_with(&env, &sha));
+    let rows = ready_rows_db(&env);
+    let out = gh_sr(&env, &["stack", "ready", DS, "--undo"]);
+    assert_ne!(out.status.code(), Some(0));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("refuses draft PRs") && err.contains("nothing was changed"),
+        "{err}"
+    );
+    assert!(gh_ready_calls(&env).is_empty());
+    assert_eq!(ready_rows_db(&env), rows);
+}
+
+#[test]
+fn no_drafts_fix_needs_push_plan_sha_and_flags() {
+    let env = setup(true);
+    let mut p = branches_only_design(&env);
+    let (_, sha) = ready_plan(&env);
+    ok(&ready_with(&env, &sha));
+    let origin = origin_layers(&env);
+    fix_after_push(&env, &mut p, "T-2", "2b");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    // The PRs cannot go back to draft, so the push needs the user's yes on its plan.
+    let e = refused(&gh_sr(&env, &["task", "advance", "T-3"]));
+    assert!(
+        e.contains("sr stack show design-t1 --push-plan") && e.contains("--sha"),
+        "{e}"
+    );
+    let e = refused(&gh_sr(&env, &["stack", "push", DS]));
+    assert!(e.contains("--push-plan"), "{e}");
+    assert_eq!(origin_layers(&env), origin);
+    let (plan, psha) = design_plan(&env);
+    assert!(plan.contains("PRs that stay ready"), "{plan}");
+    assert!(plan.contains("#101") && plan.contains("#102"), "{plan}");
+    assert!(plan.contains("whole-design check has not passed"), "{plan}");
+    let (creates, readies) = (pr_creates(&env).len(), gh_ready_calls(&env).len());
+    ok(&gh_sr(&env, &["stack", "push", DS, "--sha", &psha[..12]]));
+    assert_ne!(origin_layers(&env), origin, "the branches were updated");
+    assert_eq!(pr_creates(&env).len(), creates, "no PR is opened");
+    assert_eq!(
+        gh_ready_calls(&env).len(),
+        readies,
+        "none is marked or turned back"
+    );
+    assert_eq!(push_rows_db(&env)[1].2.as_deref(), Some("[101,102]"));
+    assert_eq!(status_of(&env, "T-3"), "needs_attention");
+    let shown = env.sr(&["task", "show", "T-3"]);
+    assert!(shown.contains("sr stack ready design-t1"), "{shown}");
+    // Only a later `sr stack ready` that succeeds clears it.
+    design_check_of(&env, &mut p, &all_met("T-2.rs"));
+    let (_, sha) = ready_plan(&env);
+    ok(&ready_with(&env, &sha));
+    assert_ne!(status_of(&env, "T-3"), "needs_attention");
+}
+
+#[test]
+fn no_drafts_new_task_flags_until_ready() {
+    let env = setup(true);
+    let mut p = branches_only_design(&env);
+    let (_, sha) = ready_plan(&env);
+    ok(&ready_with(&env, &sha));
+    assert_ne!(status_of(&env, "T-3"), "needs_attention");
+    new_design_task(&env, &mut p, "T-6", "3");
+    assert_eq!(status_of(&env, "T-3"), "needs_attention");
+    // Undo cannot work here, so it does not clear the flag.
+    assert_ne!(
+        gh_sr(&env, &["stack", "ready", DS, "--undo"]).status.code(),
+        Some(0)
+    );
+    assert_eq!(status_of(&env, "T-3"), "needs_attention");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    let (_, psha) = design_plan(&env);
+    ok(&gh_sr(&env, &["stack", "push", DS, "--sha", &psha[..12]]));
+    assert_eq!(status_of(&env, "T-3"), "needs_attention");
+    design_check_of(&env, &mut p, &all_met("T-2.rs"));
+    let (_, sha) = ready_plan(&env);
+    ok(&ready_with(&env, &sha));
+    assert_ne!(status_of(&env, "T-3"), "needs_attention");
+}
+
+#[test]
+fn no_drafts_second_branch_only_push_and_new_top_layer() {
+    let env = setup(true);
+    let mut p = design_at_ready(&env);
+    ghs_write(&env, "no_drafts", "");
+    ok(&gh_sr(&env, &["task", "advance", "T-3"]));
+    // A second branch-only push needs no sha: no PR is open to stay ready.
+    fix_after_push(&env, &mut p, "T-2", "2b");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    let before = origin_layers(&env);
+    let out = ok(&gh_sr(&env, &["task", "advance", "T-3"]));
+    assert!(out.contains("pushed as branches only"), "{out}");
+    assert_ne!(origin_layers(&env), before);
+    assert_eq!(push_rows_db(&env)[1].2.as_deref(), Some("[null,null]"));
+    assert!(!env.root.join("ghs/pr_101.head").exists());
+    // The user says ready: both PRs open.
+    design_check_of(&env, &mut p, &all_met("T-2.rs"));
+    let (_, sha) = ready_plan(&env);
+    ok(&ready_with(&env, &sha));
+    assert_eq!(ready_prs_db(&env).len(), 2);
+    // A new top layer is pushed with the plan's sha and gets no PR.
+    new_design_task(&env, &mut p, "T-6", "3");
+    run_design_gate(&env, &mut p, "T-3", "3", PASS_ONE);
+    let (_, psha) = design_plan(&env);
+    let creates = pr_creates(&env).len();
+    ok(&gh_sr(&env, &["stack", "push", DS, "--sha", &psha[..12]]));
+    assert_eq!(pr_creates(&env).len(), creates);
+    assert_eq!(push_rows_db(&env)[2].2.as_deref(), Some("[101,102,null]"));
+    // The next `sr stack ready` opens only that layer's PR and links all three.
+    design_check_of(&env, &mut p, &all_met("T-2.rs"));
+    let (text, sha) = ready_plan(&env);
+    assert!(
+        text.contains("PR: #101") && text.contains("PR: none yet"),
+        "{text}"
+    );
+    ok(&ready_with(&env, &sha));
+    assert_eq!(pr_creates(&env).len(), creates + 1);
+    let opened = ready_prs_db(&env);
+    assert_eq!(opened.len(), 3);
+    assert_eq!(opened[2].1, 103);
+    let links = stack_links(&env);
+    assert_eq!(links.len(), 2, "{links:?}");
+    assert!(
+        links[1].contains("pull/101")
+            && links[1].contains("pull/102")
+            && links[1].contains("pull/103"),
+        "{links:?}"
     );
 }

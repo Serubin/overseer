@@ -485,20 +485,44 @@ enum StackCmd {
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
-    /// Coordinator: push an assembled stack that passed the gate as one native GitHub stack:
-    /// every layer branch atomically (create-only on the first push), one ready PR per layer
-    /// with the approved text, one `gh stack link`, then a check through GitHub's API. Needs
-    /// `--sha` from `sr stack show <name> --push-plan`, which the user has seen. Rerun with the
-    /// same --sha to finish an interrupted push. Refused from a worker.
+    /// Coordinator: push an assembled stack that passed the gate: every layer branch atomically
+    /// (create-only on the first push), one PR per layer with the approved text, one `gh stack
+    /// link` for two or more PRs, then a check through GitHub's API. A by-hand stack's PRs open
+    /// ready and need `--sha` from `sr stack show <name> --push-plan`, which the user has seen.
+    /// A design stack's PRs open as drafts with no sha (any PR it finds ready goes back to draft
+    /// first, or nothing is sent); in a repo that refuses drafts, PRs that `sr stack ready` opened
+    /// stay ready and a push to them needs the plan's `--sha`. Rerun to finish an interrupted
+    /// push. Refused from a worker.
     Push {
         name: String,
         /// At least 12 hex characters of the push plan's sha256.
         #[arg(long, value_name = "HEX")]
-        sha: String,
-        /// Push although a design this stack completes has no passing check, recording the
-        /// user's words.
+        sha: Option<String>,
+        /// A by-hand stack only: push although a design this stack completes has no passing
+        /// check, recording the user's words. A design stack uses `sr stack ready` for this.
         #[arg(long, value_name = "WORDS")]
         despite_design_check: Option<String>,
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
+    },
+    /// Coordinator: mark a design stack's draft PRs ready, once the whole-design check passed on
+    /// the assembly they hold. Without `--sha` it prints the check result and each PR as GitHub
+    /// shows it (number, commit, title, body) with the plan's sha256; the user sees that. `--sha`
+    /// runs it; a rerun with the same sha finishes a partial run. In a repo that refuses drafts it
+    /// opens each missing PR with the printed text instead. `--despite-design-check` goes past a
+    /// check that did not pass, only on the user's word, for this assembly alone. `--undo` turns
+    /// the PRs back to draft without a push. Refused from a worker.
+    Ready {
+        name: String,
+        /// At least 12 hex characters of the readiness plan's sha256.
+        #[arg(long, value_name = "HEX", conflicts_with = "undo")]
+        sha: Option<String>,
+        /// Mark ready although the design check did not pass, recording the user's words.
+        #[arg(long, value_name = "WORDS", conflicts_with = "undo")]
+        despite_design_check: Option<String>,
+        /// Turn every open PR back to draft; changes nothing in a repo that refuses drafts.
+        #[arg(long)]
+        undo: bool,
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
@@ -1617,9 +1641,23 @@ fn run(cli: Cli) -> Result<()> {
             } => sr::push::push_cmd(
                 &mut ctx,
                 &name,
-                &sha,
+                sha.as_deref(),
                 workspace.as_deref(),
                 despite_design_check.as_deref(),
+            ),
+            StackCmd::Ready {
+                name,
+                sha,
+                despite_design_check,
+                undo,
+                workspace,
+            } => sr::ready::ready_cmd(
+                &mut ctx,
+                &name,
+                sha.as_deref(),
+                undo,
+                despite_design_check.as_deref(),
+                workspace.as_deref(),
             ),
             StackCmd::Show {
                 name,

@@ -32,6 +32,7 @@ pub mod pipeline;
 pub mod plan_review;
 pub mod procs;
 pub mod push;
+pub mod ready;
 pub mod reclaim;
 pub mod relay;
 pub mod rerun;

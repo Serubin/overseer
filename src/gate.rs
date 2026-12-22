@@ -503,7 +503,7 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<StackGateFacts> {
     }
     let push = conn
         .query_row(
-            "SELECT pr_numbers IS NOT NULL AND gh_stack_number IS NOT NULL FROM stack_push
+            "SELECT completed_at IS NOT NULL FROM stack_push
              WHERE stack_id = ?1 AND assembly = ?2 AND branches_pushed_at IS NOT NULL
              ORDER BY id LIMIT 1",
             params![stack.id, done.n],
@@ -639,6 +639,7 @@ fn design_facts(
     } else {
         (new_ready && !(out && canceled_layer)) || (!d.changed.is_empty() && !out)
     };
+    d.flag = crate::ready::flag_reason(conn, stack)?;
     Ok(d)
 }
 
@@ -815,15 +816,38 @@ fn running_dispatch(facts: &PipelineFacts, role: Role, conn: &Connection) -> Res
     })
 }
 
-/// The text for `sr task show` and the refusals, per stack-task stage.
+/// The text for `sr task show` and the refusals, per stack-task stage; a stack whose ready PRs
+/// need attention says so first.
 pub(crate) fn next_action(
     conn: &Connection,
     t: &TaskRow,
     facts: &PipelineFacts,
     stage: Stage,
 ) -> Result<String> {
+    let base = stage_action(conn, t, facts, stage)?;
+    Ok(
+        match facts
+            .stack
+            .as_ref()
+            .and_then(|s| s.design.as_ref())
+            .and_then(|d| d.flag.as_ref())
+        {
+            Some(flag) => format!("{flag}. Meanwhile: {base}"),
+            None => base,
+        },
+    )
+}
+
+fn stage_action(
+    conn: &Connection,
+    t: &TaskRow,
+    facts: &PipelineFacts,
+    stage: Stage,
+) -> Result<String> {
     let r = &t.task_ref;
-    let name = stack::of_carrier(conn, t.id)?.map_or_else(|| "?".to_owned(), |s| s.name);
+    let stack_row = stack::of_carrier(conn, t.id)?;
+    let design_stack = stack_row.as_ref().is_some_and(Stack::is_design);
+    let name = stack_row.map_or_else(|| "?".to_owned(), |s| s.name);
     Ok(match stage {
         Stage::Assembling if facts.stack.as_ref().is_some_and(|s| s.design.is_some()) => {
             let ready = facts
@@ -863,15 +887,33 @@ pub(crate) fn next_action(
              send-back {name} T-n --file note.md` sends a member back with the gate report, or \
              change the stack; then rerun `sr stack assemble {name}`"
         ),
+        Stage::Ready if design_stack => format!(
+            "stack {name} passed the gate: `sr task advance {r}` pushes it, one draft PR per joined \
+             task, with no question. Once the whole-design check has passed on what was pushed, \
+             `sr stack ready {name}` prints what to ask the user, and `sr stack ready {name} --sha \
+             <sha shown>` marks the PRs ready only on their yes. Do not push layer branches or open \
+             PRs by hand"
+        ),
         Stage::Ready => format!(
             "stack {name} passed the gate: run `sr stack show {name} --push-plan`, show the user \
              its output verbatim and ask; run `sr stack push {name} --sha <sha shown>` only on a \
              yes. Do not push layer branches or open PRs by hand"
         ),
+        Stage::Pushing if design_stack => format!(
+            "the branches of stack {name} are pushed but its PRs are not recorded; rerun `sr task \
+             advance {r}` (or `sr stack push {name}`)"
+        ),
         Stage::Pushing => format!(
             "the branches of stack {name} are pushed but its PRs or link are not recorded; rerun \
              `sr stack push {name} --sha {}`",
             recorded_sha(conn, t.id)?
+        ),
+        Stage::Pushed if design_stack => format!(
+            "stack {name} is on GitHub ({}); its PRs are drafts until `sr stack ready {name}` \
+             marks them, on the user's yes, once the whole-design check has passed. The user merges \
+             them there; never open a PR for a member by hand. The stack closes at the next `sr \
+             watch --once` or `sr stack show {name}` once its work is on the trunk and no PR is open",
+            pushed_summary(conn, t.id)?
         ),
         Stage::Pushed => format!(
             "stack {name} is on GitHub as one stack ({}); the user merges it there, as a stack. \
@@ -1051,6 +1093,7 @@ pub(crate) fn advance(
         Stage::AwaitingGate | Stage::GateIncomplete => {
             start(ctx, t, facts, &stack, agent, despite_suspect, ov)
         }
+        Stage::Pushing if stack.is_design() => push_design(ctx, &stack),
         Stage::Pushing => bail!(
             "{r}: the branches of stack {name} are pushed but its PRs or link are not recorded; \
              rerun `sr stack push {name} --sha {}`",
@@ -1058,9 +1101,10 @@ pub(crate) fn advance(
         ),
         Stage::Pushed if stack.is_design() => {
             outln!(
-                "stack {name} is pushed: {}. The user merges it on GitHub, as a stack; there is \
-                 nothing to start. The stack closes at the next `sr watch --once` or `sr stack \
-                 show {name}` once its work is on the trunk and no PR is open.",
+                "stack {name} is pushed: {}. Its PRs are drafts until `sr stack ready {name}`; \
+                 the user merges them on GitHub; there is nothing to start. The stack closes at \
+                 the next `sr watch --once` or `sr stack show {name}` once its work is on the \
+                 trunk and no PR is open.",
                 pushed_summary(&ctx.conn, t.id)?
             );
             Ok(())
@@ -1185,6 +1229,26 @@ fn advance_design(
 }
 
 /// The ready-to-push report for the stack task.
+/// Pushes a design stack's drafts: `sr stack push`, with no sha (D-44).
+fn push_design(ctx: &mut Ctx, stack: &Stack) -> Result<()> {
+    let path: String = ctx.conn.query_row(
+        "SELECT path FROM workspace WHERE id = ?1",
+        params![stack.workspace_id],
+        |r| r.get(0),
+    )?;
+    crate::push::push_cmd(ctx, &stack.name, None, Some(&path), None)
+}
+
+/// `sr task advance <stack task>` at `ready`: a design stack pushes its drafts; any other stack
+/// says what to ask the user.
+pub(crate) fn advance_ready(ctx: &mut Ctx, t: &TaskRow) -> Result<()> {
+    let stack = stack_of(&ctx.conn, t)?;
+    if stack.is_design() {
+        return push_design(ctx, &stack);
+    }
+    print_ready(ctx, t)
+}
+
 pub(crate) fn print_ready(ctx: &Ctx, t: &TaskRow) -> Result<()> {
     let stack = stack_of(&ctx.conn, t)?;
     let done = assemble::latest_complete(&ctx.conn, stack.id)?
@@ -1200,19 +1264,6 @@ pub(crate) fn print_ready(ctx: &Ctx, t: &TaskRow) -> Result<()> {
             short(done.top()),
             done.n,
             unjoined_text(&d),
-            t.task_ref
-        );
-        return Ok(());
-    }
-    if stack.is_design() && done.layers.len() < 2 && !stack::is_pushed(&ctx.conn, stack.id)? {
-        outln!(
-            "stack {} passed the gate at top {} (assembly {}), but it has one layer, which is not \
-             a stack yet: it is not pushed until a second task has joined. To ship the task alone, \
-             cancel the stack task (`sr task cancel {}`): the task then finishes as a task outside a \
-             stack does.",
-            stack.name,
-            short(done.top()),
-            done.n,
             t.task_ref
         );
         return Ok(());

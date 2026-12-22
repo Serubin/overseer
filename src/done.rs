@@ -126,7 +126,8 @@ pub struct StackPushed {
     pub prefix: String,
     /// Bottom to top.
     pub layers: Vec<PushedLayer>,
-    pub gh_stack: i64,
+    /// The GitHub stack the PRs are linked in; `None` for a stack of one PR, or none yet.
+    pub gh_stack: Option<i64>,
 }
 
 /// One layer of a pushed stack: its branch, the sha sr pushed and its recorded PR.
@@ -135,7 +136,8 @@ pub struct PushedLayer {
     pub position: i64,
     pub branch: String,
     pub sha: String,
-    pub pr: i64,
+    /// `None` for a layer pushed as a branch only, whose PR `sr stack ready` opens.
+    pub pr: Option<i64>,
 }
 
 impl StackPushed {
@@ -156,6 +158,17 @@ pub struct ApiPr {
     pub head_sha: String,
     /// The branch the PR targets.
     pub base_ref: String,
+    /// Whether the PR is a draft. A missing field reads as not a draft, so a caller that needs
+    /// drafts fails closed.
+    pub draft: bool,
+}
+
+/// A PR as `GET repos/{o}/{r}/pulls/{n}` returns it, with the text a person sees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullFull {
+    pub pr: ApiPr,
+    pub title: String,
+    pub body: String,
 }
 
 /// Why the Stacks API could not be read: the stack is gone (404), or the call failed.
@@ -207,9 +220,29 @@ pub fn parse_stack_api(v: &Value) -> Result<Vec<ApiPr>, String> {
                 head_ref,
                 head_sha,
                 base_ref,
+                draft: p.get("draft").and_then(Value::as_bool).unwrap_or(false),
             })
         })
         .collect()
+}
+
+/// The answer of `GET repos/{o}/{r}/pulls/{n}`.
+pub fn parse_pull_api(v: &Value) -> Result<PullFull, String> {
+    let wrapped = serde_json::json!({ "pull_requests": [v] });
+    let pr = parse_stack_api(&wrapped)?
+        .pop()
+        .ok_or("the pulls API answer holds no PR")?;
+    let text = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    Ok(PullFull {
+        pr,
+        title: text("title"),
+        body: text("body"),
+    })
 }
 
 /// Whether `prs` are exactly the stack's recorded PRs, in order, each from its layer branch and
@@ -219,17 +252,18 @@ pub fn judge_prs(prs: &[ApiPr], s: &StackPushed) -> Result<(), String> {
         n.map(|n| format!("#{n}")).collect::<Vec<_>>().join(", ")
     };
     let have: Vec<i64> = prs.iter().map(|p| p.number).collect();
-    let want: Vec<i64> = s.layers.iter().map(|l| l.pr).collect();
+    let want: Vec<i64> = s.layers.iter().filter_map(|l| l.pr).collect();
     if have != want {
         return Err(format!(
-            "GitHub stack #{} has PRs {} where sr pushed {}",
-            s.gh_stack,
+            "{} has PRs {} where sr pushed {}",
+            s.gh_stack
+                .map_or_else(|| "GitHub".to_owned(), |n| format!("GitHub stack #{n}")),
             list(&mut have.iter().copied()),
             list(&mut want.iter().copied())
         ));
     }
     let mut problems = Vec::new();
-    for (p, l) in prs.iter().zip(&s.layers) {
+    for (p, l) in prs.iter().zip(s.layers.iter().filter(|l| l.pr.is_some())) {
         if p.head_ref != l.branch {
             problems.push(format!(
                 "PR #{} is from {}, not {}",
@@ -904,20 +938,26 @@ impl Gate {
 
     /// The `pr` rule for a stack: one Stacks API read shows exactly the recorded PRs.
     fn stack_prs_verdict(&self, s: &StackPushed, pushed: String) -> Verdict {
+        if s.layers.iter().any(|l| l.pr.is_none()) {
+            return Verdict::Unmet(format!(
+                "{pushed}, but a layer has no PR yet; `sr stack ready {}` opens it",
+                s.name
+            ));
+        }
         if self.offline.is_some() {
             return Verdict::Met(format!("{pushed} and a complete push is recorded"));
         }
+        let whose = s
+            .gh_stack
+            .map_or_else(|| "its PRs".to_owned(), |n| format!("GitHub stack #{n}"));
         match self.stack_prs() {
             Ok(prs) => match judge_prs(prs, s) {
                 Ok(()) => Verdict::Met(format!(
-                    "{pushed} and GitHub stack #{} holds its PRs, each open or merged",
-                    s.gh_stack
+                    "{pushed} and {whose} holds its PRs, each open or merged"
                 )),
                 Err(why) => Verdict::Unmet(why),
             },
-            Err(StackApiError::Gone(w)) => {
-                Verdict::Unmet(format!("GitHub stack #{} is gone: {w}", s.gh_stack))
-            }
+            Err(StackApiError::Gone(w)) => Verdict::Unmet(format!("{whose} is gone: {w}")),
             Err(StackApiError::Failed(w)) => Verdict::Unknown(w.clone()),
         }
     }
@@ -960,7 +1000,7 @@ impl Gate {
                     .map_err(|e| StackApiError::Failed(format!("{e:#}")))?,
                 Err(e) => return Err(StackApiError::Failed(e.why.clone())),
             };
-            read_stack_api(&self.repo, &repo, s.gh_stack, self.deadline)
+            read_pushed_prs(&self.repo, &repo, s, self.deadline)
         })
     }
 
@@ -1538,6 +1578,65 @@ pub(crate) fn read_stack_api(
     parse_stack_api(&v).map_err(StackApiError::Failed)
 }
 
+/// `GET repos/{o}/{r}/pulls/{n}` through `gh api`; a 404 means the PR is gone.
+pub(crate) fn read_pull_api(
+    dir: &Path,
+    repo: &crate::push::GhRepo,
+    number: i64,
+    deadline: Option<Instant>,
+) -> Result<PullFull, StackApiError> {
+    let endpoint = format!("repos/{}/{}/pulls/{number}", repo.owner, repo.name);
+    let mut cmd = Command::new(gh_bin());
+    cmd.current_dir(dir)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .args(["api", "--hostname", &repo.host, &endpoint]);
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + std::time::Duration::from_secs(60));
+    let out = git::output_by(&mut cmd, Some(deadline))
+        .map_err(|e| StackApiError::Failed(format!("could not run gh api: {e:#}")))?;
+    if !out.status.success() {
+        let text = crate::assemble::escape(String::from_utf8_lossy(&out.stderr).trim());
+        return Err(if text.contains("404") || text.contains("Not Found") {
+            StackApiError::Gone(text)
+        } else {
+            StackApiError::Failed(format!("gh api {endpoint} failed: {text}"))
+        });
+    }
+    let v: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| StackApiError::Failed(format!("parsing gh api {endpoint}: {e}")))?;
+    parse_pull_api(&v).map_err(StackApiError::Failed)
+}
+
+/// Each PR of `numbers`, in that order, read one by one.
+pub(crate) fn read_each_pr(
+    dir: &Path,
+    repo: &crate::push::GhRepo,
+    numbers: &[i64],
+    deadline: Option<Instant>,
+) -> Result<Vec<ApiPr>, StackApiError> {
+    numbers
+        .iter()
+        .map(|n| read_pull_api(dir, repo, *n, deadline).map(|p| p.pr))
+        .collect()
+}
+
+/// The PRs of a pushed stack: the Stacks API list when a GitHub stack is recorded, else each
+/// recorded PR read through the pulls API (a stack of one is not a GitHub stack).
+pub(crate) fn read_pushed_prs(
+    dir: &Path,
+    repo: &crate::push::GhRepo,
+    s: &StackPushed,
+    deadline: Option<Instant>,
+) -> Result<Vec<ApiPr>, StackApiError> {
+    match s.gh_stack {
+        Some(n) => read_stack_api(dir, repo, n, deadline),
+        None => {
+            let numbers: Vec<i64> = s.layers.iter().filter_map(|l| l.pr).collect();
+            read_each_pr(dir, repo, &numbers, deadline)
+        }
+    }
+}
+
 /// The commits of `trunk..tip`, oldest first, each with its `commit-id` trailer.
 fn commit_ids(repo: &Path, trunk: &str, tip: &str) -> Result<Vec<(String, Option<String>)>> {
     let trunk_sha = raw_commit(repo, trunk)?;
@@ -1992,10 +2091,10 @@ mod tests {
                     position: i as i64 + 1,
                     branch: (*b).to_owned(),
                     sha: (*sha).to_owned(),
-                    pr: 101 + i as i64,
+                    pr: Some(101 + i as i64),
                 })
                 .collect(),
-            gh_stack: 7,
+            gh_stack: Some(7),
         }
     }
 
@@ -2453,5 +2552,26 @@ mod tests {
             assert!(e.contains("no origin remote"), "{e}");
             assert!(check_remote(dw, "/r", Some("git@x:y")).is_ok());
         }
+    }
+
+    #[test]
+    fn a_missing_draft_field_reads_as_not_a_draft() {
+        let v = serde_json::json!({"pull_requests": [
+            {"number": 1, "state": "open", "draft": true, "head": {"ref": "a", "sha": "s"},
+             "base": {"ref": "main"}},
+            {"number": 2, "state": "open", "head": {"ref": "b", "sha": "s"},
+             "base": {"ref": "a"}},
+        ]});
+        let prs = parse_stack_api(&v).unwrap();
+        assert!(prs[0].draft && !prs[1].draft);
+        let one = serde_json::json!({"number": 3, "state": "open", "title": "T", "body": "B",
+            "head": {"ref": "c", "sha": "s"}, "base": {"ref": "main"}});
+        let full = parse_pull_api(&one).unwrap();
+        assert!(!full.pr.draft && full.pr.open);
+        assert_eq!((full.title.as_str(), full.body.as_str()), ("T", "B"));
+        let merged = serde_json::json!({"number": 4, "state": "closed",
+            "merged_at": "2026-01-01T00:00:00Z", "head": {"ref": "c", "sha": "s"},
+            "base": {"ref": "main"}});
+        assert!(parse_pull_api(&merged).unwrap().pr.merged);
     }
 }

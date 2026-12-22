@@ -716,6 +716,8 @@ pub struct DesignFacts {
     pub passed: Vec<i64>,
     /// Every task of the latest assembly was canceled.
     pub every_joined_canceled: bool,
+    /// Why the stack's ready PRs need attention (D-44), from the database alone.
+    pub flag: Option<String>,
 }
 
 impl Default for PipelineFacts {

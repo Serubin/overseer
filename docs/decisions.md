@@ -2063,6 +2063,8 @@ except to add a `Superseded by` line.
   the "must not change" rules.
 - **Superseded by:** D-42 in part: the first push of a design stack waits for every task to join, and the whole-design check
   waits for them.
+- **Superseded by:** D-44 in part: the whole-design check no longer holds a design stack's push, which opens drafts; it holds
+  `sr stack ready`, where `--despite-design-check` now goes for a design stack.
 
 ## D-38: The coordinator only brings the user what needs them
 
@@ -2245,6 +2247,8 @@ except to add a `Superseded by` line.
   running task to a new base.
 - **Superseded by:** D-43 in part: a pushed design stack can be assembled, fixed and pushed
   again, and tasks can join it.
+- **Superseded by:** D-44 in part: a design stack's first push no longer waits for every task or a second layer; it opens
+  one draft PR per joined task, a design of one task included.
 
 ## D-43: A design stack is fixed and updated after its push
 
@@ -2296,3 +2300,62 @@ except to add a `Superseded by` line.
 - **Not detected:** A merge whose change is on the trunk by another route.
 - **Out of scope:** Drafts, `sr stack ready`, retargeting PR bases, fixing merged work, and
   by-hand or `before` stacks after a push.
+- **Superseded by:** D-44 in part: a later push of a design stack is no longer held by the whole-design check, and a new
+  task's PR opens as a draft, not ready.
+
+## D-44: A design's PRs open as drafts, and `sr stack ready` marks them
+
+- **Date:** 2026-12-21
+- **Decision:** One migration (0028). Supersedes D-37 (the push hold), D-42 (the first push waits
+  for every task, and for a second layer) and D-43 (a later push is held by the whole-design
+  check, and new PRs "opened ready") for design stacks. By-hand and `before` stacks, and
+  one-off requests, push as before: ready PRs, `--sha` required, the hold, and
+  `--despite-design-check` on `sr stack push`.
+  - **Drafts.** `sr stack push` and `sr task advance <stack task>` at `ready` open one draft PR
+    per joined task (`gh pr create --draft`), with no sha and no question; a design of one task
+    gets one. A stack of one PR is a plain PR: no `gh stack link`, no GitHub stack number; the
+    next push that opens a second PR links them. A push is complete when `completed_at` is
+    set, not when a stack number is recorded.
+  - **Ready.** `sr stack ready <name>` prints the whole-design result and each open PR as
+    GitHub returns it (number, head commit, title, body, CRLF folded to LF, control and
+    invisible characters refused) with a sha256. `--sha` marks every open PR ready, bottom
+    first, links two or more as one stack and checks order, base, head and ready state. It
+    refuses unless the check is met on the assembly the PRs hold, the PRs sit at the shas sr
+    pushed, and the latest assembly is the pushed one. A rerun with the same sha finishes a
+    partial run. `--despite-design-check "<words>"` moves here from `sr stack push` for a
+    design stack: it records the words (rows and events) for one assembly and leaves the check
+    as it was.
+  - **Back to draft.** A design stack's push first reads every open PR it recorded and turns each
+    ready one back (`gh pr ready --undo`), whoever marked it, then reads them again; if one is
+    still ready nothing is sent. `sr stack ready <name> --undo` does it without a push.
+  - **A repo that refuses drafts.** The first `gh pr create --draft` that fails with "Draft pull
+    requests are not supported" completes the push with `pr_mode = 'none'`: branches, no PR. A
+    push while no PR is open needs no sha. `sr stack ready` then opens each missing PR, ready,
+    with the printed text; each is recorded in `stack_ready_pr`, never in the push row. Once PRs
+    are open a push cannot turn them back: it needs the sha of a push plan that names the PRs
+    that stay ready, updates their branches, opens none and marks none. `--undo` changes
+    nothing and exits non-zero.
+  - **The flag.** A stack task is `needs_attention`, from the database alone, when its latest
+    finished ready row is `ready` and the design has a new task or revision since. Where drafts
+    are accepted `sr stack ready --undo` clears it. Where they are refused, undo cannot work, so
+    a pushed fix flags it too and only a later `sr stack ready` that succeeds clears it.
+  - **Reading PRs.** With a GitHub stack number, sr reads the Stacks API; without one, each
+    recorded PR through the pulls API. A missing `draft` field reads as not a draft.
+  - **Also.** A later push stops before sending anything when GitHub's stack lists a PR that
+    is neither one of the plan's nor recorded merged; merges are recorded in one transaction.
+- **Why:** The PRs of a stack could not be reviewed as they were built, and the check that the
+  whole design holds had to come before any PR existed. A draft needs no yes; marking ready
+  does, and it follows the check.
+- **Trade-offs accepted:** A PR marked ready by hand is turned back at the next push or
+  `sr stack ready`, not before. In a repo that refuses drafts a fix to open PRs needs the user's
+  yes and leaves the stack flagged until the check passes again.
+- **Threat model:** No PR of a design is marked or opened ready except by `sr stack ready --sha`,
+  whose sha covers the check result and the PR text as GitHub returns it. Workers cannot push,
+  mark ready or turn back. Text read from GitHub is untrusted: escaped, bounded and refused when
+  it holds control or invisible characters. A failed read, a head that moved or an undo that
+  does not take refuses and changes nothing.
+- **Not detected:** A person who marks a PR ready between sr's last read and a merge.
+- **Out of scope:** Reporting a PR marked ready by hand in `sr watch --once`, `pr-ready` watches
+  and drafts, the rewrite of the README and the coordinator skill (the next task of the
+  design), detecting a draft-refusing repo before the first push, retargeting PR bases and
+  `git spr`.
