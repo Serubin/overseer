@@ -1425,6 +1425,9 @@ pub struct PrView {
     pub head_oid: String,
     /// `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED`; `None` when the repo requires no review.
     pub review_decision: Option<String>,
+    /// Whether the PR is a draft. A missing `isDraft` reads as a draft: this guards a condition
+    /// that merges, so it fails closed (the push code reads a missing field as not a draft).
+    pub draft: bool,
 }
 
 fn gh_pr(
@@ -1457,7 +1460,7 @@ pub fn pr_view(
         number,
         &[
             "--json",
-            "state,reviewDecision,headRefOid,isCrossRepository,url",
+            "state,reviewDecision,headRefOid,isCrossRepository,url,isDraft",
         ],
         deadline,
     )?;
@@ -1486,6 +1489,7 @@ pub fn pr_view(
         review_decision: text("reviewDecision")
             .filter(|d| !d.is_empty())
             .map(str::to_owned),
+        draft: v.get("isDraft").and_then(Value::as_bool) != Some(false),
     })
 }
 

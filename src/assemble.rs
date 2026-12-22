@@ -3255,6 +3255,27 @@ pub fn assemble_design(
     st: &Stack,
     opts: &DesignOptions,
 ) -> Result<DesignRun> {
+    let layered = |ctx: &Ctx| -> Result<Vec<i64>> {
+        Ok(latest_complete(&ctx.conn, st.id)?
+            .map(|c| c.layers.iter().map(|l| l.task).collect())
+            .unwrap_or_default())
+    };
+    let before = layered(ctx)?;
+    let run = assemble_design_once(ctx, repo, st, opts)?;
+    let joined: Vec<i64> = layered(ctx)?
+        .into_iter()
+        .filter(|t| !before.contains(t))
+        .collect();
+    crate::watch::on_done(ctx, &joined);
+    Ok(run)
+}
+
+fn assemble_design_once(
+    ctx: &mut Ctx,
+    repo: &Path,
+    st: &Stack,
+    opts: &DesignOptions,
+) -> Result<DesignRun> {
     stack::refuse_unfinished_push(&ctx.conn, st)?;
     if let Some(sync) = crate::push::sync_merged(&ctx.conn, repo, st)?
         && !sync.stops.is_empty()

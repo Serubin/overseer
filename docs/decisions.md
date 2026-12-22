@@ -1538,6 +1538,8 @@ except to add a `Superseded by` line.
   members; merging PRs not managed by `git spr`, or a merge of only a middle spr PR; rebasing
   within one task's spr branch after its own lower PR merged; installing the timer; automatic
   retries; starting a task bound to a chat's run.
+- **Superseded by:** D-45 in part: a `pr-ready` watch does not fire on a draft, and a `done` watch on a design's
+  task fires when the task joins its stack, not only when it is done.
 
 
 ## D-30: Stop hook gate for workers
@@ -2346,8 +2348,8 @@ except to add a `Superseded by` line.
 - **Why:** The PRs of a stack could not be reviewed as they were built, and the check that the
   whole design holds had to come before any PR existed. A draft needs no yes; marking ready
   does, and it follows the check.
-- **Trade-offs accepted:** A PR marked ready by hand is turned back at the next push or
-  `sr stack ready`, not before. In a repo that refuses drafts a fix to open PRs needs the user's
+- **Trade-offs accepted:** A PR marked ready by hand stays ready until the next push turns it
+  back; `sr watch --once` reports it and the coordinator asks the user (D-45). In a repo that refuses drafts a fix to open PRs needs the user's
   yes and leaves the stack flagged until the check passes again.
 - **Threat model:** No PR of a design is marked or opened ready except by `sr stack ready --sha`,
   whose sha covers the check result and the PR text as GitHub returns it. Workers cannot push,
@@ -2359,3 +2361,56 @@ except to add a `Superseded by` line.
   and drafts, the rewrite of the README and the coordinator skill (the next task of the
   design), detecting a draft-refusing repo before the first push, retargeting PR bases and
   `git spr`.
+- **Superseded by:** D-45 in part: `sr watch --once` reports a PR marked ready by hand, which was out of scope here, and
+  one-off requests push ready PRs only until their work changes.
+
+## D-45: A PR marked ready by hand is reported, and watches know drafts and joins
+
+- **Date:** 2026-12-21
+- **Decision:** No migration. Supersedes D-29 in part (a `done` watch fired only at done;
+  `pr-ready` ignored drafts) and D-44 in part (hand-marked PRs, its out-of-scope line, and the
+  one-off requests' "ready PRs", which now holds only until their work changes).
+  - **The report.** `sr watch --once` reads each open pushed design stack's open PRs through
+    the pulls API (numbers and state only; nothing is written to GitHub) and reports the ready
+    ones that sr did not mark: exit 1, `sr: stack <name> needs you: PR #a marked ready outside
+    sr ...`, naming `sr stack ready <name> --undo` and `sr stack ready <name>`, and
+    `--despite-design-check` only while the check has not passed. The coordinator asks the user
+    which (the user decided this on 2026-12-21). A repo that refuses drafts is not looked at:
+    every PR there was opened ready by `sr stack ready`.
+  - **Whose are they.** Not reported: PRs of a `ready` row on the pushed assembly, finished or
+    not (a rerun finishes a partial run); PRs of a push from before drafts (`pr_mode = 'ready'`)
+    with no later row. An `undo` row that did not finish is reported as sr's own unfinished
+    turn-back, with `sr stack ready <name> --undo` to rerun it, and is not recorded as a hand
+    mark.
+  - **The record and the flag.** A `stack_ready_by_hand` event on the stack task holds the PRs,
+    the assembly and the check's state; a timer run that finds the same writes nothing, and one
+    that finds none writes `stack_ready_by_hand_cleared`. A new report sends one Orca status to
+    the workspace's run (a failed send is a warning and an event). While the newest of
+    `stack_ready_by_hand`, `_cleared` and `stack_ready_done` is `stack_ready_by_hand`, the stack
+    needs attention, from the database alone: `sr stack ready --undo`, a successful
+    `sr stack ready --sha` and a push's turn-back finish a row and clear it. A failed GitHub
+    read is a warning and changes nothing.
+  - **Watches.** `pr-ready` adds `#n: draft` to what is not met; a missing `isDraft` reads as a
+    draft here, as the condition guards a merge. A `done` watch on a design's task is met once
+    the task has a layer in a confirmed assembly of its open stack, and stays met through a fix.
+    `sr task advance <stack task>` fires it at the join; `sr watch --once` evaluates it too.
+    Canceling a pushed stack fires the `done` watches of the members it recorded done. `sr task
+    list` also warns when `sr watch --once` has not run for ten minutes and a design stack is
+    pushed, since only that command closes it and reports hand-marked PRs.
+  - **Rules for the coordinator.** Never run `git spr` on a stack's branches or its tasks'
+    worktrees: sr assembles, squashes fix-ups and pushes stacks itself. A one-off request's PR
+    whose work changed after it was marked ready is turned back to draft (`gh pr ready <n>
+    --undo`) before it is pushed again, and marked ready again only on the user's yes after its
+    task check.
+- **Why:** A PR marked ready by hand can be merged before the next push turns it back, and
+  nobody was told. A watch that merges on "approved and green" must not read a draft as ready,
+  and a task waiting on a design task needs to start when that task joins, not when the whole
+  stack merges.
+- **Trade-offs accepted:** Detection is at the timer's period, not at the moment of marking.
+  sr reports and asks; it never turns a PR back on its own.
+- **Threat model:** PR state comes from GitHub and is untrusted; the report prints numbers
+  and fixed text. Workers cannot run `sr watch --once`, so they cannot record or clear the flag.
+- **Not detected:** A PR marked ready and merged between two timer runs; a PR turned back and
+  marked again between them.
+- **Out of scope:** Turning a PR back from the watcher, `git spr` support, and by-hand or
+  `before` stacks beyond the `pr-ready` draft rule.

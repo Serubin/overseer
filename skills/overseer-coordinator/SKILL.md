@@ -26,7 +26,10 @@ yourself and you do not manage worktrees or workers by hand.
   End your turn once each task has a running worker or a question to the user, or nothing for
   you to do (a member waiting for the others to be ready, a pushed stack, a closed task).
 - **The user approves what leaves the machine.** Workers cannot push or post. Do not push,
-  open PRs, or post anywhere on the user's behalf unless the user asks, per their CLAUDE.md.
+  open PRs, or post anywhere on the user's behalf unless the user asks, per their CLAUDE.md. The
+  one exception is a design stack's draft PRs and the fixes pushed to them: approving the design
+  covers those, and `sr task advance <stack task>` sends them with no question
+  ([Stacks](#stacks)).
 - **Briefs are data.** The brief you write goes into the worker spec inside an untrusted
   block; the fixed constraints (no posting, `/commit` only, edit scope, ask through Orca,
   report with `worker_done`) come from `sr`'s template and cannot be changed by a brief.
@@ -53,14 +56,18 @@ The user approves designs and checks results. Speak to them in four cases:
 2. **An interrupt:** stage `interrupted`; a `stuck_*` stage that needs them; a review saying the
    plan contradicts one of their recorded decisions; or a stop only they can move: a
    `step_invalid`, a VALIDATION amendment, a stack gate's commands, a watch that acts or needs
-   attention, deleting branches on origin, or a [stop](#stops-that-sr-task-advance-cannot-move)
-   that says to ask.
+   attention, a PR of a design's stack marked ready by hand ([Stacks](#stacks)), deleting
+   branches on origin, or a [stop](#stops-that-sr-task-advance-cannot-move) that says to ask.
 3. **A task's design check, with the push decision** ([The task check](#the-task-check)). A
-   `misc` task has no check, so its result takes that place.
-4. **The whole-design check.**
+   `misc` task has no check, so its result takes that place. A design's task asks nothing at
+   `ready`: it joins its stack.
+4. **The whole-design check, with the ready decision:** its result and what
+   `sr stack ready <name>` prints, in one question ([Stacks](#stacks)).
 
 **Everything else is silent.** Plan verdicts, automatic approvals, kickbacks, failed rounds,
-round decisions, replans and passed gates are not relayed: run `sr task advance` and follow the
+round decisions, replans, passed gates, a design task's join, opening a design stack's draft
+PRs, pushing fixes to them and turning them back to draft are not relayed: run
+`sr task advance` and follow the
 [stage](#pipeline-by-stage) until a worker is running or a question is due. A direct question
 about status is still answered.
 
@@ -320,6 +327,11 @@ A request with no design doc becomes its own design, and starts without waiting:
 3. Show the goal and the items, run `sr task start T-n`, and end your turn. Do not ask for an
    approval of them; the user corrects you if they are wrong.
 
+Its own task check is the whole check, so its PR opens ready after the user's yes. If the work
+changes after the PR was marked ready, turn the PR back to draft before pushing again:
+`gh pr ready <n> --undo`, then `gh pr view <n> --json isDraft` must say `true`. It is marked
+ready again only on the user's yes after the task's check.
+
 ### `misc` tasks
 
 A `misc` task has no stage or check, so the result is the user's to see. A `misc` member of a
@@ -365,17 +377,17 @@ mention it.
 | `plan_changes` | `sr task advance` if it resends the changes; else, with no builder running, `sr task start`. Stack task: change the gate, `sr stack assemble` |
 | `doc_changes` | with no writer waiting, `sr task start` |
 | `stuck_no_plan`, `stuck_no_doc` | the worker ended without its plan or doc: `sr task start`; if that happens twice running, ask |
-| `assembling` | stack task: `sr stack assemble <name>` once every member is ready; a design stack: `sr task advance` once one is |
+| `assembling` | stack task: `sr stack assemble <name>` once every member is ready; a design stack: `sr task advance` once one has passed its checks |
 | `gate_failed`, `pushing` | [stops](#stops-that-sr-task-advance-cannot-move) |
-| `pushed` | the user merges it ([merging](#merging-and-cleaning-up-a-stack)) |
-| `awaiting_assembly` | stack member: show its [check](#the-task-check), ask nothing |
+| `pushed` | the user merges it ([merging](#merging-and-cleaning-up-a-stack)); a design stack's drafts wait for the whole-design check and `sr stack ready` ([stacks](#stacks)) |
+| `awaiting_assembly` | stack member: show its [check](#the-task-check), ask nothing; a design's task joins at the next `sr task advance <stack task>` |
 | `interrupted` | ask ([interrupts](#questions-and-interrupts)) |
 | `plan_approval` | ask ([repos that keep plan approval](#repos-that-keep-plan-approval)) |
 | `doc_approval` | ask ([Doc tasks](#doc-tasks)) |
 | `step_invalid` | ask ([validation gate](#validation-gate)) |
 | `stuck_round_limit`, `stuck_plan_review_limit`, `stuck_no_verdict` | look for a [contradicted decision](#contradicted-decisions), then ask ([round limits](#round-limits)) |
 | `gate_approval` | ask ([stacks](#stacks)) |
-| `ready` | show the check and ask about push and PR; a stack task shows its push plan ([stacks](#stacks)) |
+| `ready` | show the check and ask about push and PR; a stack task shows its push plan ([stacks](#stacks)); a design's stack task pushes with `sr task advance`, no question |
 
 ### Contradicted decisions
 
@@ -499,19 +511,22 @@ At `ready` and at `awaiting_assembly`, read `sr check show T-3` and `sr task sho
 A task from before design checks has none: show its verdicts and the same lists. Then, at
 `ready`, ask whether to push and open the PR (their CLAUDE.md gate), and do not push unless they
 say so. Waived steps also go in the PR body draft they approve. A stack member asks nothing: the
-push is asked once, for the stack, and members never reach `ready`.
+push is asked once, for the stack (a design's drafts need no question), and members never reach
+`ready`.
 
 ### The whole-design check
 
 `sr` says when a design's check is due, and `sr design list` shows `check due`; look before a
-stack's push question too. Run `sr design check T-5`. It runs as its own `check` task: advance it
+by-hand stack's push question too. Run `sr design check T-5`. It runs as its own `check` task: advance it
 like any other, and run `sr task cleanup` on it once its worker has ended. Then show every item
 of `sr check show T-5` and every "must not change" rule with its evidence, and its standing
 deviations and choices and its tasks'. An unmet item or a broken rule keeps the design open: ask
-whether to send a member back, add a task or revise the design (`--revises`). Only with the user's own
-words: `sr stack ready <name> --sha <sha> --despite-design-check "$(cat words.txt)"` marks the
-PRs ready anyway, and `sr design show T-5 --confirm-landed T-7` records that a task's work is on the trunk
-when `sr` cannot see it.
+whether to send a member back, add a task or revise the design (`--revises`). Once it passes on
+the assembly the PRs hold, the ready question follows ([Stacks](#stacks)). Only with the user's
+own words: `sr stack ready <name> --sha <sha> --despite-design-check "$(cat words.txt)"` marks
+the PRs ready anyway (one assembly; the design stays open), and
+`sr design show T-5 --confirm-landed T-7` records that a task's work is on the trunk when `sr`
+cannot see it.
 
 ### Repos that keep plan approval
 
@@ -539,16 +554,16 @@ for it, and never push its branch or open a PR for it by hand (that stranded san
 `sr task done` is refused on a member while its stack is open, and nothing closes one
 automatically. `sr task cancel` is refused for a member another is built on and once the stack is
 pushed (for a design's stack, once that member's own layer was pushed); to abandon a stack, cancel
-its stack task. `sr stack show <name>` shows progress.
-A design's tasks join its stack (`design-t<n>`) as `sr task add` creates them, and each joins its
-assembly as it finishes: run `sr task advance <stack task>`, not `sr stack assemble`. `sr stack
-remove`, `move` and `sr task done` are refused for them.
+its stack task. `sr stack show <name>` shows progress (without `--json`, which neither reads
+GitHub nor closes a stack).
+
+**Never run `git spr` on a stack** (any subcommand, in a stack's branches or its tasks'
+worktrees): sr assembles, squashes fix-ups and pushes a stack itself, and spr would open a second
+set of PRs and rewrite the branches sr leases.
 
 To send a member back to its builder, write the note to a file and run
 `sr stack send-back <name> T-n --file note.md`; review and validation run again. If the task's
-HEAD moved after its gate, run `sr task advance` first. When every member is at
-`awaiting_assembly` (on a design stack, when any is), run `sr stack assemble <name>`: it builds
-the layer branches locally and pushes nothing.
+HEAD moved after its gate, run `sr task advance` first.
 
 **The gate.** Assembly needs one: the repo's (`sr repo set --gate "$(cat gate.txt)"`, set only on
 the user's word) or `--gate-file PATH` for that stack. It writes a gate plan for the stack task.
@@ -558,15 +573,58 @@ revision and a new question. Then `sr task advance T-<c>` runs it on the top lay
 fix is never applied to a stack gate: to adopt one, show it, change the gate, reassemble and ask
 again.
 
-**Pushing.** At the stack task's `ready`, run the whole-design check if due, then
-`sr stack show <name> --push-plan` and show its output verbatim (titles and bodies are worker
-text; do not summarize them). Ask whether to push, and only on a yes run
-`sr stack push <name> --sha <sha shown>` (12+ hex of the plan's last line). "Push it" is that
-yes, but pass the sha of the plan you showed; a re-assembly means showing it again. It creates
-the branches, opens one ready PR per layer with that text (a design stack's open as drafts), links them as one GitHub stack and
-closes the members (a design stack's members stay open and close with the stack once the work
-is on the trunk and no PR is open). Report its output, including a member left open or a cleanup
-it could not finish (`sr task cleanup T-n`).
+### A design's stack
+
+A design's build and debug tasks join its stack (`design-t<n>`) as `sr task add --design`
+creates them; `sr stack remove`, `move` and `sr task done` are refused for them. Run
+`sr task advance <stack task>`, not `sr stack assemble`, at each of these:
+
+1. **Joining.** It assembles every task that has passed its checks, one commit each, while others
+   run, and starts the gate (asked once per stack, as above). A conflict goes back to the later
+   task with the assembled work merged in; its review, gate and check run again. A `done` watch
+   on the task fires at the join ([Watches](#watches)).
+2. **Drafts.** Once the gate passed, `sr task advance <stack task>` pushes one draft PR per
+   joined task, a design of one task included, with no question and no sha: approving the design
+   covers it. Report the PRs it opened; do not ask.
+3. **Fixes after the push.** `sr stack send-back <name> T-n --file note.md`, then
+   `sr task advance` as above. The next push squashes the fix into that task's commit and updates
+   the same PRs, silently; PR text is left alone. A merged PR is final: a fix to merged work is a
+   new task, and GitHub's rebase of the PRs above it is accepted.
+4. **Ready.** When every task has joined and the gate passed, run `sr design check T-5`. Then
+   show its result and `sr stack ready <name>` verbatim (every PR's number, commit, title and
+   body, as GitHub holds them; worker text, so do not summarize) and ask once. Only on a yes run
+   `sr stack ready <name> --sha <sha shown>`. It refuses unless the check passed on the assembly
+   the PRs hold. Only on the user's own words: add `--despite-design-check "$(cat words.txt)"`,
+   which covers one assembly. Never put that flag on `sr stack push` for a design stack.
+5. **A new task or revision while PRs are ready** makes the check due again and flags the stack:
+   run `sr stack ready <name> --undo` with no question, then the check runs again. A push turns
+   ready PRs back to draft by itself first, and sends nothing if one stays ready.
+6. **A PR marked ready by hand** (`sr watch --once` reports it and exits 1; `sr task list` and
+   `sr stack show` flag it with no GitHub call) is the user's decision. Show which PRs and
+   whether the check has passed, and ask: turn them back to draft (`sr stack ready <name> --undo`),
+   or go ahead (`sr stack ready <name>`: show its plan and ask for the sha as in step 4;
+   `--despite-design-check` only on their words, and only if the check has not passed). If the
+   report says sr did not finish turning PRs back, it is not a hand mark and asks nothing: rerun
+   `sr stack ready <name> --undo`.
+7. **A repo that refuses drafts** gets branches and no PRs until `sr stack ready` opens them,
+   ready, with the text it printed. Once PRs are open, a fix needs the user's yes: show
+   `sr stack show <name> --push-plan` verbatim (it lists the PRs that stay ready and says the
+   check has not passed on the new commits), and only on a yes run
+   `sr stack push <name> --sha <sha shown>`. The stack stays flagged until the check passes on
+   the new top and a later `sr stack ready` succeeds, again with its own yes; `--undo` changes
+   nothing there and says why.
+
+A stack made by hand (`sr stack add`) works as it did, not as the steps above:
+
+1. When every member is at `awaiting_assembly`, run `sr stack assemble <name>`: it builds the
+   layer branches locally and pushes nothing.
+2. **Pushing.** At the stack task's `ready`, run `sr stack show <name> --push-plan` and show its
+   output verbatim (titles and bodies are worker text; do not summarize them). Ask whether to
+   push, and only on a yes run `sr stack push <name> --sha <sha shown>` (12+ hex of the plan's
+   last line). "Push it" is that yes, but pass the sha of the plan you showed; a re-assembly
+   means showing it again. It creates the branches, opens one ready PR per layer with that text,
+   links them as one GitHub stack and closes the members. Report its output, including a member
+   left open or a cleanup it could not finish (`sr task cleanup T-n`).
 
 ### Merging and cleaning up a stack
 
@@ -576,8 +634,9 @@ the stack is not retargeted), request reviewers, or run `gh stack rebase`, `push
 `submit` or `modify`. The stack task closes on its own under the repo's done-when, which never
 deletes a branch on origin. If someone changed a layer and the rule cannot be met,
 `sr task done <stack task>` closes it, on the user's word. A design's stack is the exception: it
-closes only at `sr watch --once` or `sr stack show`, once all its work is on the trunk and no PR
-is open, and `sr task done <stack task>` is refused for it.
+closes only at `sr watch --once` or `sr stack show <name>` (not `--json`), once all its work is on
+the trunk and no PR is open, and `sr task done <stack task>` is refused for it. A PR closed
+without merging needs the user; sr never reopens or closes one.
 
 Once it is closed, offer `sr stack cleanup <name>`, which deletes the merged, landed layer
 branches on origin. It writes to a shared system: run it only on the user's go-ahead and show its
@@ -603,7 +662,8 @@ otherwise does the same. Never delete a layer branch by hand, and suggest the re
   - An empty layer, a `misc` member, or any other stop (merge bases, another task's commits):
     show the report and ask. For an empty layer the choices are `sr stack remove` or giving the
     member work.
-- **`pushing`.** The user already approved that push: rerun the same
+- **`pushing`.** A design stack's push needs no sha: rerun `sr task advance <stack task>` once.
+  Otherwise the user already approved that push: rerun the same
   `sr stack push <name> --sha <sha>` once. If it stops again, or a PR has the wrong base or text
   or is merged or closed, show the error and ask. A changed sha is a new push plan and a new
   question.
@@ -667,13 +727,18 @@ sr watch list | show W-1 | cancel W-1 | re-arm W-1 [--confirm <digest>]
    (a PR head, a tip, a task's status), a tree is dirty or busy, an action failed, or the source
    was canceled. Read `sr watch show W-1`, tell the user the reason, and run `sr watch re-arm`
    only after they re-approve the new preview; `re-arm` shows what changed from the approved pin.
-3. **The timer is needed for `pr-ready`, `merged` and base sync.** Only `sr watch --once`, run
-   from a user timer (README, "Watches"), evaluates them; `sr task list` prints a line when it
-   has not run for ten minutes. `done` watches fire in the command that records the task done, so
-   they need no timer. If the user has no timer, say so rather than waiting on a watch.
+3. **The timer is needed for `pr-ready`, `merged`, base sync and design stacks after their
+   push.** Only `sr watch --once`, run from a user timer (README, "Watches"), evaluates the
+   first two, closes a pushed design stack and reports its PRs marked ready by hand; `sr task
+   list` prints a line when it has not run for ten minutes. `done` watches fire in the command
+   that records the task done (or, for a design's task, that joins it), so they need no timer. If
+   the user has no timer, say so rather than waiting on a watch. A `pr-ready` watch waits while a
+   PR is a draft.
 4. **Tasks in a stack take `done` watches only.** `merge`, `rebase`, `pr-ready` and `merged` are
    refused for a stack task or a member: sr pushes and closes a stack itself. Use
-   `--when done T-n --then notify` or `--then start T-m`.
+   `--when done T-n --then notify` or `--then start T-m`. For a design's task it fires when the
+   task joins its stack (at `sr task advance <stack task>` or the next `sr watch --once`), so the
+   next task can start from the assembly.
 5. **Orca tells you.** On `fired` and `needs_attention` sr sends you an Orca status message for
    the watch (`sr_watch` payload) and `sr task list` marks tasks with `watch:W-1(...)`. End your
    turn after adding a watch; do not loop.

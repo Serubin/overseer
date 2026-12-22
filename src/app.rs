@@ -1407,11 +1407,13 @@ pub fn task_finish(
     let after_push = design_stack
         .clone()
         .filter(|s| crate::stack::is_pushed(&ctx.conn, s.id).unwrap_or(false));
+    let mut merged_done: Vec<i64> = Vec::new();
     match &cancel_plan {
         Some(plan) => crate::stack::cancel_member(&mut ctx.conn, plan, id, detail.as_deref())?,
         None if after_push.is_some() => {
             let st = after_push.as_ref().expect("checked");
             let r = crate::stack::cancel_design_after_push(&mut ctx.conn, st, detail.as_deref())?;
+            merged_done.clone_from(&r.done);
             for t in &r.done {
                 outln!("T-{t} done (its PR merged and its work is on the trunk)");
             }
@@ -1493,6 +1495,7 @@ pub fn task_finish(
     if kind == "done" {
         crate::watch::on_done(ctx, &[id]);
     }
+    crate::watch::on_done(ctx, &merged_done);
     if kind == "done"
         && is_stack
         && let Some(st) = crate::stack::of_carrier(&ctx.conn, id)?

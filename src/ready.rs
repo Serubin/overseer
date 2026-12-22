@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::app::Ctx;
 use crate::check::{self, ReadyDesign};
@@ -238,6 +238,25 @@ pub(crate) fn flag_reason(conn: &Connection, st: &Stack) -> Result<Option<String
     if !st.is_design() {
         return Ok(None);
     }
+    // Read from events, not the task's status: the status itself asks for this flag.
+    let closed: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM task_event WHERE task_id = ?1
+                        AND kind IN ('done', 'canceled'))",
+        params![st.carrier],
+        |r| r.get(0),
+    )?;
+    if closed {
+        return Ok(None);
+    }
+    if let Some((EV_BY_HAND, Some(detail))) = newest_hand_event(conn, st.carrier)?
+        .as_ref()
+        .map(|(k, b)| (k.as_str(), b.clone()))
+        && let Some((prs, rest)) = detail.split_once(" on assembly ")
+        && let Some((n, check)) = rest.split_once(", check ")
+        && let Ok(n) = n.parse::<i64>()
+    {
+        return Ok(Some(hand_marked_text(&st.name, prs, n, check == "met")));
+    }
     let rows = ready_rows(conn, st.id)?;
     let Some(last) = rows.iter().rev().find(|r| r.done) else {
         return Ok(None);
@@ -280,6 +299,172 @@ fn flag_text(name: &str, refused: bool, changed: bool, pushed_later: bool) -> Op
     } else {
         None
     }
+}
+
+// ---- a PR marked ready by hand -----------------------------------------------------------------
+
+const EV_BY_HAND: &str = "stack_ready_by_hand";
+const EV_CLEARED: &str = "stack_ready_by_hand_cleared";
+const EV_DONE: &str = "stack_ready_done";
+
+/// What `sr watch --once` found of a design stack's open PRs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HandMarked {
+    /// A turn-back to draft that sr began did not finish.
+    UnfinishedUndo,
+    /// Open PRs that are ready though sr did not mark them, on the assembly the push holds.
+    Marked {
+        prs: Vec<i64>,
+        assembly: i64,
+        met: bool,
+    },
+}
+
+impl HandMarked {
+    pub(crate) fn text(&self, name: &str) -> String {
+        match self {
+            HandMarked::UnfinishedUndo => format!(
+                "stack {name}: sr did not finish turning its PRs back to draft; rerun \
+                 `sr stack ready {name} --undo`"
+            ),
+            HandMarked::Marked { prs, assembly, met } => {
+                hand_marked_text(name, &pr_list(prs), *assembly, *met)
+            }
+        }
+    }
+
+    /// The detail of the `stack_ready_by_hand` event; none for an unfinished undo. It carries
+    /// the check's state because the flag is read without the check's own (recursive) reads.
+    fn detail(&self) -> Option<String> {
+        match self {
+            HandMarked::UnfinishedUndo => None,
+            HandMarked::Marked { prs, assembly, met } => Some(format!(
+                "{} on assembly {assembly}, check {}",
+                pr_list(prs),
+                if *met { "met" } else { "not met" }
+            )),
+        }
+    }
+}
+
+fn pr_list(prs: &[i64]) -> String {
+    prs.iter()
+        .map(|n| format!("#{n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What to tell the coordinator; `prs` is `#a, #b`. The words of the user's choice are theirs.
+fn hand_marked_text(name: &str, prs: &str, assembly: i64, met: bool) -> String {
+    let go = if met {
+        format!("go ahead with `sr stack ready {name}` (show its plan, then `--sha`)")
+    } else {
+        format!(
+            "go ahead with `sr stack ready {name}` (show its plan; `--despite-design-check \
+             \"<their words>\"` only on their word, as the check has not passed)"
+        )
+    };
+    format!(
+        "stack {name} needs you: PR {prs} marked ready outside sr while the whole-design check \
+         {} on assembly {assembly}; ask the user: `sr stack ready {name} --undo` turns them back \
+         to draft, or {go}",
+        if met { "passed" } else { "has not passed" }
+    )
+}
+
+/// The newest `stack_ready_by_hand`, `_cleared` or `stack_ready_done` event of the stack task.
+fn newest_hand_event(conn: &Connection, carrier: i64) -> Result<Option<(String, Option<String>)>> {
+    Ok(conn
+        .query_row(
+            "SELECT kind, body FROM task_event
+             WHERE task_id = ?1 AND kind IN (?2, ?3, ?4) ORDER BY id DESC LIMIT 1",
+            params![carrier, EV_BY_HAND, EV_CLEARED, EV_DONE],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// Whether the open PRs of a pushed design stack include one marked ready by something other
+/// than sr. Reads GitHub (the pulls API, numbers and state only) and changes nothing.
+pub(crate) fn hand_marked(ctx: &Ctx, dir: &Path, st: &Stack) -> Result<Option<HandMarked>> {
+    if !st.is_design() || stack::is_closed(&ctx.conn, st)? {
+        return Ok(None);
+    }
+    let rows = push::push_rows(&ctx.conn, st.id)?;
+    let Some(last) = rows.iter().rev().find(|r| r.complete()) else {
+        return Ok(None);
+    };
+    // Where drafts are refused sr opens every PR ready, so none is marked by hand.
+    if push::drafts_refused(&ctx.conn, st.id)? {
+        return Ok(None);
+    }
+    let all = ready_rows(&ctx.conn, st.id)?;
+    match all.last() {
+        Some(r) if r.kind == "undo" && !r.done => return Ok(Some(HandMarked::UnfinishedUndo)),
+        // The run that marked them, finished or not: a rerun finishes it.
+        Some(r) if r.kind == "ready" && r.assembly == last.assembly => return Ok(None),
+        _ => {}
+    }
+    let prs = push::open_recorded_prs(&ctx.conn, st, &rows)?;
+    if prs.is_empty() {
+        return Ok(None);
+    }
+    // A push from before drafts opened its PRs ready, and nothing has touched them since.
+    if last.pr_mode.as_deref() == Some("ready") && all.iter().all(|r| r.assembly < last.assembly) {
+        return Ok(None);
+    }
+    let repo_s = done::origin_gh_repo(
+        dir,
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+    )
+    .context("resolving origin for gh")?;
+    let gh = GhRepo::parse(&repo_s)?;
+    let marked: Vec<i64> = seen_all(dir, &gh, &prs)?
+        .iter()
+        .filter(|s| s.is_ready())
+        .map(Seen::number)
+        .collect();
+    if marked.is_empty() {
+        return Ok(None);
+    }
+    let met = check::ready_design(&ctx.conn, st, last.assembly)?.met;
+    Ok(Some(HandMarked::Marked {
+        prs: marked,
+        assembly: last.assembly,
+        met,
+    }))
+}
+
+/// Records what `sr watch --once` found, so the flag shows with no GitHub call and a timer run
+/// that finds the same PRs writes nothing. Returns whether a new report was recorded.
+pub(crate) fn record_hand_marked(
+    conn: &Connection,
+    st: &Stack,
+    found: Option<&HandMarked>,
+) -> Result<bool> {
+    let newest = newest_hand_event(conn, st.carrier)?;
+    let Some(detail) = found.and_then(HandMarked::detail) else {
+        if newest.as_ref().is_some_and(|(k, _)| k == EV_BY_HAND) {
+            store::add_event(conn, st.carrier, None, EV_CLEARED, "sr", None, None)?;
+        }
+        return Ok(false);
+    };
+    if let Some((k, body)) = &newest
+        && k == EV_BY_HAND
+        && body.as_deref() == Some(detail.as_str())
+    {
+        return Ok(false);
+    }
+    store::add_event(
+        conn,
+        st.carrier,
+        None,
+        EV_BY_HAND,
+        "sr",
+        Some(&detail),
+        None,
+    )?;
+    Ok(true)
 }
 
 // ---- turning PRs back to draft -----------------------------------------------------------------
