@@ -143,6 +143,8 @@ pub struct TaskFacts {
     pub stage: Option<Stage>,
     /// A stack task whose stack has a complete assembly: `assembling` then waits on a member.
     pub assembled: bool,
+    /// A design stack task: who has joined its assembly.
+    pub design: Option<pipeline::DesignFacts>,
     /// The plan is approved and its author not yet told: only `sr task advance` moves it.
     pub relay_pending: bool,
 }
@@ -179,6 +181,17 @@ pub fn derive(f: &TaskFacts) -> Status {
             .is_some_and(|a| a.role == Role::Builder && a.is_failed())
     {
         return Status::Failed;
+    }
+    // A design stack takes tasks as they finish: it reviews when work can join, else waits.
+    if let (Some(Stage::Assembling), Some(d)) = (f.stage, &f.design) {
+        return if d.ready && f.open_wait_kinds.is_empty() {
+            Status::Review
+        } else {
+            Status::Waiting
+        };
+    }
+    if f.stage == Some(Stage::Ready) && f.design.as_ref().is_some_and(|d| !d.unjoined.is_empty()) {
+        return Status::Waiting;
     }
     if !f.open_wait_kinds.is_empty()
         || (f.assembled && f.stage == Some(Stage::Assembling))
@@ -268,6 +281,7 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let mut assembled = false;
+    let mut design = None;
     let mut relay_pending = false;
     let mut replan_owed = false;
     let mut ruling_first = false;
@@ -285,6 +299,7 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
             None => pipeline::derive_stage(&p),
         };
         assembled = p.stack.as_ref().is_some_and(|s| s.assembly.is_some());
+        design = p.stack.as_ref().and_then(|s| s.design.clone());
         relay_pending = terminal.is_none() && p.relay_pending();
         replan_owed = p.pending_replan(pipeline::Scope::Build).is_some();
         // A newer plan's approval waits for the ruling on the gate it would replace.
@@ -358,6 +373,7 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
         attempts,
         stage,
         assembled,
+        design,
         relay_pending,
     })
 }

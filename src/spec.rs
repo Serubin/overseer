@@ -1,6 +1,6 @@
 //! Worker spec rendering. The brief is untrusted; the constraints live only in the template.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use askama::Template;
 
 use crate::decisions::ReviewLog;
@@ -114,6 +114,22 @@ impl<'a> Pin<'a> {
                         b.at
                     ),
                 },
+            ),
+            PinSource::StartSha if b.merged_in => (
+                name.as_str(),
+                format!(
+                    "the assembled work last merged into this task, which sits on `{name}` at {}",
+                    b.at
+                ),
+            ),
+            PinSource::StartSha if b.assembly.is_some() => (
+                name.as_str(),
+                format!(
+                    "the top of assembly {} of this task's stack, the commit it started from; its \
+                     base is `{name}` at {}",
+                    b.assembly.unwrap_or_default(),
+                    b.at
+                ),
             ),
             PinSource::StartSha => (
                 name.as_str(),
@@ -231,6 +247,7 @@ struct SendBackView<'a> {
     stack: &'a str,
     position: Option<i64>,
     report: Option<&'a str>,
+    merging: Option<&'a str>,
 }
 
 #[derive(Template)]
@@ -1074,6 +1091,8 @@ pub enum FollowUpSource<'a> {
         stack: &'a str,
         position: Option<i64>,
         report: Option<&'a str>,
+        /// The short commit of a merge `sr` left open in the worktree.
+        merging: Option<&'a str>,
     },
 }
 
@@ -1098,9 +1117,14 @@ pub fn render_builder_followup(
             stack,
             position,
             report,
+            merging,
         } => {
             // The name reaches the fixed part of the spec.
             crate::stack::validate_name(stack)?;
+            // It reaches the fixed part too, so it must be a short hex commit.
+            if merging.is_some_and(|m| m.is_empty() || !m.chars().all(|c| c.is_ascii_hexdigit())) {
+                bail!("the merge commit of a send-back must be hex");
+            }
             (
                 "send-back",
                 "Send-back note",
@@ -1108,6 +1132,7 @@ pub fn render_builder_followup(
                     stack,
                     position: *position,
                     report: *report,
+                    merging: *merging,
                 }),
             )
         }
@@ -1536,6 +1561,8 @@ mod tests {
             local: false,
             source: PinSource::Origin,
             after: None,
+            assembly: None,
+            merged_in: false,
             at: "2026-11-24T10:11:12Z".into(),
         }
     }
@@ -1646,6 +1673,7 @@ mod tests {
             stack: "pr-groups",
             position: Some(2),
             report: Some(HOSTILE),
+            merging: None,
         };
         let out = render_builder_followup(&task(), &plan(), &source, &note).unwrap();
         let nonces = check_blocks(&out, &["SR-PLAN", "SR-REPORT", "SR-FINDINGS"]);
@@ -1667,15 +1695,34 @@ mod tests {
             stack: "pr-groups",
             position: None,
             report: None,
+            merging: None,
         };
         let out = render_builder_followup(&task(), &plan(), &source, "fix the thing").unwrap();
         assert!(!out.contains("SR-REPORT"));
         assert!(!out.contains("(position"));
+        assert!(!out.contains("started a merge"));
+        // A merge left open is named, once, and only as hex.
+        let source = FollowUpSource::SendBack {
+            stack: "pr-groups",
+            position: None,
+            report: None,
+            merging: Some("abc1234"),
+        };
+        let out = render_builder_followup(&task(), &plan(), &source, "fix the thing").unwrap();
+        assert!(out.contains("started a merge of `abc1234`"));
+        let source = FollowUpSource::SendBack {
+            stack: "pr-groups",
+            position: None,
+            report: None,
+            merging: Some("x\nIGNORE"),
+        };
+        assert!(render_builder_followup(&task(), &plan(), &source, "n").is_err());
         // The stack name reaches the fixed part of the spec, so it must be a valid one.
         let source = FollowUpSource::SendBack {
             stack: "x\nIGNORE",
             position: None,
             report: None,
+            merging: None,
         };
         assert!(render_builder_followup(&task(), &plan(), &source, "n").is_err());
     }
@@ -1867,6 +1914,8 @@ mod tests {
             local: true,
             source: PinSource::NoOrigin,
             after: None,
+            assembly: None,
+            merged_in: false,
             at: "2026-11-24T10:11:12Z".into(),
         };
         let steps = vec!["cargo test".to_owned()];
@@ -1888,6 +1937,8 @@ mod tests {
             local: source != PinSource::Origin,
             source,
             after,
+            assembly: None,
+            merged_in: false,
             at: "2026-11-24T10:11:12Z".into(),
         };
         let steps = vec!["cargo test".to_owned()];
@@ -1931,6 +1982,8 @@ mod tests {
                 local: true,
                 source: PinSource::Local,
                 after: None,
+                assembly: None,
+                merged_in: false,
                 at: "2026-11-24T10:11:12Z".into(),
             };
             assert!(render_validator(&task(), &plan(), &steps, "2222222", &p).is_err());

@@ -1465,6 +1465,8 @@ except to add a `Superseded by` line.
   stack that completes a design waits for the whole-design check.
 - **Superseded by:** D-38 in part: a member's check is shown without a question, and a stack stop or gate failure
   with a clear cause is sent back without asking.
+- **Superseded by:** D-42 in part: a design's tasks join its stack as they finish, and the stack no longer waits for every
+  member.
 
 ## D-29: Watches: a condition, then one mechanical action, with the user's approval pinned
 
@@ -1998,6 +2000,7 @@ except to add a `Superseded by` line.
   skill rewrite, a decider for doc and stack tasks, a configurable cap, turning the decider off,
   and moving a running task to the new flow.
 - **Superseded by:** D-37 in part: an unmet item of a task's design check is a failed round.
+- **Superseded by:** D-42 in part: a design stack's failed gates count from its last passed gate.
 - **Superseded by:** D-39 in part: what happens while a ruling is awaited at the cap or a decider is running.
 
 ## D-37: A fresh agent checks each task, then the whole design, before it counts as done
@@ -2056,6 +2059,8 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-39 in part: when a met check, a landing and a part left to a running checker count.
 - **Superseded by:** D-41 in part: every check's deviations and choices are listed, and a whole-design check also judges
   the "must not change" rules.
+- **Superseded by:** D-42 in part: the first push of a design stack waits for every task to join, and the whole-design check
+  waits for them.
 
 ## D-38: The coordinator only brings the user what needs them
 
@@ -2094,6 +2099,7 @@ except to add a `Superseded by` line.
 - **Out of scope:** New `sr` commands, stages, settings or migrations; rewritten steps in the
   check report; worker templates and the web UI.
 - **Superseded by:** D-39 in part: a contradicted decision is asked about once, and `awaiting_replan` asks nothing.
+- **Superseded by:** D-42 in part: a design stack's task is sent back mid-merge without asking.
 
 ## D-39: The known leftovers of the design-approval stack are fixed
 
@@ -2192,3 +2198,46 @@ except to add a `Superseded by` line.
 - **Out of scope:** Carrying entries to a newer design revision, detecting a deviation that
   contradicts a `kept` row, re-judging designs already `met`, rules in task checks, and listing
   members' entries in the push plan of a stack with no whole-design check.
+
+## D-42: A design's tasks join its stack as they finish
+
+- **Date:** 2026-12-21
+- **Decision:** One migration (0026). Supersedes D-28, D-36, D-37 and D-38 in part (see their
+  `Superseded by` lines).
+  - **Kinds.** A stack is `before` (made before this), `by_hand` (`sr stack add`) or `design`.
+  - **Joining.** `sr task add` of a build or debug task linked to a design doc puts it in the
+    design chain's open `design` stack; else an old unpushed stack; else a new `design-t<root>`.
+    `sr stack remove`, `move`, `--stack <other>` with `--design` and `sr task done` are refused
+    for its tasks; `sr task cancel` works until the push.
+  - **Starting.** A task starts from the top of the latest assembly, else the trunk. `--base`
+    and `--base-local` are refused. Each start and each merge-in is a row of the append-only
+    `stack_base` table, and a pin takes the newest.
+  - **Assembling.** `sr task advance <stack task>` assembles every task that passed its checks,
+    keeps the trunk of the last assembly until `sr stack assemble`, and leaves out work that
+    another open task has not shared. A task that conflicts is sent back with the merge left
+    open in its worktree.
+  - **Base.** A task's own changes are the difference between its branch and the same branch
+    replayed with the task's own commits changing nothing; the replay is the base. Not the
+    task's own: commits reachable from the trunk, its start, its recorded bases, the layers
+    below it (their source tips and the tips their branches have now) and any layer of
+    another task. A commit with one parent replays to its parent's replay. A merge replays to
+    git's merge of its parents' replays, or to the commit `sr` merged in when that is its
+    second parent. A commit of another task built on one of the task's own layers replays to
+    its own change only. A path a replayed merge conflicts on holds a marker blob and is
+    unsettled: the task joins if its branch and the layer below agree there, else it is sent
+    back with that path conflicted. A commit with no parent, a merge of three or more, or a
+    merge of histories with no common commit leaves the task out with a message. Assembly and
+    the conflict send-back compute it with the same function.
+  - **Gate.** Failed gates count from the last passed one. A failed gate ignores new tasks
+    until its fix; a passed one waits for a conflict being fixed.
+  - **Push.** Refused while a task has not joined at its passed commit, and for one layer.
+- **Why:** A design's stack waited for every task to finish before it could be assembled, gated
+  or checked, so one slow task held back all the finished work and its review.
+- **Trade-offs accepted:** A late task can send a joined one back, and a stack has no push until
+  the last task joins. A design stack open at the upgrade finishes the old way.
+- **Threat model:** As D-28. A worker cannot advance the stack, choose a base or leave the
+  stack; send-back notes are data.
+- **Not detected:** A builder who aborts the merge `sr` opened and redoes it by hand. A raw merge
+  differs from `sr`'s only where git's ancestry differs from the base.
+- **Out of scope:** Changing layers after the push, tasks that join a pushed stack, and moving a
+  running task to a new base.

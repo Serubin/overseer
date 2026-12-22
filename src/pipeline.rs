@@ -668,6 +668,9 @@ pub struct PipelineFacts {
     pub design_check: bool,
     /// A `check` task: it only carries a whole-design check.
     pub check_task: bool,
+    /// Gate failures at or before this event no longer count: the last gate of a design stack
+    /// that passed. Zero for every other task.
+    pub failure_floor: i64,
 }
 
 /// The latest complete assembly of a stack.
@@ -694,6 +697,25 @@ pub struct StackGateFacts {
     pub push: Option<PushFacts>,
     /// Members that make the assembly not current: `(task id, why)`.
     pub waiting_on: Vec<(i64, String)>,
+    /// Set for a design stack only, which takes its tasks as they finish.
+    pub design: Option<DesignFacts>,
+}
+
+/// Who has joined a design stack's assembly, from the database alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DesignFacts {
+    /// A new task can join, or a joined one changed and none is out for a conflict.
+    pub ready: bool,
+    /// Joined tasks that passed at a new commit, or were canceled.
+    pub changed: Vec<i64>,
+    /// Joined tasks not at a passed commit: being fixed, or out for a conflict.
+    pub fixing: Vec<i64>,
+    /// Members not joined at their current passed commit, and why.
+    pub unjoined: Vec<(i64, String)>,
+    /// Members at a passed commit that is not in the assembly yet.
+    pub passed: Vec<i64>,
+    /// Every task of the latest assembly was canceled.
+    pub every_joined_canceled: bool,
 }
 
 impl Default for PipelineFacts {
@@ -715,6 +737,7 @@ impl Default for PipelineFacts {
             decisions: Vec::new(),
             design_check: false,
             check_task: false,
+            failure_floor: 0,
         }
     }
 }
@@ -805,6 +828,7 @@ impl PipelineFacts {
 
     /// The verdict events of every counted failure of `scope` over the task's life, oldest first.
     pub fn failures(&self, scope: Scope) -> Vec<i64> {
+        let floor = self.failure_floor;
         let mut out: Vec<i64> = match scope {
             Scope::PlanReview => self
                 .attempts
@@ -817,6 +841,7 @@ impl PipelineFacts {
                 .attempts
                 .iter()
                 .filter_map(RoleAttempt::build_failure)
+                .filter(|e| *e > floor)
                 .collect(),
         };
         out.sort_unstable();
@@ -1036,10 +1061,11 @@ impl PipelineFacts {
     /// The event the soft counts start after. An allowed round resets them only where no
     /// decision is recorded per failure.
     fn soft_since(&self) -> i64 {
-        match self.rules {
+        let allowed = match self.rules {
             RoundRules::Agent => 0,
             _ => self.last_override.unwrap_or(0),
-        }
+        };
+        allowed.max(self.failure_floor)
     }
 
     /// Failed verdicts against the approved plan: the soft count.
@@ -1326,12 +1352,74 @@ fn derive_stack_stage(p: &PipelineFacts, s: &StackGateFacts) -> Option<Stage> {
     if gate_running(Role::Adjudicator) {
         return Some(Stage::Adjudicating);
     }
+    if let Some(d) = &s.design {
+        return derive_design_stage(p, s, d);
+    }
     let (Some(assembly), Some(plan)) = (&s.assembly, p.plans.last()) else {
         return Some(Stage::Assembling);
     };
     if !s.waiting_on.is_empty() {
         return Some(Stage::Assembling);
     }
+    Some(gate_tail(p, assembly, plan))
+}
+
+/// Whether the gate on the top of the latest assembly failed, whatever else the stage says.
+pub fn gate_failed_at_top(p: &PipelineFacts) -> bool {
+    match (
+        p.stack.as_ref().and_then(|s| s.assembly.as_ref()),
+        p.plans.last(),
+    ) {
+        (Some(assembly), Some(plan)) => gate_tail(p, assembly, plan) == Stage::GateFailed,
+        _ => false,
+    }
+}
+
+/// A design stack takes finished tasks as they finish, so its stage reads who has joined before
+/// it reads the gate on the top layer.
+fn derive_design_stage(p: &PipelineFacts, s: &StackGateFacts, d: &DesignFacts) -> Option<Stage> {
+    let Some(assembly) = &s.assembly else {
+        return Some(Stage::Assembling);
+    };
+    if d.every_joined_canceled && !d.ready {
+        return Some(Stage::Assembling);
+    }
+    let tail = p.plans.last().map(|plan| gate_tail(p, assembly, plan));
+    let open_to_assembly = matches!(
+        tail,
+        None | Some(
+            Stage::GateApproval
+                | Stage::PlanChanges
+                | Stage::AwaitingGate
+                | Stage::GateIncomplete
+                | Stage::Ready
+                | Stage::GateFailed
+        )
+    );
+    if !open_to_assembly {
+        return tail;
+    }
+    if tail == Some(Stage::GateFailed) {
+        if !d.fixing.is_empty() || !d.changed.is_empty() {
+            return Some(Stage::Assembling);
+        }
+        return tail;
+    }
+    if d.ready || tail.is_none() {
+        return Some(Stage::Assembling);
+    }
+    tail
+}
+
+/// The gate on the top layer of `assembly`, under gate plan `plan`.
+fn gate_tail(p: &PipelineFacts, assembly: &AssemblyFacts, plan: &PlanFacts) -> Stage {
+    match gate_tail_inner(p, assembly, plan) {
+        Some(stage) => stage,
+        None => Stage::Assembling,
+    }
+}
+
+fn gate_tail_inner(p: &PipelineFacts, assembly: &AssemblyFacts, plan: &PlanFacts) -> Option<Stage> {
     match plan.decision {
         None => return Some(Stage::GateApproval),
         Some((false, _)) => return Some(Stage::PlanChanges),
@@ -1750,7 +1838,21 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
             .query_map(params![task_id, kind], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<i64>>>()?)
     };
-    Ok(PipelineFacts {
+    // A design stack keeps counting only the failures after its last passed gate.
+    let failure_floor = if stack.as_ref().is_some_and(|s| s.design.is_some()) {
+        attempts
+            .iter()
+            .filter(|a| a.role == Role::Validator)
+            .filter_map(|a| a.verdict.as_ref())
+            .filter(|v| v.settles_ready())
+            .map(|v| v.event_id)
+            .max()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let mut facts = PipelineFacts {
+        failure_floor,
         design_check,
         check_task,
         rules: RoundRules::parse(&rules),
@@ -1767,7 +1869,15 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
         stack,
         findings_sent,
         plan_review_max_rounds: settings.plan_review_max_rounds,
-    })
+    };
+    // After a failed gate nothing joins while a joined task is still being fixed.
+    if gate_failed_at_top(&facts)
+        && let Some(d) = facts.stack.as_mut().and_then(|s| s.design.as_mut())
+        && !d.fixing.is_empty()
+    {
+        d.ready = false;
+    }
+    Ok(facts)
 }
 
 /// The task's round decisions, oldest first.
@@ -5030,6 +5140,7 @@ mod tests {
                 }),
                 waiting_on: Vec::new(),
                 push: None,
+                design: None,
             }),
             ..Default::default()
         }
@@ -5079,6 +5190,74 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(stack_stage(&empty), Stage::Assembling);
+    }
+
+    fn design_facts(top: &str, d: DesignFacts) -> PipelineFacts {
+        let mut p = stack_facts(top);
+        p.stack.as_mut().unwrap().design = Some(d);
+        p
+    }
+
+    #[test]
+    fn design_stack_stage_follows_who_has_joined() {
+        let ready = DesignFacts {
+            ready: true,
+            ..Default::default()
+        };
+        let fixing = DesignFacts {
+            fixing: vec![4],
+            ..Default::default()
+        };
+        let changed = DesignFacts {
+            changed: vec![4],
+            ..Default::default()
+        };
+        // Assembled, gate not run; work that can join comes first.
+        assert_eq!(
+            stack_stage(&design_facts("A", Default::default())),
+            Stage::AwaitingGate
+        );
+        assert_eq!(
+            stack_stage(&design_facts("A", ready.clone())),
+            Stage::Assembling
+        );
+        // Failed gate: a task being fixed waits, a changed one assembles, new ones alone do not.
+        let failed = |d: DesignFacts| {
+            let mut p = design_facts("A", d);
+            p.attempts = vec![gate_at(10, "A", Some((false, 12)))];
+            p
+        };
+        assert_eq!(stack_stage(&failed(fixing)), Stage::Assembling);
+        assert_eq!(stack_stage(&failed(changed)), Stage::Assembling);
+        assert_eq!(stack_stage(&failed(ready)), Stage::GateFailed);
+        // Passed gate: ready even with tasks still to join; the status says waiting.
+        let mut p = design_facts(
+            "A",
+            DesignFacts {
+                unjoined: vec![(4, "is not finished".into())],
+                ..Default::default()
+            },
+        );
+        p.attempts = vec![gate_at(10, "A", Some((true, 12)))];
+        assert_eq!(stack_stage(&p), Stage::Ready);
+    }
+
+    #[test]
+    fn design_stack_failures_count_from_the_last_passed_gate() {
+        let mut p = design_facts("A", Default::default());
+        p.attempts = vec![
+            gate_at(10, "A", Some((false, 12))),
+            gate_at(20, "B", Some((false, 22))),
+            gate_at(30, "C", Some((true, 32))),
+            gate_at(40, "D", Some((false, 42))),
+        ];
+        assert_eq!(
+            p.failures(Scope::Build).len(),
+            3,
+            "every failure, as before"
+        );
+        p.failure_floor = 32;
+        assert_eq!(p.failures(Scope::Build), vec![42]);
     }
 
     #[test]

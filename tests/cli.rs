@@ -22041,12 +22041,12 @@ fn design_revision_marks_open_tasks_as_old() {
     env.init();
     approved_design(&env, DESIGN_MD, &[]); // T-1
     let a = build_on(&env, "T-1", "1,2"); // T-2
-    let b = build_on(&env, "T-1", "3"); // T-3
+    let b = build_on(&env, "T-1", "3"); // T-4
     let list = env.sr(&["task", "list"]);
     assert!(!list.contains("design:old"), "{list}");
 
-    let v2 = approved_design(&env, DESIGN_V2_MD, &["--revises", "T-1"]); // T-4
-    assert_eq!(v2, "T-4");
+    let v2 = approved_design(&env, DESIGN_V2_MD, &["--revises", "T-1"]); // T-5
+    assert_eq!(v2, "T-5");
     let spec = fs::read_to_string(env.root.join(format!("spec{}.md", starts(&env).len()))).unwrap();
     assert!(spec.contains("This design replaces T-1"), "{spec}");
     assert!(spec.contains("sr doc show T-1"), "{spec}");
@@ -22064,14 +22064,14 @@ fn design_revision_marks_open_tasks_as_old() {
         .find(|r| r["id"] == a.as_str())
         .unwrap();
     assert_eq!(row["design"]["outdated"], true);
-    assert_eq!(row["design"]["newer"], "T-4");
+    assert_eq!(row["design"]["newer"], "T-5");
 
     let shown = env.sr(&["task", "show", &a]);
-    assert!(shown.contains("newer      T-4 r1"), "{shown}");
+    assert!(shown.contains("newer      T-5 r1"), "{shown}");
     assert!(shown.contains("on the old one"), "{shown}");
     let t = env.task(&a);
     assert_eq!(t["design"]["outdated"], true);
-    assert_eq!(t["design"]["newer"]["design"], "T-4");
+    assert_eq!(t["design"]["newer"]["design"], "T-5");
     assert_eq!(
         t["design"]["sha256"],
         sr::sha256::hex(DESIGN_MD.as_bytes()),
@@ -22079,14 +22079,14 @@ fn design_revision_marks_open_tasks_as_old() {
     );
 
     // Items worded the same apart from whitespace stay covered; the rest are listed.
-    let v: Value = serde_json::from_str(&env.sr(&["design", "show", "T-4", "--json"])).unwrap();
+    let v: Value = serde_json::from_str(&env.sr(&["design", "show", "T-5", "--json"])).unwrap();
     assert_eq!(v["uncovered"], json!([2, 4]));
     assert_eq!(v["items"][0]["covered_by"], json!([a]));
     assert_eq!(v["items"][2]["covered_by"], json!([b]));
     assert_eq!(v["chain"].as_array().unwrap().len(), 2);
     assert_eq!(v["tasks"][0]["outdated"], true);
     let old = env.sr(&["design", "show", "T-1"]);
-    assert!(old.contains("replaced   by T-4"), "{old}");
+    assert!(old.contains("replaced   by T-5"), "{old}");
 
     // Only the newest design takes new links or a revision, and one open task revises at a time.
     let err = env.sr_plain_err(&[
@@ -22099,7 +22099,7 @@ fn design_revision_marks_open_tasks_as_old() {
         "--revises",
         "T-1",
     ]);
-    assert!(err.contains("already replaced by T-4; revise T-4"), "{err}");
+    assert!(err.contains("already replaced by T-5; revise T-5"), "{err}");
     env.sr(&[
         "task",
         "add",
@@ -22108,7 +22108,7 @@ fn design_revision_marks_open_tasks_as_old() {
         "doc",
         "--design-doc",
         "--revises",
-        "T-4",
+        "T-5",
         "--brief",
         "x",
     ]);
@@ -22120,9 +22120,9 @@ fn design_revision_marks_open_tasks_as_old() {
         "doc",
         "--design-doc",
         "--revises",
-        "T-4",
+        "T-5",
     ]);
-    assert!(err.contains("T-5 is already revising T-4"), "{err}");
+    assert!(err.contains("T-6 is already revising T-5"), "{err}");
 
     // A closed task is not shown as old.
     env.sr(&["task", "cancel", &b]);
@@ -24565,8 +24565,22 @@ fn advance_task(env: &Env, p: &mut Pipe, task: &str, terminal: &str) -> String {
 /// Takes `task` from start to a passed gate; its builder commits `<task>.rs`.
 fn through_gate(env: &Env, p: &mut Pipe, task: &str) {
     env.sr(&["task", "start", task]);
-    p.wt = wt_named(env, task);
     let b = last_dispatch(env);
+    through_gate_started(env, p, task, &b);
+}
+
+/// Starts `task` with `extra` arguments; returns its builder's dispatch.
+fn start_with(env: &Env, task: &str, extra: &[&str]) -> String {
+    let mut args = vec!["task", "start", task];
+    args.extend(extra);
+    env.sr(&args);
+    last_dispatch(env)
+}
+
+/// [`through_gate`] for a task that is already started, its builder `b`.
+fn through_gate_started(env: &Env, p: &mut Pipe, task: &str, b: &str) {
+    p.wt = wt_named(env, task);
+    let b = b.to_owned();
     p.live(&b, &format!("term_b{task}"));
     let plan = env.root.join("plan.md");
     fs::write(&plan, PLAN_MD).unwrap();
@@ -24602,8 +24616,9 @@ fn at_task_check(env: &Env, p: &mut Pipe) -> String {
     advance_worker(env, p, "term_c")
 }
 
-/// A design doc T-1 and one build task per `covers`, all checked against it.
-fn design_with(env: &Env, covers: &[&str]) {
+/// A design doc T-1 and one build task per `covers`, all checked against it. The first task opens
+/// the design's stack, whose stack task takes the next number.
+fn design_with_tasks(env: &Env, covers: &[&str]) {
     env.design_checks();
     env.init();
     give_identity(env);
@@ -24611,6 +24626,48 @@ fn design_with(env: &Env, covers: &[&str]) {
     for c in covers {
         build_on(env, "T-1", c);
     }
+}
+
+/// [`design_with_tasks`], then the design's stack task canceled: its tasks finish alone, as every
+/// task did before a design's tasks joined a stack.
+fn design_with(env: &Env, covers: &[&str]) {
+    design_with_tasks(env, covers);
+    free_design_tasks(env);
+}
+
+/// Cancels the stack task of every open design stack, which frees its tasks to finish alone.
+fn free_design_tasks(env: &Env) {
+    let carriers: Vec<i64> = db(env)
+        .prepare("SELECT carrier_task_id FROM stack WHERE kind = 'design'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    for c in carriers {
+        let task = format!("T-{c}");
+        if env.task(&task)["task"]["status"] != "canceled" {
+            env.sr(&["task", "cancel", &task]);
+        }
+    }
+}
+
+/// [`design_with_tasks`], then the design's stack made one from before design stacks, named
+/// `name`: it takes the tasks by hand and assembles only once every member is ready.
+fn design_with_old_stack(env: &Env, covers: &[&str], name: &str) {
+    design_with_tasks(env, covers);
+    make_old_stack(env, name);
+}
+
+fn make_old_stack(env: &Env, name: &str) {
+    let conn = db(env);
+    conn.execute_batch("DROP TRIGGER stack_no_update").unwrap();
+    conn.execute(
+        "UPDATE stack SET kind = 'before', design_task_id = NULL, name = ?1
+         WHERE kind = 'design'",
+        [name],
+    )
+    .unwrap();
 }
 
 /// Merges the task's branch into origin's main and closes the task.
@@ -24634,6 +24691,16 @@ fn move_trunk(env: &Env, file: &str, text: &str) {
 /// A task from a request, built, checked and reported met.
 fn built_and_checked(env: &Env, p: &mut Pipe, task: &str, items: &[i64]) {
     through_gate(env, p, task);
+    checked_after_gate(env, p, task, items);
+}
+
+/// [`built_and_checked`] for a task that is already started.
+fn built_and_checked_started(env: &Env, p: &mut Pipe, task: &str, b: &str, items: &[i64]) {
+    through_gate_started(env, p, task, b);
+    checked_after_gate(env, p, task, items);
+}
+
+fn checked_after_gate(env: &Env, p: &mut Pipe, task: &str, items: &[i64]) {
     let rows: Vec<Value> = items
         .iter()
         .map(|n| met_row(*n, &format!("{task}.rs")))
@@ -24654,16 +24721,15 @@ fn assemble_and_gate(env: &Env, p: &mut Pipe, carrier: &str) {
     assert_eq!(stage_of(env, carrier), "ready");
 }
 
-/// Stack `s` (T-4) holds the whole of design T-1 (T-2 and T-3) and passed its gate.
+/// Stack `s` (T-3) holds the whole of design T-1 (T-2 and T-4) and passed its gate.
 fn stacked_design<'a>(env: &'a Env) -> Pipe<'a> {
-    design_with(env, &["1", "2,3"]);
+    design_with_old_stack(env, &["1", "2,3"], "s");
     give_gate(env);
-    env.sr(&["stack", "add", "s", "T-2", "T-3"]);
     let mut p = Pipe::new(env, "T-2");
     built_and_checked(env, &mut p, "T-2", &[1]);
     assert_eq!(stage_of(env, "T-2"), "awaiting_assembly");
-    built_and_checked(env, &mut p, "T-3", &[2, 3]);
-    assemble_and_gate(env, &mut p, "T-4");
+    built_and_checked(env, &mut p, "T-4", &[2, 3]);
+    assemble_and_gate(env, &mut p, "T-3");
     p
 }
 
@@ -24911,19 +24977,19 @@ fn task_check_shared_item_names_the_other_task() {
     let mut p = Pipe::new(&env, "T-2");
     through_gate(&env, &mut p, "T-2");
     let mut row = met_row(1, "T-2.rs");
-    row["left_to"] = json!("T-3");
+    row["left_to"] = json!("T-4");
     run_check(&env, &mut p, "T-2", &[row]);
     assert_eq!(stage_of(&env, "T-2"), "ready");
     let shown = env.sr(&["check", "show", "T-2"]);
-    assert!(shown.contains("the rest is left to T-3"), "{shown}");
+    assert!(shown.contains("the rest is left to T-4"), "{shown}");
 }
 
 #[test]
 fn task_check_shared_item_refuses_a_closed_checked_or_mutual_task() {
     let env = setup(true);
-    // T-2 and T-3 share item 1; T-4 covers another; T-5 is canceled; T-6 comes last.
+    // T-2 and T-4 share item 1; T-5 covers another; T-6 is canceled; T-7 comes last.
     design_with(&env, &["1,2", "1", "3", "1", "1"]);
-    env.sr(&["task", "cancel", "T-5"]);
+    env.sr(&["task", "cancel", "T-6"]);
     let mut p = Pipe::new(&env, "T-2");
     through_gate(&env, &mut p, "T-2");
     let c = advance_task(&env, &mut p, "T-2", "term_c2");
@@ -24934,32 +25000,32 @@ fn task_check_shared_item_refuses_a_closed_checked_or_mutual_task() {
     };
     for (to, want) in [
         ("T-2", "to itself"),
-        ("T-4", "does not cover"),
-        ("T-5", "is canceled"),
+        ("T-5", "does not cover"),
+        ("T-6", "is canceled"),
         ("T-99", "does not exist"),
     ] {
         let e = refused(&p.submit("check", &c, &leaving(to)));
         assert!(e.contains(want), "{want}: {e}");
     }
-    ok(&p.submit("check", &c, &leaving("T-3")));
+    ok(&p.submit("check", &c, &leaving("T-4")));
     p.done(&c, "succeeded", false);
 
-    through_gate(&env, &mut p, "T-3");
-    let c = advance_task(&env, &mut p, "T-3", "term_c3");
-    let mut back = met_row(1, "T-3.rs");
+    through_gate(&env, &mut p, "T-4");
+    let c = advance_task(&env, &mut p, "T-4", "term_c3");
+    let mut back = met_row(1, "T-4.rs");
     back["left_to"] = json!("T-2");
     let e = refused(&p.submit("check", &c, &report_of(&[back])));
     assert!(
         e.contains("cannot leave the same item to each other"),
         "{e}"
     );
-    ok(&p.submit("check", &c, &report_of(&[met_row(1, "T-3.rs")])));
+    ok(&p.submit("check", &c, &report_of(&[met_row(1, "T-4.rs")])));
     p.done(&c, "succeeded", false);
 
-    through_gate(&env, &mut p, "T-6");
-    let c = advance_task(&env, &mut p, "T-6", "term_c6");
-    let mut late = met_row(1, "T-6.rs");
-    late["left_to"] = json!("T-3");
+    through_gate(&env, &mut p, "T-7");
+    let c = advance_task(&env, &mut p, "T-7", "term_c6");
+    let mut late = met_row(1, "T-7.rs");
+    late["left_to"] = json!("T-4");
     let e = refused(&p.submit("check", &c, &report_of(&[late])));
     assert!(e.contains("already passed its design check"), "{e}");
 }
@@ -24971,25 +25037,25 @@ fn task_check_left_part_reaches_the_named_task() {
     let mut p = Pipe::new(&env, "T-2");
     through_gate(&env, &mut p, "T-2");
     let mut row = met_row(1, "T-2.rs");
-    row["left_to"] = json!("T-3");
+    row["left_to"] = json!("T-4");
     row["reason"] = json!("LEFT-REASON the second half");
     run_check(&env, &mut p, "T-2", &[row]);
 
-    through_gate(&env, &mut p, "T-3");
+    through_gate(&env, &mut p, "T-4");
     let planner = starts(&env).len() - 2;
     let spec = spec_of(&env, planner);
     assert!(
         spec.contains("T-2 left the rest to you: LEFT-REASON"),
         "{spec}"
     );
-    advance_task(&env, &mut p, "T-3", "term_c3");
+    advance_task(&env, &mut p, "T-4", "term_c3");
     let spec = spec_of(&env, starts(&env).len());
     assert!(
         spec.contains("T-2 left the rest to you: LEFT-REASON"),
         "{spec}"
     );
 
-    env.sr(&["task", "cancel", "T-3", "--worker-ended"]);
+    env.sr(&["task", "cancel", "T-4", "--worker-ended"]);
     let shown = design_shown(&env);
     assert!(shown.contains("is left undone"), "{shown}");
 }
@@ -25173,14 +25239,14 @@ fn whole_design_check_waits_for_every_task_to_land() {
     design_with(&env, &["1,2", "3"]);
     let mut p = Pipe::new(&env, "T-2");
     built_and_checked(&env, &mut p, "T-2", &[1, 2]);
-    built_and_checked(&env, &mut p, "T-3", &[3]);
+    built_and_checked(&env, &mut p, "T-4", &[3]);
     land(&env, "T-2");
     let shown = design_shown(&env);
     assert!(shown.contains("design check: waiting"), "{shown}");
-    assert!(shown.contains("T-3 has not landed"), "{shown}");
+    assert!(shown.contains("T-4 has not landed"), "{shown}");
     let e = env.sr_err(&["design", "check", "T-1"]);
-    assert!(e.contains("T-3 has not landed"), "{e}");
-    land(&env, "T-3");
+    assert!(e.contains("T-4 has not landed"), "{e}");
+    land(&env, "T-4");
     assert!(design_shown(&env).contains("design check: check due"));
     let check = design_check_of(&env, &mut p, &all_met("T-2.rs"));
     assert!(design_shown(&env).contains("design check: met"));
@@ -25218,7 +25284,7 @@ fn whole_design_check_runs_on_one_assembled_stack() {
     for want in ["this checks a whole design", "sr check submit --dispatch"] {
         assert!(text.contains(want), "{want}\n{text}");
     }
-    ok(&p.submit("check", &d, &whole_report(&all_met("T-3.rs"))));
+    ok(&p.submit("check", &d, &whole_report(&all_met("T-4.rs"))));
     assert!(design_shown(&env).contains("design check: met"));
     p.done(&d, "succeeded", false);
     let hint = format!("`sr task cleanup {check}`");
@@ -25234,6 +25300,7 @@ fn whole_design_check_counts_tasks_on_an_older_revision() {
     design_with(&env, &["1"]);
     let v2 = approved_design(&env, DESIGN_V2_MD, &["--revises", "T-1"]);
     let newer = build_on(&env, &v2, "2,3,4");
+    free_design_tasks(&env);
     let shown = env.sr(&["design", "show", &v2]);
     for t in ["T-2", newer.as_str()] {
         assert!(shown.contains(&format!("{t} has not landed")), "{shown}");
@@ -25281,18 +25348,20 @@ fn whole_design_check_takes_the_users_word_for_an_unseen_landing() {
 #[test]
 fn whole_design_check_confirmed_landing_counts_for_a_later_assembly() {
     let env = setup(true);
-    design_with(&env, &["1", "2,3"]);
+    design_with_old_stack(&env, &["1", "2,3"], "s");
+    db(&env)
+        .execute("DELETE FROM stack_member WHERE task_id = 4", [])
+        .unwrap();
     give_gate(&env);
-    env.sr(&["stack", "add", "s", "T-2"]);
     let mut p = Pipe::new(&env, "T-2");
     built_and_checked(&env, &mut p, "T-2", &[1]);
-    built_and_checked(&env, &mut p, "T-3", &[2, 3]);
-    git(&env.repo, &["merge", "-q", "--squash", "sr/t-3"]);
-    git(&env.repo, &["commit", "-q", "-m", "squash T-3"]);
-    move_trunk(&env, "T-3.rs", "rewritten by later work\n");
-    env.sr(&["task", "done", "T-3", "--keep-worktree"]);
-    assemble_and_gate(&env, &mut p, "T-4");
-    let shown = env.sr(&["design", "show", "T-1", "--confirm-landed", "T-3"]);
+    built_and_checked(&env, &mut p, "T-4", &[2, 3]);
+    git(&env.repo, &["merge", "-q", "--squash", "sr/t-4"]);
+    git(&env.repo, &["commit", "-q", "-m", "squash T-4"]);
+    move_trunk(&env, "T-4.rs", "rewritten by later work\n");
+    env.sr(&["task", "done", "T-4", "--keep-worktree"]);
+    assemble_and_gate(&env, &mut p, "T-3");
+    let shown = env.sr(&["design", "show", "T-1", "--confirm-landed", "T-4"]);
     assert!(shown.contains("design check: check due"), "{shown}");
     start_design_check(&env, &mut p);
 }
@@ -25332,17 +25401,19 @@ fn whole_design_check_survives_a_pruned_commit() {
 #[test]
 fn whole_design_check_needs_landed_work_in_the_assembly() {
     let env = setup(true);
-    design_with(&env, &["1", "2,3"]);
+    design_with_old_stack(&env, &["1", "2,3"], "s");
+    db(&env)
+        .execute("DELETE FROM stack_member WHERE task_id = 4", [])
+        .unwrap();
     give_gate(&env);
-    env.sr(&["stack", "add", "s", "T-2"]);
     let mut p = Pipe::new(&env, "T-2");
     built_and_checked(&env, &mut p, "T-2", &[1]);
-    assemble_and_gate(&env, &mut p, "T-4");
-    built_and_checked(&env, &mut p, "T-3", &[2, 3]);
-    land(&env, "T-3");
+    assemble_and_gate(&env, &mut p, "T-3");
+    built_and_checked(&env, &mut p, "T-4", &[2, 3]);
+    land(&env, "T-4");
     let e = env.sr_err(&["design", "check", "T-1"]);
     assert!(e.contains("landed after stack s was assembled"), "{e}");
-    assemble_and_gate(&env, &mut p, "T-4");
+    assemble_and_gate(&env, &mut p, "T-3");
     start_design_check(&env, &mut p);
 }
 
@@ -25385,7 +25456,7 @@ fn whole_design_check_unmet_item_keeps_the_design_open() {
     let rows = [
         met_row(1, "T-2.rs"),
         unmet_row(2, "ITEM-TWO is missing"),
-        met_row(3, "T-3.rs"),
+        met_row(3, "T-4.rs"),
     ];
     design_check_of(&env, &mut p, &rows);
     let shown = design_shown(&env);
@@ -25444,7 +25515,7 @@ fn whole_design_check_is_due_again_after_reassembly() {
     design_check_of(&env, &mut p, &all_met("T-2.rs"));
     assert!(design_shown(&env).contains("design check: met"));
     move_trunk(&env, "later.rs", "later\n");
-    assemble_and_gate(&env, &mut p, "T-4");
+    assemble_and_gate(&env, &mut p, "T-3");
     let shown = design_shown(&env);
     assert!(shown.contains("design check: check due"), "{shown}");
 }
@@ -25819,11 +25890,10 @@ fn design_check_reads_reports_stored_before_rules() {
 #[test]
 fn whole_design_check_resolves_a_members_deviation() {
     let env = setup(true);
-    design_with(&env, &["1", "2,3"]);
+    design_with_old_stack(&env, &["1", "2,3"], "s");
     give_gate(&env);
-    env.sr(&["stack", "add", "s", "T-2", "T-3"]);
     let mut p = Pipe::new(&env, "T-2");
-    for (task, items, what) in [("T-2", &[1][..], "DEV-T2"), ("T-3", &[2, 3][..], "DEV-T3")] {
+    for (task, items, what) in [("T-2", &[1][..], "DEV-T2"), ("T-4", &[2, 3][..], "DEV-T3")] {
         through_gate(&env, &mut p, task);
         p.wt = wt_named(&env, task);
         let c = advance_task(&env, &mut p, task, &format!("term_c{task}"));
@@ -25835,36 +25905,36 @@ fn whole_design_check_resolves_a_members_deviation() {
         ok(&p.submit("check", &c, &report.to_string()));
         p.done(&c, "succeeded", false);
     }
-    assemble_and_gate(&env, &mut p, "T-4");
+    assemble_and_gate(&env, &mut p, "T-3");
     let (check, d) = start_design_check(&env, &mut p);
     let spec = spec_of(&env, starts(&env).len());
     for want in [
         "T-2#1 deviation: DEV-T2 (by builder): why",
-        "T-3#1 deviation: DEV-T3 (by builder): why",
+        "T-4#1 deviation: DEV-T3 (by builder): why",
     ] {
         assert!(spec.contains(want), "{want}: {spec}");
     }
     let resolving = |name: &str| {
         json!({"items": all_met("T-2.rs"), "rules": [rule_row(1, "kept", "why")],
-            "resolved": [{"note": name, "reason": "T-3 FIXED IT"}]})
+            "resolved": [{"note": name, "reason": "T-4 FIXED IT"}]})
         .to_string()
     };
     let e = refused(&p.submit("check", &d, &resolving("1")));
     assert!(e.contains("is not an entry"), "{e}");
     ok(&p.submit("check", &d, &resolving("T-2#1")));
     p.done(&d, "succeeded", false);
-    let resolved = format!("resolved by {check} check 1: T-3 FIXED IT");
+    let resolved = format!("resolved by {check} check 1: T-4 FIXED IT");
     let (plan, _) = pushed_sha(&env);
     assert_eq!(plan.matches(&resolved).count(), 1, "{plan}");
-    let (standing, closed) = (plan.find("T-3#1").unwrap(), plan.find("T-2#1").unwrap());
+    let (standing, closed) = (plan.find("T-4#1").unwrap(), plan.find("T-2#1").unwrap());
     assert!(standing < closed, "standing entries come first: {plan}");
     let shown = env.sr(&["task", "show", "T-2"]);
     assert!(shown.contains("resolved:"), "{shown}");
     assert!(shown.contains(&resolved), "{shown}");
     assert_eq!(decided_entries(&env, "T-2")[0]["status"], "resolved");
-    assert_eq!(decided_entries(&env, "T-3")[0]["status"], "standing");
+    assert_eq!(decided_entries(&env, "T-4")[0]["status"], "standing");
     let view: Value = serde_json::from_str(&env.sr(&["check", "show", &check, "--json"])).unwrap();
-    assert_eq!(view["task_entries"][0]["reference"], "T-3#1");
+    assert_eq!(view["task_entries"][0]["reference"], "T-4#1");
     assert_eq!(view["task_entries"][1]["status"], "resolved");
 }
 
@@ -26091,17 +26161,17 @@ fn task_check_running_checker_is_told_of_a_part_left_to_it() {
     design_with(&env, &["1", "1"]);
     let mut p = Pipe::new(&env, "T-2");
     through_gate(&env, &mut p, "T-2");
-    through_gate(&env, &mut p, "T-3");
-    p.wt = wt_named(&env, "T-3");
-    let second = advance_task(&env, &mut p, "T-3", "term_c3");
+    through_gate(&env, &mut p, "T-4");
+    p.wt = wt_named(&env, "T-4");
+    let second = advance_task(&env, &mut p, "T-4", "term_c3");
 
     let mut row = met_row(1, "T-2.rs");
-    row["left_to"] = json!("T-3");
+    row["left_to"] = json!("T-4");
     row["reason"] = json!("LEFT-PART the error path is left");
     run_check(&env, &mut p, "T-2", &[row]);
 
-    p.wt = wt_named(&env, "T-3");
-    let report = report_of(&[met_row(1, "T-3.rs")]);
+    p.wt = wt_named(&env, "T-4");
+    let report = report_of(&[met_row(1, "T-4.rs")]);
     let out = p.submit("check", &second, &report);
     let said = String::from_utf8_lossy(&out.stdout).into_owned();
     let e = refused(&out);
@@ -26119,18 +26189,18 @@ fn task_check_no_part_is_left_to_a_task_that_reported_met() {
     design_with(&env, &["1", "1"]);
     let mut p = Pipe::new(&env, "T-2");
     through_gate(&env, &mut p, "T-2");
-    through_gate(&env, &mut p, "T-3");
-    p.wt = wt_named(&env, "T-3");
-    let second = advance_task(&env, &mut p, "T-3", "term_c3");
+    through_gate(&env, &mut p, "T-4");
+    p.wt = wt_named(&env, "T-4");
+    let second = advance_task(&env, &mut p, "T-4", "term_c3");
     // Its worker_done is not in yet, so its checker still reads as running.
-    ok(&p.submit("check", &second, &report_of(&[met_row(1, "T-3.rs")])));
+    ok(&p.submit("check", &second, &report_of(&[met_row(1, "T-4.rs")])));
 
     p.wt = wt_named(&env, "T-2");
     let first = advance_task(&env, &mut p, "T-2", "term_c2");
     let mut row = met_row(1, "T-2.rs");
-    row["left_to"] = json!("T-3");
+    row["left_to"] = json!("T-4");
     let e = refused(&p.submit("check", &first, &report_of(&[row])));
-    assert!(e.contains("T-3 already passed its design check"), "{e}");
+    assert!(e.contains("T-4 already passed its design check"), "{e}");
 }
 
 #[test]
@@ -26293,7 +26363,7 @@ fn whole_design_check_replaces_one_voided_by_reassembly() {
         );
     }
     p.flush();
-    assemble_and_gate(&env, &mut p, "T-4");
+    assemble_and_gate(&env, &mut p, "T-3");
     let shown = design_shown(&env);
     assert!(!shown.contains("design check: checking"), "{shown}");
     let (new, _) = start_design_check(&env, &mut p);
@@ -26564,4 +26634,2563 @@ fn stop_hook_allows_a_worker_waiting_on_an_interrupt() {
     ok(&raise(&p, "ctx_fake1", "only_user", "needs a phone"));
     let after = ok(&stop_hook(&env, &p.wt, &input, &vars));
     assert!(!after.contains("block"), "{after}");
+}
+
+// ---- design stacks: a design's tasks join its stack (D-42) --------------------------------
+
+/// What `sr task add` printed after the task's own line, for a design task.
+fn join_line(out: &str) -> String {
+    out.lines()
+        .find(|l| l.starts_with("stack "))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn add_design_task(env: &Env, design: &str, covers: &str) -> String {
+    env.sr(&[
+        "task",
+        "add",
+        "Build some of it",
+        "--kind",
+        "build",
+        "--design",
+        design,
+        "--covers",
+        covers,
+        "--brief",
+        "Build what the items say.",
+    ])
+}
+
+/// `(kind, design_task_id, name)` of every stack, by id.
+fn stack_rows(env: &Env) -> Vec<(String, Option<i64>, String)> {
+    db(env)
+        .prepare("SELECT kind, design_task_id, name FROM stack ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn members_of(env: &Env, stack: &str) -> Vec<String> {
+    let v: Value = serde_json::from_str(&env.sr(&["stack", "show", stack, "--json"])).unwrap();
+    v["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["task"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn design_stack_join_creates_one_stack_for_a_design_and_its_revisions() {
+    let env = setup(true);
+    env.init();
+    approved_design(&env, DESIGN_MD, &[]); // T-1
+    let first = add_design_task(&env, "T-1", "1");
+    assert_eq!(first.lines().next().unwrap(), "T-2");
+    assert_eq!(
+        join_line(&first),
+        "stack design-t1 (s1), stack task T-3, position 1"
+    );
+    let second = add_design_task(&env, "T-1", "2");
+    assert_eq!(second.lines().next().unwrap(), "T-4");
+    assert_eq!(join_line(&second), "stack design-t1 (s1), position 2");
+
+    // A debug task joins too, and `--stack` naming the same stack is accepted.
+    let out = env.sr(&[
+        "task",
+        "add",
+        "Fix it",
+        "--kind",
+        "debug",
+        "--design",
+        "T-1",
+        "--covers",
+        "3",
+        "--brief",
+        "Fix item 3.",
+        "--stack",
+        "design-t1",
+    ]);
+    assert_eq!(join_line(&out), "stack design-t1 (s1), position 3");
+
+    // A newer revision uses the same stack while it is open.
+    let v2 = approved_design(&env, DESIGN_V2_MD, &["--revises", "T-1"]);
+    assert_eq!(v2, "T-6");
+    let newer = add_design_task(&env, &v2, "2,3,4");
+    assert_eq!(newer.lines().next().unwrap(), "T-7");
+    assert_eq!(join_line(&newer), "stack design-t1 (s1), position 4");
+
+    assert_eq!(
+        stack_rows(&env),
+        [("design".into(), Some(1), "design-t1".into())]
+    );
+    assert_eq!(members_of(&env, "design-t1"), ["T-2", "T-4", "T-5", "T-7"]);
+    assert_eq!(env.task("T-3")["task"]["kind"], "stack");
+}
+
+#[test]
+fn design_stack_join_uses_an_open_old_stack_until_it_is_pushed() {
+    let env = setup(true);
+    env.init();
+    approved_design(&env, DESIGN_MD, &[]);
+    add_design_task(&env, "T-1", "1"); // T-2, stack task T-3
+    make_old_stack(&env, "design-t1");
+    assert_eq!(stack_rows(&env)[0].0, "before");
+
+    let out = add_design_task(&env, "T-1", "2");
+    assert_eq!(join_line(&out), "stack design-t1 (s1), position 2");
+    assert_eq!(stack_rows(&env).len(), 1);
+    assert_eq!(members_of(&env, "design-t1"), ["T-2", "T-4"]);
+
+    db(&env)
+        .execute_batch(
+            "INSERT INTO stack_assembly(stack_id, n, state, trunk_sha)
+               VALUES (1, 1, 'complete', 'abcdef0');
+             INSERT INTO stack_push(stack_id, assembly, plan_sha256, approved_by,
+                                    branches_pushed_at)
+               VALUES (1, 1, 'x', 'user', '2026-12-21T10:00:00.000Z');",
+        )
+        .unwrap();
+    let out = add_design_task(&env, "T-1", "3");
+    assert_eq!(out.lines().next().unwrap(), "T-5");
+    assert_eq!(
+        join_line(&out),
+        "stack design-t1-2 (s2), stack task T-6, position 1"
+    );
+    assert_eq!(
+        stack_rows(&env),
+        [
+            ("before".into(), None, "design-t1".into()),
+            ("design".into(), Some(1), "design-t1-2".into())
+        ]
+    );
+    assert_eq!(members_of(&env, "design-t1"), ["T-2", "T-4"]);
+    assert_eq!(members_of(&env, "design-t1-2"), ["T-5"]);
+}
+
+#[test]
+fn design_stack_join_refuses_every_other_way_out() {
+    let env = setup(true);
+    env.init();
+    approved_design(&env, DESIGN_MD, &[]);
+    add_design_task(&env, "T-1", "1"); // T-2, stack task T-3
+    add_design_task(&env, "T-1", "2"); // T-4
+    let before = all_tasks(&env);
+
+    let e = env.sr_err(&["stack", "remove", "design-t1", "T-2"]);
+    assert!(
+        e.contains("design stack") && e.contains("sr task cancel"),
+        "{e}"
+    );
+    let e = env.sr_err(&["stack", "move", "design-t1", "T-4", "--to", "1"]);
+    assert!(e.contains("design stack"), "{e}");
+    let e = env.sr_err(&["task", "done", "T-2"]);
+    for want in ["design-t1", "sr task cancel T-2", "T-3", "frees its tasks"] {
+        assert!(e.contains(want), "{want}: {e}");
+    }
+    assert!(!e.contains("stack remove"), "{e}");
+
+    // A stack made by hand takes no design task, and a design stack no other design's.
+    env.sr(&["task", "add", "Chore", "--kind", "misc"]); // T-5
+    env.sr(&["stack", "add", "hand", "T-5"]); // stack task T-6
+    let e = env.sr_err(&[
+        "task",
+        "add",
+        "More",
+        "--kind",
+        "build",
+        "--design",
+        "T-1",
+        "--covers",
+        "3",
+        "--brief",
+        "Build item 3.",
+        "--stack",
+        "hand",
+    ]);
+    assert!(e.contains("takes no design's task"), "{e}");
+    let e = env.sr_err(&["stack", "add", "hand", "T-2"]);
+    assert!(e.contains("cannot leave it"), "{e}");
+    env.sr(&["task", "add", "Chore two", "--kind", "misc"]); // T-7
+    let e = env.sr_err(&["stack", "add", "design-t1", "T-7", "--at", "1"]);
+    assert!(e.contains("--at is refused"), "{e}");
+    let e = env.sr_err(&["stack", "add", "design-t1", "T-7"]);
+    assert!(e.contains("takes only tasks of design T-1"), "{e}");
+    assert_eq!(members_of(&env, "hand"), ["T-5"]);
+
+    approved_design(&env, DESIGN_V2_MD, &[]); // a second design, T-8
+    let e = env.sr_err(&[
+        "task",
+        "add",
+        "Other",
+        "--kind",
+        "build",
+        "--design",
+        "T-8",
+        "--covers",
+        "1",
+        "--brief",
+        "Build it.",
+        "--stack",
+        "design-t1",
+    ]);
+    assert!(e.contains("another design"), "{e}");
+    assert_eq!(all_tasks(&env), before + 4);
+
+    // A task leaves only by being canceled, until the push.
+    env.sr(&["task", "cancel", "T-4"]);
+    assert_eq!(members_of(&env, "design-t1"), ["T-2"]);
+}
+
+#[test]
+fn design_stack_join_names_the_workspace_to_a_second_one() {
+    let env = setup(true);
+    env.init();
+    approved_design(&env, DESIGN_MD, &[]);
+    add_design_task(&env, "T-1", "1"); // T-2, stack task T-3
+    let (ws2, vars) = second_workspace(&env);
+    let extra: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let add = |design: &str, workspace: Option<&str>| {
+        let mut args = vec![
+            "task",
+            "add",
+            "Elsewhere",
+            "--kind",
+            "build",
+            "--design",
+            design,
+            "--covers",
+            "2",
+            "--brief",
+            "Build item 2.",
+        ];
+        if let Some(w) = workspace {
+            args.extend(["--workspace", w]);
+        }
+        env.sr_in(&ws2, &args, &extra)
+    };
+    let before = all_tasks(&env);
+    let e = refused(&add("T-1", None));
+    let repo = env.repo.to_str().unwrap();
+    for want in ["design-t1", repo, "--workspace"] {
+        assert!(e.contains(want), "{want}: {e}");
+    }
+    assert_eq!(all_tasks(&env), before, "nothing was written");
+    assert_eq!(count_rows(&env, "stack"), 1);
+
+    let out = ok(&add("T-1", Some(repo)));
+    assert!(out.contains("stack design-t1 (s1), position 2"), "{out}");
+
+    // A newer revision written in the other workspace finds the same stack.
+    let v2 = approved_design(&env, DESIGN_V2_MD, &["--revises", "T-1"]);
+    db(&env)
+        .execute(
+            "UPDATE task SET workspace_id = 2 WHERE id = ?1",
+            [v2[2..].parse::<i64>().unwrap()],
+        )
+        .unwrap();
+    let out = add_design_task(&env, &v2, "2,3,4");
+    assert_eq!(join_line(&out), "stack design-t1 (s1), position 3");
+    assert_eq!(count_rows(&env, "stack"), 1);
+}
+
+#[test]
+fn design_stack_join_cancel_frees_the_tasks_to_finish_alone() {
+    let env = setup(true);
+    design_with_tasks(&env, &["1", "2,3"]); // T-2, stack task T-3, T-4
+    let out = env.sr(&["task", "cancel", "T-3"]);
+    assert!(
+        out.contains("freed from stack design-t1: T-2, T-4"),
+        "{out}"
+    );
+    let mut p = Pipe::new(&env, "T-2");
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    assert_eq!(stage_of(&env, "T-2"), "ready");
+    env.sr(&["task", "done", "T-2"]);
+    assert_eq!(status_of(&env, "T-2"), "done");
+
+    // The next task of the design opens a new stack.
+    let out = add_design_task(&env, "T-1", "3");
+    assert_eq!(
+        join_line(&out),
+        "stack design-t1-2 (s2), stack task T-6, position 1"
+    );
+}
+
+#[test]
+fn design_stack_join_brings_in_a_task_from_before_the_upgrade() {
+    let env = setup(true);
+    env.init();
+    approved_design(&env, DESIGN_MD, &[]);
+    add_design_task(&env, "T-1", "1"); // T-2, stack task T-3
+    add_design_task(&env, "T-1", "2"); // T-4
+    // As if T-2 had been added before design stacks existed: a design task with no stack.
+    db(&env)
+        .execute("DELETE FROM stack_member WHERE task_id = 2", [])
+        .unwrap();
+    assert_eq!(members_of(&env, "design-t1"), ["T-4"]);
+    let out = env.sr(&["stack", "add", "design-t1", "T-2"]);
+    assert!(
+        out.contains("T-2  position 2  stack design-t1 (s1)"),
+        "{out}"
+    );
+    assert_eq!(members_of(&env, "design-t1"), ["T-4", "T-2"]);
+}
+
+/// Records a complete assembly of design stack `stack` whose layers are `(task, commit)`, each
+/// a commit the repo has: what `sr` would have written, without running a build.
+fn fake_assembly(env: &Env, stack: i64, layers: &[(i64, &str)]) {
+    let conn = db(env);
+    let n: i64 = conn
+        .query_row(
+            "SELECT coalesce(max(n), 0) + 1 FROM stack_assembly WHERE stack_id = ?1",
+            [stack],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let trunk = git(&env.repo, &["rev-parse", "main"]);
+    conn.execute(
+        "INSERT INTO stack_assembly(stack_id, n, state, trunk_sha)
+         VALUES (?1, ?2, 'complete', ?3)",
+        rusqlite::params![stack, n, trunk],
+    )
+    .unwrap();
+    for (i, (task, sha)) in layers.iter().enumerate() {
+        let tree = git(&env.repo, &["rev-parse", &format!("{sha}^{{tree}}")]);
+        conn.execute(
+            "INSERT INTO stack_layer(stack_id, assembly, position, task_id, branch, sha, tree,
+                                     source_tip, merge_base)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6, ?8)",
+            rusqlite::params![
+                stack,
+                n,
+                i as i64 + 1,
+                task,
+                format!("sr/stack/s{stack}-x/{}-t-{task}", i + 1),
+                sha,
+                tree,
+                trunk
+            ],
+        )
+        .unwrap();
+    }
+}
+
+/// A commit on top of `parent` that changes nothing, as an assembly's layer would sit on it.
+fn layer_commit(env: &Env, parent: &str, message: &str) -> String {
+    let tree = git(&env.repo, &["rev-parse", &format!("{parent}^{{tree}}")]);
+    git(
+        &env.repo,
+        &["commit-tree", &tree, "-p", parent, "-m", message],
+    )
+}
+
+fn bases_of(env: &Env, task: i64) -> Vec<(String, Option<i64>, String)> {
+    db(env)
+        .prepare("SELECT commit_sha, assembly, how FROM stack_base WHERE task_id = ?1 ORDER BY id")
+        .unwrap()
+        .query_map([task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn design_stack_start_records_the_base_it_started_from() {
+    let env = setup(true);
+    design_with_tasks(&env, &["1", "2", "3"]); // T-2, stack task T-3, T-4, T-5
+    let trunk = git(&env.repo, &["rev-parse", "main"]);
+    env.sr(&["task", "start", "T-2"]);
+    // With no assembly every member starts from the trunk, not only the first.
+    env.sr(&["task", "start", "T-4"]);
+    for t in [2, 4] {
+        assert_eq!(
+            bases_of(&env, t),
+            [(trunk.clone(), None, "start".to_owned())]
+        );
+    }
+
+    let layer = layer_commit(&env, &trunk, "layer one");
+    fake_assembly(&env, 1, &[(2, &layer)]);
+    env.sr(&["task", "start", "T-5"]);
+    assert_eq!(
+        bases_of(&env, 5),
+        [(layer.clone(), Some(1), "start".to_owned())]
+    );
+    assert_eq!(git(&wt_of(&env, 5), &["rev-parse", "HEAD"]), layer);
+    let start: String = db(&env)
+        .query_row("SELECT start_sha FROM task WHERE id = 5", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(start, layer);
+    assert_eq!(
+        git(&env.repo, &["rev-parse", "sr/t-5"]),
+        layer,
+        "the branch starts at the assembled commit"
+    );
+}
+
+#[test]
+fn design_stack_start_refuses_a_base_flag_and_a_foreign_after() {
+    let env = setup(true);
+    design_with_tasks(&env, &["1", "2"]); // T-2, stack task T-3, T-4
+    env.sr(&["task", "add", "Chore", "--kind", "misc"]); // T-5
+    env.sr(&["task", "start", "T-5"]);
+    for flag in ["--base", "--base-local"] {
+        let e = env.sr_err(&["task", "start", "T-4", flag, "main"]);
+        assert!(e.contains("design stack") && e.contains("--after"), "{e}");
+    }
+    let e = env.sr_err(&["task", "start", "T-4", "--after", "T-5"]);
+    assert!(e.contains("must name another member"), "{e}");
+    assert!(!wt_of(&env, 4).exists());
+
+    env.sr(&["task", "start", "T-2"]);
+    env.sr(&["task", "start", "T-4", "--after", "T-2"]);
+    assert!(
+        bases_of(&env, 4).is_empty(),
+        "a start after a task records no base"
+    );
+}
+
+#[test]
+fn design_stack_start_pins_the_recorded_base() {
+    let env = setup(true);
+    design_with_tasks(&env, &["1"]); // T-2, stack task T-3
+    let trunk = git(&env.repo, &["rev-parse", "main"]);
+    let layer = layer_commit(&env, &trunk, "layer one");
+    fake_assembly(&env, 1, &[(2, &layer)]);
+    let mut p = Pipe::new(&env, "T-2");
+    env.sr(&["task", "start", "T-2"]);
+    p.wt = wt_named(&env, "T-2");
+    let b = last_dispatch(&env);
+    p.live(&b, "term_b2");
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, PLAN_MD).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    p.ask(&b, "Plan ready");
+    env.sr(&[
+        "plan",
+        "approve",
+        "T-2",
+        "--rev",
+        "1",
+        "--sha",
+        &sha_of(&out)[..12],
+    ]);
+    p.commit("T-2.rs");
+    p.done(&b, "succeeded", true);
+    advance_task(&env, &mut p, "T-2", "term_r2");
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(
+        spec.contains(&layer[..7]) && spec.contains("the top of assembly 1"),
+        "{spec}"
+    );
+}
+
+#[test]
+fn design_stack_join_cancel_ignores_merged_in_work() {
+    let env = setup(true);
+    design_with_tasks(&env, &["1", "2", "3"]); // T-2, stack task T-3, T-4, T-5
+    let trunk = git(&env.repo, &["rev-parse", "main"]);
+    env.sr(&["task", "start", "T-2"]);
+    env.sr(&["task", "start", "T-5"]);
+    commit_in(&wt_of(&env, 2), "two.rs");
+    commit_in(&wt_of(&env, 5), "five.rs");
+    let layer = layer_commit(&env, &trunk, "layer one");
+    fake_assembly(&env, 1, &[(4, &layer)]);
+
+    // Both merge the assembled work in; until sr records it, T-5 looks built on T-2.
+    for t in [2, 5] {
+        git(&wt_of(&env, t), &["merge", "-q", "--no-edit", &layer]);
+    }
+    let e = env.sr_err(&["task", "cancel", "T-2"]);
+    assert!(e.contains("T-5 is built on T-2's work"), "{e}");
+    db(&env)
+        .execute(
+            "INSERT INTO stack_base(stack_id, task_id, commit_sha, assembly, how)
+             VALUES (1, 2, ?1, 1, 'merged')",
+            [&layer],
+        )
+        .unwrap();
+    env.sr(&["task", "cancel", "T-2"]);
+    assert_eq!(members_of(&env, "design-t1"), ["T-4", "T-5"]);
+}
+
+/// The layers of the latest complete assembly of stack `stack`: `(task, sha)` bottom first.
+fn latest_layers(env: &Env, stack: i64) -> Vec<(i64, String)> {
+    db(env)
+        .prepare(
+            "SELECT task_id, sha FROM stack_layer
+             WHERE stack_id = ?1
+               AND assembly = (SELECT max(n) FROM stack_assembly
+                               WHERE stack_id = ?1 AND state = 'complete')
+             ORDER BY position",
+        )
+        .unwrap()
+        .query_map([stack], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn assembly_count(env: &Env, stack: i64) -> i64 {
+    db(env)
+        .query_row(
+            "SELECT count(*) FROM stack_assembly WHERE stack_id = ?1 AND state = 'complete'",
+            [stack],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// A design of three tasks (T-2, T-4, T-5; the stack task is T-3) with a gate, and a pipe.
+fn design_stack_of_three(env: &Env) -> Pipe<'_> {
+    design_with_tasks(env, &["1", "2", "3"]);
+    give_gate(env);
+    Pipe::new(env, "T-2")
+}
+
+#[test]
+fn design_stack_assembly_takes_finished_tasks_while_others_run() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    env.sr(&["task", "start", "T-5"]);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    let out = env.sr(&["stack", "assemble", "design-t1"]);
+    assert!(
+        out.contains("assembled stack design-t1: assembly 1"),
+        "{out}"
+    );
+    let first = latest_layers(&env, 1);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0, 2);
+
+    built_and_checked(&env, &mut p, "T-4", &[2]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let second = latest_layers(&env, 1);
+    assert_eq!(
+        second.iter().map(|l| l.0).collect::<Vec<_>>(),
+        [2, 4],
+        "T-5 is still running and is left out"
+    );
+    assert_eq!(
+        second[0], first[0],
+        "the finished layer is reused as it was"
+    );
+    assert_eq!(assembly_count(&env, 1), 2);
+    assert_eq!(members_of(&env, "design-t1"), ["T-2", "T-4", "T-5"]);
+    let again = env.sr(&["stack", "assemble", "design-t1"]);
+    assert!(again.contains("already assembled"), "{again}");
+    assert_eq!(assembly_count(&env, 1), 2);
+}
+
+fn git_try(dir: &Path, args: &[&str]) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+/// What the layer commit `sha` says: its message.
+fn message_of(env: &Env, sha: &str) -> String {
+    git(&env.repo, &["log", "-1", "--format=%B", sha])
+}
+
+#[test]
+fn design_stack_assembly_holds_a_task_until_the_one_it_started_after() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    let b2 = start_with(&env, "T-2", &[]);
+    commit_in(&wt_of(&env, 2), "base.rs");
+    let b4 = start_with(&env, "T-4", &["--after", "T-2"]);
+    built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+    let err = env.sr_err(&["stack", "assemble", "design-t1"]);
+    assert!(
+        err.contains("nothing to assemble") && err.contains("T-4 waits for T-2"),
+        "{err}"
+    );
+    assert_eq!(assembly_count(&env, 1), 0);
+
+    built_and_checked_started(&env, &mut p, "T-2", &b2, &[1]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let layers = latest_layers(&env, 1);
+    assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [2, 4]);
+}
+
+#[test]
+fn design_stack_assembly_keeps_the_message_of_an_after_task_through_a_conflict() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    let b2 = start_with(&env, "T-2", &[]);
+    let (w2, w4) = (wt_of(&env, 2), wt_of(&env, 4));
+    fs::write(w2.join("base.rs"), "one\n").unwrap();
+    git(&w2, &["add", "base.rs"]);
+    git(&w2, &["commit", "-q", "-m", "two starts base"]);
+    let b4 = start_with(&env, "T-4", &["--after", "T-2"]);
+    fs::write(w4.join("base.rs"), "four\n").unwrap();
+    git(&w4, &["commit", "-q", "-am", "four edits base"]);
+    fs::write(w2.join("base.rs"), "two\n").unwrap();
+    git(&w2, &["commit", "-q", "-am", "two edits base"]);
+    assert!(!git_try(&w4, &["merge", "-q", "--no-edit", "sr/t-2"]));
+    fs::write(w4.join("base.rs"), "two and four\n").unwrap();
+    git(&w4, &["commit", "-q", "-am", "resolve", "--no-edit"]);
+    built_and_checked_started(&env, &mut p, "T-2", &b2, &[1]);
+    built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let layers = latest_layers(&env, 1);
+    assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [2, 4]);
+    let m = message_of(&env, &layers[1].1);
+    assert!(m.starts_with("four edits base"), "{m}");
+    assert!(m.contains("sr-task: T-4"), "{m}");
+    assert!(!m.contains("two"), "{m}");
+    let blob = git(&env.repo, &["show", &format!("{}:base.rs", layers[1].1)]);
+    assert_eq!(blob, "two and four");
+}
+
+#[test]
+fn design_stack_assembly_refuses_work_of_another_task() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    env.sr(&["task", "start", "T-4"]);
+    commit_in(&wt_of(&env, 4), "four.rs");
+    // T-5 is a task from before design stacks: started on T-4's branch, then put in the stack.
+    db(&env)
+        .execute("DELETE FROM stack_member WHERE task_id = 5", [])
+        .unwrap();
+    let b5 = start_with(&env, "T-5", &["--base-local", "sr/t-4"]);
+    db(&env)
+        .execute(
+            "INSERT INTO stack_member(stack_id, task_id, position) VALUES (1, 5, 3)",
+            [],
+        )
+        .unwrap();
+    built_and_checked_started(&env, &mut p, "T-5", &b5, &[3]);
+    let out = env.sr(&["stack", "assemble", "design-t1"]);
+    assert!(
+        out.contains("T-5") && out.contains("work of T-4, which is open"),
+        "{out}"
+    );
+    assert_eq!(
+        latest_layers(&env, 1)
+            .iter()
+            .map(|l| l.0)
+            .collect::<Vec<_>>(),
+        [2]
+    );
+
+    // T-4 canceled: its commits are still not T-5's to land.
+    db(&env)
+        .execute("DELETE FROM stack_member WHERE task_id = 5", [])
+        .unwrap();
+    env.sr(&["task", "cancel", "T-4", "--keep-worktree"]);
+    db(&env)
+        .execute(
+            "INSERT INTO stack_member(stack_id, task_id, position) VALUES (1, 5, 2)",
+            [],
+        )
+        .unwrap();
+    let out = env.sr(&["stack", "assemble", "design-t1"]);
+    assert!(out.contains("work of T-4, which is canceled"), "{out}");
+    for (_, sha) in latest_layers(&env, 1) {
+        assert!(!git_try(
+            &env.repo,
+            &["cat-file", "-e", &format!("{sha}:T-5.rs")]
+        ));
+        assert!(!git_try(
+            &env.repo,
+            &["cat-file", "-e", &format!("{sha}:four.rs")]
+        ));
+    }
+}
+
+#[test]
+fn design_stack_assembly_accepts_work_shared_with_an_open_task() {
+    let env = setup(true);
+    design_with_tasks(&env, &["1", "2", "3", "1"]); // T-2, stack task T-3, T-4, T-5, T-6
+    give_gate(&env);
+    let mut p = Pipe::new(&env, "T-2");
+    let b2 = start_with(&env, "T-2", &[]);
+    commit_in(&wt_of(&env, 2), "p1.rs");
+    let b4 = start_with(&env, "T-4", &["--after", "T-2"]);
+    let b5 = start_with(&env, "T-5", &["--after", "T-2"]);
+    // T-2's fix lands after both started on it, and both merge it.
+    commit_in(&wt_of(&env, 2), "p2.rs");
+    for t in [4, 5] {
+        git(&wt_of(&env, t), &["merge", "-q", "--no-edit", "sr/t-2"]);
+    }
+    built_and_checked_started(&env, &mut p, "T-2", &b2, &[1]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let tasks = |env: &Env| -> Vec<i64> { latest_layers(env, 1).iter().map(|l| l.0).collect() };
+    assert_eq!(tasks(&env), [2]);
+
+    // An unfinished task started on the assembled work does not hold a later one back.
+    env.sr(&["task", "start", "T-6"]);
+    commit_in(&wt_of(&env, 6), "six.rs");
+    built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    assert_eq!(tasks(&env), [2, 4]);
+    built_and_checked_started(&env, &mut p, "T-5", &b5, &[3]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    assert_eq!(tasks(&env), [2, 4, 5]);
+}
+
+/// Takes a joined task through review and validation again after a new commit.
+fn repass(env: &Env, p: &mut Pipe, task: &str, tag: &str) {
+    let item = [item_of(task)];
+    // The first advance after a new commit only records that the head moved.
+    env.sr(&["task", "advance", task]);
+    rereview(env, p, task, tag, &item);
+}
+
+/// Review, validation and the check of a task whose builder just finished a fix.
+fn rereview(env: &Env, p: &mut Pipe, task: &str, tag: &str, items: &[i64]) {
+    p.wt = wt_named(env, task);
+    let r = advance_task(env, p, task, &format!("term_r{tag}"));
+    ok(&p.submit("review", &r, CLEAN));
+    p.done(&r, "succeeded", false);
+    let v = advance_task(env, p, task, &format!("term_v{tag}"));
+    ok(&p.submit("validate", &v, PASS));
+    p.done(&v, "succeeded", false);
+    let rows: Vec<Value> = items
+        .iter()
+        .map(|n| met_row(*n, &format!("{task}.rs")))
+        .collect();
+    run_check(env, p, task, &rows);
+}
+
+/// The design item each task of `design_stack_of_three` covers.
+fn item_of(task: &str) -> i64 {
+    match task {
+        "T-2" => 1,
+        "T-4" => 2,
+        _ => 3,
+    }
+}
+
+#[test]
+fn design_stack_assembly_does_not_undo_a_rewritten_lower_commit() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let first = latest_layers(&env, 1);
+    // T-4 starts on assembly 1, which holds T-2.rs.
+    let b4 = start_with(&env, "T-4", &[]);
+    built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+    // T-2 then rewrites the file, and T-4 still holds the old one.
+    let w2 = wt_of(&env, 2);
+    fs::write(w2.join("T-2.rs"), "T-2.rs\nsecond line\n").unwrap();
+    git(&w2, &["commit", "-q", "-am", "extend T-2.rs"]);
+    repass(&env, &mut p, "T-2", "2b");
+    let out = env.sr(&["stack", "assemble", "design-t1"]);
+    let layers = latest_layers(&env, 1);
+    assert_eq!(
+        layers.iter().map(|l| l.0).collect::<Vec<_>>(),
+        [2, 4],
+        "{out}"
+    );
+    assert_ne!(layers[0].1, first[0].1);
+    for (_, sha) in &layers {
+        let blob = git(&env.repo, &["show", &format!("{sha}:T-2.rs")]);
+        assert_eq!(blob, "T-2.rs\nsecond line", "{sha}");
+    }
+    assert!(git_try(
+        &env.repo,
+        &["cat-file", "-e", &format!("{}:T-4.rs", layers[1].1)]
+    ));
+}
+
+#[test]
+fn design_stack_assembly_drops_a_canceled_task_only() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    for (t, n) in [("T-2", 1), ("T-4", 2), ("T-5", 3)] {
+        built_and_checked(&env, &mut p, t, &[n]);
+    }
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let before = latest_layers(&env, 1);
+    assert_eq!(before.iter().map(|l| l.0).collect::<Vec<_>>(), [2, 4, 5]);
+    env.sr(&["task", "cancel", "T-4"]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let after = latest_layers(&env, 1);
+    assert_eq!(after.iter().map(|l| l.0).collect::<Vec<_>>(), [2, 5]);
+    assert_eq!(after[0], before[0], "the layer below it is untouched");
+    let top = &after[1].1;
+    assert!(git_try(
+        &env.repo,
+        &["cat-file", "-e", &format!("{top}:T-5.rs")]
+    ));
+    assert!(!git_try(
+        &env.repo,
+        &["cat-file", "-e", &format!("{top}:T-4.rs")]
+    ));
+    assert_eq!(message_of(&env, top), message_of(&env, &before[2].1));
+    assert_eq!(members_of(&env, "design-t1"), ["T-2", "T-5"]);
+}
+
+#[test]
+fn design_stack_assembly_keeps_message_author_and_signature() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    let marker = fake_signing(&env);
+    let count = || {
+        fs::read_to_string(&marker)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let b2 = start_with(&env, "T-2", &[]);
+    let w2 = wt_of(&env, 2);
+    fs::write(w2.join("one.rs"), "one\n").unwrap();
+    git(&w2, &["add", "one.rs"]);
+    git(
+        &w2,
+        &[
+            "commit",
+            "-q",
+            "--author=Dev One <dev1@example.invalid>",
+            "-m",
+            "Dev subject\n\nDev body",
+        ],
+    );
+    built_and_checked_started(&env, &mut p, "T-2", &b2, &[1]);
+    let n0 = count();
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let first = latest_layers(&env, 1)[0].1.clone();
+    assert_eq!(count() - n0, 1, "a new layer is signed");
+    assert!(
+        git(&env.repo, &["cat-file", "commit", &first]).contains("gpgsig "),
+        "the new layer is signed"
+    );
+    let shown = |sha: &str| {
+        git(
+            &env.repo,
+            &["log", "-1", "--format=%an <%ae> | %cn | %B", sha],
+        )
+    };
+    let before = shown(&first);
+    assert!(
+        before.starts_with("Dev One <dev1@example.invalid> | Sr User | Dev subject"),
+        "{before}"
+    );
+    assert!(before.contains("sr-task: T-2"), "{before}");
+
+    // A later commit by someone else changes the layer's work, not its message or author.
+    fs::write(w2.join("two.rs"), "two\n").unwrap();
+    git(&w2, &["add", "two.rs"]);
+    git(
+        &w2,
+        &[
+            "commit",
+            "-q",
+            "--author=Dev Two <dev2@example.invalid>",
+            "-m",
+            "Other subject",
+        ],
+    );
+    repass(&env, &mut p, "T-2", "2b");
+    let n0 = count();
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let second = latest_layers(&env, 1)[0].1.clone();
+    assert_eq!(count() - n0, 1, "an updated layer is signed");
+    assert!(git(&env.repo, &["cat-file", "commit", &second]).contains("gpgsig "));
+    assert_ne!(second, first);
+    assert_eq!(shown(&second), before);
+    assert!(git_try(
+        &env.repo,
+        &["cat-file", "-e", &format!("{second}:two.rs")]
+    ));
+
+    // A layer carried unchanged keeps its commit, so a signed one is not signed again.
+    let b4 = start_with(&env, "T-4", &[]);
+    built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+    let n0 = count();
+    env.sr(&["stack", "assemble", "design-t1"]);
+    assert_eq!(latest_layers(&env, 1)[0].1, second);
+    assert_eq!(
+        count() - n0,
+        1,
+        "only the new layer is signed; the reused one is not signed again"
+    );
+    let top = latest_layers(&env, 1)[1].1.clone();
+    assert!(git(&env.repo, &["cat-file", "commit", &top]).contains("gpgsig "));
+
+    // A change below replays the layer above it: a new signed commit with the same message and
+    // author.
+    let before = shown(&top);
+    write_commit(&w2, "three.rs", "three\n", "Third subject");
+    repass(&env, &mut p, "T-2", "2c");
+    let n0 = count();
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let replayed = latest_layers(&env, 1)[1].1.clone();
+    assert_ne!(replayed, top);
+    assert_eq!(shown(&replayed), before);
+    assert!(git(&env.repo, &["cat-file", "commit", &replayed]).contains("gpgsig "));
+    assert_eq!(
+        count() - n0,
+        2,
+        "the updated layer and the replayed one are signed"
+    );
+
+    // `--lead-message` replaces the message of a layer already in the stack.
+    let lead = env.root.join("lead.md");
+    fs::write(&lead, "Better subject\n").unwrap();
+    env.sr(&[
+        "stack",
+        "assemble",
+        "design-t1",
+        "--lead-message",
+        &format!("T-2={}", lead.display()),
+    ]);
+    let third = latest_layers(&env, 1)[0].1.clone();
+    assert!(message_of(&env, &third).starts_with("Better subject"));
+    env.sr(&["stack", "assemble", "design-t1"]);
+    assert_eq!(
+        latest_layers(&env, 1)[0].1,
+        third,
+        "an earlier lead message is kept"
+    );
+}
+
+#[test]
+fn design_stack_assembly_recovers_after_an_interruption() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let first = latest_layers(&env, 1)[0].1.clone();
+    // A crash after the intent step: assembly 2 is pending with a new commit, refs untouched.
+    let trunk = git(&env.repo, &["rev-parse", "main"]);
+    let tree = git(&env.repo, &["rev-parse", &format!("{first}^{{tree}}")]);
+    let pending = git(
+        &env.repo,
+        &["commit-tree", &tree, "-p", &trunk, "-m", "pending"],
+    );
+    let conn = db(&env);
+    conn.execute(
+        "INSERT INTO stack_assembly(stack_id, n, state, trunk_sha) VALUES (1, 2, 'pending', ?1)",
+        [&trunk],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO stack_layer(stack_id, assembly, position, task_id, branch, sha, tree,
+                                 source_tip, merge_base)
+         SELECT stack_id, 2, position, task_id, branch, ?1, tree, source_tip, merge_base
+         FROM stack_layer WHERE assembly = 1",
+        [&pending],
+    )
+    .unwrap();
+    built_and_checked(&env, &mut p, "T-4", &[2]);
+    let out = env.sr(&["stack", "assemble", "design-t1"]);
+    assert!(out.contains("adopted assembly 2"), "{out}");
+    let layers = latest_layers(&env, 1);
+    assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [2, 4]);
+    assert_eq!(layers[0].1, pending, "the adopted layer is carried");
+    assert_eq!(assembly_count(&env, 1), 3);
+}
+
+/// Turns on commit signing in the repo with a signer that appends a line to the returned file.
+fn fake_signing(env: &Env) -> PathBuf {
+    let marker = env.root.join("signed.log");
+    let gpg = env.root.join("fake-gpg");
+    fs::write(
+        &gpg,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\necho signed >> {}\n\
+             echo '[GNUPG:] SIG_CREATED D 1 8 00 1700000000 FAKEFPR' >&2\n\
+             printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nfake\\n-----END PGP SIGNATURE-----\\n'\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&gpg, fs::Permissions::from_mode(0o755)).unwrap();
+    git(&env.repo, &["config", "gpg.format", "openpgp"]);
+    git(&env.repo, &["config", "gpg.program", gpg.to_str().unwrap()]);
+    git(&env.repo, &["config", "user.signingkey", "FAKEKEY"]);
+    git(&env.repo, &["config", "commit.gpgsign", "true"]);
+    marker
+}
+
+fn stack_refs(env: &Env) -> String {
+    git(&env.repo, &["for-each-ref", "refs/heads/sr/stack"])
+}
+
+fn write_commit(wt: &Path, file: &str, text: &str, message: &str) {
+    fs::write(wt.join(file), text).unwrap();
+    git(wt, &["add", file]);
+    git(wt, &["commit", "-q", "-m", message]);
+}
+
+fn merge_head_in(wt: &Path) -> Option<String> {
+    let path = git(wt, &["rev-parse", "--git-path", "MERGE_HEAD"]);
+    let path = if Path::new(&path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        wt.join(path)
+    };
+    fs::read_to_string(path).ok().map(|t| t.trim().to_owned())
+}
+
+/// T-2 is joined (assembly 1) and T-4 is finished with a change to `shared.rs` that conflicts
+/// with T-2's. Returns T-4's builder dispatch; T-5 is untouched.
+fn conflicting_pair(env: &Env, p: &mut Pipe) -> String {
+    let b2 = start_with(env, "T-2", &[]);
+    let b4 = start_with(env, "T-4", &[]);
+    write_commit(&wt_of(env, 2), "shared.rs", "two\n", "two shared");
+    write_commit(&wt_of(env, 4), "shared.rs", "four\n", "four shared");
+    built_and_checked_started(env, p, "T-2", &b2, &[1]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    built_and_checked_started(env, p, "T-4", &b4, &[2]);
+    b4
+}
+
+#[test]
+fn design_stack_conflict_changes_no_stack_branch() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    conflicting_pair(&env, &mut p);
+    let refs = stack_refs(&env);
+    let top = latest_layers(&env, 1)[0].1.clone();
+    let workers = starts(&env).len();
+    let out = env.sr(&["stack", "assemble", "design-t1"]);
+    assert!(
+        out.contains("T-4 left out") && out.contains("shared.rs"),
+        "{out}"
+    );
+    assert!(out.contains("T-4 was sent back"), "{out}");
+    assert_eq!(stack_refs(&env), refs, "no stack branch moved");
+    assert_eq!(assembly_count(&env, 1), 1);
+    assert_eq!(starts(&env).len(), workers + 1, "T-4's builder started");
+    let w4 = wt_of(&env, 4);
+    assert_eq!(merge_head_in(&w4).as_deref(), Some(top.as_str()));
+    let status = git(&w4, &["status", "--porcelain"]);
+    assert!(status.contains("shared.rs"), "{status}");
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(spec.contains("started a merge of"), "{spec}");
+    assert!(
+        spec.contains("shared.rs"),
+        "the conflict report is in it: {spec}"
+    );
+}
+
+#[test]
+fn design_stack_conflict_returns_the_later_task_with_the_work_merged_in() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    conflicting_pair(&env, &mut p);
+    let top = latest_layers(&env, 1)[0].1.clone();
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let rows = bases_of(&env, 4);
+    assert_eq!(
+        rows.last().unwrap(),
+        &(top.clone(), Some(1), "merged".to_owned())
+    );
+    let builder = last_dispatch(&env);
+    let w4 = wt_of(&env, 4);
+    p.wt = w4.clone();
+    p.live(&builder, "term_fix4");
+    fs::write(w4.join("shared.rs"), "two and four\n").unwrap();
+    git(&w4, &["add", "shared.rs"]);
+    git(&w4, &["commit", "-q", "--no-edit"]);
+    let parents = git(&w4, &["rev-list", "--parents", "-n1", "HEAD"]);
+    assert!(
+        parents.contains(&top),
+        "the merge holds the assembly: {parents}"
+    );
+    p.done(&builder, "succeeded", true);
+    let out = env.sr(&["task", "advance", "T-4"]);
+    assert!(out.contains("full review: work merged in"), "{out}");
+}
+
+#[test]
+fn design_stack_conflict_reruns_review_gate_and_check() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    conflicting_pair(&env, &mut p);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    assert_ne!(stage_of(&env, "T-4"), "awaiting_assembly");
+    let builder = last_dispatch(&env);
+    let w4 = wt_of(&env, 4);
+    p.wt = w4.clone();
+    p.live(&builder, "term_fix4");
+    fs::write(w4.join("shared.rs"), "two and four\n").unwrap();
+    git(&w4, &["add", "shared.rs"]);
+    git(&w4, &["commit", "-q", "--no-edit"]);
+    p.done(&builder, "succeeded", true);
+    let r = advance_task(&env, &mut p, "T-4", "term_r4b");
+    ok(&p.submit("review", &r, CLEAN));
+    p.done(&r, "succeeded", false);
+    assert_ne!(stage_of(&env, "T-4"), "awaiting_assembly");
+    let v = advance_task(&env, &mut p, "T-4", "term_v4b");
+    ok(&p.submit("validate", &v, PASS));
+    p.done(&v, "succeeded", false);
+    assert_ne!(
+        stage_of(&env, "T-4"),
+        "awaiting_assembly",
+        "the check still runs"
+    );
+    run_check(&env, &mut p, "T-4", &[met_row(2, "T-4.rs")]);
+    assert_eq!(stage_of(&env, "T-4"), "awaiting_assembly");
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let layers = latest_layers(&env, 1);
+    assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [2, 4]);
+    let blob = git(&env.repo, &["show", &format!("{}:shared.rs", layers[1].1)]);
+    assert_eq!(blob, "two and four");
+}
+
+#[test]
+fn design_stack_conflict_lets_other_finished_tasks_join() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    conflicting_pair(&env, &mut p);
+    built_and_checked(&env, &mut p, "T-5", &[3]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let layers = latest_layers(&env, 1);
+    assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [2, 5]);
+    assert!(merge_head_in(&wt_of(&env, 4)).is_some());
+    assert_eq!(members_of(&env, "design-t1"), ["T-2", "T-5", "T-4"]);
+}
+
+#[test]
+fn design_stack_conflict_of_a_joined_task_keeps_the_last_assembly() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    built_and_checked(&env, &mut p, "T-4", &[2]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let before = latest_layers(&env, 1);
+    let refs = stack_refs(&env);
+    // T-2 changes T-4.rs, which T-4's layer adds: the new T-2 layer cannot carry it.
+    write_commit(&wt_of(&env, 2), "T-4.rs", "from two\n", "two takes T-4.rs");
+    repass(&env, &mut p, "T-2", "2b");
+    let out = env.sr(&["stack", "assemble", "design-t1"]);
+    assert!(out.contains("T-4 was sent back"), "{out}");
+    assert_eq!(latest_layers(&env, 1), before);
+    assert_eq!(assembly_count(&env, 1), 1, "no assembly was made");
+    assert_eq!(stack_refs(&env), refs);
+    let merged = merge_head_in(&wt_of(&env, 4)).expect("a merge is open in T-4");
+    let rows = bases_of(&env, 4);
+    assert_eq!(
+        rows.last().unwrap(),
+        &(merged.clone(), None, "merged".to_owned())
+    );
+    assert!(
+        git_try(&env.repo, &["cat-file", "-e", &merged]),
+        "the new layer below it is kept"
+    );
+    assert_ne!(merged, before[0].1);
+}
+
+#[test]
+fn design_stack_conflict_resumes_after_an_interruption() {
+    for merge_open in [false, true] {
+        let env = setup(true);
+        let mut p = design_stack_of_three(&env);
+        conflicting_pair(&env, &mut p);
+        let top = latest_layers(&env, 1)[0].1.clone();
+        // A run that stopped after it recorded the merge: the row, and maybe the open merge.
+        db(&env)
+            .execute(
+                "INSERT INTO stack_base(stack_id, task_id, commit_sha, assembly, how)
+                 VALUES (1, 4, ?1, 1, 'merged')",
+                [&top],
+            )
+            .unwrap();
+        let w4 = wt_of(&env, 4);
+        if merge_open {
+            let base = git(&w4, &["merge-base", "HEAD", &top]);
+            assert!(!git_try(
+                &w4,
+                &["merge-recursive", &base, "--", "HEAD", &top]
+            ));
+            let head = git(&w4, &["rev-parse", "--git-path", "MERGE_HEAD"]);
+            fs::write(w4.join(head), format!("{top}\n")).unwrap();
+        }
+        let workers = starts(&env).len();
+        let out = env.sr(&["stack", "assemble", "design-t1"]);
+        assert_eq!(starts(&env).len(), workers + 1, "{out}");
+        assert_eq!(merge_head_in(&w4).as_deref(), Some(top.as_str()));
+        let merged_rows = bases_of(&env, 4).iter().filter(|r| r.2 == "merged").count();
+        assert_eq!(merged_rows, 1, "no second row for the same commit");
+        assert_eq!(assembly_count(&env, 1), 1);
+    }
+}
+
+/// `sr task advance` on the stack task `carrier`: assembles, asks for the gate plan once, then
+/// runs the gate, whose validator reports `report`.
+fn run_design_gate(env: &Env, p: &mut Pipe, carrier: &str, tag: &str, report: &str) {
+    let before = starts(env).len();
+    env.sr(&["task", "advance", carrier]);
+    if stage_of(env, carrier) == "gate_approval" {
+        approve_gate(env, carrier);
+        env.sr(&["task", "advance", carrier]);
+    }
+    assert_eq!(starts(env).len(), before + 1, "the gate did not start");
+    let v = last_dispatch(env);
+    p.wt = wt_named(env, carrier);
+    p.live(&v, &format!("term_g{tag}"));
+    ok(&p.submit("validate", &v, report));
+    p.done(&v, "succeeded", false);
+}
+
+#[test]
+fn design_stack_gate_starts_from_one_advance() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    assert_eq!(stage_of(&env, "T-3"), "assembling");
+    assert_eq!(status_of(&env, "T-3"), "review");
+    let out = env.sr(&["task", "advance", "T-3"]);
+    assert!(
+        out.contains("assembled stack design-t1: assembly 1"),
+        "{out}"
+    );
+    assert_eq!(stage_of(&env, "T-3"), "gate_approval");
+    approve_gate(&env, "T-3");
+
+    // Once the plan is approved, one advance assembles and starts the gate.
+    let before = starts(&env).len();
+    run_design_gate(&env, &mut p, "T-3", "1", PASS_ONE);
+    assert_eq!(starts(&env).len(), before + 1);
+    assert_eq!(stage_of(&env, "T-3"), "ready");
+    built_and_checked(&env, &mut p, "T-4", &[2]);
+    assert_eq!(stage_of(&env, "T-3"), "assembling");
+    let before = starts(&env).len();
+    let out = env.sr(&["task", "advance", "T-3"]);
+    assert!(out.contains("assembly 2"), "{out}");
+    assert_eq!(starts(&env).len(), before + 1, "{out}");
+    assert_eq!(stage_of(&env, "T-3"), "gating");
+    assert_eq!(assembly_count(&env, 1), 2);
+}
+
+#[test]
+fn design_stack_gate_plan_is_approved_once() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    run_design_gate(&env, &mut p, "T-3", "1", PASS_ONE);
+    built_and_checked(&env, &mut p, "T-4", &[2]);
+    env.sr(&["task", "advance", "T-3"]);
+    assert_ne!(stage_of(&env, "T-3"), "gate_approval");
+    assert_eq!(
+        plan_head(&env, "T-3").0,
+        1,
+        "the gate plan has one revision"
+    );
+}
+
+#[test]
+fn design_stack_gate_failed_ignores_new_tasks_until_fixed() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    built_and_checked(&env, &mut p, "T-4", &[2]);
+    run_design_gate(&env, &mut p, "T-3", "1", FAIL_ONE);
+    assert_eq!(stage_of(&env, "T-3"), "gate_failed");
+    built_and_checked(&env, &mut p, "T-5", &[3]);
+    assert_eq!(
+        stage_of(&env, "T-3"),
+        "gate_failed",
+        "a new task does not reopen it"
+    );
+    let err = env.sr_err(&["task", "advance", "T-3"]);
+    assert!(
+        err.contains("failed the gate") && err.contains("step 1"),
+        "{err}"
+    );
+    assert_eq!(assembly_count(&env, 1), 1);
+
+    // A fix to a joined task changes that: the next advance assembles, new tasks too.
+    let note = env.root.join("note.md");
+    fs::write(&note, "fix the gate\n").unwrap();
+    env.sr(&[
+        "stack",
+        "send-back",
+        "design-t1",
+        "T-4",
+        "--file",
+        note.to_str().unwrap(),
+    ]);
+    let b = last_dispatch(&env);
+    p.wt = wt_of(&env, 4);
+    p.live(&b, "term_fix");
+    p.commit("fix.rs");
+    p.done(&b, "succeeded", true);
+    rereview(&env, &mut p, "T-4", "4b", &[2]);
+    assert_eq!(stage_of(&env, "T-3"), "assembling");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    let layers = latest_layers(&env, 1);
+    assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [2, 4, 5]);
+    assert_eq!(stage_of(&env, "T-3"), "ready");
+}
+
+/// Fixes T-4 after a failed gate: its builder commits `fix.rs` and it passes its checks again.
+fn fix_task(env: &Env, p: &mut Pipe, task: &str, tag: &str) {
+    let note = env.root.join("note.md");
+    fs::write(&note, "fix the gate\n").unwrap();
+    env.sr(&[
+        "stack",
+        "send-back",
+        "design-t1",
+        task,
+        "--file",
+        note.to_str().unwrap(),
+    ]);
+    let b = last_dispatch(env);
+    p.wt = wt_named(env, task);
+    p.live(&b, &format!("term_fix{tag}"));
+    p.commit(&format!("fix-{tag}.rs"));
+    p.done(&b, "succeeded", true);
+    rereview(env, p, task, tag, &[item_of(task)]);
+}
+
+#[test]
+fn design_stack_gate_advance_assembles_a_finished_fix() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    built_and_checked(&env, &mut p, "T-4", &[2]);
+    run_design_gate(&env, &mut p, "T-3", "1", FAIL_ONE);
+    let before = latest_layers(&env, 1);
+    fix_task(&env, &mut p, "T-4", "4b");
+    assert_eq!(stage_of(&env, "T-3"), "assembling");
+    assert_eq!(status_of(&env, "T-3"), "review");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    let after = latest_layers(&env, 1);
+    assert_eq!(after[0], before[0], "the layer below is untouched");
+    assert_ne!(after[1], before[1]);
+    assert!(git_try(
+        &env.repo,
+        &["cat-file", "-e", &format!("{}:fix-4b.rs", after[1].1)]
+    ));
+    assert_eq!(stage_of(&env, "T-3"), "ready");
+}
+
+/// T-2 and T-4 are joined and the gate passed; T-2 then takes `T-4.rs`, which T-4's layer adds,
+/// so the new T-2 layer cannot carry T-4. Returns after `advance` sent T-4 back.
+fn joined_conflict(env: &Env, p: &mut Pipe) {
+    built_and_checked(env, p, "T-2", &[1]);
+    built_and_checked(env, p, "T-4", &[2]);
+    run_design_gate(env, p, "T-3", "1", PASS_ONE);
+    assert_eq!(stage_of(env, "T-3"), "ready");
+    write_commit(&wt_of(env, 2), "T-4.rs", "from two\n", "two takes T-4.rs");
+    repass(env, p, "T-2", "2b");
+    assert_eq!(stage_of(env, "T-3"), "assembling");
+    env.sr(&["task", "advance", "T-3"]);
+}
+
+#[test]
+fn design_stack_gate_passed_waits_for_a_joined_conflict() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    joined_conflict(&env, &mut p);
+    assert_eq!(stage_of(&env, "T-3"), "ready");
+    assert_eq!(status_of(&env, "T-3"), "waiting");
+    let out = env.sr(&["task", "advance", "T-3"]);
+    assert!(out.contains("T-4") && out.contains("not complete"), "{out}");
+    assert_eq!(assembly_count(&env, 1), 1, "nothing was assembled");
+}
+
+#[test]
+fn design_stack_gate_cancel_ends_a_joined_conflict() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    joined_conflict(&env, &mut p);
+    built_and_checked(&env, &mut p, "T-5", &[3]);
+    env.sr(&["task", "cancel", "T-4", "--keep-worktree"]);
+    assert_eq!(stage_of(&env, "T-3"), "assembling");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    let layers = latest_layers(&env, 1);
+    assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [2, 5]);
+    assert!(git_try(
+        &env.repo,
+        &["cat-file", "-e", &format!("{}:T-4.rs", layers[0].1)]
+    ));
+    assert_eq!(stage_of(&env, "T-3"), "ready");
+}
+
+#[test]
+fn design_stack_gate_waits_when_every_joined_task_is_canceled() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    env.sr(&["task", "advance", "T-3"]);
+    env.sr(&["task", "cancel", "T-2"]);
+    assert_eq!(stage_of(&env, "T-3"), "assembling");
+    assert_eq!(status_of(&env, "T-3"), "waiting");
+    let err = env.sr_err(&["task", "advance", "T-3"]);
+    assert!(err.contains("T-4 is not finished"), "{err}");
+    env.sr(&["task", "cancel", "T-4"]);
+    env.sr(&["task", "cancel", "T-5"]);
+    let err = env.sr_err(&["task", "advance", "T-3"]);
+    assert!(
+        err.contains("add a task") && err.contains("cancel the stack task"),
+        "{err}"
+    );
+    assert_eq!(assembly_count(&env, 1), 1);
+}
+
+#[test]
+fn design_stack_gate_counts_failures_since_the_last_pass() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    let failed = |env: &Env| {
+        let shown = env.sr(&["task", "show", "T-3"]);
+        shown
+            .lines()
+            .find(|l| l.contains("failed rounds"))
+            .unwrap()
+            .to_owned()
+    };
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    run_design_gate(&env, &mut p, "T-3", "1", FAIL_ONE);
+    assert!(
+        failed(&env).contains("failed rounds 1/"),
+        "{}",
+        failed(&env)
+    );
+    fix_task(&env, &mut p, "T-2", "2b");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    built_and_checked(&env, &mut p, "T-4", &[2]);
+    run_design_gate(&env, &mut p, "T-3", "3", FAIL_ONE);
+    let line = failed(&env);
+    assert!(
+        line.contains("failed rounds 1/"),
+        "a passed gate cleared the count: {line}"
+    );
+}
+
+#[test]
+fn design_stack_gate_check_waits_for_every_task() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    run_design_gate(&env, &mut p, "T-3", "1", PASS_ONE);
+    let err = env.sr_err(&["design", "check", "T-1"]);
+    assert!(
+        err.contains("T-4 has not joined stack design-t1 at its current passed commit"),
+        "{err}"
+    );
+}
+
+#[test]
+fn design_stack_gate_advance_is_refused_from_a_worker() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    let out = env.sr_in(&wt_of(&env, 2), &["task", "advance", "T-3"], &[]);
+    assert!(!out.status.success());
+    assert_eq!(assembly_count(&env, 1), 0, "nothing was assembled");
+
+    // A repo without a gate writes nothing either.
+    let env = setup(true);
+    design_with_tasks(&env, &["1", "2"]);
+    let mut p = Pipe::new(&env, "T-2");
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    let err = env.sr_err(&["task", "advance", "T-3"]);
+    assert!(err.contains("gate"), "{err}");
+    assert_eq!(assembly_count(&env, 1), 0);
+}
+
+fn trunk_of(env: &Env, assembly: i64) -> String {
+    db(env)
+        .query_row(
+            "SELECT trunk_sha FROM stack_assembly WHERE stack_id = 1 AND n = ?1",
+            [assembly],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// A commit on the trunk, in the main checkout.
+fn trunk_moves(env: &Env, file: &str) -> String {
+    write_commit(&env.repo, file, "trunk\n", "the trunk moves");
+    git(&env.repo, &["push", "-q", "origin", "main"]);
+    git(&env.repo, &["rev-parse", "main"])
+}
+
+#[test]
+fn design_stack_assembly_keeps_its_trunk_until_asked() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    env.sr(&["task", "advance", "T-3"]);
+    let first = trunk_of(&env, 1);
+    let moved = trunk_moves(&env, "trunk.txt");
+    assert_ne!(first, moved);
+    built_and_checked(&env, &mut p, "T-4", &[2]);
+    env.sr(&["task", "advance", "T-3"]);
+    assert_eq!(
+        trunk_of(&env, 2),
+        first,
+        "advance keeps the last assembly's trunk"
+    );
+    assert!(!git_try(
+        &env.repo,
+        &[
+            "cat-file",
+            "-e",
+            &format!("{}:trunk.txt", latest_layers(&env, 1)[1].1)
+        ]
+    ));
+    env.sr(&["stack", "assemble", "design-t1"]);
+    assert_eq!(
+        trunk_of(&env, 3),
+        moved,
+        "assemble takes the trunk as it is now"
+    );
+    assert!(git_try(
+        &env.repo,
+        &[
+            "cat-file",
+            "-e",
+            &format!("{}:trunk.txt", latest_layers(&env, 1)[1].1)
+        ]
+    ));
+}
+
+#[test]
+fn design_stack_assembly_leaves_out_newer_trunk_work() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    env.sr(&["task", "advance", "T-3"]);
+    let b4 = start_with(&env, "T-4", &[]);
+    trunk_moves(&env, "trunk.txt");
+    // T-4 merged the new trunk, so its layer would carry trunk commits the assembly lacks.
+    git(&wt_of(&env, 4), &["merge", "-q", "--no-edit", "main"]);
+    built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+    let out = env.sr(&["task", "advance", "T-3"]);
+    assert!(out.contains("newer than the assembly's trunk"), "{out}");
+    assert_eq!(assembly_count(&env, 1), 1);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let layers = latest_layers(&env, 1);
+    assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [2, 4]);
+    let top = &layers[1].1;
+    assert!(
+        git_try(&env.repo, &["cat-file", "-e", &format!("{top}:trunk.txt")]),
+        "after `sr stack assemble` the new trunk is in the layers"
+    );
+}
+
+#[test]
+fn old_stack_open_at_the_upgrade_finishes_the_old_way() {
+    let env = setup(true);
+    design_with_old_stack(&env, &["1", "2,3"], "s");
+    give_gate(&env);
+    let mut p = Pipe::new(&env, "T-2");
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    let err = env.sr_err(&["stack", "assemble", "s"]);
+    assert!(
+        err.contains("T-4") && err.contains("has not started"),
+        "{err}"
+    );
+    assert_eq!(stage_of(&env, "T-3"), "assembling");
+    built_and_checked(&env, &mut p, "T-4", &[2, 3]);
+    assemble_and_gate(&env, &mut p, "T-3");
+    assert_eq!(stage_of(&env, "T-3"), "ready");
+    let kind: String = db(&env)
+        .query_row("SELECT kind FROM stack WHERE name = 's'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kind, "before");
+    let out = env.sr(&["task", "advance", "T-3"]);
+    assert!(out.contains("ready to push"), "{out}");
+}
+
+#[test]
+fn old_stack_and_by_hand_gate_limits_count_their_whole_life() {
+    for kind in ["before", "by_hand"] {
+        let env = setup(true);
+        design_with_old_stack(&env, &["1", "2,3"], "s");
+        db(&env)
+            .execute("UPDATE stack SET kind = ?1", [kind])
+            .unwrap();
+        give_gate(&env);
+        let mut p = Pipe::new(&env, "T-2");
+        built_and_checked(&env, &mut p, "T-2", &[1]);
+        built_and_checked(&env, &mut p, "T-4", &[2, 3]);
+        let gate = |env: &Env, p: &mut Pipe, tag: &str, report: &str| {
+            env.sr(&["stack", "assemble", "s"]);
+            p.wt = wt_named(env, "T-3");
+            if stage_of(env, "T-3") == "gate_approval" {
+                approve_gate(env, "T-3");
+            }
+            let v = advance_task(env, p, "T-3", &format!("term_v{tag}"));
+            ok(&p.submit("validate", &v, report));
+            p.done(&v, "succeeded", false);
+        };
+        let failed = |env: &Env| {
+            let shown = env.sr(&["task", "show", "T-3"]);
+            shown
+                .lines()
+                .find(|l| l.contains("failed rounds"))
+                .unwrap()
+                .to_owned()
+        };
+        gate(&env, &mut p, "1", FAIL_ONE);
+        assert!(
+            failed(&env).contains("failed rounds 1/"),
+            "{kind}: {}",
+            failed(&env)
+        );
+        fix_task_in(&env, &mut p, "s", "T-4", "4b", &[2, 3]);
+        gate(&env, &mut p, "2", PASS_ONE);
+        assert_eq!(stage_of(&env, "T-3"), "ready");
+        fix_task_in(&env, &mut p, "s", "T-2", "2b", &[1]);
+        gate(&env, &mut p, "3", FAIL_ONE);
+        let line = failed(&env);
+        assert!(
+            line.contains("failed rounds 2/"),
+            "{kind}: the whole life counts: {line}"
+        );
+    }
+}
+
+/// [`fix_task`] for the stack `stack`.
+fn fix_task_in(env: &Env, p: &mut Pipe, stack: &str, task: &str, tag: &str, items: &[i64]) {
+    let note = env.root.join("note.md");
+    fs::write(&note, "fix the gate\n").unwrap();
+    env.sr(&[
+        "stack",
+        "send-back",
+        stack,
+        task,
+        "--file",
+        note.to_str().unwrap(),
+    ]);
+    let b = last_dispatch(env);
+    p.wt = wt_named(env, task);
+    p.live(&b, &format!("term_fix{tag}"));
+    p.commit(&format!("fix-{tag}.rs"));
+    p.done(&b, "succeeded", true);
+    rereview(env, p, task, tag, items);
+}
+
+#[test]
+fn old_stack_check_waits_for_its_own_gate() {
+    let env = setup(true);
+    design_with_old_stack(&env, &["1", "2,3"], "s");
+    give_gate(&env);
+    let mut p = Pipe::new(&env, "T-2");
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    built_and_checked(&env, &mut p, "T-4", &[2, 3]);
+    let err = env.sr_err(&["design", "check", "T-1"]);
+    assert!(
+        err.contains("T-2 is in stack s, which has not passed its gate"),
+        "{err}"
+    );
+    assemble_and_gate(&env, &mut p, "T-3");
+    let (_check, _d) = start_design_check(&env, &mut p);
+}
+
+#[test]
+fn design_stack_gate_push_refuses_unjoined_tasks_and_a_single_layer() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    run_design_gate(&env, &mut p, "T-3", "1", PASS_ONE);
+    assert_eq!(stage_of(&env, "T-3"), "ready");
+    let err = env.sr_err(&["stack", "show", "design-t1", "--push-plan"]);
+    assert!(
+        err.contains("is not complete") && err.contains("T-4 is not finished"),
+        "{err}"
+    );
+    let err = env.sr_err(&["stack", "push", "design-t1", "--sha", "0123456789ab"]);
+    assert!(err.contains("is not complete"), "{err}");
+    let out = env.sr(&["task", "advance", "T-3"]);
+    assert!(out.contains("it is not complete"), "{out}");
+
+    // Every other task canceled: one layer is not a stack.
+    env.sr(&["task", "cancel", "T-4"]);
+    env.sr(&["task", "cancel", "T-5"]);
+    let err = env.sr_err(&["stack", "show", "design-t1", "--push-plan"]);
+    assert!(
+        err.contains("one layer") && err.contains("sr task cancel T-3"),
+        "{err}"
+    );
+    let err = env.sr_err(&["stack", "push", "design-t1", "--sha", "0123456789ab"]);
+    assert!(
+        err.contains("one layer") && err.contains("sr task cancel T-3"),
+        "{err}"
+    );
+    let out = env.sr(&["task", "advance", "T-3"]);
+    assert!(
+        out.contains("one layer") && out.contains("sr task cancel T-3"),
+        "{out}"
+    );
+}
+
+#[test]
+fn design_stack_show_and_list_name_the_design_and_each_join() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    env.sr(&["task", "advance", "T-3"]);
+    built_and_checked(&env, &mut p, "T-4", &[2]);
+    assert_eq!(stage_of(&env, "T-4"), "awaiting_assembly");
+    let shown: Value =
+        serde_json::from_str(&env.sr(&["stack", "show", "design-t1", "--json"])).unwrap();
+    assert_eq!(shown["kind"], "design");
+    assert_eq!(shown["design"], "T-1");
+    let joins: Vec<&str> = shown["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["join"].as_str().unwrap())
+        .collect();
+    assert_eq!(joins, ["joined", "ready_to_join", "not_finished"]);
+    let text = env.sr(&["stack", "show", "design-t1"]);
+    assert!(text.contains("design stack of T-1"), "{text}");
+    assert!(
+        text.contains("ready_to_join") && text.contains("not_finished"),
+        "{text}"
+    );
+    let listed: Value = serde_json::from_str(&env.sr(&["stack", "list", "--json"])).unwrap();
+    assert_eq!(listed[0]["design"], "T-1");
+    assert_eq!(listed[0]["kind"], "design");
+    let text = env.sr(&["stack", "list"]);
+    assert!(text.contains("DESIGN") && text.contains("T-1"), "{text}");
+}
+
+fn layer_tasks(env: &Env) -> Vec<i64> {
+    latest_layers(env, 1).iter().map(|l| l.0).collect()
+}
+
+#[test]
+fn design_stack_gate_starts_while_a_task_waits_for_its_predecessor() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    let b2 = start_with(&env, "T-2", &[]);
+    commit_in(&wt_of(&env, 2), "base.rs");
+    let b4 = start_with(&env, "T-4", &["--after", "T-2"]);
+    built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+    built_and_checked(&env, &mut p, "T-5", &[3]);
+    // T-4 waits for T-2, which has not finished; T-5 and the gate go on without it.
+    env.sr(&["task", "advance", "T-3"]);
+    approve_gate(&env, "T-3");
+    run_design_gate(&env, &mut p, "T-3", "1", PASS_ONE);
+    assert_eq!(layer_tasks(&env), [5]);
+    built_and_checked_started(&env, &mut p, "T-2", &b2, &[1]);
+    env.sr(&["task", "advance", "T-3"]);
+    assert_eq!(layer_tasks(&env), [5, 2, 4]);
+}
+
+#[test]
+fn design_stack_gate_starts_while_a_finished_task_has_a_dirty_worktree() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-4", &[2]);
+    fs::write(wt_of(&env, 4).join("scratch.txt"), "x\n").unwrap();
+    built_and_checked(&env, &mut p, "T-5", &[3]);
+    env.sr(&["task", "advance", "T-3"]);
+    approve_gate(&env, "T-3");
+    run_design_gate(&env, &mut p, "T-3", "1", PASS_ONE);
+    assert_eq!(layer_tasks(&env), [5]);
+    fs::remove_file(wt_of(&env, 4).join("scratch.txt")).unwrap();
+    env.sr(&["task", "advance", "T-3"]);
+    assert_eq!(layer_tasks(&env), [5, 4]);
+}
+
+#[test]
+fn design_stack_gate_keeps_a_joined_conflict_open_when_another_task_joins() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    joined_conflict(&env, &mut p);
+    built_and_checked(&env, &mut p, "T-5", &[3]);
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    assert_eq!(layer_tasks(&env), [2, 4, 5]);
+    assert_eq!(stage_of(&env, "T-3"), "ready");
+    assert_eq!(status_of(&env, "T-3"), "waiting");
+}
+
+#[test]
+fn design_stack_gate_status_waits_while_a_failed_gate_task_is_fixed() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    built_and_checked(&env, &mut p, "T-4", &[2]);
+    run_design_gate(&env, &mut p, "T-3", "1", FAIL_ONE);
+    let note = env.root.join("note.md");
+    fs::write(&note, "fix the gate\n").unwrap();
+    env.sr(&[
+        "stack",
+        "send-back",
+        "design-t1",
+        "T-4",
+        "--file",
+        note.to_str().unwrap(),
+    ]);
+    built_and_checked(&env, &mut p, "T-5", &[3]);
+    assert_eq!(stage_of(&env, "T-3"), "assembling");
+    assert_eq!(status_of(&env, "T-3"), "waiting");
+    let err = env.sr_err(&["task", "advance", "T-3"]);
+    assert!(err.contains("T-4 is being fixed"), "{err}");
+    assert_eq!(assembly_count(&env, 1), 1);
+}
+
+#[test]
+fn design_stack_assembly_waits_for_the_commits_its_after_task_has_not_joined() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    let b2 = start_with(&env, "T-2", &[]);
+    let w2 = wt_of(&env, 2);
+    write_commit(&w2, "c1.rs", "one\n", "c1");
+    built_and_checked_started(&env, &mut p, "T-2", &b2, &[1]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    assert_eq!(layer_tasks(&env), [2]);
+    // T-4 starts after T-2's second commit, which T-2's layer lacks, and T-2 moves on again.
+    write_commit(&w2, "c2.rs", "two\n", "c2");
+    let b4 = start_with(&env, "T-4", &["--after", "T-2"]);
+    write_commit(&w2, "c3.rs", "three\n", "c3");
+    built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+    let out = env.sr(&["stack", "assemble", "design-t1"]);
+    assert!(out.contains("T-4 waits for T-2"), "{out}");
+    assert_eq!(layer_tasks(&env), [2]);
+    let layer = &latest_layers(&env, 1)[0].1;
+    assert!(!git_try(
+        &env.repo,
+        &["cat-file", "-e", &format!("{layer}:c2.rs")]
+    ));
+}
+
+#[test]
+fn design_stack_assembly_leaves_out_newer_trunk_work_when_it_falls_back() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    built_and_checked(&env, &mut p, "T-4", &[2]);
+    env.sr(&["task", "advance", "T-3"]);
+    let b5 = start_with(&env, "T-5", &[]);
+    trunk_moves(&env, "trunk.txt");
+    git(&wt_of(&env, 5), &["merge", "-q", "--no-edit", "main"]);
+    built_and_checked_started(&env, &mut p, "T-5", &b5, &[3]);
+    // T-2 takes a file T-4's layer adds, so the fetching assembly falls back to the old trunk.
+    write_commit(&wt_of(&env, 2), "T-4.rs", "from two\n", "two takes T-4.rs");
+    repass(&env, &mut p, "T-2", "2b");
+    env.sr(&["stack", "assemble", "design-t1"]);
+    assert_eq!(layer_tasks(&env), [2, 4]);
+    for l in latest_layers(&env, 1) {
+        assert!(
+            !git_try(
+                &env.repo,
+                &["cat-file", "-e", &format!("{}:trunk.txt", l.1)]
+            ),
+            "no layer holds trunk work"
+        );
+    }
+}
+
+#[test]
+fn design_stack_assembly_does_not_wait_for_a_canceled_task_it_started_after() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    start_with(&env, "T-2", &[]);
+    let b4 = start_with(&env, "T-4", &["--after", "T-2"]);
+    env.sr(&["task", "cancel", "T-2", "--keep-worktree"]);
+    built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    assert_eq!(layer_tasks(&env), [4]);
+}
+
+#[test]
+fn old_stack_work_holds_the_new_design_check_until_it_lands() {
+    let env = setup(true);
+    design_with_old_stack(&env, &["1", "2"], "s");
+    give_gate(&env);
+    let mut p = Pipe::new(&env, "T-2");
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    built_and_checked(&env, &mut p, "T-4", &[2]);
+    assemble_and_gate(&env, &mut p, "T-3");
+    // The old stack is pushed, so the design's next task opens a new stack.
+    db(&env)
+        .execute(
+            "INSERT INTO stack_push(stack_id, assembly, plan_sha256, approved_by, branches_pushed_at)
+             VALUES (1, 1, 'x', 'user', '2026-12-21T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+    let new = build_on(&env, "T-1", "3");
+    assert_eq!(new, "T-5");
+    built_and_checked(&env, &mut p, "T-5", &[3]);
+    env.sr(&["task", "advance", "T-6"]);
+    approve_gate(&env, "T-6");
+    run_design_gate(&env, &mut p, "T-6", "n", PASS_ONE);
+    // While the old stack's work is not on the trunk, the new stack's check waits.
+    let err = env.sr_err(&["design", "check", "T-1"]);
+    assert!(err.contains("T-5 is in a second stack, design-t1"), "{err}");
+
+    // The old stack's work lands; the new stack was assembled on a trunk without it.
+    db(&env)
+        .execute("DELETE FROM stack_member WHERE stack_id = 1", [])
+        .unwrap();
+    land(&env, "T-2");
+    land(&env, "T-4");
+    let err = env.sr_err(&["design", "check", "T-1"]);
+    assert!(
+        err.contains("landed after stack design-t1 was assembled"),
+        "{err}"
+    );
+
+    // Assembling on the trunk that holds it, and passing the gate again, makes the check due.
+    env.sr(&["stack", "assemble", "design-t1"]);
+    run_design_gate(&env, &mut p, "T-6", "m", PASS_ONE);
+    start_design_check(&env, &mut p);
+}
+
+#[test]
+fn design_stack_assembly_keeps_a_removal_of_trunk_work_the_task_merged() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    let b2 = start_with(&env, "T-2", &[]);
+    let b4 = start_with(&env, "T-4", &[]);
+    trunk_moves(&env, "trunk.txt");
+    // T-2 and T-4 both merge the newer trunk, which adds trunk.txt.
+    let (w2, w4) = (wt_of(&env, 2), wt_of(&env, 4));
+    git(&w2, &["merge", "-q", "--no-edit", "main"]);
+    git(&w4, &["merge", "-q", "--no-edit", "main"]);
+    built_and_checked_started(&env, &mut p, "T-2", &b2, &[1]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    // T-2's fix removes it; T-4, finished later, must not bring it back.
+    git(&w2, &["rm", "-q", "trunk.txt"]);
+    git(&w2, &["commit", "-q", "-m", "drop trunk.txt"]);
+    repass(&env, &mut p, "T-2", "2b");
+    built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let layers = latest_layers(&env, 1);
+    assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [2, 4]);
+    for l in &layers {
+        assert!(
+            !git_try(
+                &env.repo,
+                &["cat-file", "-e", &format!("{}:trunk.txt", l.1)]
+            ),
+            "T-{} undid the removal",
+            l.0
+        );
+    }
+    assert!(git_try(
+        &env.repo,
+        &["cat-file", "-e", &format!("{}:T-4.rs", layers[1].1)]
+    ));
+}
+
+#[test]
+fn design_stack_assembly_keeps_a_task_removal_of_trunk_work_it_merged() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    let b2 = start_with(&env, "T-2", &[]);
+    trunk_moves(&env, "trunk.txt");
+    let w2 = wt_of(&env, 2);
+    git(&w2, &["merge", "-q", "--no-edit", "main"]);
+    git(&w2, &["rm", "-q", "trunk.txt"]);
+    git(&w2, &["commit", "-q", "-m", "drop trunk.txt"]);
+    built_and_checked_started(&env, &mut p, "T-2", &b2, &[1]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let layer = &latest_layers(&env, 1)[0].1;
+    assert!(
+        !git_try(
+            &env.repo,
+            &["cat-file", "-e", &format!("{layer}:trunk.txt")]
+        ),
+        "the task's removal is in its layer"
+    );
+    assert!(git_try(
+        &env.repo,
+        &["cat-file", "-e", &format!("{layer}:T-2.rs")]
+    ));
+}
+
+fn layer_has(env: &Env, sha: &str, file: &str) -> bool {
+    git_try(&env.repo, &["cat-file", "-e", &format!("{sha}:{file}")])
+}
+
+fn git_rm_commit(wt: &Path, file: &str) {
+    git(wt, &["rm", "-q", file]);
+    git(wt, &["commit", "-q", "-m", &format!("drop {file}")]);
+}
+
+#[test]
+fn design_stack_assembly_keeps_an_after_task_removal_of_trunk_work() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    let b2 = start_with(&env, "T-2", &[]);
+    commit_in(&wt_of(&env, 2), "base.rs");
+    let b4 = start_with(&env, "T-4", &["--after", "T-2"]);
+    trunk_moves(&env, "trunk.txt");
+    let w4 = wt_of(&env, 4);
+    git(&w4, &["merge", "-q", "--no-edit", "main"]);
+    git_rm_commit(&w4, "trunk.txt");
+    built_and_checked_started(&env, &mut p, "T-2", &b2, &[1]);
+    built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let layers = latest_layers(&env, 1);
+    assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [2, 4]);
+    assert!(layer_has(&env, &layers[0].1, "trunk.txt"));
+    assert!(
+        !layer_has(&env, &layers[1].1, "trunk.txt"),
+        "the task's own removal is in its layer"
+    );
+}
+
+#[test]
+fn design_stack_assembly_does_not_undo_a_removal_by_a_task_that_joined_first() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    let b2 = start_with(&env, "T-2", &[]);
+    commit_in(&wt_of(&env, 2), "base.rs");
+    let b4 = start_with(&env, "T-4", &["--after", "T-2"]);
+    let b5 = start_with(&env, "T-5", &[]);
+    trunk_moves(&env, "trunk.txt");
+    let (w4, w5) = (wt_of(&env, 4), wt_of(&env, 5));
+    git(&w4, &["merge", "-q", "--no-edit", "main"]);
+    git(&w5, &["merge", "-q", "--no-edit", "main"]);
+    git_rm_commit(&w5, "trunk.txt");
+    built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+    built_and_checked_started(&env, &mut p, "T-5", &b5, &[3]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    assert_eq!(layer_tasks(&env), [5]);
+    built_and_checked_started(&env, &mut p, "T-2", &b2, &[1]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let layers = latest_layers(&env, 1);
+    assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [5, 2, 4]);
+    for l in &layers {
+        assert!(
+            !layer_has(&env, &l.1, "trunk.txt"),
+            "T-{} brought it back",
+            l.0
+        );
+    }
+}
+
+#[test]
+fn design_stack_assembly_keeps_a_removal_after_a_start_from_an_assembly() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let b4 = start_with(&env, "T-4", &[]);
+    trunk_moves(&env, "trunk.txt");
+    let w4 = wt_of(&env, 4);
+    git(&w4, &["merge", "-q", "--no-edit", "main"]);
+    git_rm_commit(&w4, "trunk.txt");
+    built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let layers = latest_layers(&env, 1);
+    assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [2, 4]);
+    assert!(layer_has(&env, &layers[0].1, "trunk.txt"));
+    assert!(!layer_has(&env, &layers[1].1, "trunk.txt"));
+}
+
+#[test]
+fn design_stack_assembly_keeps_a_removal_of_work_merged_after_a_conflict() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    let b2 = start_with(&env, "T-2", &[]);
+    let (w2, w4) = (wt_of(&env, 2), wt_of(&env, 4));
+    write_commit(&w2, "f.rs", "x\n", "f");
+    let b4 = start_with(&env, "T-4", &["--after", "T-2"]);
+    write_commit(&w2, "f.rs", "y\n", "two changes f");
+    write_commit(&w4, "f.rs", "z\n", "four changes f");
+    built_and_checked_started(&env, &mut p, "T-2", &b2, &[1]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+    // T-4 conflicts with T-2's layer and is sent back with it merged in.
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let builder = last_dispatch(&env);
+    p.wt = w4.clone();
+    p.live(&builder, "term_fix4");
+    fs::write(w4.join("f.rs"), "y and z\n").unwrap();
+    git(&w4, &["add", "f.rs"]);
+    git(&w4, &["commit", "-q", "--no-edit"]);
+    p.done(&builder, "succeeded", true);
+    // T-2 then adds a file in a later fix; T-4 merges it and removes it again.
+    write_commit(&w2, "late.rs", "late\n", "two adds late.rs");
+    repass(&env, &mut p, "T-2", "2b");
+    env.sr(&["task", "advance", "T-3"]);
+    git(&w4, &["merge", "-q", "--no-edit", "-X", "ours", "sr/t-2"]);
+    git_rm_commit(&w4, "late.rs");
+    rereview(&env, &mut p, "T-4", "4b", &[2]);
+    env.sr(&["task", "advance", "T-3"]);
+    let layers = latest_layers(&env, 1);
+    assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [2, 4]);
+    assert!(layer_has(&env, &layers[0].1, "late.rs"));
+    assert!(
+        !layer_has(&env, &layers[1].1, "late.rs"),
+        "T-4's removal is in its layer"
+    );
+}
+
+/// T-2 and T-4 both merge the trunk's new trunk.txt and change shared.rs differently; T-2 joins
+/// and T-4 is sent back. `edit_two` and `edit_four` run before their tasks finish.
+fn trunk_merging_pair(
+    env: &Env,
+    p: &mut Pipe,
+    edit_two: fn(&Path),
+    edit_four: fn(&Path),
+) -> PathBuf {
+    let b2 = start_with(env, "T-2", &[]);
+    let b4 = start_with(env, "T-4", &[]);
+    trunk_moves(env, "trunk.txt");
+    let (w2, w4) = (wt_of(env, 2), wt_of(env, 4));
+    edit_two(&w2);
+    edit_four(&w4);
+    write_commit(&w2, "shared.rs", "two\n", "two shared");
+    write_commit(&w4, "shared.rs", "four\n", "four shared");
+    built_and_checked_started(env, p, "T-2", &b2, &[1]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    built_and_checked_started(env, p, "T-4", &b4, &[2]);
+    let out = env.sr(&["stack", "assemble", "design-t1"]);
+    assert!(out.contains("T-4 was sent back"), "{out}");
+    w4
+}
+
+#[test]
+fn design_stack_conflict_merges_in_a_removal_of_trunk_work() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    let w4 = trunk_merging_pair(
+        &env,
+        &mut p,
+        |w| {
+            git(w, &["merge", "-q", "--no-edit", "main"]);
+            git_rm_commit(w, "trunk.txt");
+        },
+        |w| {
+            git(w, &["merge", "-q", "--no-edit", "main"]);
+        },
+    );
+    let status = git(&w4, &["status", "--porcelain"]);
+    assert!(status.contains("shared.rs"), "{status}");
+    assert!(
+        !status.contains("trunk.txt") || status.contains("D  trunk.txt"),
+        "{status}"
+    );
+    assert!(!w4.join("trunk.txt").exists(), "T-2's removal is merged in");
+}
+
+#[test]
+fn design_stack_conflict_keeps_the_removal_of_the_task_sent_back() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    let w4 = trunk_merging_pair(
+        &env,
+        &mut p,
+        |_| {},
+        |w| {
+            git(w, &["merge", "-q", "--no-edit", "main"]);
+            git_rm_commit(w, "trunk.txt");
+        },
+    );
+    let status = git(&w4, &["status", "--porcelain"]);
+    assert!(status.contains("shared.rs"), "{status}");
+    assert!(!status.contains("trunk.txt"), "{status}");
+    assert!(!w4.join("trunk.txt").exists(), "T-4's own removal stays");
+}
+
+fn blob_of(env: &Env, sha: &str, file: &str) -> String {
+    git(&env.repo, &["show", &format!("{sha}:{file}")])
+}
+
+/// The files that differ between two commits, sorted.
+fn changed_between(env: &Env, a: &str, b: &str) -> Vec<String> {
+    git(&env.repo, &["diff", "--name-only", a, b])
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The builder of a sent-back task finishes the merge `sr` opened, with `resolve` run first,
+/// and the task goes through review, validation and its check again.
+fn finish_merge(env: &Env, p: &mut Pipe, task: &str, items: &[i64], resolve: &dyn Fn(&Path)) {
+    let builder = last_dispatch(env);
+    let w = wt_named(env, task);
+    p.wt = w.clone();
+    p.live(&builder, &format!("term_fix{task}"));
+    resolve(&w);
+    git(&w, &["add", "-A"]);
+    git(&w, &["commit", "-q", "--no-edit"]);
+    p.done(&builder, "succeeded", true);
+    rereview(env, p, task, "m", items);
+}
+
+#[test]
+fn design_stack_assembly_keeps_a_lower_removal_of_trunk_work_after_a_start_from_an_assembly() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let b4 = start_with(&env, "T-4", &[]);
+    trunk_moves(&env, "trunk.txt");
+    let (w2, w4) = (wt_of(&env, 2), wt_of(&env, 4));
+    git(&w2, &["merge", "-q", "--no-edit", "main"]);
+    git_rm_commit(&w2, "trunk.txt");
+    repass(&env, &mut p, "T-2", "2b");
+    env.sr(&["stack", "assemble", "design-t1"]);
+    git(&w4, &["merge", "-q", "--no-edit", "main"]);
+    git(&w4, &["merge", "-q", "--no-edit", "sr/t-2"]);
+    built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let layers = latest_layers(&env, 1);
+    assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [2, 4]);
+    for l in &layers {
+        assert!(!layer_has(&env, &l.1, "trunk.txt"), "T-{} has it", l.0);
+    }
+    assert_eq!(
+        changed_between(&env, &layers[0].1, &layers[1].1),
+        ["T-4.rs"]
+    );
+}
+
+#[test]
+fn design_stack_conflict_merges_in_a_removal_of_trunk_work_for_an_after_task() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    let b2 = start_with(&env, "T-2", &[]);
+    commit_in(&wt_of(&env, 2), "base.rs");
+    let b4 = start_with(&env, "T-4", &["--after", "T-2"]);
+    trunk_moves(&env, "trunk.txt");
+    let (w2, w4) = (wt_of(&env, 2), wt_of(&env, 4));
+    git(&w2, &["merge", "-q", "--no-edit", "main"]);
+    git_rm_commit(&w2, "trunk.txt");
+    git(&w4, &["merge", "-q", "--no-edit", "main"]);
+    write_commit(&w2, "shared.rs", "two\n", "two shared");
+    write_commit(&w4, "shared.rs", "four\n", "four shared");
+    built_and_checked_started(&env, &mut p, "T-2", &b2, &[1]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+    let out = env.sr(&["stack", "assemble", "design-t1"]);
+    assert!(out.contains("T-4 was sent back"), "{out}");
+    let status = git(&w4, &["status", "--porcelain"]);
+    assert!(status.contains("shared.rs"), "{status}");
+    assert!(!w4.join("trunk.txt").exists(), "T-2's removal is merged in");
+}
+
+#[test]
+fn design_stack_assembly_takes_trunk_work_both_an_after_task_and_its_task_merged() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    let b2 = start_with(&env, "T-2", &[]);
+    commit_in(&wt_of(&env, 2), "base.rs");
+    let b4 = start_with(&env, "T-4", &["--after", "T-2"]);
+    trunk_moves(&env, "trunk.txt");
+    git(&wt_of(&env, 2), &["merge", "-q", "--no-edit", "main"]);
+    git(&wt_of(&env, 4), &["merge", "-q", "--no-edit", "main"]);
+    built_and_checked_started(&env, &mut p, "T-2", &b2, &[1]);
+    built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let layers = latest_layers(&env, 1);
+    assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [2, 4]);
+    assert!(layer_has(&env, &layers[1].1, "trunk.txt"));
+    assert_eq!(
+        changed_between(&env, &layers[0].1, &layers[1].1),
+        ["T-4.rs"]
+    );
+}
+
+/// T-4 starts `--after` T-2, T-2 commits again, and both change a file: T-4 is sent back, and its
+/// builder resolves the merge `sr` opened. Returns the output of the assembly that follows.
+fn resolved_after_task(
+    env: &Env,
+    p: &mut Pipe,
+    early: fn(&Path),
+    late: fn(&Path),
+    four: fn(&Path),
+    resolve: fn(&Path),
+) -> String {
+    let b2 = start_with(env, "T-2", &[]);
+    let (w2, w4) = (wt_of(env, 2), wt_of(env, 4));
+    early(&w2);
+    let b4 = start_with(env, "T-4", &["--after", "T-2"]);
+    late(&w2);
+    four(&w4);
+    built_and_checked_started(env, p, "T-2", &b2, &[1]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    built_and_checked_started(env, p, "T-4", &b4, &[2]);
+    let out = env.sr(&["stack", "assemble", "design-t1"]);
+    assert!(out.contains("T-4 was sent back"), "{out}");
+    finish_merge(env, p, "T-4", &[2], &|w| resolve(w));
+    env.sr(&["stack", "assemble", "design-t1"])
+}
+
+#[test]
+fn design_stack_conflict_keeps_a_file_the_builder_kept() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    let out = resolved_after_task(
+        &env,
+        &mut p,
+        |w| write_commit(w, "helper.rs", "helper\n", "two adds helper"),
+        |w| {
+            git_rm_commit(w, "helper.rs");
+            write_commit(w, "h.rs", "two\n", "two adds h");
+        },
+        |w| write_commit(w, "h.rs", "four\n", "four adds h"),
+        |w| {
+            fs::write(w.join("h.rs"), "two and four\n").unwrap();
+            fs::write(w.join("helper.rs"), "helper\n").unwrap();
+        },
+    );
+    let layers = latest_layers(&env, 1);
+    assert_eq!(
+        layers.iter().map(|l| l.0).collect::<Vec<_>>(),
+        [2, 4],
+        "{out}"
+    );
+    assert_eq!(blob_of(&env, &layers[1].1, "h.rs"), "two and four");
+    assert!(layer_has(&env, &layers[1].1, "helper.rs"), "{out}");
+}
+
+#[test]
+fn design_stack_conflict_resolved_after_task_joins() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    let out = resolved_after_task(
+        &env,
+        &mut p,
+        |w| write_commit(w, "f.rs", "x\n", "two adds f.rs"),
+        |w| write_commit(w, "f.rs", "y\n", "two changes f.rs"),
+        |w| write_commit(w, "f.rs", "z\n", "four changes f.rs"),
+        |w| fs::write(w.join("f.rs"), "y and z\n").unwrap(),
+    );
+    let layers = latest_layers(&env, 1);
+    assert_eq!(
+        layers.iter().map(|l| l.0).collect::<Vec<_>>(),
+        [2, 4],
+        "{out}"
+    );
+    assert_eq!(blob_of(&env, &layers[1].1, "f.rs"), "y and z");
+    assert_eq!(
+        changed_between(&env, &layers[0].1, &layers[1].1),
+        ["T-4.rs", "f.rs"]
+    );
+}
+
+#[test]
+fn design_stack_assembly_keeps_a_joined_task_to_its_layer_after_it_merges_the_assembly() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    built_and_checked(&env, &mut p, "T-4", &[2]);
+    built_and_checked(&env, &mut p, "T-5", &[3]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let top = latest_layers(&env, 1).last().unwrap().1.clone();
+    let w4 = wt_of(&env, 4);
+    git(&w4, &["merge", "-q", "--no-edit", &top]);
+    write_commit(&w4, "fix4.rs", "fixed\n", "four fixed");
+    repass(&env, &mut p, "T-4", "4b");
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let layers = latest_layers(&env, 1);
+    assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [2, 4, 5]);
+    assert!(
+        !layer_has(&env, &layers[1].1, "T-5.rs"),
+        "T-5's work is in T-4's layer"
+    );
+    assert_eq!(blob_of(&env, &layers[1].1, "fix4.rs"), "fixed");
+    assert!(layer_has(&env, &layers[2].1, "T-5.rs"));
+}
+
+#[test]
+fn design_stack_assembly_does_not_bring_back_what_a_lower_fix_removed() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    let b2 = start_with(&env, "T-2", &[]);
+    let w2 = wt_of(&env, 2);
+    write_commit(&w2, "f1.rs", "one\n", "two adds f1.rs");
+    built_and_checked_started(&env, &mut p, "T-2", &b2, &[1]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let b4 = start_with(&env, "T-4", &[]);
+    git_rm_commit(&w2, "f1.rs");
+    repass(&env, &mut p, "T-2", "2b");
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let w4 = wt_of(&env, 4);
+    // Git keeps f1.rs here: T-4's start holds it and T-2's branch added and then removed it.
+    git(&w4, &["merge", "-q", "--no-edit", "sr/t-2"]);
+    assert!(w4.join("f1.rs").exists());
+    built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    let layers = latest_layers(&env, 1);
+    assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [2, 4]);
+    for l in &layers {
+        assert!(!layer_has(&env, &l.1, "f1.rs"), "T-{} brought it back", l.0);
+    }
+}
+
+/// `f` is the path both tasks edit; a name git reads as pathspec magic must not stop assembly.
+fn sends_back_a_path_sr_cannot_settle(f: &str) {
+    for edits in [true, false] {
+        let env = setup(true);
+        let mut p = design_stack_of_three(&env);
+        let b2 = start_with(&env, "T-2", &[]);
+        let (w2, w4) = (wt_of(&env, 2), wt_of(&env, 4));
+        commit_in(&w2, "base.rs");
+        let b4 = start_with(&env, "T-4", &["--after", "T-2"]);
+        write_commit(&w2, f, "one\n", "two adds the file");
+        built_and_checked_started(&env, &mut p, "T-2", &b2, &[1]);
+        env.sr(&["stack", "assemble", "design-t1"]);
+        let first = latest_layers(&env, 1)[0].1.clone();
+        git(&w4, &["merge", "-q", "--no-edit", &first]);
+        write_commit(&w2, f, "two\n", "two edits the file");
+        repass(&env, &mut p, "T-2", "2b");
+        env.sr(&["stack", "assemble", "design-t1"]);
+        // Git cannot tell here what T-2's layer and its branch each added to f.rs.
+        git(&w4, &["merge", "-q", "--no-edit", "-X", "theirs", "sr/t-2"]);
+        if edits {
+            write_commit(&w4, f, "four\n", "four edits the file");
+        }
+        built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+        let out = env.sr(&["stack", "assemble", "design-t1"]);
+        if edits {
+            assert!(out.contains("T-4 was sent back"), "{out}");
+            assert!(out.contains("could not settle"), "{out}");
+            let status = git(&w4, &["status", "--porcelain"]);
+            assert!(status.contains(f), "{status}");
+            finish_merge(&env, &mut p, "T-4", &[2], &|w| {
+                fs::write(w.join(f), "two and four\n").unwrap();
+            });
+            env.sr(&["stack", "assemble", "design-t1"]);
+        } else {
+            assert!(!out.contains("sent back"), "{out}");
+        }
+        let layers = latest_layers(&env, 1);
+        assert_eq!(layers.iter().map(|l| l.0).collect::<Vec<_>>(), [2, 4]);
+        let want = if edits { "two and four" } else { "two" };
+        assert_eq!(blob_of(&env, &layers[1].1, f), want);
+        let mut want = vec!["T-4.rs"];
+        if edits {
+            want.push(f);
+        }
+        want.sort();
+        assert_eq!(changed_between(&env, &layers[0].1, &layers[1].1), want);
+    }
+}
+
+#[test]
+fn design_stack_conflict_sends_back_a_path_sr_cannot_settle() {
+    sends_back_a_path_sr_cannot_settle("f.rs");
+}
+
+#[test]
+fn design_stack_conflict_sends_back_an_unsettled_path_named_like_pathspec_magic() {
+    sends_back_a_path_sr_cannot_settle(":!f.rs");
+}
+
+#[test]
+fn design_stack_assembly_reports_a_task_with_a_commit_with_no_parent_alone() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    let w4 = wt_of(&env, 4);
+    let b4 = start_with(&env, "T-4", &[]);
+    let tree = git(&w4, &["rev-parse", "HEAD^{tree}"]);
+    let root = git(&w4, &["commit-tree", &tree, "-m", "a root"]);
+    git(
+        &w4,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "--no-edit",
+            "--allow-unrelated-histories",
+            &root,
+        ],
+    );
+    built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    let out = env.sr(&["stack", "assemble", "design-t1"]);
+    assert!(
+        out.contains("T-4 left out") && out.contains("no parent"),
+        "{out}"
+    );
+    assert!(!out.contains("sent back"), "{out}");
+    assert_eq!(layer_tasks(&env), [2]);
+}
+
+#[test]
+fn design_stack_assembly_reports_a_task_with_a_merge_of_three_parents_alone() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    let w4 = wt_of(&env, 4);
+    let b4 = start_with(&env, "T-4", &[]);
+    for side in ["s1", "s2"] {
+        git(&w4, &["checkout", "-q", "-b", side]);
+        write_commit(&w4, &format!("{side}.rs"), "side\n", side);
+        git(&w4, &["checkout", "-q", "sr/t-4"]);
+    }
+    write_commit(&w4, "own.rs", "own\n", "own");
+    git(&w4, &["merge", "-q", "--no-edit", "s1", "s2"]);
+    let parents = git(&w4, &["rev-list", "--parents", "-n1", "HEAD"]);
+    assert_eq!(parents.split(' ').count(), 4, "{parents}");
+    built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    let out = env.sr(&["stack", "assemble", "design-t1"]);
+    assert!(
+        out.contains("T-4 left out") && out.contains("3 commits at once"),
+        "{out}"
+    );
+    assert_eq!(layer_tasks(&env), [2]);
+}
+
+#[test]
+fn design_stack_assembly_leaves_out_newer_work_of_a_lower_task() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    // T-4 does not start after T-2, but takes T-2's branch, with a fix not yet checked.
+    let b4 = start_with(&env, "T-4", &[]);
+    write_commit(&wt_of(&env, 2), "late.rs", "late\n", "two adds late.rs");
+    git(&wt_of(&env, 4), &["merge", "-q", "--no-edit", "sr/t-2"]);
+    built_and_checked_started(&env, &mut p, "T-4", &b4, &[2]);
+    let out = env.sr(&["stack", "assemble", "design-t1"]);
+    let layers = latest_layers(&env, 1);
+    assert_eq!(
+        layers.iter().map(|l| l.0).collect::<Vec<_>>(),
+        [2, 4],
+        "{out}"
+    );
+    assert!(!layer_has(&env, &layers[0].1, "late.rs"));
+    assert!(
+        !layer_has(&env, &layers[1].1, "late.rs"),
+        "T-2's new work rode into T-4"
+    );
+}
+
+#[test]
+fn design_stack_conflict_resolved_task_merges_a_lower_fix_by_hand() {
+    let env = setup(true);
+    let mut p = design_stack_of_three(&env);
+    conflicting_pair(&env, &mut p);
+    env.sr(&["stack", "assemble", "design-t1"]);
+    finish_merge(&env, &mut p, "T-4", &[2], &|w| {
+        fs::write(w.join("shared.rs"), "two and four\n").unwrap();
+    });
+    let (w2, w4) = (wt_of(&env, 2), wt_of(&env, 4));
+    write_commit(&w2, "late.rs", "late\n", "two adds late.rs");
+    git_rm_commit(&w2, "README");
+    repass(&env, &mut p, "T-2", "2b");
+    env.sr(&["stack", "assemble", "design-t1"]);
+    git(&w4, &["merge", "-q", "--no-edit", "-X", "ours", "sr/t-2"]);
+    write_commit(&w4, "again.rs", "again\n", "four again");
+    repass(&env, &mut p, "T-4", "4b");
+    let out = env.sr(&["stack", "assemble", "design-t1"]);
+    let layers = latest_layers(&env, 1);
+    assert_eq!(
+        layers.iter().map(|l| l.0).collect::<Vec<_>>(),
+        [2, 4],
+        "{out}"
+    );
+    assert!(layer_has(&env, &layers[1].1, "late.rs"));
+    assert!(!layer_has(&env, &layers[1].1, "README"));
+    assert_eq!(blob_of(&env, &layers[1].1, "shared.rs"), "two and four");
+    assert_eq!(
+        changed_between(&env, &layers[0].1, &layers[1].1),
+        ["T-4.rs", "again.rs", "shared.rs"]
+    );
 }

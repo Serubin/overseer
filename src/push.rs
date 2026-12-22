@@ -802,6 +802,42 @@ struct Loaded {
     stage: Option<Stage>,
 }
 
+/// A design stack's push closes its members and a pushed stack cannot be assembled again yet,
+/// so it waits for every task to join and for a second layer.
+fn refuse_incomplete_design(conn: &Connection, st: &Stack, complete: &Complete) -> Result<()> {
+    if !st.is_design() || stack::is_pushed(conn, st.id)? {
+        return Ok(());
+    }
+    let unjoined = crate::gate::load_facts(conn, st.carrier)?
+        .design
+        .map(|d| d.unjoined)
+        .unwrap_or_default();
+    if !unjoined.is_empty() {
+        bail!(
+            "stack {} is not complete, so it is not pushed: {}. `sr task advance T-{}` takes \
+             them in as they finish; a push closes the members and a pushed stack cannot be \
+             assembled again yet",
+            st.name,
+            unjoined
+                .iter()
+                .map(|(t, why)| format!("T-{t} {why}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+            st.carrier
+        );
+    }
+    if complete.layers.len() < 2 {
+        bail!(
+            "stack {1} has one layer, which is not a stack yet; it is not pushed until a second \
+             task has joined (`sr task advance T-{0}`). To ship the task alone, cancel the stack \
+             task (`sr task cancel T-{0}`): the task then finishes as a task outside a stack does",
+            st.carrier,
+            st.name
+        );
+    }
+    Ok(())
+}
+
 /// Resolves a pending assembly, then builds the plan for the latest complete one.
 fn load(ctx: &mut Ctx, w: &stack::Where, st: &Stack, strict: bool) -> Result<Loaded> {
     match assemble::resolve_pending(&mut ctx.conn, &w.repo, st) {
@@ -826,6 +862,7 @@ fn load(ctx: &mut Ctx, w: &stack::Where, st: &Stack, strict: bool) -> Result<Loa
             st.name
         );
     };
+    refuse_incomplete_design(&ctx.conn, st, &complete)?;
     if git::origin_url(&w.repo).is_none() {
         bail!(
             "the repo has no origin remote; `sr stack push` pushes the layers to origin and opens \

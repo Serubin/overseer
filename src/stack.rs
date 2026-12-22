@@ -39,6 +39,36 @@ pub fn layer_branch(stack_id: i64, name: &str, position: i64, task_id: i64) -> S
     format!("sr/stack/s{stack_id}-{name}/{position}-t-{task_id}")
 }
 
+/// Which rules a stack follows (D-42).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Open when the rules changed: today's code paths, and it takes new tasks of its design
+    /// until it is pushed.
+    Before,
+    /// Made by `sr stack add`: takes tasks with no design doc.
+    ByHand,
+    /// Made by `sr task add --design`: its design's tasks join as they finish.
+    Design,
+}
+
+impl Kind {
+    fn parse(s: &str) -> Kind {
+        match s {
+            "by_hand" => Kind::ByHand,
+            "design" => Kind::Design,
+            _ => Kind::Before,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Before => "before",
+            Kind::ByHand => "by_hand",
+            Kind::Design => "design",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Stack {
     pub id: i64,
@@ -47,23 +77,38 @@ pub struct Stack {
     pub trunk: String,
     /// The stack task.
     pub carrier: i64,
+    pub kind: Kind,
+    /// The oldest design doc task of the design's chain; set for a design stack.
+    pub design_task_id: Option<i64>,
+}
+
+impl Stack {
+    pub fn is_design(&self) -> bool {
+        self.kind == Kind::Design
+    }
+}
+
+const STACK_COLS: &str = "s.id, s.workspace_id, s.name, s.trunk, s.carrier_task_id, s.kind,
+    s.design_task_id";
+
+fn stack_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Stack> {
+    Ok(Stack {
+        id: r.get(0)?,
+        workspace_id: r.get(1)?,
+        name: r.get(2)?,
+        trunk: r.get(3)?,
+        carrier: r.get(4)?,
+        kind: Kind::parse(&r.get::<_, String>(5)?),
+        design_task_id: r.get(6)?,
+    })
 }
 
 pub fn find(conn: &Connection, workspace_id: i64, name: &str) -> Result<Option<Stack>> {
     Ok(conn
         .query_row(
-            "SELECT id, workspace_id, name, trunk, carrier_task_id FROM stack
-             WHERE workspace_id = ?1 AND name = ?2",
+            &format!("SELECT {STACK_COLS} FROM stack s WHERE s.workspace_id = ?1 AND s.name = ?2"),
             params![workspace_id, name],
-            |r| {
-                Ok(Stack {
-                    id: r.get(0)?,
-                    workspace_id: r.get(1)?,
-                    name: r.get(2)?,
-                    trunk: r.get(3)?,
-                    carrier: r.get(4)?,
-                })
-            },
+            stack_from_row,
         )
         .optional()?)
 }
@@ -72,38 +117,23 @@ pub fn find(conn: &Connection, workspace_id: i64, name: &str) -> Result<Option<S
 pub fn of_carrier(conn: &Connection, task: i64) -> Result<Option<Stack>> {
     Ok(conn
         .query_row(
-            "SELECT id, workspace_id, name, trunk, carrier_task_id FROM stack
-             WHERE carrier_task_id = ?1",
+            &format!("SELECT {STACK_COLS} FROM stack s WHERE s.carrier_task_id = ?1"),
             params![task],
-            |r| {
-                Ok(Stack {
-                    id: r.get(0)?,
-                    workspace_id: r.get(1)?,
-                    name: r.get(2)?,
-                    trunk: r.get(3)?,
-                    carrier: r.get(4)?,
-                })
-            },
+            stack_from_row,
         )
         .optional()?)
 }
 
 /// The stack `task` is a member of, if any.
-fn stack_of(conn: &Connection, task: i64) -> Result<Option<Stack>> {
+pub(crate) fn stack_of(conn: &Connection, task: i64) -> Result<Option<Stack>> {
     Ok(conn
         .query_row(
-            "SELECT s.id, s.workspace_id, s.name, s.trunk, s.carrier_task_id
-             FROM stack_member m JOIN stack s ON s.id = m.stack_id WHERE m.task_id = ?1",
+            &format!(
+                "SELECT {STACK_COLS} FROM stack_member m JOIN stack s ON s.id = m.stack_id
+                 WHERE m.task_id = ?1"
+            ),
             params![task],
-            |r| {
-                Ok(Stack {
-                    id: r.get(0)?,
-                    workspace_id: r.get(1)?,
-                    name: r.get(2)?,
-                    trunk: r.get(3)?,
-                    carrier: r.get(4)?,
-                })
-            },
+            stack_from_row,
         )
         .optional()?)
 }
@@ -216,7 +246,7 @@ fn check_positions(conn: &Connection, stack_id: i64) -> Result<()> {
 }
 
 /// Writes `order` as positions 1..n, without tripping the unique index.
-fn write_positions(conn: &Connection, stack_id: i64, order: &[i64]) -> Result<()> {
+pub(crate) fn write_positions(conn: &Connection, stack_id: i64, order: &[i64]) -> Result<()> {
     conn.execute(
         "UPDATE stack_member SET position = position + ?2
          WHERE stack_id = ?1 AND position IS NOT NULL",
@@ -343,6 +373,18 @@ pub fn trunk_refs(repo: &Path, trunk: &str) -> Vec<String> {
 /// start nor the trunk is such a commit. A task that has not started has an empty range and
 /// builds on nothing; a started task whose branch is gone is an error, not a guess.
 pub fn built_on(repo: &Path, later: &Tip, member: &Tip, trunk_refs: &[String]) -> Result<bool> {
+    built_on_except(repo, later, member, trunk_refs, &[])
+}
+
+/// [`built_on`], where a shared commit that is contained in one of `recorded` (the assembled
+/// commits either task started from or had merged in) is not the member's own work.
+pub fn built_on_except(
+    repo: &Path,
+    later: &Tip,
+    member: &Tip,
+    trunk_refs: &[String],
+    recorded: &[String],
+) -> Result<bool> {
     let (Some(start), true) = (&member.start_sha, later.started()) else {
         return Ok(false);
     };
@@ -362,6 +404,16 @@ pub fn built_on(repo: &Path, later: &Tip, member: &Tip, trunk_refs: &[String]) -
     }
     for base in bases.lines().filter(|l| !l.is_empty()) {
         if is_ancestor(repo, base, start)? {
+            continue;
+        }
+        let mut assembled = false;
+        for r in recorded {
+            if is_ancestor(repo, base, r)? {
+                assembled = true;
+                break;
+            }
+        }
+        if assembled {
             continue;
         }
         let mut on_trunk = false;
@@ -447,6 +499,20 @@ pub(crate) fn require_stack(conn: &Connection, ws: i64, name: &str) -> Result<St
     })
 }
 
+/// A design stack's members join by themselves and stay until the stack is pushed or canceled.
+fn refuse_design_membership(stack: &Stack, what: &str) -> Result<()> {
+    if stack.is_design() {
+        bail!(
+            "stack {} is a design stack: its tasks join as they finish and its order is the order \
+             in which they join, so `{what}` is refused. Cancel a task with `sr task cancel`, or \
+             cancel the stack task T-{} to abandon the stack",
+            stack.name,
+            stack.carrier
+        );
+    }
+    Ok(())
+}
+
 /// Refuses a change to the layers of a stack that is closed or pushed.
 fn require_changeable(conn: &Connection, stack: &Stack, closed_ok: bool, what: &str) -> Result<()> {
     if is_pushed(conn, stack.id)? {
@@ -466,8 +532,24 @@ fn require_changeable(conn: &Connection, stack: &Stack, closed_ok: bool, what: &
     Ok(())
 }
 
-/// Why `task` cannot join `stack`, if it cannot.
-fn ineligible(conn: &Connection, ws: i64, name: &str, task: i64) -> Result<Option<String>> {
+/// The oldest design doc task of the design `task` is linked to, if it links to a design doc.
+pub(crate) fn design_root_of(conn: &Connection, task: i64) -> Result<Option<i64>> {
+    match crate::design::link_of(conn, task)? {
+        Some((_, d)) if d.origin == "doc" => {
+            Ok(crate::design::chain(conn, d.task_id)?.first().copied())
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Why `task` cannot join `stack`, if it cannot. `stack` is `None` for a stack being created.
+fn ineligible(
+    conn: &Connection,
+    ws: i64,
+    name: &str,
+    task: i64,
+    stack: Option<&Stack>,
+) -> Result<Option<String>> {
     let row: Option<(String, bool, i64)> = conn
         .query_row(
             "SELECT kind, legacy, workspace_id FROM task WHERE id = ?1",
@@ -498,10 +580,32 @@ fn ineligible(conn: &Connection, ws: i64, name: &str, task: i64) -> Result<Optio
         return Ok(Some(format!("T-{task} is {st}")));
     }
     if let Some(other) = stack_of(conn, task)? {
+        let way_out = if other.is_design() {
+            "a design stack's tasks cannot leave it".to_owned()
+        } else {
+            format!("`sr stack remove {} T-{task}` first", other.name)
+        };
         return Ok(Some(format!(
-            "T-{task} is already in stack {} (s{}); `sr stack remove {} T-{task}` first",
-            other.name, other.id, other.name
+            "T-{task} is already in stack {} (s{}); {way_out}",
+            other.name, other.id
         )));
+    }
+    let root = design_root_of(conn, task)?;
+    match (stack.filter(|s| s.is_design()), root) {
+        (Some(s), Some(r)) if s.design_task_id == Some(r) => {}
+        (Some(s), _) => {
+            return Ok(Some(format!(
+                "stack {name} takes only tasks of design T-{}; T-{task} is not one",
+                s.design_task_id.unwrap_or_default()
+            )));
+        }
+        (None, Some(r)) if stack.is_none_or(|s| s.kind == Kind::ByHand) => {
+            return Ok(Some(format!(
+                "T-{task} is linked to design T-{r}, whose tasks join that design's stack by \
+                 themselves (`sr task add --design`); a stack made by hand takes none"
+            )));
+        }
+        _ => {}
     }
     Ok(None)
 }
@@ -531,6 +635,12 @@ pub fn add(ctx: &mut Ctx, a: AddArgs) -> Result<()> {
         bail!("name at least one task to add");
     }
     let existing = find(&ctx.conn, w.ws, a.name)?;
+    if existing.as_ref().is_some_and(Stack::is_design) && a.at.is_some() {
+        bail!(
+            "stack {} is a design stack: its order is the order its tasks join, so --at is refused",
+            a.name
+        );
+    }
     let (members, trunk) = match &existing {
         Some(s) => {
             if a.trunk.is_some() {
@@ -562,7 +672,7 @@ pub fn add(ctx: &mut Ctx, a: AddArgs) -> Result<()> {
         None => members.len() + 1,
     };
     for t in &tasks {
-        if let Some(why) = ineligible(&ctx.conn, w.ws, a.name, *t)? {
+        if let Some(why) = ineligible(&ctx.conn, w.ws, a.name, *t, existing.as_ref())? {
             bail!("{why}; nothing was added");
         }
     }
@@ -575,7 +685,9 @@ pub fn add(ctx: &mut Ctx, a: AddArgs) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let refs = trunk_refs(&w.repo, &trunk);
     let involved: HashSet<i64> = tasks.iter().copied().collect();
-    check_order(&w.repo, &refs, &tips, &involved, a.name)?;
+    if !existing.as_ref().is_some_and(Stack::is_design) {
+        check_order(&w.repo, &refs, &tips, &involved, a.name)?;
+    }
 
     let tx = ctx
         .conn
@@ -599,8 +711,8 @@ pub fn add(ctx: &mut Ctx, a: AddArgs) -> Result<()> {
                 None,
             )?;
             tx.execute(
-                "INSERT INTO stack(workspace_id, name, trunk, carrier_task_id)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO stack(workspace_id, name, trunk, carrier_task_id, kind)
+                 VALUES (?1, ?2, ?3, ?4, 'by_hand')",
                 params![w.ws, a.name, trunk, carrier],
             )?;
             let id = tx.last_insert_rowid();
@@ -619,6 +731,8 @@ pub fn add(ctx: &mut Ctx, a: AddArgs) -> Result<()> {
                 name: a.name.to_owned(),
                 trunk: trunk.clone(),
                 carrier,
+                kind: Kind::ByHand,
+                design_task_id: None,
             };
             (s, true)
         }
@@ -636,7 +750,13 @@ pub fn add(ctx: &mut Ctx, a: AddArgs) -> Result<()> {
             );
         }
         for t in &tasks {
-            if let Some(why) = ineligible(&tx, w.ws, a.name, *t)? {
+            if let Some(why) = ineligible(&tx, w.ws, a.name, *t, Some(&stack))? {
+                bail!("{why}; nothing was added");
+            }
+        }
+    } else {
+        for t in &tasks {
+            if let Some(why) = ineligible(&tx, w.ws, a.name, *t, None)? {
                 bail!("{why}; nothing was added");
             }
         }
@@ -728,6 +848,265 @@ pub fn append_new_task(conn: &Connection, stack: &Stack, id: i64) -> Result<usiz
     Ok(at)
 }
 
+// ---- design stacks: where a design's task goes -------------------------------------------
+
+/// Where `sr task add --design` puts a build or debug task.
+pub enum DesignJoin {
+    /// An open stack that takes it.
+    Existing(Stack),
+    /// There is none: create a design stack for the design rooted at `root`.
+    Create { root: i64, ws: i64 },
+}
+
+/// What a design join did, for the output of `sr task add`.
+pub struct Joined {
+    pub stack: Stack,
+    pub position: usize,
+    pub created: bool,
+}
+
+fn open_stack_of_design(conn: &Connection, root: i64, repo: i64) -> Result<Option<Stack>> {
+    let found: Vec<Stack> = conn
+        .prepare(&format!(
+            "SELECT {STACK_COLS} FROM stack s JOIN workspace w ON w.id = s.workspace_id
+             WHERE s.kind = 'design' AND s.design_task_id = ?1 AND w.repo_id = ?2
+             ORDER BY s.id DESC"
+        ))?
+        .query_map(params![root, repo], stack_from_row)?
+        .collect::<rusqlite::Result<_>>()?;
+    for s in found {
+        if !is_closed(conn, &s)? {
+            return Ok(Some(s));
+        }
+    }
+    Ok(None)
+}
+
+/// The newest open, unpushed stack from before design stacks that holds a live task of a design
+/// in `chain`.
+fn open_old_stack_of_design(conn: &Connection, chain: &[i64], repo: i64) -> Result<Option<Stack>> {
+    let found: Vec<Stack> = conn
+        .prepare(&format!(
+            "SELECT {STACK_COLS} FROM stack s JOIN workspace w ON w.id = s.workspace_id
+             WHERE s.kind = 'before' AND w.repo_id = ?1 ORDER BY s.id DESC"
+        ))?
+        .query_map(params![repo], stack_from_row)?
+        .collect::<rusqlite::Result<_>>()?;
+    for s in found {
+        if is_closed(conn, &s)? || is_pushed(conn, s.id)? {
+            continue;
+        }
+        for t in layer_members(conn, s.id)? {
+            let live = !matches!(
+                status::task_status(conn, t)?,
+                Status::Done | Status::Canceled
+            );
+            let root = design_root_of(conn, t)?;
+            if live && root.is_some_and(|r| chain.first() == Some(&r)) {
+                return Ok(Some(s));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn workspace_path(conn: &Connection, ws: i64) -> Result<String> {
+    Ok(conn.query_row(
+        "SELECT path FROM workspace WHERE id = ?1",
+        params![ws],
+        |r| r.get(0),
+    )?)
+}
+
+/// Decides, before the task is written, which stack a task of the design whose doc task is
+/// `design_task` joins. `named` is the task's `--stack`, which may only name that stack.
+pub fn plan_design_join(
+    conn: &Connection,
+    ws: i64,
+    design_task: i64,
+    named: Option<&str>,
+) -> Result<DesignJoin> {
+    let chain = crate::design::chain(conn, design_task)?;
+    let root = *chain.first().context("a design has a doc task")?;
+    let repo: i64 = conn.query_row(
+        "SELECT repo_id FROM workspace WHERE id = ?1",
+        params![ws],
+        |r| r.get(0),
+    )?;
+    let open = open_stack_of_design(conn, root, repo)?;
+    if let Some(name) = named {
+        let wanted = require_stack(conn, ws, name)?;
+        match (&wanted.kind, &open) {
+            (Kind::Design, Some(o)) if o.id == wanted.id => {}
+            (Kind::Design, _) => bail!(
+                "stack {name} is the design stack of another design; a design's task joins its own \
+                 stack and takes no other"
+            ),
+            (Kind::ByHand, _) => bail!(
+                "stack {name} was made by hand and takes no design's task; a design's task joins \
+                 that design's stack by itself, so leave out --stack"
+            ),
+            (Kind::Before, Some(o)) => bail!(
+                "this design has the open stack {} (s{}); a design's task joins it by itself, so \
+                 --stack {name} is refused",
+                o.name,
+                o.id
+            ),
+            (Kind::Before, None) => return Ok(DesignJoin::Existing(wanted)),
+        }
+    }
+    let target = match open {
+        Some(o) => Some((o, true)),
+        None => open_old_stack_of_design(conn, &chain, repo)?.map(|o| (o, false)),
+    };
+    match target {
+        Some((stack, is_design_stack)) => {
+            if stack.workspace_id != ws {
+                let path = workspace_path(conn, stack.workspace_id)?;
+                bail!(
+                    "this design's stack {} (s{}) is in workspace {path}, and a stack's tasks share \
+                     its workspace; rerun with `--workspace {path}`",
+                    stack.name,
+                    stack.id
+                );
+            }
+            if is_design_stack && is_pushed(conn, stack.id)? {
+                bail!(
+                    "stack {} (s{}) of this design is already pushed, and adding to a pushed design \
+                     stack is not supported yet; a new stack opens once this one has merged",
+                    stack.name,
+                    stack.id
+                );
+            }
+            Ok(DesignJoin::Existing(stack))
+        }
+        None => Ok(DesignJoin::Create { root, ws }),
+    }
+}
+
+/// The first free name `design-t<root>`, `design-t<root>-2`, ...: a name is never reused in a
+/// workspace, even after its stack closed.
+fn free_design_name(conn: &Connection, ws: i64, root: i64) -> Result<String> {
+    let mut n = 1;
+    loop {
+        let name = if n == 1 {
+            format!("design-t{root}")
+        } else {
+            format!("design-t{root}-{n}")
+        };
+        if find(conn, ws, &name)?.is_none() {
+            return Ok(name);
+        }
+        n += 1;
+    }
+}
+
+/// Puts the new task `id` in the stack `plan` chose, creating it first when there is none. Runs
+/// inside `task add`'s transaction, after the task is written.
+pub fn apply_design_join(conn: &Connection, plan: DesignJoin, id: i64) -> Result<Joined> {
+    match plan {
+        DesignJoin::Existing(stack) => {
+            let position = append_new_task(conn, &stack, id)?;
+            Ok(Joined {
+                stack,
+                position,
+                created: false,
+            })
+        }
+        DesignJoin::Create { root, ws } => {
+            let (repo, trunk): (String, String) = conn.query_row(
+                "SELECT r.path, r.default_base FROM workspace w JOIN repo r ON r.id = w.repo_id
+                 WHERE w.id = ?1",
+                params![ws],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            flow::check_base_name(Path::new(&repo), &trunk)?;
+            let name = free_design_name(conn, ws, root)?;
+            let title = format!("Stack {name}");
+            conn.execute(
+                "INSERT INTO task(workspace_id, title, kind, brief, round_rules)
+                 VALUES (?1, ?2, 'stack', '', 'cap')",
+                params![ws, title],
+            )?;
+            let carrier = conn.last_insert_rowid();
+            store::add_event(
+                conn,
+                carrier,
+                None,
+                "created",
+                "coordinator",
+                Some(&title),
+                None,
+            )?;
+            conn.execute(
+                "INSERT INTO stack(workspace_id, name, trunk, carrier_task_id, kind,
+                                   design_task_id)
+                 VALUES (?1, ?2, ?3, ?4, 'design', ?5)",
+                params![ws, name, trunk, carrier, root],
+            )?;
+            let sid = conn.last_insert_rowid();
+            store::add_event(
+                conn,
+                carrier,
+                None,
+                "stack_created",
+                "coordinator",
+                Some(&format!(
+                    "design stack {name} (s{sid}) of design T-{root}, trunk {trunk}"
+                )),
+                None,
+            )?;
+            let stack = Stack {
+                id: sid,
+                workspace_id: ws,
+                name,
+                trunk,
+                carrier,
+                kind: Kind::Design,
+                design_task_id: Some(root),
+            };
+            let position = append_new_task(conn, &stack, id)?;
+            Ok(Joined {
+                stack,
+                position,
+                created: true,
+            })
+        }
+    }
+}
+
+/// After `sr task cancel` of a stack task: the stack's open tasks, which now finish as tasks
+/// outside a stack do.
+pub fn freed_lines(conn: &Connection, carrier: i64) -> Result<Vec<String>> {
+    let Some(stack) = of_carrier(conn, carrier)? else {
+        return Ok(Vec::new());
+    };
+    let mut open = Vec::new();
+    for t in layer_members(conn, stack.id)? {
+        if !matches!(
+            status::task_status(conn, t)?,
+            Status::Done | Status::Canceled
+        ) {
+            let holds_others = recorded_bases(conn, t)?
+                .iter()
+                .any(|b| b.assembly.is_some() || b.how == BaseHow::Merged);
+            open.push(if holds_others {
+                format!("T-{t} (its branch also holds other tasks' assembled work)")
+            } else {
+                format!("T-{t}")
+            });
+        }
+    }
+    if open.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(vec![format!(
+        "freed from stack {}: {}; they finish as tasks outside a stack do",
+        stack.name,
+        open.join(", ")
+    )])
+}
+
 /// `sr stack move`.
 pub fn move_to(
     ctx: &mut Ctx,
@@ -740,6 +1119,7 @@ pub fn move_to(
     let w = locate(ctx, workspace)?;
     let id = store::parse_task_id(task)?;
     let stack = require_stack(&ctx.conn, w.ws, name)?;
+    refuse_design_membership(&stack, "sr stack move")?;
     require_changeable(&ctx.conn, &stack, false, "sr stack move")?;
     let members = layer_members(&ctx.conn, stack.id)?;
     let Some(from) = members.iter().position(|t| *t == id).map(|p| p + 1) else {
@@ -792,6 +1172,7 @@ pub fn remove(ctx: &mut Ctx, name: &str, task: &str, workspace: Option<&str>) ->
     let w = locate(ctx, workspace)?;
     let id = store::parse_task_id(task)?;
     let stack = require_stack(&ctx.conn, w.ws, name)?;
+    refuse_design_membership(&stack, "sr stack remove")?;
     require_changeable(&ctx.conn, &stack, true, "sr stack remove")?;
     let members = layer_members(&ctx.conn, stack.id)?;
     if !members.contains(&id) {
@@ -841,7 +1222,16 @@ pub fn dependents(conn: &Connection, repo: &Path, stack: &Stack, task: i64) -> R
         .filter(|t| *t != task)
     {
         let later = Tip::load(conn, repo, other)?;
-        if built_on(repo, &later, &member, &refs)? {
+        let recorded: Vec<String> = if stack.is_design() {
+            recorded_bases(conn, task)?
+                .into_iter()
+                .chain(recorded_bases(conn, other)?)
+                .map(|b| b.commit)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if built_on_except(repo, &later, &member, &refs, &recorded)? {
             out.push(other);
         }
     }
@@ -898,7 +1288,13 @@ fn remove_in_tx(
 /// Why `sr task done` refuses `task`, a member of an open stack.
 pub fn done_refusal(conn: &Connection, task: i64, m: &Membership) -> Result<String> {
     let (name, carrier) = (&m.stack.name, m.stack.carrier);
-    let way_out = if m.position.is_some() && !is_pushed(conn, m.stack.id)? {
+    let way_out = if m.stack.is_design() {
+        format!(
+            "It closes when the stack is pushed. Until then, `sr task cancel T-{task}` drops it, \
+             and canceling the stack task T-{carrier} abandons the stack and frees its tasks to \
+             finish alone."
+        )
+    } else if m.position.is_some() && !is_pushed(conn, m.stack.id)? {
         format!(
             "To close it on its own, take it out first with `sr stack remove {name} T-{task}`, or \
              cancel the stack task T-{carrier} to abandon the stack."
@@ -1057,7 +1453,7 @@ pub fn send_back_cmd(
         Some(stop) => Some(stop),
         None => gate_report(&ctx.conn, &stack)?,
     };
-    send_back(ctx, &stack, id, &note, report.as_deref(), agent)
+    send_back(ctx, &stack, id, &note, report.as_deref(), agent, None)
 }
 
 /// The gate report, while the stack task is at `gate_failed`.
@@ -1078,6 +1474,7 @@ pub fn send_back(
     note: &str,
     report: Option<&str>,
     agent: &str,
+    merging: Option<&str>,
 ) -> Result<()> {
     ctx.ingest();
     check_text(note, "note")?;
@@ -1122,6 +1519,7 @@ pub fn send_back(
             position: m.position,
             note,
             report,
+            merging,
         }),
         &Default::default(),
     )?;
@@ -1195,6 +1593,10 @@ fn record_send_back(
 struct ListRow {
     id: i64,
     name: String,
+    /// `before`, `by_hand` or `design`.
+    kind: &'static str,
+    /// The design doc task of a design stack.
+    design: Option<String>,
     workspace: String,
     stack_task: String,
     trunk: String,
@@ -1211,24 +1613,14 @@ pub fn list(ctx: &mut Ctx, workspace: Option<&str>, all: bool, json: bool) -> Re
     };
     let stacks: Vec<(Stack, String, i64)> = ctx
         .conn
-        .prepare(
-            "SELECT s.id, s.workspace_id, s.name, s.trunk, s.carrier_task_id, w.path,
+        .prepare(&format!(
+            "SELECT {STACK_COLS}, w.path,
                     (SELECT count(*) FROM stack_member m WHERE m.stack_id = s.id)
              FROM stack s JOIN workspace w ON w.id = s.workspace_id
-             WHERE ?1 IS NULL OR s.workspace_id = ?1 ORDER BY s.id",
-        )?
+             WHERE ?1 IS NULL OR s.workspace_id = ?1 ORDER BY s.id"
+        ))?
         .query_map(params![ws], |r| {
-            Ok((
-                Stack {
-                    id: r.get(0)?,
-                    workspace_id: r.get(1)?,
-                    name: r.get(2)?,
-                    trunk: r.get(3)?,
-                    carrier: r.get(4)?,
-                },
-                r.get(5)?,
-                r.get(6)?,
-            ))
+            Ok((stack_from_row(r)?, r.get(7)?, r.get(8)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let rows = stacks
@@ -1237,6 +1629,8 @@ pub fn list(ctx: &mut Ctx, workspace: Option<&str>, all: bool, json: bool) -> Re
             Ok(ListRow {
                 state: state_of(&ctx.conn, &s)?,
                 id: s.id,
+                kind: s.kind.as_str(),
+                design: s.design_task_id.map(|t| format!("T-{t}")),
                 name: s.name,
                 workspace,
                 stack_task: format!("T-{}", s.carrier),
@@ -1254,24 +1648,26 @@ pub fn list(ctx: &mut Ctx, workspace: Option<&str>, all: bool, json: bool) -> Re
         return Ok(());
     }
     outln!(
-        "{:<5} {:<24} {:<7} {:<16} {:<8} {:<9}{}",
+        "{:<5} {:<24} {:<7} {:<16} {:<8} {:<9} {:<7}{}",
         "ID",
         "NAME",
         "TASK",
         "TRUNK",
         "MEMBERS",
         "STATE",
+        "DESIGN",
         if all { " WORKSPACE" } else { "" }
     );
     for r in rows {
         outln!(
-            "{:<5} {:<24} {:<7} {:<16} {:<8} {:<9}{}",
+            "{:<5} {:<24} {:<7} {:<16} {:<8} {:<9} {:<7}{}",
             format!("s{}", r.id),
             r.name,
             r.stack_task,
             r.trunk,
             r.members,
             r.state,
+            r.design.as_deref().unwrap_or("-"),
             if all {
                 format!(" {}", r.workspace)
             } else {
@@ -1313,12 +1709,17 @@ struct MemberJson {
     pr_number: Option<i64>,
     pr_url: Option<String>,
     fixes: Vec<FixJson>,
+    /// A design stack's member: `joined`, `ready_to_join` or `not_finished`.
+    join: Option<&'static str>,
 }
 
 #[derive(Serialize)]
 struct ShowJson {
     id: i64,
     name: String,
+    kind: &'static str,
+    /// The design doc task of a design stack.
+    design: Option<String>,
     workspace: String,
     trunk: String,
     stack_task: String,
@@ -1390,10 +1791,26 @@ pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> R
     let layers = layer_members(&ctx.conn, stack.id)?;
     let push_rows = crate::push::push_rows(&ctx.conn, stack.id)?;
     let last_push = push_rows.iter().rev().find(|r| r.pushed_at.is_some());
+    let design_facts = if stack.is_design() && !pushed {
+        crate::gate::load_facts(&ctx.conn, stack.carrier)?.design
+    } else {
+        None
+    };
     let mut members = Vec::new();
     for (i, task) in layers.iter().enumerate() {
         let position = i as i64 + 1;
         let row = load_row(&ctx.conn, *task)?;
+        let join = stack.is_design().then(|| match &design_facts {
+            Some(d) if d.passed.contains(task) => "ready_to_join",
+            Some(d) if d.unjoined.iter().any(|(t, _)| t == task) => "not_finished",
+            _ if complete
+                .as_ref()
+                .is_some_and(|c| c.layers.iter().any(|l| l.task == *task)) =>
+            {
+                "joined"
+            }
+            _ => "not_finished",
+        });
         let predecessor = i.checked_sub(1).map(|p| layers[p]);
         let started = row.start_sha.is_some();
         let base_is_predecessor = started.then(|| match predecessor {
@@ -1459,11 +1876,14 @@ pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> R
             pr_number,
             pr_url,
             fixes,
+            join,
         });
     }
     let doc = ShowJson {
         id: stack.id,
         name: stack.name.clone(),
+        kind: stack.kind.as_str(),
+        design: stack.design_task_id.map(|t| format!("T-{t}")),
         workspace: ws_path,
         trunk: stack.trunk.clone(),
         stack_task: format!("T-{}", stack.carrier),
@@ -1491,6 +1911,12 @@ pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> R
         doc.stack_task,
         doc.state,
     );
+    if let Some(d) = &doc.design {
+        outln!(
+            "design stack of {d}: its tasks join as they finish (`sr task advance {}`)",
+            doc.stack_task
+        );
+    }
     if let Some(a) = doc.pushed_assembly {
         outln!(
             "pushed: assembly {a}, GitHub stack {}",
@@ -1514,6 +1940,10 @@ pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> R
             "  base is not the predecessor"
         } else {
             ""
+        };
+        let flag = match m.join {
+            Some(j) => format!("{flag}  {j}"),
+            None => flag.to_owned(),
         };
         outln!(
             "{:>2} {:<6} {:<15} {:<20} {:<12} {:<22} {:<9} {}{}",
@@ -1555,28 +1985,130 @@ pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> R
 
 /// What a stack's layer member starts from when no base flag is given.
 pub enum StartDefault {
-    /// Position 1: the stack's trunk.
+    /// Position 1 of a stack from before design stacks, or a design stack with no assembly yet:
+    /// the stack's trunk.
     Trunk { stack: String, trunk: String },
-    /// Later positions: after the member below.
+    /// Later positions of a stack from before design stacks: after the member below.
     After { stack: String, pred: i64 },
+    /// A design stack's member: the top of the latest complete assembly.
+    Assembled {
+        stack: String,
+        trunk: String,
+        commit: String,
+        assembly: i64,
+    },
 }
 
 pub fn start_default(conn: &Connection, task: i64) -> Result<Option<StartDefault>> {
     let Some(stack) = stack_of(conn, task)? else {
         return Ok(None);
     };
+    if is_closed(conn, &stack)? {
+        return Ok(None);
+    }
     let layers = layer_members(conn, stack.id)?;
-    Ok(match layers.iter().position(|t| *t == task) {
-        None => None,
-        Some(0) => Some(StartDefault::Trunk {
+    if !layers.contains(&task) {
+        return Ok(None);
+    }
+    if stack.is_design() {
+        return Ok(Some(match assemble::latest_complete(conn, stack.id)? {
+            Some(done) => StartDefault::Assembled {
+                stack: stack.name,
+                trunk: stack.trunk,
+                commit: done.top().to_owned(),
+                assembly: done.n,
+            },
+            None => StartDefault::Trunk {
+                stack: stack.name,
+                trunk: stack.trunk,
+            },
+        }));
+    }
+    Ok(Some(match layers.iter().position(|t| *t == task) {
+        Some(0) => StartDefault::Trunk {
             stack: stack.name,
             trunk: stack.trunk,
-        }),
-        Some(i) => Some(StartDefault::After {
+        },
+        Some(i) => StartDefault::After {
             stack: stack.name,
             pred: layers[i - 1],
-        }),
-    })
+        },
+        None => unreachable!("checked above"),
+    }))
+}
+
+/// The open design stack `task` is a member of, if any.
+pub fn open_design_stack_of(conn: &Connection, task: i64) -> Result<Option<Stack>> {
+    Ok(open_membership(conn, task)?
+        .map(|m| m.stack)
+        .filter(Stack::is_design))
+}
+
+// ---- recorded bases ------------------------------------------------------------------------
+
+/// How a recorded base came about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseHow {
+    /// The task started from this commit.
+    Start,
+    /// The task last had this commit merged in.
+    Merged,
+}
+
+impl BaseHow {
+    fn as_str(self) -> &'static str {
+        match self {
+            BaseHow::Start => "start",
+            BaseHow::Merged => "merged",
+        }
+    }
+}
+
+/// An assembled commit a design stack's task started from or last had merged in.
+#[derive(Debug, Clone)]
+pub struct RecordedBase {
+    pub commit: String,
+    /// The completed assembly the commit belongs to, if any.
+    pub assembly: Option<i64>,
+    pub how: BaseHow,
+}
+
+/// The task's recorded bases, newest first.
+pub fn recorded_bases(conn: &Connection, task: i64) -> Result<Vec<RecordedBase>> {
+    Ok(conn
+        .prepare(
+            "SELECT commit_sha, assembly, how FROM stack_base WHERE task_id = ?1
+             ORDER BY id DESC",
+        )?
+        .query_map(params![task], |r| {
+            Ok(RecordedBase {
+                commit: r.get(0)?,
+                assembly: r.get(1)?,
+                how: if r.get::<_, String>(2)? == "merged" {
+                    BaseHow::Merged
+                } else {
+                    BaseHow::Start
+                },
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Appends a recorded base of `task` in `stack`.
+pub fn record_base(
+    conn: &Connection,
+    stack: &Stack,
+    task: i64,
+    commit: &str,
+    assembly: Option<i64>,
+    how: BaseHow,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO stack_base(stack_id, task_id, commit_sha, assembly, how)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![stack.id, task, commit, assembly, how.as_str()],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

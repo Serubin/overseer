@@ -523,6 +523,13 @@ pub struct PinnedBase {
     /// The task `--after` named, for [`PinSource::Predecessor`]; known only at pin time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after: Option<i64>,
+    /// The assembly of the recorded base the pin is, for a design stack's member; known only at
+    /// pin time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assembly: Option<i64>,
+    /// The pin is an assembled commit the task had merged in, which may be in no assembly.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub merged_in: bool,
     /// UTC, from the clock at the fetch or lookup.
     pub at: String,
 }
@@ -560,6 +567,34 @@ fn now(conn: &Connection) -> Result<String> {
             r.get(0)
         })?,
     )
+}
+
+/// A design stack's member is judged against the newest assembled commit its branch holds: the
+/// one it started from or last had merged in, read without a fetch. The ref name stays the
+/// trunk's. A start from the trunk itself is not recorded work, so it is pinned as any task is.
+fn pin_recorded_base(conn: &Connection, t: &TaskRow, wt: &Path) -> Result<Option<PinnedBase>> {
+    for b in crate::stack::recorded_bases(conn, t.id)? {
+        let from_trunk = b.how == crate::stack::BaseHow::Start && b.assembly.is_none();
+        if from_trunk || !git::is_ancestor(wt, &b.commit, "HEAD")? {
+            continue;
+        }
+        let refname = if t.remote.is_some() {
+            format!("origin/{}", t.base)
+        } else {
+            t.base.clone()
+        };
+        return Ok(Some(PinnedBase {
+            sha: b.commit,
+            refname,
+            local: true,
+            source: PinSource::StartSha,
+            after: None,
+            assembly: b.assembly,
+            merged_in: b.how == crate::stack::BaseHow::Merged,
+            at: now(conn)?,
+        }));
+    }
+    Ok(None)
 }
 
 /// Pins a local-based task to its base branch's tip without fetching, or to its start commit
@@ -606,6 +641,8 @@ fn pin_local_base(conn: &Connection, t: &TaskRow, wt: &Path, what: &str) -> Resu
         local: true,
         source,
         after: t.base_task_id,
+        assembly: None,
+        merged_in: false,
         at: now(conn)?,
     })
 }
@@ -623,6 +660,9 @@ pub(crate) fn pin_base(
     let base = t.base.as_str();
     let wt = Path::new(worktree);
     check_base_name(wt, base)?;
+    if let Some(pin) = pin_recorded_base(conn, t, wt)? {
+        return Ok(pin);
+    }
     if t.base_kind == "local" {
         return pin_local_base(conn, t, wt, what);
     }
@@ -701,6 +741,8 @@ pub(crate) fn pin_base(
             PinSource::Origin
         },
         after: None,
+        assembly: None,
+        merged_in: false,
         at: now(conn)?,
     })
 }
@@ -1978,7 +2020,11 @@ pub(crate) fn advance(
     if st == Status::Waiting
         && !matches!(
             stage,
-            Stage::PlanApproval | Stage::Assembling | Stage::GateApproval | Stage::Pushed
+            Stage::PlanApproval
+                | Stage::Assembling
+                | Stage::GateApproval
+                | Stage::Ready
+                | Stage::Pushed
         )
     {
         bail!(
@@ -2125,6 +2171,12 @@ pub(crate) fn advance(
                         m.place(),
                         m.stack.name
                     );
+                    if m.stack.is_design() {
+                        outln!(
+                            "`sr task advance T-{}` joins it to the stack's assembly",
+                            m.stack.carrier
+                        );
+                    }
                     for l in crate::adjudicate::ready_lines(&ctx.conn, t.id) {
                         outln!("{l}");
                     }
@@ -2311,6 +2363,8 @@ pub(crate) enum FollowUp<'a> {
         position: Option<i64>,
         note: &'a str,
         report: Option<&'a str>,
+        /// The short commit of a merge left open in the worktree.
+        merging: Option<&'a str>,
     },
 }
 
@@ -2345,6 +2399,7 @@ pub(crate) fn start_builder(
             position,
             note,
             report,
+            merging,
         }) => spec::render_builder_followup(
             &info,
             &plan.info(),
@@ -2352,6 +2407,7 @@ pub(crate) fn start_builder(
                 stack,
                 position: *position,
                 report: *report,
+                merging: *merging,
             },
             note,
         )?,
@@ -2561,6 +2617,17 @@ fn last_review(conn: &Connection, task_id: i64, chain: &[i64]) -> Result<Option<
         .optional()?)
 }
 
+/// Whether `sr` merged other tasks' assembled work into the task after `last`: a re-review's
+/// diff from `last` would then hold work that is not the task's own.
+fn merged_since(conn: &Connection, task: i64, wt: &Path, last: &str) -> Result<bool> {
+    for b in crate::stack::recorded_bases(conn, task)? {
+        if b.how == crate::stack::BaseHow::Merged && !git::is_ancestor(wt, &b.commit, last)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// What a re-review must see closed: the last review's blocking findings and the failed steps of
 /// any failed validation of the revision in force after it. A review counts across the `chain`
 /// of amendments, a validation only on `plan_id`.
@@ -2681,7 +2748,14 @@ fn start_reviewer(
                     short(&last)
                 );
             }
-            ancestor.then_some(last)
+            let merged = ancestor && merged_since(&ctx.conn, t.id, Path::new(&worktree), &last)?;
+            if merged {
+                outln!(
+                    "full review: work merged in since the last reviewed commit {}",
+                    short(&last)
+                );
+            }
+            (ancestor && !merged).then_some(last)
         }
         None => None,
     };
@@ -4310,6 +4384,8 @@ pub(crate) fn pin_from_row(
                     PinSource::Origin
                 }),
             after: None,
+            assembly: None,
+            merged_in: false,
             at,
         }),
         _ => None,
@@ -4536,10 +4612,18 @@ pub(crate) fn next_action(
         Stage::AwaitingAssembly => {
             let name = crate::stack::open_membership(conn, t.id)?
                 .map_or_else(|| "?".to_owned(), |m| m.stack.name);
-            format!(
-                "waits for stack {name} to be assembled; do not push it or open a PR for it. \
-                 `sr stack send-back {name} {r} --file <note>` sends it back to its builder"
-            )
+            match crate::stack::open_membership(conn, t.id)?.filter(|m| m.stack.is_design()) {
+                Some(m) => format!(
+                    "waits for stack {name} to take it in; `sr task advance T-{}` assembles it. \
+                     Do not push it or open a PR for it. `sr stack send-back {name} {r} --file \
+                     <note>` sends it back to its builder",
+                    m.stack.carrier
+                ),
+                None => format!(
+                    "waits for stack {name} to be assembled; do not push it or open a PR for it. \
+                     `sr stack send-back {name} {r} --file <note>` sends it back to its builder"
+                ),
+            }
         }
         Stage::AwaitingRoundDecision => format!(
             "`sr task advance {r}` starts a round decider, which picks retry, replan or ask the user"

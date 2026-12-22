@@ -1940,6 +1940,7 @@ impl Scratch {
     fn command(&self) -> std::process::Command {
         let mut cmd = clean_git_env(std::process::Command::new("git"));
         cmd.arg("-C").arg(self.dir.path()).args([
+            "--literal-pathspecs",
             "--no-replace-objects",
             "-c",
             "core.attributesFile=/dev/null",
@@ -2036,6 +2037,17 @@ impl Scratch {
         theirs: &str,
         merge_base: Option<&str>,
     ) -> Result<Merged> {
+        Ok(self.merge_tree_written(ours, theirs, merge_base)?.1)
+    }
+
+    /// `merge_tree_report`, also giving the tree git wrote, which holds conflict markers where
+    /// the merge conflicted.
+    pub(crate) fn merge_tree_written(
+        &self,
+        ours: &str,
+        theirs: &str,
+        merge_base: Option<&str>,
+    ) -> Result<(String, Merged)> {
         let empty = self.empty_tree()?;
         let attr = format!("--attr-source={empty}");
         let mut args = vec![
@@ -2053,11 +2065,10 @@ impl Scratch {
         let mut parts = out.split('\0');
         let tree = parts.next().unwrap_or_default().to_owned();
         if code == 0 {
-            return Ok(Merged::Clean(tree));
+            return Ok((tree.clone(), Merged::Clean(tree)));
         }
-        Ok(Merged::Conflict(
-            parts.filter(|p| !p.is_empty()).map(str::to_owned).collect(),
-        ))
+        let paths = parts.filter(|p| !p.is_empty()).map(str::to_owned).collect();
+        Ok((tree, Merged::Conflict(paths)))
     }
 }
 
