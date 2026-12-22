@@ -2253,7 +2253,7 @@ fn close_landed_stacks(ctx: &mut Ctx, ws: Option<i64>) -> usize {
             "SELECT s.carrier_task_id, w.path FROM stack s JOIN workspace w ON w.id = s.workspace_id
              WHERE s.kind = 'design' AND (?1 IS NULL OR s.workspace_id = ?1)
                AND EXISTS (SELECT 1 FROM stack_push p WHERE p.stack_id = s.id
-                           AND p.pr_numbers IS NOT NULL)
+                           AND p.completed_at IS NOT NULL)
                AND NOT EXISTS (SELECT 1 FROM task_event e WHERE e.task_id = s.carrier_task_id
                                AND e.kind IN ('done', 'canceled'))
              ORDER BY s.id",

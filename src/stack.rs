@@ -213,7 +213,7 @@ pub(crate) fn unfinished_push(conn: &Connection, stack: &Stack) -> Result<Option
         .query_row(
             "SELECT plan_sha256 FROM stack_push
              WHERE stack_id = ?1 AND branches_pushed_at IS NOT NULL
-               AND (pr_numbers IS NULL OR gh_stack_number IS NULL)
+               AND completed_at IS NULL
                AND id = (SELECT id FROM stack_push WHERE stack_id = ?1
                          AND branches_pushed_at IS NOT NULL ORDER BY assembly DESC, id DESC
                          LIMIT 1)",
@@ -1567,11 +1567,9 @@ pub fn cancel_design_after_push(
         rows.collect::<rusqlite::Result<_>>()?
     };
     let mut seen = HashSet::new();
-    for row in crate::push::push_rows(&tx, stack.id)? {
-        for pr in row.prs.iter().flatten() {
-            if !merged.contains(pr) && seen.insert(*pr) {
-                out.open_prs.push(*pr);
-            }
+    for pr in crate::push::all_recorded_prs(&tx, stack.id)? {
+        if !merged.contains(&pr) && seen.insert(pr) {
+            out.open_prs.push(pr);
         }
     }
     tx.commit()?;
@@ -1923,6 +1921,10 @@ struct ShowJson {
     /// The assembly of the latest push, and the GitHub stack it made; from the database.
     pushed_assembly: Option<i64>,
     gh_stack_number: Option<i64>,
+    /// `ready`, `draft` or `none` (a repo that refuses drafts) for the latest complete push.
+    pr_mode: Option<String>,
+    /// Why the stack's ready PRs need attention, from the database alone.
+    ready_flag: Option<String>,
     members: Vec<MemberJson>,
 }
 
@@ -2042,6 +2044,7 @@ pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> R
                 .and_then(|r| r.prs.as_ref())
                 .and_then(|p| p.get(i))
                 .copied()
+                .flatten()
         };
         let pr_url: Option<String> = ctx.conn.query_row(
             "SELECT pr_url FROM task WHERE id = ?1",
@@ -2121,6 +2124,8 @@ pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> R
         pushed,
         pushed_assembly: last_push.map(|r| r.assembly),
         gh_stack_number: last_push.and_then(|r| r.gh_stack),
+        pr_mode: last_push.and_then(|r| r.pr_mode.clone()),
+        ready_flag: crate::ready::flag_reason(&ctx.conn, &stack)?,
         members,
     };
     if json {
@@ -2147,10 +2152,21 @@ pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> R
     }
     if let Some(a) = doc.pushed_assembly {
         outln!(
-            "pushed: assembly {a}, GitHub stack {}",
+            "pushed: assembly {a}, GitHub stack {}{}",
             doc.gh_stack_number
-                .map_or_else(|| "not recorded yet".to_owned(), |n| format!("#{n}"))
+                .map_or_else(|| "none".to_owned(), |n| format!("#{n}")),
+            doc.pr_mode
+                .as_deref()
+                .map_or_else(String::new, |m| format!(", PRs: {m}"))
         );
+    }
+    if stack.is_design() {
+        for r in crate::ready::rows_for_show(&ctx.conn, stack.id)? {
+            outln!("{r}");
+        }
+    }
+    if let Some(why) = &doc.ready_flag {
+        outln!("needs attention: {why}");
     }
     if doc.members.is_empty() {
         outln!(

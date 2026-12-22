@@ -36,6 +36,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0025_design_check.sql"),
     include_str!("migrations/0026_design_stacks.sql"),
     include_str!("migrations/0027_stack_merged.sql"),
+    include_str!("migrations/0028_stack_ready.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -2384,5 +2385,132 @@ mod tests {
              VALUES (1, 'money', 'w', 'sr', 1, 1)",
             "CHECK constraint",
         );
+    }
+
+    #[test]
+    fn migration_0028_backfills_completed_pushes_and_guards_its_tables() {
+        let conn = open_memory_at(27).unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');
+             INSERT INTO task(workspace_id, title, kind) VALUES
+               (1, 'Stack s', 'stack'), (1, 'Stack d', 'stack'), (1, 'a', 'build');
+             INSERT INTO task(workspace_id, title, kind, design_doc)
+               VALUES (1, 'design', 'doc', 1);
+             INSERT INTO stack(workspace_id, name, trunk, carrier_task_id) VALUES (1, 's', 'main', 1);
+             INSERT INTO stack(workspace_id, name, trunk, carrier_task_id, kind, design_task_id)
+               VALUES (1, 'd', 'main', 2, 'design', 4);
+             INSERT INTO stack_assembly(stack_id, n, state, trunk_sha) VALUES
+               (1, 1, 'complete', 'aaaaaaa'), (1, 2, 'complete', 'aaaaaaa'),
+               (2, 1, 'complete', 'aaaaaaa');
+             INSERT INTO stack_push(stack_id, assembly, plan_sha256, approved_by,
+                                    branches_pushed_at, pushed_shas, pr_numbers, gh_stack_number)
+               VALUES (1, 1, 'p1', 'coordinator', 'now', '{}', '[1,2]', 7);
+             INSERT INTO stack_push(stack_id, assembly, plan_sha256, approved_by,
+                                    branches_pushed_at, pushed_shas)
+               VALUES (1, 2, 'p2', 'coordinator', 'now', '{}');",
+        )
+        .unwrap();
+        apply(&conn, 28, MIGRATIONS[27]).unwrap();
+        let rows: Vec<(Option<String>, Option<String>)> = conn
+            .prepare("SELECT completed_at, pr_mode FROM stack_push ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(rows[0].0.is_some() && rows[0].1.as_deref() == Some("ready"));
+        assert_eq!(rows[1], (None, None), "an unfinished push stays unfinished");
+
+        // The new columns are written once, like the rest of a push's results.
+        conn.execute(
+            "UPDATE stack_push SET completed_at = 'now', pr_mode = 'none' WHERE id = 2",
+            [],
+        )
+        .unwrap();
+        refuses(
+            &conn,
+            "UPDATE stack_push SET completed_at = 'x'",
+            "written once",
+        );
+        refuses(
+            &conn,
+            "UPDATE stack_push SET pr_mode = 'draft' WHERE id = 2",
+            "written once",
+        );
+        refuses(
+            &conn,
+            "INSERT INTO stack_push(stack_id, assembly, plan_sha256, approved_by, pr_mode)
+             VALUES (2, 1, 'q', 'c', 'bogus')",
+            "CHECK",
+        );
+
+        // A ready row belongs to a design stack and names what it was shown.
+        let ins = |stack: i64, kind: &str, plan: &str, by: &str| {
+            format!(
+                "INSERT INTO stack_ready(stack_id, assembly, kind, plan_sha256, by, tasks)
+                 VALUES ({stack}, 1, '{kind}', {plan}, '{by}', '[3]')"
+            )
+        };
+        refuses(
+            &conn,
+            &ins(1, "ready", "'p'", "coordinator"),
+            "design stack",
+        );
+        refuses(
+            &conn,
+            &ins(2, "ready", "NULL", "coordinator"),
+            "names the plan",
+        );
+        refuses(&conn, &ins(2, "ready", "'p'", "push"), "names the plan");
+        refuses(&conn, &ins(2, "undo", "'p'", "push"), "names no plan");
+        refuses(&conn, &ins(2, "redo", "NULL", "push"), "CHECK");
+        conn.execute(&ins(2, "ready", "'p'", "coordinator"), [])
+            .unwrap();
+        conn.execute(&ins(2, "undo", "NULL", "push"), []).unwrap();
+        refuses(&conn, "DELETE FROM stack_ready", "append-only");
+        refuses(&conn, "UPDATE stack_ready SET words = 'x'", "written once");
+        refuses(&conn, "UPDATE stack_ready SET tasks = '[]'", "written once");
+        conn.execute(
+            "UPDATE stack_ready SET done_at = 'now', gh_stack_number = 7 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        refuses(
+            &conn,
+            "UPDATE stack_ready SET done_at = 'later' WHERE id = 1",
+            "written once",
+        );
+        refuses(
+            &conn,
+            "UPDATE stack_ready SET gh_stack_number = 8 WHERE id = 1",
+            "written once",
+        );
+
+        // A PR sr stack ready opened is recorded once and never changed.
+        conn.execute(
+            "INSERT INTO stack_ready_pr(ready_id, stack_id, task_id, branch, pr_number)
+             VALUES (1, 2, 3, 'b', 11)",
+            [],
+        )
+        .unwrap();
+        refuses(
+            &conn,
+            "INSERT INTO stack_ready_pr(ready_id, stack_id, task_id, branch, pr_number)
+             VALUES (2, 2, 3, 'b', 12)",
+            "ready row of its own stack",
+        );
+        refuses(
+            &conn,
+            "INSERT INTO stack_ready_pr(ready_id, stack_id, task_id, branch, pr_number)
+             VALUES (1, 2, 3, 'c', 11)",
+            "UNIQUE",
+        );
+        refuses(
+            &conn,
+            "UPDATE stack_ready_pr SET pr_number = 5",
+            "append-only",
+        );
+        refuses(&conn, "DELETE FROM stack_ready_pr", "append-only");
     }
 }

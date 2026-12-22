@@ -976,9 +976,15 @@ pub fn task_list(
     }
     for r in rows.iter_mut().filter(|r| r.kind == "stack") {
         let id: i64 = r.id.trim_start_matches("T-").parse().unwrap_or_default();
-        r.stack_note = crate::stack_cleanup::landed_note(&ctx.conn, id, Path::new(&r.repo))
+        let flag = crate::stack::of_carrier(&ctx.conn, id)
             .ok()
-            .flatten();
+            .flatten()
+            .and_then(|st| crate::ready::flag_reason(&ctx.conn, &st).ok().flatten());
+        r.stack_note = flag.or_else(|| {
+            crate::stack_cleanup::landed_note(&ctx.conn, id, Path::new(&r.repo))
+                .ok()
+                .flatten()
+        });
     }
     if mine {
         let ids: Vec<String> = bind::mine_tasks(&ctx.conn, &bind::mine_run(ctx)?)?

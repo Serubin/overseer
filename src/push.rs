@@ -10,7 +10,7 @@ use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 
 use crate::app::Ctx;
@@ -28,8 +28,8 @@ const MAX_TITLE_CHARS: usize = 256;
 const MAX_BODY_BYTES: usize = 65_536;
 /// The `gh stack` major version this was tested with (v0.1.0).
 const TESTED_MAJOR: &str = "0";
-const READ_SECS: u64 = 60;
-const WRITE_SECS: u64 = 120;
+pub(crate) const READ_SECS: u64 = 60;
+pub(crate) const WRITE_SECS: u64 = 120;
 const PUSH_SECS: u64 = 300;
 
 // ---- the plan: pure -------------------------------------------------------------------------
@@ -43,11 +43,23 @@ pub enum Kind {
     },
 }
 
-/// What the earlier push gave a layer.
+/// What the earlier push gave a layer. `pr` is `None` for a layer pushed as a branch only, in a
+/// repo that refuses draft PRs, whose PR `sr stack ready` opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Previous {
     pub sha: String,
-    pub pr: i64,
+    pub pr: Option<i64>,
+}
+
+/// What a push does about PRs, as the plan says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opens {
+    /// A by-hand stack: ready PRs.
+    Ready,
+    /// A design stack: draft PRs, no yes needed.
+    Draft,
+    /// A design stack in a repo that refuses drafts: branches only.
+    NoneUntilReady,
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +83,9 @@ pub struct PlanInput {
     pub repo: String,
     pub trunk: String,
     pub kind: Kind,
+    pub opens: Opens,
+    /// PRs a push leaves ready because the repo refuses drafts: `(PR, branch)`.
+    pub stays_ready: Vec<(i64, String)>,
     pub layers: Vec<LayerInput>,
 }
 
@@ -94,6 +109,7 @@ pub struct Plan {
     pub repo: String,
     pub trunk: String,
     pub kind: Kind,
+    pub opens: Opens,
     pub layers: Vec<PlanLayer>,
     /// The text the sha256 covers.
     pub text: String,
@@ -251,7 +267,15 @@ pub fn build_plan(input: &PlanInput) -> Result<Plan> {
         input.trunk,
         kind_label(&input.kind)
     );
-    let _ = writeln!(t, "PRs open: ready (not draft)");
+    let _ = writeln!(
+        t,
+        "PRs open: {}",
+        match input.opens {
+            Opens::Ready => "ready (not draft)",
+            Opens::Draft => "draft",
+            Opens::NoneUntilReady => "none until sr stack ready",
+        }
+    );
     for l in &layers {
         let _ = writeln!(t);
         let _ = writeln!(t, "layer {} of {n}: {}", l.position, l.branch);
@@ -263,11 +287,15 @@ pub fn build_plan(input: &PlanInput) -> Result<Plan> {
                     let _ = writeln!(t, "  commit: {} -> {}", p.sha, l.sha);
                 }
                 let _ = writeln!(t, "  PR base: {}", l.base);
-                let _ = writeln!(
-                    t,
-                    "  PR: #{} (existing; title and body are not changed)",
-                    p.pr
-                );
+                match p.pr {
+                    Some(pr) => {
+                        let _ =
+                            writeln!(t, "  PR: #{pr} (existing; title and body are not changed)");
+                    }
+                    None => {
+                        let _ = writeln!(t, "  PR: none yet (opens at sr stack ready)");
+                    }
+                }
             }
             None => {
                 let _ = writeln!(t, "  commit: {}", l.sha);
@@ -284,6 +312,21 @@ pub fn build_plan(input: &PlanInput) -> Result<Plan> {
             }
         }
     }
+    if !input.stays_ready.is_empty() {
+        let _ = writeln!(t);
+        let _ = writeln!(
+            t,
+            "PRs that stay ready, because this repo refuses draft PRs and sr cannot turn them back:"
+        );
+        for (pr, branch) in &input.stays_ready {
+            let _ = writeln!(t, "  #{pr} ({branch})");
+        }
+        let _ = writeln!(
+            t,
+            "The whole-design check has not passed on the commits this push sends. It updates \
+             those PRs, opens none and marks none ready."
+        );
+    }
     let sha256 = sha256::hex(t.as_bytes());
     Ok(Plan {
         stack: input.stack.clone(),
@@ -291,6 +334,7 @@ pub fn build_plan(input: &PlanInput) -> Result<Plan> {
         repo: input.repo.clone(),
         trunk: input.trunk.clone(),
         kind: input.kind.clone(),
+        opens: input.opens,
         layers,
         text: t,
         sha256,
@@ -341,7 +385,7 @@ impl GhRepo {
         )
     }
 
-    fn slug(&self) -> String {
+    pub(crate) fn slug(&self) -> String {
         format!("{}/{}", self.owner, self.name)
     }
 
@@ -564,6 +608,8 @@ pub struct ExistingPr {
     pub head_oid: String,
     pub title: String,
     pub body: String,
+    /// A missing `isDraft` reads as not a draft.
+    pub draft: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -572,7 +618,7 @@ pub enum PrAction {
     Create,
 }
 
-fn norm_body(s: &str) -> String {
+pub(crate) fn norm_body(s: &str) -> String {
     s.replace("\r\n", "\n").trim_end().to_owned()
 }
 
@@ -619,17 +665,23 @@ pub struct PushRow {
     pub plan_sha256: String,
     pub pushed_at: Option<String>,
     pub shas: Option<BTreeMap<String, String>>,
-    pub prs: Option<Vec<i64>>,
+    /// One entry per layer, bottom first: its PR, or `None` for a branch with no PR yet.
+    pub prs: Option<Vec<Option<i64>>>,
     pub gh_stack: Option<i64>,
+    pub completed_at: Option<String>,
+    pub pr_mode: Option<String>,
 }
 
 impl PushRow {
+    /// A push is complete once its row says so: a stack of one PR, or branches without PRs, has
+    /// no GitHub stack number to tell by.
     pub(crate) fn complete(&self) -> bool {
-        self.pushed_at.is_some() && self.prs.is_some() && self.gh_stack.is_some()
+        self.completed_at.is_some()
     }
 }
 
-/// `stack_push` columns as stored: id, assembly, plan sha, pushed at, shas, PRs, stack number.
+/// `stack_push` columns as stored: id, assembly, plan sha, pushed at, shas, PRs, stack number,
+/// completed at, PR mode.
 type RawRow = (
     i64,
     i64,
@@ -638,6 +690,8 @@ type RawRow = (
     Option<String>,
     Option<String>,
     Option<i64>,
+    Option<String>,
+    Option<String>,
 );
 
 /// Every push row of the stack, oldest assembly first.
@@ -645,7 +699,7 @@ pub fn push_rows(conn: &Connection, stack_id: i64) -> Result<Vec<PushRow>> {
     let raw: Vec<RawRow> = conn
         .prepare(
             "SELECT id, assembly, plan_sha256, branches_pushed_at, pushed_shas, pr_numbers,
-                    gh_stack_number
+                    gh_stack_number, completed_at, pr_mode
              FROM stack_push WHERE stack_id = ?1 ORDER BY assembly, id",
         )?
         .query_map(params![stack_id], |r| {
@@ -657,12 +711,14 @@ pub fn push_rows(conn: &Connection, stack_id: i64) -> Result<Vec<PushRow>> {
                 r.get(4)?,
                 r.get(5)?,
                 r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
     raw.into_iter()
         .map(
-            |(id, assembly, plan_sha256, pushed_at, shas, prs, gh_stack)| {
+            |(id, assembly, plan_sha256, pushed_at, shas, prs, gh_stack, completed_at, pr_mode)| {
                 Ok(PushRow {
                     id,
                     assembly,
@@ -675,6 +731,8 @@ pub fn push_rows(conn: &Connection, stack_id: i64) -> Result<Vec<PushRow>> {
                         .map(|s| serde_json::from_str(&s).context("reading pr_numbers"))
                         .transpose()?,
                     gh_stack,
+                    completed_at,
+                    pr_mode,
                 })
             },
         )
@@ -695,13 +753,19 @@ fn summary(r: &PushRow) -> String {
         .prs
         .iter()
         .flatten()
+        .flatten()
         .map(|n| format!("#{n}"))
         .collect::<Vec<_>>()
         .join(", ");
-    format!(
-        "stack #{}, PRs {prs}",
-        r.gh_stack.map_or_else(|| "?".to_owned(), |n| n.to_string())
-    )
+    let prs = if prs.is_empty() {
+        "no PR open yet".to_owned()
+    } else {
+        format!("PRs {prs}")
+    };
+    match r.gh_stack {
+        Some(n) => format!("stack #{n}, {prs}"),
+        None => prs,
+    }
 }
 
 /// A layer member's gate once its stack is pushed: `None` for a task outside a stack, a fix
@@ -796,6 +860,8 @@ pub(crate) fn stack_pushed(
             complete.layers.len()
         );
     }
+    // A PR `sr stack ready` opened after the push is recorded apart from its row.
+    let opened: BTreeMap<String, i64> = ready_opened(conn, stack.id)?.into_iter().collect();
     let layers = complete
         .layers
         .iter()
@@ -809,14 +875,14 @@ pub(crate) fn stack_pushed(
                 .and_then(|s| s.get(&l.branch))
                 .cloned()
                 .unwrap_or_else(|| l.sha.clone()),
-            pr,
+            pr: pr.or_else(|| opened.get(&l.branch).copied()),
         })
         .collect();
     Ok(Ok(StackPushed {
         name: stack.name.clone(),
         prefix: format!("sr/stack/s{}-{}/", stack.id, stack.name),
         layers,
-        gh_stack: row.gh_stack.unwrap_or_default(),
+        gh_stack: gh_stack_of(conn, stack.id)?,
     }))
 }
 
@@ -859,13 +925,30 @@ pub(crate) fn stack_gate(
 
 // ---- a pushed design stack after its push ------------------------------------------------------
 
-/// The latest pushed sha and PR of every layer branch the stack's complete pushes recorded.
-fn recorded_by_branch(
+/// One layer as the stack's complete pushes and `sr stack ready` recorded it.
+#[derive(Debug, Clone)]
+struct RecLayer {
+    task: i64,
+    sha: String,
+    pr: Option<i64>,
+}
+
+/// The PRs `sr stack ready` opened, `(branch, PR)`, oldest first.
+fn ready_opened(conn: &Connection, stack_id: i64) -> Result<Vec<(String, i64)>> {
+    Ok(conn
+        .prepare("SELECT branch, pr_number FROM stack_ready_pr WHERE stack_id = ?1 ORDER BY id")?
+        .query_map(params![stack_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// The latest pushed sha, task and PR of every layer branch the complete pushes recorded. A PR
+/// is the newest one any push row or `sr stack ready` recorded; a later `None` never erases it.
+fn recorded_layers(
     conn: &Connection,
     stack: &Stack,
     rows: &[PushRow],
-) -> Result<BTreeMap<String, Previous>> {
-    let mut out = BTreeMap::new();
+) -> Result<BTreeMap<String, RecLayer>> {
+    let mut out: BTreeMap<String, RecLayer> = BTreeMap::new();
     for r in rows.iter().filter(|r| r.complete()) {
         let layers = assemble::layers_of(conn, stack.id, r.assembly)?;
         let prs = r.prs.clone().unwrap_or_default();
@@ -884,10 +967,109 @@ fn recorded_by_branch(
                 .and_then(|s| s.get(&l.branch))
                 .cloned()
                 .unwrap_or_else(|| l.sha.clone());
-            out.insert(l.branch.clone(), Previous { sha, pr });
+            let pr = pr.or_else(|| out.get(&l.branch).and_then(|p| p.pr));
+            out.insert(
+                l.branch.clone(),
+                RecLayer {
+                    task: l.task,
+                    sha,
+                    pr,
+                },
+            );
+        }
+    }
+    for (branch, pr) in ready_opened(conn, stack.id)? {
+        if let Some(l) = out.get_mut(&branch) {
+            l.pr = Some(pr);
         }
     }
     Ok(out)
+}
+
+/// The PR of every layer branch that has one: a complete push's or `sr stack ready`'s.
+pub(crate) fn recorded_prs_by_branch(
+    conn: &Connection,
+    stack: &Stack,
+    rows: &[PushRow],
+) -> Result<BTreeMap<String, i64>> {
+    Ok(recorded_layers(conn, stack, rows)?
+        .into_iter()
+        .filter_map(|(b, l)| l.pr.map(|pr| (b, pr)))
+        .collect())
+}
+
+/// The latest pushed sha and PR of every layer branch the stack's complete pushes recorded.
+fn recorded_by_branch(
+    conn: &Connection,
+    stack: &Stack,
+    rows: &[PushRow],
+) -> Result<BTreeMap<String, Previous>> {
+    Ok(recorded_layers(conn, stack, rows)?
+        .into_iter()
+        .map(|(b, l)| {
+            (
+                b,
+                Previous {
+                    sha: l.sha,
+                    pr: l.pr,
+                },
+            )
+        })
+        .collect())
+}
+
+/// Every PR a push row or `sr stack ready` recorded, oldest first, once each.
+pub(crate) fn all_recorded_prs(conn: &Connection, stack_id: i64) -> Result<Vec<i64>> {
+    let mut out: Vec<i64> = Vec::new();
+    for row in push_rows(conn, stack_id)? {
+        for pr in row.prs.iter().flatten().flatten() {
+            if !out.contains(pr) {
+                out.push(*pr);
+            }
+        }
+    }
+    for (_, pr) in ready_opened(conn, stack_id)? {
+        if !out.contains(&pr) {
+            out.push(pr);
+        }
+    }
+    Ok(out)
+}
+
+/// The newest GitHub stack number a complete push or `sr stack ready` recorded.
+pub(crate) fn gh_stack_of(conn: &Connection, stack_id: i64) -> Result<Option<i64>> {
+    let pushed: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT completed_at, gh_stack_number FROM stack_push
+             WHERE stack_id = ?1 AND completed_at IS NOT NULL AND gh_stack_number IS NOT NULL
+             ORDER BY completed_at DESC, id DESC LIMIT 1",
+            params![stack_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let readied: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT done_at, gh_stack_number FROM stack_ready
+             WHERE stack_id = ?1 AND done_at IS NOT NULL AND gh_stack_number IS NOT NULL
+             ORDER BY done_at DESC, id DESC LIMIT 1",
+            params![stack_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match (pushed, readied) {
+        (Some((pt, p)), Some((rt, r))) => Some(if rt >= pt { r } else { p }),
+        (Some((_, n)), None) | (None, Some((_, n))) => Some(n),
+        (None, None) => None,
+    })
+}
+
+/// Whether the repo refused a draft PR for this stack: some push recorded no PR mode `none`.
+pub(crate) fn drafts_refused(conn: &Connection, stack_id: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM stack_push WHERE stack_id = ?1 AND pr_mode = 'none')",
+        params![stack_id],
+        |r| r.get(0),
+    )?)
 }
 
 /// The latest pushed sha of every layer branch the stack's complete pushes recorded.
@@ -899,22 +1081,21 @@ pub(crate) fn recorded_shas(conn: &Connection, st: &Stack) -> Result<BTreeMap<St
         .collect())
 }
 
-/// The PR of every task a complete push opened one for; a later push wins.
+/// The PR of every task a complete push or `sr stack ready` opened one for; a later one wins.
 pub(crate) fn recorded_prs_by_task(conn: &Connection, st: &Stack) -> Result<BTreeMap<i64, i64>> {
-    let mut out = BTreeMap::new();
-    for r in push_rows(conn, st.id)?.iter().filter(|r| r.complete()) {
-        let layers = assemble::layers_of(conn, st.id, r.assembly)?;
-        for (l, pr) in layers.iter().zip(r.prs.clone().unwrap_or_default()) {
-            out.insert(l.task, pr);
-        }
-    }
-    Ok(out)
+    let rows = push_rows(conn, st.id)?;
+    Ok(recorded_layers(conn, st, &rows)?
+        .into_values()
+        .filter_map(|l| l.pr.map(|pr| (l.task, pr)))
+        .collect())
 }
 
 /// What reading a pushed design stack's PRs on GitHub found.
 pub(crate) struct Sync {
-    /// GitHub's list for the stack, bottom first.
+    /// GitHub's list for the stack, bottom first; each recorded PR when no stack is recorded.
     pub prs: Vec<ApiPr>,
+    /// The GitHub stack number the list came from, if one is recorded.
+    pub stack_number: Option<i64>,
     /// `(task, PR)` whose merge this read recorded.
     pub recorded: Vec<(i64, i64)>,
     /// Why nothing may be assembled or pushed.
@@ -923,59 +1104,78 @@ pub(crate) struct Sync {
     pub closed_unmerged: Vec<i64>,
 }
 
-/// Reads the PRs of the latest complete push of design stack `st` with one Stacks API call and
-/// records each merge GitHub reports whose work is on the fetched trunk (D-43). `None` for any
-/// other stack, or before a push completed. A failed read is an error: nothing may go on without
-/// knowing what merged.
+/// Reads the PRs of the latest complete push of design stack `st`, with one Stacks API call when
+/// a GitHub stack is recorded and one pulls API call per PR otherwise, and records each merge
+/// GitHub reports whose work is on the fetched trunk (D-43). `None` for any other stack, or
+/// before a push completed. A failed read is an error: nothing may go on without knowing what
+/// merged.
 pub(crate) fn sync_merged(conn: &Connection, repo: &Path, st: &Stack) -> Result<Option<Sync>> {
     if !st.is_design() {
         return Ok(None);
     }
     let rows = push_rows(conn, st.id)?;
-    let Some(last) = rows.iter().rev().find(|r| r.complete()) else {
+    if !rows.iter().any(|r| r.complete()) {
         return Ok(None);
-    };
-    let gh_stack = last.gh_stack.unwrap_or_default();
-    let by_branch = recorded_by_branch(conn, st, &rows)?;
+    }
+    let gh_stack = gh_stack_of(conn, st.id)?;
     let mut task_of: BTreeMap<i64, (i64, String, String)> = BTreeMap::new();
-    for r in rows.iter().filter(|r| r.complete()) {
-        let layers = assemble::layers_of(conn, st.id, r.assembly)?;
-        for (l, pr) in layers.iter().zip(r.prs.clone().unwrap_or_default()) {
-            if let Some(p) = by_branch.get(&l.branch) {
-                task_of.insert(pr, (l.task, l.branch.clone(), p.sha.clone()));
-            }
+    for (branch, l) in recorded_layers(conn, st, &rows)? {
+        if let Some(pr) = l.pr {
+            task_of.insert(pr, (l.task, branch, l.sha));
         }
     }
     let repo_s = origin_gh_repo(repo, Some(Instant::now() + Duration::from_secs(30)))
         .context("resolving origin for gh")?;
     let gh = GhRepo::parse(&repo_s)?;
-    let prs = match crate::done::read_stack_api(repo, &gh, gh_stack, None) {
-        Ok(p) => p,
-        Err(crate::done::StackApiError::Gone(w)) => bail!(
-            "GitHub stack #{gh_stack} is gone ({w}), so sr cannot tell which PRs merged; nothing \
-             was changed"
-        ),
-        Err(crate::done::StackApiError::Failed(w)) => bail!(
-            "could not read GitHub stack #{gh_stack}: {w}; sr cannot tell which PRs merged, so \
-             nothing was changed. Rerun when GitHub answers"
-        ),
+    let prs = match gh_stack {
+        Some(n) => match crate::done::read_stack_api(repo, &gh, n, None) {
+            Ok(p) => p,
+            Err(crate::done::StackApiError::Gone(w)) => bail!(
+                "GitHub stack #{n} is gone ({w}), so sr cannot tell which PRs merged; nothing \
+                 was changed"
+            ),
+            Err(crate::done::StackApiError::Failed(w)) => bail!(
+                "could not read GitHub stack #{n}: {w}; sr cannot tell which PRs merged, so \
+                 nothing was changed. Rerun when GitHub answers"
+            ),
+        },
+        None => {
+            let numbers: Vec<i64> = task_of.keys().copied().collect();
+            match crate::done::read_each_pr(repo, &gh, &numbers, None) {
+                Ok(p) => p,
+                Err(
+                    crate::done::StackApiError::Gone(w) | crate::done::StackApiError::Failed(w),
+                ) => {
+                    bail!(
+                        "could not read the PRs of stack {}: {w}; sr cannot tell which PRs \
+                         merged, so nothing was changed. Rerun when GitHub answers",
+                        st.name
+                    )
+                }
+            }
+        }
     };
+    let where_ = gh_stack.map_or_else(
+        || "the PRs read from GitHub".to_owned(),
+        |n| format!("GitHub stack #{n}"),
+    );
     let mut out = Sync {
         prs,
+        stack_number: gh_stack,
         recorded: Vec::new(),
         stops: Vec::new(),
         closed_unmerged: Vec::new(),
     };
     let has_origin = flow::load_task(conn, st.carrier)?.remote.is_some();
     let mut trunk_fetched = false;
+    let mut to_record: Vec<(i64, i64, String, String)> = Vec::new();
     for (pr, (task, branch, sha)) in &task_of {
         if stack::merged_pr(conn, st.id, *task)?.is_some() {
             continue;
         }
         let Some(p) = out.prs.iter().find(|p| p.number == *pr).cloned() else {
-            out.stops.push(format!(
-                "PR #{pr} of {branch} is not in GitHub stack #{gh_stack}"
-            ));
+            out.stops
+                .push(format!("PR #{pr} of {branch} is not in {where_}"));
             continue;
         };
         if p.head_ref != *branch {
@@ -1017,36 +1217,42 @@ pub(crate) fn sync_merged(conn: &Connection, repo: &Path, st: &Stack) -> Result<
                 assemble::short(sha),
                 st.trunk
             )),
-            None => {
-                conn.execute(
-                    "INSERT INTO stack_merged(stack_id, task_id, pr_number, head_sha)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![
-                        st.id,
-                        task,
-                        pr,
-                        if p.head_sha.len() >= 7 {
-                            &p.head_sha
-                        } else {
-                            sha
-                        }
-                    ],
-                )?;
-                store::add_event(
-                    conn,
-                    st.carrier,
-                    None,
-                    "stack_merged",
-                    "sr",
-                    Some(&format!(
-                        "T-{task}: PR #{pr} merged, its work is on origin/{}",
-                        st.trunk
-                    )),
-                    None,
-                )?;
-                out.recorded.push((*task, *pr));
-            }
+            None => to_record.push((
+                *task,
+                *pr,
+                if p.head_sha.len() >= 7 {
+                    p.head_sha.clone()
+                } else {
+                    sha.clone()
+                },
+                branch.clone(),
+            )),
         }
+    }
+    if !to_record.is_empty() {
+        let tx = conn.unchecked_transaction()?;
+        for (task, pr, head, _) in &to_record {
+            tx.execute(
+                "INSERT INTO stack_merged(stack_id, task_id, pr_number, head_sha)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![st.id, task, pr, head],
+            )?;
+            store::add_event(
+                &tx,
+                st.carrier,
+                None,
+                "stack_merged",
+                "sr",
+                Some(&format!(
+                    "T-{task}: PR #{pr} merged, its work is on origin/{}",
+                    st.trunk
+                )),
+                None,
+            )?;
+        }
+        tx.commit()?;
+        out.recorded
+            .extend(to_record.iter().map(|(t, pr, _, _)| (*t, *pr)));
     }
     Ok(Some(out))
 }
@@ -1158,7 +1364,7 @@ fn fetch_head(repo: &Path, st: &Stack, branch: &str, head: &str) -> Result<()> {
 // ---- reading local state ----------------------------------------------------------------------
 
 /// The message of commit `sha`, read without replace refs.
-fn commit_message(repo: &Path, sha: &str) -> Result<String> {
+pub(crate) fn commit_message(repo: &Path, sha: &str) -> Result<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -1184,41 +1390,8 @@ struct Loaded {
     plan: Plan,
     rows: Vec<PushRow>,
     stage: Option<Stage>,
-}
-
-/// A design stack's first push waits for every task to join and for a second layer; later
-/// pushes carry what has joined.
-fn refuse_incomplete_design(conn: &Connection, st: &Stack, complete: &Complete) -> Result<()> {
-    if !st.is_design() || stack::is_pushed(conn, st.id)? {
-        return Ok(());
-    }
-    let unjoined = crate::gate::load_facts(conn, st.carrier)?
-        .design
-        .map(|d| d.unjoined)
-        .unwrap_or_default();
-    if !unjoined.is_empty() {
-        bail!(
-            "stack {} is not complete, so it is not pushed: {}. `sr task advance T-{}` takes \
-             them in as they finish; the first push waits for every task",
-            st.name,
-            unjoined
-                .iter()
-                .map(|(t, why)| format!("T-{t} {why}"))
-                .collect::<Vec<_>>()
-                .join("; "),
-            st.carrier
-        );
-    }
-    if complete.layers.len() < 2 {
-        bail!(
-            "stack {1} has one layer, which is not a stack yet; it is not pushed until a second \
-             task has joined (`sr task advance T-{0}`). To ship the task alone, cancel the stack \
-             task (`sr task cancel T-{0}`): the task then finishes as a task outside a stack does",
-            st.carrier,
-            st.name
-        );
-    }
-    Ok(())
+    /// A design stack in a repo that refused a draft PR: its PRs open at `sr stack ready`.
+    refused: bool,
 }
 
 /// Resolves a pending assembly, then builds the plan for the latest complete one.
@@ -1245,7 +1418,6 @@ fn load(ctx: &mut Ctx, w: &stack::Where, st: &Stack, strict: bool) -> Result<Loa
             st.name
         );
     };
-    refuse_incomplete_design(&ctx.conn, st, &complete)?;
     if st.is_design() {
         for l in &complete.layers {
             if let Some((pr, _)) = stack::merged_pr(&ctx.conn, st.id, l.task)? {
@@ -1293,10 +1465,10 @@ fn load(ctx: &mut Ctx, w: &stack::Where, st: &Stack, strict: bool) -> Result<Loa
             Some(_) if st.is_design() => by_branch.get(&l.branch).cloned(),
             Some(r) => {
                 let sha = r.shas.as_ref().and_then(|s| s.get(&l.branch)).cloned();
-                let pr = r.prs.as_ref().and_then(|p| p.get(i)).copied();
+                let pr = r.prs.as_ref().and_then(|p| p.get(i)).copied().flatten();
                 match (sha, pr) {
                     (Some(sha), Some(pr)) if r.prs.as_ref().is_some_and(|p| p.len() == n) => {
-                        Some(Previous { sha, pr })
+                        Some(Previous { sha, pr: Some(pr) })
                     }
                     _ => bail!(
                         "the push of assembly {} did not record layer {} (its branch and PR), so \
@@ -1322,6 +1494,20 @@ fn load(ctx: &mut Ctx, w: &stack::Where, st: &Stack, strict: bool) -> Result<Loa
             previous,
         });
     }
+    let refused = st.is_design() && drafts_refused(&ctx.conn, st.id)?;
+    let opens = match (st.is_design(), refused) {
+        (false, _) => Opens::Ready,
+        (true, false) => Opens::Draft,
+        (true, true) => Opens::NoneUntilReady,
+    };
+    let stays_ready: Vec<(i64, String)> = if refused {
+        layers
+            .iter()
+            .filter_map(|l| Some((l.previous.as_ref()?.pr?, l.branch.clone())))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let plan = build_plan(&PlanInput {
         stack: st.name.clone(),
         stack_id: st.id,
@@ -1329,6 +1515,8 @@ fn load(ctx: &mut Ctx, w: &stack::Where, st: &Stack, strict: bool) -> Result<Loa
         repo: repo_s,
         trunk: st.trunk.clone(),
         kind,
+        opens,
+        stays_ready,
         layers,
     })?;
     let stage = pipeline::derive_stage(&pipeline::load(&ctx.conn, st.carrier)?);
@@ -1338,6 +1526,7 @@ fn load(ctx: &mut Ctx, w: &stack::Where, st: &Stack, strict: bool) -> Result<Loa
         plan,
         rows,
         stage,
+        refused,
     })
 }
 
@@ -1368,7 +1557,7 @@ pub fn show_plan(ctx: &mut Ctx, name: &str, workspace: Option<&str>) -> Result<(
 
 // ---- gh and git calls ---------------------------------------------------------------------------
 
-fn gh_run(dir: &Path, args: &[&str], env: &[(&str, &str)], secs: u64) -> Result<Output> {
+pub(crate) fn gh_run(dir: &Path, args: &[&str], env: &[(&str, &str)], secs: u64) -> Result<Output> {
     let mut cmd = Command::new(gh_bin());
     cmd.current_dir(dir)
         .env("GH_PROMPT_DISABLED", "1")
@@ -1385,7 +1574,7 @@ fn gh_run(dir: &Path, args: &[&str], env: &[(&str, &str)], secs: u64) -> Result<
     })
 }
 
-fn text_of(out: &Output) -> String {
+pub(crate) fn text_of(out: &Output) -> String {
     let mut s = String::from_utf8_lossy(&out.stderr).trim().to_owned();
     if s.is_empty() {
         s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
@@ -1393,7 +1582,7 @@ fn text_of(out: &Output) -> String {
     assemble::escape(&s)
 }
 
-fn gh_json(dir: &Path, args: &[&str]) -> Result<Value> {
+pub(crate) fn gh_json(dir: &Path, args: &[&str]) -> Result<Value> {
     let out = gh_run(dir, args, &[], READ_SECS)?;
     if !out.status.success() {
         bail!("gh {} failed: {}", args.join(" "), text_of(&out));
@@ -1483,7 +1672,7 @@ fn git_push(repo: &Path, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn existing_prs(dir: &Path, repo: &GhRepo, branch: &str) -> Result<Vec<ExistingPr>> {
+pub(crate) fn existing_prs(dir: &Path, repo: &GhRepo, branch: &str) -> Result<Vec<ExistingPr>> {
     let slug = format!("{}/{}", repo.host, repo.slug());
     let v = gh_json(
         dir,
@@ -1493,7 +1682,7 @@ fn existing_prs(dir: &Path, repo: &GhRepo, branch: &str) -> Result<Vec<ExistingP
             &format!("--repo={slug}"),
             &format!("--head={branch}"),
             "--state=all",
-            "--json=number,state,url,baseRefName,headRefOid,title,body,isCrossRepository",
+            "--json=number,state,url,baseRefName,headRefOid,title,body,isCrossRepository,isDraft",
             "--limit=20",
         ],
     )?;
@@ -1511,36 +1700,53 @@ fn existing_prs(dir: &Path, repo: &GhRepo, branch: &str) -> Result<Vec<ExistingP
                 head_oid: s(p, "headRefOid").unwrap_or_default(),
                 title: s(p, "title").unwrap_or_default(),
                 body: s(p, "body").unwrap_or_default(),
+                draft: p.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
             })
         })
         .collect())
 }
 
-/// `gh pr create` with the approved text; returns the new PR's number.
-fn create_pr(dir: &Path, repo: &GhRepo, l: &PlanLayer) -> Result<i64> {
+/// What `gh pr create` came to.
+pub(crate) enum Created {
+    Opened(i64),
+    /// GitHub refuses draft PRs in this repo.
+    DraftsRefused,
+}
+
+/// Whether `gh pr create --draft` failed because the repo does not allow draft PRs.
+fn refuses_drafts(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.contains("draft") && t.contains("not supported")
+}
+
+/// `gh pr create` with the approved text, as a draft when `draft`.
+pub(crate) fn create_pr(dir: &Path, repo: &GhRepo, l: &PlanLayer, draft: bool) -> Result<Created> {
     let mut file = tempfile::NamedTempFile::new().context("creating the PR body file")?;
     std::io::Write::write_all(&mut file, l.body.as_bytes()).context("writing the PR body file")?;
     let slug = format!("{}/{}", repo.host, repo.slug());
-    let out = gh_run(
-        dir,
-        &[
-            "pr",
-            "create",
-            &format!("--repo={slug}"),
-            &format!("--head={}", l.branch),
-            &format!("--base={}", l.base),
-            &format!("--title={}", l.title),
-            &format!("--body-file={}", file.path().display()),
-        ],
-        &[],
-        WRITE_SECS,
-    )?;
+    let mut args = vec![
+        "pr".to_owned(),
+        "create".to_owned(),
+        format!("--repo={slug}"),
+        format!("--head={}", l.branch),
+        format!("--base={}", l.base),
+        format!("--title={}", l.title),
+        format!("--body-file={}", file.path().display()),
+    ];
+    if draft {
+        args.push("--draft".to_owned());
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = gh_run(dir, &refs, &[], WRITE_SECS)?;
     if !out.status.success() {
+        let why = text_of(&out);
+        if draft && refuses_drafts(&why) {
+            return Ok(Created::DraftsRefused);
+        }
         bail!(
-            "gh pr create for layer {} ({}) failed: {}",
+            "gh pr create for layer {} ({}) failed: {why}",
             l.position,
-            l.branch,
-            text_of(&out)
+            l.branch
         );
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1549,7 +1755,7 @@ fn create_pr(dir: &Path, repo: &GhRepo, l: &PlanLayer) -> Result<i64> {
         .rev()
         .find(|x| !x.trim().is_empty())
         .unwrap_or("");
-    repo.pr_number(url).with_context(|| {
+    repo.pr_number(url).map(Created::Opened).with_context(|| {
         format!(
             "gh pr create for layer {} printed {:?}, which is not a pull request of {slug}; find \
              the PR with `gh pr list --head {}` and rerun",
@@ -1560,15 +1766,31 @@ fn create_pr(dir: &Path, repo: &GhRepo, l: &PlanLayer) -> Result<i64> {
     })
 }
 
-fn link(dir: &Path, repo: &GhRepo, trunk: &str, urls: &[String]) -> Result<()> {
+pub(crate) fn link(dir: &Path, repo: &GhRepo, trunk: &str, urls: &[String]) -> Result<()> {
+    link_with(
+        dir,
+        repo,
+        trunk,
+        urls,
+        "Rerun `sr stack push` with the same --sha",
+    )
+}
+
+/// `gh stack link`; `rerun` says what to run when it fails.
+pub(crate) fn link_with(
+    dir: &Path,
+    repo: &GhRepo,
+    trunk: &str,
+    urls: &[String],
+    rerun: &str,
+) -> Result<()> {
     let slug = format!("{}/{}", repo.host, repo.slug());
     let mut args = vec!["stack", "link", "--remote", "origin", "--base", trunk];
     args.extend(urls.iter().map(String::as_str));
     let out = gh_run(dir, &args, &[("GH_REPO", &slug)], WRITE_SECS)?;
     if !out.status.success() {
         bail!(
-            "gh stack link failed: {}; the PRs are open but not linked as one stack. Rerun `sr \
-             stack push` with the same --sha",
+            "gh stack link failed: {}; the PRs are open but not linked as one stack. {rerun}",
             text_of(&out)
         );
     }
@@ -1580,15 +1802,16 @@ fn link(dir: &Path, repo: &GhRepo, trunk: &str, urls: &[String]) -> Result<()> {
 fn check_bases(prs: &[ApiPr], layers: &[PlanLayer], trunk: &str) -> Result<()> {
     let mut problems = Vec::new();
     for l in layers {
-        let Some(p) = &l.previous else { continue };
-        let Some(api) = prs.iter().find(|a| a.number == p.pr) else {
-            problems.push(format!("PR #{} is not in GitHub's stack", p.pr));
+        let Some(pr) = l.previous.as_ref().and_then(|p| p.pr) else {
+            continue;
+        };
+        let Some(api) = prs.iter().find(|a| a.number == pr) else {
+            problems.push(format!("PR #{pr} is not in GitHub's stack"));
             continue;
         };
         if api.base_ref != l.base {
             problems.push(format!(
-                "PR #{} ({}) targets {}, and the plan expects {}{}",
-                p.pr,
+                "PR #{pr} ({}) targets {}, and the plan expects {}{}",
                 l.branch,
                 assemble::escape(&api.base_ref),
                 l.base,
@@ -1610,22 +1833,23 @@ fn check_bases(prs: &[ApiPr], layers: &[PlanLayer], trunk: &str) -> Result<()> {
     )
 }
 
-/// Checks through the API that the PRs form one stack in order at the expected bases and heads;
-/// returns the GitHub stack number.
+/// Checks through the API that the PRs form one stack in order at the expected bases and heads
+/// (one open PR is a plain PR: base and head only); returns the GitHub stack number, or `None`
+/// when no stack is involved. `prs` is `(layer, PR)` for each layer that has one, bottom first.
 fn verify(
     dir: &Path,
     repo: &GhRepo,
-    layers: &[PlanLayer],
-    prs: &[i64],
+    prs: &[(&PlanLayer, i64)],
     merged_below: bool,
     previous_stack: Option<i64>,
-) -> Result<i64> {
-    let n = layers.len() as i64;
+) -> Result<Option<i64>> {
+    let n = prs.len() as i64;
     // A design stack's merged PRs stay below its open ones; one open PR is not in a stack.
-    let alone = merged_below && n == 1;
+    let alone = n <= 1;
     let mut problems = Vec::new();
     let mut numbers = BTreeSet::new();
-    for (l, pr) in layers.iter().zip(prs) {
+    for (rank, (l, pr)) in prs.iter().enumerate() {
+        let rank = rank as i64 + 1;
         let endpoint = format!("repos/{}/pulls/{pr}", repo.slug());
         let v = gh_json(dir, &["api", "--hostname", &repo.host, &endpoint])?;
         let stack = v.get("stack").filter(|s| !s.is_null());
@@ -1642,9 +1866,9 @@ fn verify(
                 bad.push("it is not in a stack".to_owned());
             }
             let want = if merged_below {
-                size.filter(|sz| *sz >= n).map(|sz| sz - n + l.position)
+                size.filter(|sz| *sz >= n).map(|sz| sz - n + rank)
             } else {
-                Some(l.position)
+                Some(rank)
             };
             let size_ok = if merged_below {
                 size.is_some_and(|sz| sz >= n)
@@ -1656,7 +1880,7 @@ fn verify(
                     "stack position {}/{} instead of {}/{}",
                     pos.map_or("?".to_owned(), |p| p.to_string()),
                     size.map_or("?".to_owned(), |p| p.to_string()),
-                    want.unwrap_or(l.position),
+                    want.unwrap_or(rank),
                     if merged_below {
                         size.unwrap_or(n).to_string()
                     } else {
@@ -1693,15 +1917,6 @@ fn verify(
     if numbers.len() > 1 {
         problems.push(format!("the PRs report different stacks: {numbers:?}"));
     }
-    // One open PR left: GitHub keeps it in the stack above its merged PRs; if it reports none,
-    // the stack the earlier push recorded is the one to read later.
-    if alone && problems.is_empty() {
-        return numbers
-            .into_iter()
-            .next()
-            .or(previous_stack)
-            .context("GitHub reported no stack number and no earlier push recorded one");
-    }
     if !problems.is_empty() {
         bail!(
             "GitHub does not show the PRs as one stack as planned (nothing was undone):\n  - {}\n\
@@ -1709,15 +1924,21 @@ fn verify(
             problems.join("\n  - ")
         );
     }
+    // One open PR left: GitHub keeps it in the stack above its merged PRs; if it reports none,
+    // the stack the earlier push recorded is the one to read later.
+    if alone {
+        return Ok(numbers.into_iter().next().or(previous_stack));
+    }
     numbers
         .into_iter()
         .next()
+        .map(Some)
         .context("GitHub reported no stack number")
 }
 
 /// Every PR GitHub lists in the stack besides the pushed ones must be one of the stack's own PRs
 /// recorded merged: nothing of anyone else's sits below.
-fn check_below(
+pub(crate) fn check_below(
     dir: &Path,
     repo: &GhRepo,
     number: i64,
@@ -1834,11 +2055,38 @@ fn record_branches(
     Ok((closed, kept))
 }
 
-/// `sr stack push <name> --sha <hex>`.
+/// What `sr stack push` needs the user's plan sha for: a by-hand stack always, and a design
+/// stack only when its PRs are open and ready, which a push cannot turn back.
+fn needs_sha(st: &Stack, l: &Loaded) -> bool {
+    !st.is_design()
+        || (l.refused
+            && l.plan
+                .layers
+                .iter()
+                .any(|x| x.previous.as_ref().is_some_and(|p| p.pr.is_some())))
+}
+
+/// The open PRs `sr` recorded for the design stack: every recorded one not recorded merged.
+pub(crate) fn open_recorded_prs(
+    conn: &Connection,
+    st: &Stack,
+    rows: &[PushRow],
+) -> Result<Vec<i64>> {
+    let merged = stack::merged_prs(conn, st.id)?;
+    let mut out: Vec<i64> = recorded_layers(conn, st, rows)?
+        .into_values()
+        .filter_map(|l| l.pr)
+        .filter(|pr| !merged.contains(pr))
+        .collect();
+    out.sort_unstable();
+    Ok(out)
+}
+
+/// `sr stack push <name> [--sha <hex>]`.
 pub fn push_cmd(
     ctx: &mut Ctx,
     name: &str,
-    sha: &str,
+    sha: Option<&str>,
     workspace: Option<&str>,
     despite_design_check: Option<&str>,
 ) -> Result<()> {
@@ -1846,6 +2094,13 @@ pub fn push_cmd(
     let w = stack::locate(ctx, workspace)?;
     let st = stack::require_stack(&ctx.conn, w.ws, name)?;
     ctx.ingest();
+    if st.is_design() && despite_design_check.is_some() {
+        bail!(
+            "a design stack's push opens draft PRs and needs no design-check override; to mark \
+             them ready past the check, on the user's word only: `sr stack ready {name} \
+             --despite-design-check \"<their words>\"`"
+        );
+    }
     let l = load(ctx, &w, &st, true)?;
     if stack::is_closed(&ctx.conn, &st)? {
         bail!(
@@ -1863,7 +2118,25 @@ pub fn push_cmd(
     }
     let plan = &l.plan;
     let n = l.complete.n;
-    check_sha(sha, &plan.sha256)?;
+    match sha {
+        Some(given) => {
+            check_sha(given, &plan.sha256)?;
+        }
+        None if needs_sha(&st, &l) => {
+            if st.is_design() {
+                bail!(
+                    "stack {name}'s PRs are open and ready, and this repo refuses draft PRs, so sr \
+                     cannot turn them back: show the user `sr stack show {name} --push-plan` \
+                     verbatim, then `sr stack push {name} --sha <sha shown>` on their yes"
+                );
+            }
+            bail!(
+                "`sr stack push {name}` needs --sha: show the user `sr stack show {name} \
+                 --push-plan` verbatim, then push with the sha shown, on their yes"
+            );
+        }
+        None => {}
+    }
     if let Some(r) = l
         .rows
         .iter()
@@ -1887,15 +2160,18 @@ pub fn push_cmd(
             "already pushed: {} (assembly {n}); nothing to do",
             summary(r)
         );
-        for p in prs {
+        for p in prs.into_iter().flatten() {
             outln!("  {}", l.repo.pr_url(p));
         }
         return Ok(());
     }
+    if sha.is_none() {
+        outln!("{}", plan.printed().trim_end());
+    }
 
-    // A push of a stack that completes a design waits for that design's check (D-37): the
-    // first one, and every later one of a design stack, whose PRs are ready.
-    let holds = if (plan.kind == Kind::First || st.is_design()) && approved.is_none() {
+    // A by-hand stack that completes a design waits for that design's check (D-37). A design
+    // stack opens drafts, which need no yes; `sr stack ready` holds the check (D-44).
+    let holds = if !st.is_design() && plan.kind == Kind::First && approved.is_none() {
         crate::check::push_holds(&ctx.conn, st.id)?
     } else {
         Vec::new()
@@ -2071,6 +2347,34 @@ pub fn push_cmd(
     };
     if let Some(sync) = &sync {
         check_bases(&sync.prs, &plan.layers, &st.trunk)?;
+        // Anyone else's PR in GitHub's stack stops the push before it sends anything.
+        if sync.stack_number.is_some() {
+            let known: Vec<i64> = plan
+                .layers
+                .iter()
+                .filter_map(|x| x.previous.as_ref().and_then(|p| p.pr))
+                .chain(stack::merged_prs(&ctx.conn, st.id)?)
+                .collect();
+            let strangers: Vec<String> = sync
+                .prs
+                .iter()
+                .filter(|p| !known.contains(&p.number))
+                .map(|p| format!("#{}", p.number))
+                .collect();
+            if !strangers.is_empty() {
+                bail!(
+                    "GitHub stack #{} holds {} besides the PRs sr pushed and the ones recorded \
+                     merged; nothing was sent",
+                    sync.stack_number.unwrap_or_default(),
+                    strangers.join(", ")
+                );
+            }
+        }
+    }
+
+    // A design stack's PRs go back to draft before anything is sent, or nothing is sent.
+    if st.is_design() && !l.refused {
+        crate::ready::turn_back_before_push(ctx, &w.repo, &st, &l.repo, &l.rows)?;
     }
 
     if let Some(words) = words {
@@ -2096,7 +2400,7 @@ pub fn push_cmd(
                 st.carrier,
                 None,
                 "stack_push_approved",
-                "coordinator",
+                if sha.is_some() { "coordinator" } else { "sr" },
                 Some(&format!("plan sha256 {}, assembly {n}", plan.sha256)),
                 None,
             )?;
@@ -2109,6 +2413,8 @@ pub fn push_cmd(
                 shas: None,
                 prs: None,
                 gh_stack: None,
+                completed_at: None,
+                pr_mode: None,
             }
         }
     };
@@ -2158,119 +2464,166 @@ pub fn push_cmd(
     }
 
     // Steps 2 and 3: the PRs, bottom up (an existing layer keeps its own), then the link.
-    let mut numbers = Vec::new();
+    let draft = st.is_design();
+    let mut refused = l.refused;
+    let mut numbers: Vec<Option<i64>> = Vec::new();
     let mut opened = false;
     for layer in &plan.layers {
-        if let Some(p) = &layer.previous {
-            numbers.push(p.pr);
+        if let Some(p) = layer.previous.as_ref().and_then(|p| p.pr) {
+            numbers.push(Some(p));
             continue;
+        }
+        if refused {
+            numbers.push(None);
+            continue;
+        }
+        if layer.previous.is_some() {
+            bail!(
+                "the earlier push of layer {} ({}) recorded no PR, and GitHub has not refused draft \
+                 PRs here; run `sr stack ready {name}`",
+                layer.position,
+                layer.branch
+            );
         }
         let existing = existing_prs(&w.repo, &l.repo, &layer.branch)?;
         match choose_pr(&existing, layer).map_err(|e| anyhow!(e))? {
             PrAction::Reuse(p) => {
+                if draft && !p.draft {
+                    bail!(
+                        "PR #{} ({}) is ready, and a design stack's PRs stay drafts until `sr \
+                         stack ready`; turn it back with `gh pr ready --undo {}` and rerun",
+                        p.number,
+                        p.url,
+                        p.number
+                    );
+                }
                 outln!(
                     "layer {}: reusing PR #{} ({})",
                     layer.position,
                     p.number,
                     p.url
                 );
-                numbers.push(p.number);
+                numbers.push(Some(p.number));
             }
-            PrAction::Create => {
-                let num = create_pr(&w.repo, &l.repo, layer)?;
-                store::add_event(
-                    &ctx.conn,
-                    st.carrier,
-                    None,
-                    "stack_pr_opened",
-                    "sr",
-                    Some(&format!(
-                        "layer {}: PR #{num} {}",
+            PrAction::Create => match create_pr(&w.repo, &l.repo, layer, draft)? {
+                Created::Opened(num) => {
+                    store::add_event(
+                        &ctx.conn,
+                        st.carrier,
+                        None,
+                        "stack_pr_opened",
+                        "sr",
+                        Some(&format!(
+                            "layer {}: {}PR #{num} {}",
+                            layer.position,
+                            if draft { "draft " } else { "" },
+                            l.repo.pr_url(num)
+                        )),
+                        None,
+                    )?;
+                    outln!(
+                        "layer {}: opened {}PR #{num} ({})",
                         layer.position,
+                        if draft { "draft " } else { "" },
                         l.repo.pr_url(num)
-                    )),
-                    None,
-                )?;
-                outln!(
-                    "layer {}: opened PR #{num} ({})",
-                    layer.position,
-                    l.repo.pr_url(num)
-                );
-                numbers.push(num);
-            }
+                    );
+                    numbers.push(Some(num));
+                }
+                Created::DraftsRefused => {
+                    if numbers.iter().any(Option::is_some) {
+                        bail!(
+                            "GitHub refused a draft PR for layer {} ({}) after it accepted one for \
+                             a layer below; that needs the user. Nothing more was sent",
+                            layer.position,
+                            layer.branch
+                        );
+                    }
+                    refused = true;
+                    numbers.push(None);
+                    continue;
+                }
+            },
         }
         opened = true;
     }
+    if refused && !l.refused {
+        outln!(
+            "this repo refuses draft PRs, so the branches are pushed and no PR is open until `sr \
+             stack ready {name}`"
+        );
+    }
     // GitHub links two or more PRs; one left open is a plain PR.
-    if opened && numbers.len() > 1 {
-        let urls: Vec<String> = numbers.iter().map(|n| l.repo.pr_url(*n)).collect();
+    let open: Vec<(&PlanLayer, i64)> = plan
+        .layers
+        .iter()
+        .zip(&numbers)
+        .filter_map(|(layer, n)| n.map(|n| (layer, n)))
+        .collect();
+    if opened && open.len() > 1 {
+        let urls: Vec<String> = open.iter().map(|(_, n)| l.repo.pr_url(*n)).collect();
         link(&w.repo, &l.repo, &plan.trunk, &urls)?;
     }
-    let urls_and_numbers = numbers;
 
     // Step 4: GitHub's own answer.
     let later_push = st.is_design() && plan.kind != Kind::First;
-    let previous_stack = l
-        .rows
-        .iter()
-        .rev()
-        .find(|r| r.complete())
-        .and_then(|r| r.gh_stack);
-    let stack_number = verify(
-        &w.repo,
-        &l.repo,
-        &plan.layers,
-        &urls_and_numbers,
-        later_push,
-        previous_stack,
-    )?;
-    if later_push {
+    let previous_stack = gh_stack_of(&ctx.conn, st.id)?;
+    let stack_number = verify(&w.repo, &l.repo, &open, later_push, previous_stack)?;
+    if later_push && let Some(number) = stack_number {
         check_below(
             &w.repo,
             &l.repo,
-            stack_number,
-            &urls_and_numbers,
+            number,
+            &open.iter().map(|(_, n)| *n).collect::<Vec<_>>(),
             &stack::merged_prs(&ctx.conn, st.id)?,
         )?;
     }
 
     // Step 5: record.
+    let mode = match (st.is_design(), refused) {
+        (false, _) => "ready",
+        (true, false) => "draft",
+        (true, true) => "none",
+    };
     let tx = ctx
         .conn
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
-        "UPDATE stack_push SET pr_numbers = ?2, gh_stack_number = ?3 WHERE id = ?1",
-        params![
-            row.id,
-            serde_json::to_string(&urls_and_numbers)?,
-            stack_number
-        ],
+        "UPDATE stack_push SET pr_numbers = ?2, gh_stack_number = ?3, pr_mode = ?4,
+                               completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE id = ?1",
+        params![row.id, serde_json::to_string(&numbers)?, stack_number, mode],
     )?;
-    for (layer, pr) in plan.layers.iter().zip(&urls_and_numbers) {
+    for (layer, pr) in &open {
         tx.execute(
             "UPDATE task SET pr_url = ?2 WHERE id = ?1 AND pr_url IS NULL",
             params![layer.task, l.repo.pr_url(*pr)],
         )?;
     }
+    let prs_text = open
+        .iter()
+        .map(|(_, n)| format!("#{n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     store::add_event(
         &tx,
         st.carrier,
         None,
         "stack_pushed",
         "sr",
-        Some(&format!(
-            "assembly {n}: stack #{stack_number}, PRs {}",
-            urls_and_numbers
-                .iter()
-                .map(|n| format!("#{n}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
+        Some(&match (stack_number, open.is_empty()) {
+            (Some(s), _) => format!("assembly {n}: stack #{s}, PRs {prs_text}"),
+            (None, false) => format!("assembly {n}: no GitHub stack, PRs {prs_text}"),
+            (None, true) => format!("assembly {n}: branches only, no PR open"),
+        }),
         None,
     )?;
     tx.commit()?;
-    outln!("stack {name} is pushed as GitHub stack #{stack_number} (assembly {n}):");
-    for (layer, pr) in plan.layers.iter().zip(&urls_and_numbers) {
+    match stack_number {
+        Some(s) => outln!("stack {name} is pushed as GitHub stack #{s} (assembly {n}):"),
+        None if open.is_empty() => outln!("stack {name} is pushed as branches only (assembly {n})"),
+        None => outln!("stack {name} is pushed (assembly {n}); one PR is not a GitHub stack:"),
+    }
+    for (layer, pr) in &open {
         outln!("  {} {}", layer.position, l.repo.pr_url(*pr));
     }
     Ok(())
@@ -2331,7 +2684,7 @@ mod tests {
             message: msg.to_owned(),
             previous: prev.map(|(sha, pr)| Previous {
                 sha: sha.to_owned(),
-                pr,
+                pr: Some(pr),
             }),
         }
     }
@@ -2344,6 +2697,8 @@ mod tests {
             repo: "github.example/acme/widgets".into(),
             trunk: "main".into(),
             kind: Kind::First,
+            opens: Opens::Ready,
+            stays_ready: Vec::new(),
             layers: vec![
                 layer(1, "Add one\n\nBecause.\n\nsr-task: T-11\n", None),
                 layer(2, "Add two\n\nsr-task: T-12\n", None),
@@ -2389,7 +2744,7 @@ mod tests {
         for (k, l) in i.layers.iter_mut().enumerate() {
             l.previous = Some(Previous {
                 sha: "a".repeat(40),
-                pr: 100 + k as i64,
+                pr: Some(100 + k as i64),
             });
         }
         changed.push(i);
@@ -2407,11 +2762,11 @@ mod tests {
         i.kind = Kind::Update { from: 1 };
         i.layers[0].previous = Some(Previous {
             sha: "a".repeat(40),
-            pr: 101,
+            pr: Some(101),
         });
         i.layers[1].previous = Some(Previous {
             sha: i.layers[1].sha.clone(),
-            pr: 102,
+            pr: Some(102),
         });
         i.layers[0].message = "bad \u{202e} text".into();
         let p = build_plan(&i).unwrap();
@@ -2712,6 +3067,7 @@ mod tests {
                 head_oid: l.sha.clone(),
                 title: l.title.clone(),
                 body: l.body.replace('\n', "\r\n"),
+                draft: false,
             };
             f(&mut e);
             e
@@ -2795,5 +3151,49 @@ mod tests {
                 changes: vec![("b".into(), "b2".into(), Some("b9".into()))]
             })
         );
+    }
+
+    #[test]
+    fn a_design_plan_says_drafts_and_names_prs_that_stay_ready() {
+        let mut i = input();
+        i.opens = Opens::Draft;
+        assert!(
+            build_plan(&i)
+                .unwrap()
+                .text
+                .contains("kind: first push\nPRs open: draft\n")
+        );
+        i.opens = Opens::NoneUntilReady;
+        i.kind = Kind::Update { from: 1 };
+        i.layers[0].previous = Some(Previous {
+            sha: "a".repeat(40),
+            pr: Some(101),
+        });
+        i.layers[1].previous = Some(Previous {
+            sha: "b".repeat(40),
+            pr: None,
+        });
+        i.stays_ready = vec![(101, "sr/stack/s1-s/1-t-11".into())];
+        let p = build_plan(&i).unwrap();
+        assert!(p.text.contains("PRs open: none until sr stack ready\n"));
+        assert!(
+            p.text
+                .contains("  PR: none yet (opens at sr stack ready)\n")
+        );
+        assert!(p.text.contains("PRs that stay ready"));
+        assert!(p.text.contains("  #101 (sr/stack/s1-s/1-t-11)\n"));
+        assert!(p.text.contains("whole-design check has not passed"));
+        let mut other = i.clone();
+        other.stays_ready.clear();
+        assert_ne!(build_plan(&other).unwrap().sha256, p.sha256);
+    }
+
+    #[test]
+    fn only_a_refused_draft_is_told_by_githubs_own_words() {
+        assert!(refuses_drafts(
+            "GraphQL: Draft pull requests are not supported in this repository."
+        ));
+        assert!(!refuses_drafts("gh: HTTP 500"));
+        assert!(!refuses_drafts("draft already exists"));
     }
 }

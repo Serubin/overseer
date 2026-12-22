@@ -2598,12 +2598,12 @@ impl State {
 }
 
 /// The newest approved design of `task`'s chain, as its doc task.
-fn head_of(conn: &Connection, task: i64) -> Result<i64> {
+pub(crate) fn head_of(conn: &Connection, task: i64) -> Result<i64> {
     Ok(design::replacement(conn, task)?.unwrap_or(task))
 }
 
 /// The tasks that count for the design: every one that covers an item of it.
-fn counted_tasks(conn: &Connection, head: i64) -> Result<Vec<i64>> {
+pub(crate) fn counted_tasks(conn: &Connection, head: i64) -> Result<Vec<i64>> {
     let (items, _) = design::coverage(conn, head)?;
     let mut out = BTreeSet::new();
     for name in items.iter().flat_map(|i| &i.covered_by) {
@@ -2955,6 +2955,90 @@ pub(crate) fn push_lines(conn: &Connection, stack: i64) -> Result<Vec<String>> {
         }
     }
     Ok(out)
+}
+
+/// A design stack's design as `sr stack ready` shows and records it.
+pub(crate) struct ReadyDesign {
+    /// The newest doc task of the design's chain.
+    pub head: i64,
+    /// The approved revision now; `None` while no revision is approved.
+    pub design_id: Option<i64>,
+    /// The tasks that count for the design now.
+    pub tasks: Vec<i64>,
+    pub state: Option<State>,
+    /// The whole-design check is met on exactly `(stack, assembly)`.
+    pub met: bool,
+}
+
+/// The design of design stack `stack` and whether its check is met on `assembly` of it.
+pub(crate) fn ready_design(
+    conn: &Connection,
+    stack: &crate::stack::Stack,
+    assembly: i64,
+) -> Result<ReadyDesign> {
+    let first = stack
+        .design_task_id
+        .context("internal: a design stack names its design")?;
+    let head = head_of(conn, first)?;
+    let design = design::approved_design(conn, head)?;
+    let state = state(conn, head)?;
+    let mut met = false;
+    if state == Some(State::Met)
+        && let Some(d) = &design
+        && let Some(c) = latest_of_design(conn, d.id)?
+    {
+        met = c.target(conn)?.stack == Some((stack.id, assembly));
+    }
+    Ok(ReadyDesign {
+        head,
+        design_id: design.map(|d| d.id),
+        tasks: counted_tasks(conn, head)?,
+        state,
+        met,
+    })
+}
+
+/// What `sr stack ready` prints of the design's check, escaped.
+pub(crate) fn ready_lines(conn: &Connection, d: &ReadyDesign) -> Result<Vec<String>> {
+    let mut out = vec![format!("design T-{}:", d.head)];
+    match &d.state {
+        Some(s) => out.extend(s.lines(d.head).iter().map(|l| format!("  {}", escape(l)))),
+        None => out.push("  the design has no approved revision".to_owned()),
+    }
+    if let Some(id) = d.design_id
+        && let Some(c) = latest_of_design(conn, id)?
+    {
+        out.extend(c.lines(conn)?.iter().map(|l| format!("  {}", escape(l))));
+    }
+    Ok(out)
+}
+
+/// Records the user's decision to mark a design stack's PRs ready past the design check.
+pub(crate) fn record_ready_override(
+    conn: &Connection,
+    carrier: i64,
+    d: &ReadyDesign,
+    words: &str,
+) -> Result<()> {
+    let body = format!(
+        "marked ready although the check of design T-{} was {}; the user said: {words}",
+        d.head,
+        d.state.as_ref().map_or("absent", State::label)
+    );
+    let mut tasks = d.tasks.clone();
+    tasks.push(carrier);
+    for t in tasks {
+        store::add_event(
+            conn,
+            t,
+            None,
+            "design_check_ready_override",
+            "user",
+            Some(&body),
+            None,
+        )?;
+    }
+    Ok(())
 }
 
 // ---- the whole-design check ---------------------------------------------------------------

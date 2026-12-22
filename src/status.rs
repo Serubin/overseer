@@ -164,6 +164,7 @@ pub fn derive(f: &TaskFacts) -> Status {
         .take_while(|a| a.is_failed())
         .count();
     if f.open_escalations > 0
+        || f.design.as_ref().is_some_and(|d| d.flag.is_some())
         || trailing_failures >= RETRY_BREAKER
         || running.iter().any(|a| a.flagged_failure())
         || f.stage.is_some_and(|s| {

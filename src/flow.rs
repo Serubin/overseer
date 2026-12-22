@@ -2130,7 +2130,7 @@ pub(crate) fn advance(
         Stage::DesignCheckFailed => {
             start_builder(ctx, t, &facts, agent, Some(&FollowUp::DesignCheck), ov).map(drop)
         }
-        Stage::Ready if t.kind == "stack" => crate::gate::print_ready(ctx, t),
+        Stage::Ready if t.kind == "stack" => crate::gate::advance_ready(ctx, t),
         Stage::Ready => {
             match check_ready_head(&ctx.conn, t.id)? {
                 Some(moved) => outln!(

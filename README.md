@@ -787,8 +787,8 @@ sr stack push pr-groups --sha 3f2a9c0b71d4
 - **The push plan** is built from the database, local git and origin's `host/owner/repo` (a
   fork's `upstream` is never used), for the latest complete assembly: per layer the branch, the
   commit, the PR base (the trunk, then the layer below), and the PR title (the layer commit's
-  subject) and body (its body, trailers included, then `Layer k of N of stack <name>`). PRs open
-  **ready**, not draft. The last line is the sha256 of everything above it. Building it fails
+  subject) and body (its body, trailers included, then `Layer k of N of stack <name>`). PRs of a
+  by-hand stack open **ready**; a design stack's open as **drafts** (`sr stack ready` marks them). The last line is the sha256 of everything above it. Building it fails
   when a title or body holds a control character (a tab, and a newline in the body, are fine), a
   carriage return, or a zero-width or bidi mark, or is over 256 characters (title) or 64 KiB
   (body), so what the terminal shows is what GitHub gets; the error names the layer and suggests
@@ -1027,8 +1027,10 @@ As for doc tasks, remove its worktree with `sr task cleanup` once the checker ha
 If a task is done but `sr` cannot find its work on the trunk, `sr design show T-5
 --confirm-landed T-7` records your word.
 
-**Push.** The first `sr stack push` of a stack that completes a design is refused until that
-check passes. `--despite-design-check "<your words>"` pushes anyway and records them.
+**Ready.** A design stack's PRs open as drafts and need no check. `sr stack ready <name>` prints
+the check and the exact PR text with a sha256, and `--sha` marks the PRs ready only once the check
+has passed on the pushed assembly. `--despite-design-check "<your words>"` does it anyway for
+that assembly, records the words and leaves the design open.
 
 ```sh
 sr check show T-7            # rows, evidence, deviations, files the plan does not name; --json
