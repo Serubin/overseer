@@ -461,7 +461,7 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<StackGateFacts> {
     };
     // An assembly always has a layer; one without is no assembly.
     let latest = assemble::latest_complete(conn, stack.id)?.filter(|d| !d.layers.is_empty());
-    let design = if stack.is_design() && !stack::is_pushed(conn, stack.id)? {
+    let design = if stack.is_design() {
         Some(design_facts(conn, &stack, latest.as_ref())?)
     } else {
         None
@@ -525,7 +525,7 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<StackGateFacts> {
 }
 
 /// The validated commit of `id` while it sits at `awaiting_assembly`, from the database alone.
-fn passed_head(conn: &Connection, id: i64) -> Result<Option<String>> {
+pub(crate) fn passed_head(conn: &Connection, id: i64) -> Result<Option<String>> {
     let facts = pipeline::load(conn, id)?;
     if pipeline::derive_stage(&facts) != Some(Stage::AwaitingAssembly) {
         return Ok(None);
@@ -536,20 +536,56 @@ fn passed_head(conn: &Connection, id: i64) -> Result<Option<String>> {
     flow::validated_head(conn, id)
 }
 
+/// Why the latest assembly left out the task's passed commit `head` for a reason other than a
+/// conflict (a `stack_left_out` event), if it did.
+fn left_out_reason(conn: &Connection, task: i64, head: &str) -> Result<Option<String>> {
+    let body: Option<String> = conn
+        .query_row(
+            "SELECT body FROM task_event WHERE task_id = ?1 AND kind = 'stack_left_out'
+             ORDER BY id DESC LIMIT 1",
+            params![task],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(body.and_then(|b| {
+        b.strip_prefix(head)
+            .and_then(|rest| rest.strip_prefix(' '))
+            .map(str::to_owned)
+    }))
+}
+
 /// Who has joined a design stack's latest assembly, and what can join it now.
 fn design_facts(
     conn: &Connection,
     stack: &Stack,
     latest: Option<&Complete>,
 ) -> Result<DesignFacts> {
-    let members = stack::layer_members(conn, stack.id)?;
+    // A merged task is on the trunk: it is not a member to join, and its layer is dropped.
+    let merged = stack::merged_tasks(conn, stack.id)?;
+    let members: Vec<i64> = stack::layer_members(conn, stack.id)?
+        .into_iter()
+        .filter(|m| !merged.contains(m))
+        .collect();
     let layers = latest.map(|d| d.layers.as_slice()).unwrap_or_default();
     let mut d = DesignFacts::default();
     let (mut new_ready, mut out) = (false, false);
     for m in &members {
         let head = passed_head(conn, *m)?;
+        let left_out = match &head {
+            Some(h) => left_out_reason(conn, *m, h)?,
+            None => None,
+        };
         match (layers.iter().find(|l| l.task == *m), head) {
             (Some(l), Some(h)) if h == l.source_tip => {}
+            (Some(_), Some(_)) if left_out.is_some() => {
+                d.unjoined.push((
+                    *m,
+                    format!(
+                        "passed at a new commit that assembly left out: {}",
+                        left_out.unwrap_or_default()
+                    ),
+                ));
+            }
             (Some(_), Some(_)) => {
                 d.changed.push(*m);
                 d.passed.push(*m);
@@ -570,6 +606,15 @@ fn design_facts(
                     )
                     .optional()?
                     .unwrap_or(false);
+            }
+            (None, Some(_)) if left_out.is_some() => {
+                d.unjoined.push((
+                    *m,
+                    format!(
+                        "passed and assembly left it out: {}",
+                        left_out.unwrap_or_default()
+                    ),
+                ));
             }
             (None, Some(_)) => {
                 new_ready = true;
@@ -925,6 +970,29 @@ pub(crate) fn advance(
     let r = &t.task_ref;
     let stack = stack_of(&ctx.conn, t)?;
     let name = &stack.name;
+    // A pushed design stack may have a PR that merged since: read GitHub before saying nothing
+    // is waiting, since a merge is work for the next assembly.
+    let (mut fresh, mut stage) = (None, stage);
+    if stack.is_design()
+        && stage == Stage::Pushed
+        && crate::flow::worker_context(&ctx.conn)?.is_none()
+    {
+        let repo = repo_path(&ctx.conn, t.id)?;
+        if let Some(sync) = crate::push::sync_merged(&ctx.conn, &repo, &stack)? {
+            if !sync.stops.is_empty() {
+                bail!(
+                    "{r}: stack {name} stays as it is; nothing was changed:\n  - {}",
+                    sync.stops.join("\n  - ")
+                );
+            }
+            if !sync.recorded.is_empty() {
+                let f = pipeline::load(&ctx.conn, t.id)?;
+                stage = pipeline::derive_stage(&f).unwrap_or(stage);
+                fresh = Some(f);
+            }
+        }
+    }
+    let facts = fresh.as_ref().unwrap_or(facts);
     if stack.is_design() && stage == Stage::Assembling {
         return advance_design(ctx, t, facts, &stack, agent, despite_suspect, ov);
     }
@@ -988,6 +1056,15 @@ pub(crate) fn advance(
              rerun `sr stack push {name} --sha {}`",
             recorded_sha(&ctx.conn, t.id)?
         ),
+        Stage::Pushed if stack.is_design() => {
+            outln!(
+                "stack {name} is pushed: {}. The user merges it on GitHub, as a stack; there is \
+                 nothing to start. The stack closes at the next `sr watch --once` or `sr stack \
+                 show {name}` once its work is on the trunk and no PR is open.",
+                pushed_summary(&ctx.conn, t.id)?
+            );
+            Ok(())
+        }
         Stage::Pushed => {
             outln!(
                 "stack {name} is pushed: {}. The user merges it on GitHub, as a stack; there is \

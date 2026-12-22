@@ -1467,6 +1467,8 @@ except to add a `Superseded by` line.
   with a clear cause is sent back without asking.
 - **Superseded by:** D-42 in part: a design's tasks join its stack as they finish, and the stack no longer waits for every
   member.
+- **Superseded by:** D-43 in part: a design stack's members stay open after its push and close
+  with the stack task, when all their work is on the trunk and no PR of the stack is open.
 
 ## D-29: Watches: a condition, then one mechanical action, with the user's approval pinned
 
@@ -2241,3 +2243,56 @@ except to add a `Superseded by` line.
   differs from `sr`'s only where git's ancestry differs from the base.
 - **Out of scope:** Changing layers after the push, tasks that join a pushed stack, and moving a
   running task to a new base.
+- **Superseded by:** D-43 in part: a pushed design stack can be assembled, fixed and pushed
+  again, and tasks can join it.
+
+## D-43: A design stack is fixed and updated after its push
+
+- **Date:** 2026-12-21
+- **Decision:** One migration (0027). Supersedes parts of D-28 (members close at the push, the
+  stack task closes by its done-when rule) and D-42 ("changing layers after the push" is out of
+  scope) for design stacks; by-hand and `before` stacks are unchanged.
+  - **After a push.** Send-back, joining a newly passed task, `sr stack assemble`, `sr task
+    advance <stack task>` and a new push work on a pushed design stack. An incomplete push stays
+    `pushing` and refuses all of them: `sr stack push <name> --sha <sha>` finishes it first.
+  - **Fixing.** A send-back after the push applies to a joined task at `awaiting_assembly`; a
+    merged PR is final, so a fix to merged work is a new task. The fix is its own commit in the
+    task's layer; layers above keep their commits and authors. A task keeps its layer's branch,
+    so its PR stays. If one task changed and the new top is not the old top plus the fix (a
+    clean `git merge-tree` from the old source tip), assembly stops with nothing moved and
+    sends the task back.
+  - **Merged PRs are final.** `sr stack assemble`, `sr task advance`, `sr stack push`, `sr stack
+    show` and `sr watch --once` read GitHub's stack once. A row goes to the append-only
+    `stack_merged` table only when GitHub reports the PR merged and the layer's change is on
+    the fetched trunk (D-12). Anything else (merged but not on the trunk, merged into another
+    base, closed unmerged) records nothing and stops the assembly or push with the reason. A
+    failed read after a push refuses and changes nothing. Assembly drops merged tasks and
+    rebuilds the rest on the fetched trunk; a merged layer's origin branch is left alone.
+  - **Pushing again.** Earlier PRs are found by branch. Origin may differ from what sr pushed
+    only where GitHub rebased an open PR's branch: one parent (the trunk, an ancestor of it, or
+    the accepted head below), a clean merge of the recorded change with a tree equal to the
+    head's, and the same message and author. Anything else stops the push. New tasks get a PR
+    on top with title and body in the plan, opened ready. Every open PR is linked again; no PR
+    is edited. A PR whose base is not the plan's base stops the push before anything is sent.
+    Every push needs the gate to have passed on its assembly, and a later push is held by the
+    whole-design check like the first, since its PRs are already ready (drafts come later).
+    Fix-ups are squashed and pushed through `sr stack push`, not `git spr`.
+  - **Closing.** Only `sr watch --once` and `sr stack show` (coordinator) close a design stack,
+    when every member's work is on the fetched trunk and GitHub shows no open PR of it: the
+    members and the stack task are recorded done in one transaction, then cleanup runs. A PR
+    closed unmerged needs the user. `sr task list` stays offline and says when the work is on
+    the local trunk and the PRs are not confirmed.
+  - **Cancel.** Until its layer is pushed a task can be canceled. Canceling the stack task after
+    a push records merged members done and cancels the members whose layers were pushed; sr lists
+    the open PRs and the user closes them on GitHub.
+  - **Kept commits.** Each commit sr creates as a start or merge base is kept under
+    `refs/sr/keep/s<id>/<sha>`, never pushed and deleted when the stack closes or is canceled.
+- **Why:** A review fix or a late task after the push needed a new stack, and a merged PR
+  below an open one left the stack unable to assemble.
+- **Trade-offs accepted:** A rebase GitHub did that changes anything but the base stops the
+  push for the user. Merged work cannot be fixed in place.
+- **Threat model:** As D-28. GitHub's answer is trusted only for a merge sr confirms on the
+  trunk itself; a PR or branch someone else changed fails closed.
+- **Not detected:** A merge whose change is on the trunk by another route.
+- **Out of scope:** Drafts, `sr stack ready`, retargeting PR bases, fixing merged work, and
+  by-hand or `before` stacks after a push.

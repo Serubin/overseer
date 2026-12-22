@@ -96,6 +96,8 @@ pub struct Gate {
     unchanged: Option<(String, &'static str)>,
     /// A stacked member's gate: met while its pushed layer still holds the tip.
     stacked: Option<Stacked>,
+    /// A design stack's member also meets its gate once its work is on the trunk.
+    stacked_landed: bool,
     /// A pushed stack's gate (D-28): the stack task is done when its layers meet the rule.
     stack_task: Option<StackPushed>,
     /// Offline (list hint): read refs as last fetched, never fetch or ask gh; `Some` holds the
@@ -150,6 +152,10 @@ pub struct ApiPr {
     pub open: bool,
     pub merged: bool,
     pub head_ref: String,
+    /// The commit the PR's head is at on GitHub.
+    pub head_sha: String,
+    /// The branch the PR targets.
+    pub base_ref: String,
 }
 
 /// Why the Stacks API could not be read: the stack is gone (404), or the call failed.
@@ -184,11 +190,23 @@ pub fn parse_stack_api(v: &Value) -> Result<Vec<ApiPr>, String> {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            let head_sha = p
+                .pointer("/head/sha")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let base_ref = p
+                .pointer("/base/ref")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
             Ok(ApiPr {
                 number,
                 open: state == "open" && !merged,
                 merged,
                 head_ref,
+                head_sha,
+                base_ref,
             })
         })
         .collect()
@@ -553,6 +571,7 @@ impl Gate {
             deadline,
             unchanged: None,
             stacked: None,
+            stacked_landed: false,
             stack_task: None,
             offline: None,
             trunk_ref: OnceCell::new(),
@@ -605,18 +624,20 @@ impl Gate {
         repo: &Path,
         layer: crate::assemble::LayerRow,
         pushed_sha: &str,
+        landed_on: Option<&str>,
         deadline: Option<Instant>,
     ) -> Self {
         let branch = layer.branch.clone();
         let mut g = Gate::new(
             repo,
             DoneWhen::Merged,
-            "",
+            landed_on.unwrap_or(""),
             true,
             &branch,
             Vec::new(),
             deadline,
         );
+        g.stacked_landed = landed_on.is_some();
         g.stacked = Some(Stacked {
             layer,
             pushed_sha: pushed_sha.to_owned(),
@@ -695,7 +716,14 @@ impl Gate {
             return self.at_start(tip, start, what);
         }
         if let Some(s) = &self.stacked {
-            return self.in_pushed_layer(tip, s);
+            let v = self.in_pushed_layer(tip, s)?;
+            if self.stacked_landed
+                && !matches!(v, Verdict::Met(_))
+                && let Ok(landed @ Verdict::Met(_)) = self.landed(tip)
+            {
+                return Ok(landed);
+            }
+            return Ok(v);
         }
         if let Some(s) = &self.stack_task {
             return self.check_stack(tip, s);
@@ -1482,7 +1510,7 @@ pub(crate) fn checks_of(rows: &[Value]) -> Checks {
 }
 
 /// `GET repos/{o}/{r}/stacks/{n}` through `gh api`: a 404 means the stack is gone.
-fn read_stack_api(
+pub(crate) fn read_stack_api(
     dir: &Path,
     repo: &crate::push::GhRepo,
     number: i64,

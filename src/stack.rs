@@ -203,6 +203,81 @@ pub fn is_pushed(conn: &Connection, stack_id: i64) -> Result<bool> {
     )?)
 }
 
+/// The plan sha of a design stack's push whose branches went out but whose PRs or link are not
+/// recorded: nothing may be assembled over the unrecorded PRs until it is finished.
+pub(crate) fn unfinished_push(conn: &Connection, stack: &Stack) -> Result<Option<String>> {
+    if !stack.is_design() {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT plan_sha256 FROM stack_push
+             WHERE stack_id = ?1 AND branches_pushed_at IS NOT NULL
+               AND (pr_numbers IS NULL OR gh_stack_number IS NULL)
+               AND id = (SELECT id FROM stack_push WHERE stack_id = ?1
+                         AND branches_pushed_at IS NOT NULL ORDER BY assembly DESC, id DESC
+                         LIMIT 1)",
+            params![stack.id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Refuses while a design stack's push is unfinished.
+pub(crate) fn refuse_unfinished_push(conn: &Connection, stack: &Stack) -> Result<()> {
+    if let Some(sha) = unfinished_push(conn, stack)? {
+        bail!(
+            "the push of stack {0} is unfinished: its branches are on origin but its PRs or link              are not recorded; finish the push first: `sr stack push {0} --sha {1}`",
+            stack.name,
+            &sha[..sha.len().min(12)]
+        );
+    }
+    Ok(())
+}
+
+/// The PR and head sha GitHub merged for `task`'s layer, once sr recorded it (D-43).
+pub(crate) fn merged_pr(
+    conn: &Connection,
+    stack_id: i64,
+    task: i64,
+) -> Result<Option<(i64, String)>> {
+    Ok(conn
+        .query_row(
+            "SELECT pr_number, head_sha FROM stack_merged WHERE stack_id = ?1 AND task_id = ?2",
+            params![stack_id, task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// The PR numbers recorded merged for the stack.
+pub(crate) fn merged_prs(conn: &Connection, stack_id: i64) -> Result<Vec<i64>> {
+    Ok(conn
+        .prepare("SELECT pr_number FROM stack_merged WHERE stack_id = ?1")?
+        .query_map(params![stack_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Every task of the stack whose PR is recorded merged.
+pub(crate) fn merged_tasks(conn: &Connection, stack_id: i64) -> Result<Vec<i64>> {
+    Ok(conn
+        .prepare("SELECT task_id FROM stack_merged WHERE stack_id = ?1 ORDER BY id")?
+        .query_map(params![stack_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Whether the task's layer was in a push of the stack.
+pub(crate) fn layer_was_pushed(conn: &Connection, stack_id: i64, task: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM stack_layer l
+                        JOIN stack_push p ON p.stack_id = l.stack_id AND p.assembly = l.assembly
+                        WHERE l.stack_id = ?1 AND l.task_id = ?2
+                          AND p.branches_pushed_at IS NOT NULL)",
+        params![stack_id, task],
+        |r| r.get(0),
+    )?)
+}
+
 /// Whether the stack task is done or canceled.
 pub fn is_closed(conn: &Connection, stack: &Stack) -> Result<bool> {
     Ok(matches!(
@@ -513,9 +588,10 @@ fn refuse_design_membership(stack: &Stack, what: &str) -> Result<()> {
     Ok(())
 }
 
-/// Refuses a change to the layers of a stack that is closed or pushed.
+/// Refuses a change to the layers of a stack that is closed, or pushed unless it is a design
+/// stack, which changes after its push (D-43).
 fn require_changeable(conn: &Connection, stack: &Stack, closed_ok: bool, what: &str) -> Result<()> {
-    if is_pushed(conn, stack.id)? {
+    if !stack.is_design() && is_pushed(conn, stack.id)? {
         bail!(
             "stack {} is pushed; layer members are fixed after the push, so `{what}` is refused",
             stack.name
@@ -956,24 +1032,16 @@ pub fn plan_design_join(
         }
     }
     let target = match open {
-        Some(o) => Some((o, true)),
-        None => open_old_stack_of_design(conn, &chain, repo)?.map(|o| (o, false)),
+        Some(o) => Some(o),
+        None => open_old_stack_of_design(conn, &chain, repo)?,
     };
     match target {
-        Some((stack, is_design_stack)) => {
+        Some(stack) => {
             if stack.workspace_id != ws {
                 let path = workspace_path(conn, stack.workspace_id)?;
                 bail!(
                     "this design's stack {} (s{}) is in workspace {path}, and a stack's tasks share \
                      its workspace; rerun with `--workspace {path}`",
-                    stack.name,
-                    stack.id
-                );
-            }
-            if is_design_stack && is_pushed(conn, stack.id)? {
-                bail!(
-                    "stack {} (s{}) of this design is already pushed, and adding to a pushed design \
-                     stack is not supported yet; a new stack opens once this one has merged",
                     stack.name,
                     stack.id
                 );
@@ -1216,11 +1284,21 @@ pub fn dependents(conn: &Connection, repo: &Path, stack: &Stack, task: i64) -> R
         return Ok(Vec::new());
     }
     let refs = trunk_refs(repo, &stack.trunk);
+    let after: Option<i64> = conn.query_row(
+        "SELECT base_task_id FROM task WHERE id = ?1",
+        params![task],
+        |r| r.get(0),
+    )?;
     let mut out = Vec::new();
     for other in layer_members(conn, stack.id)?
         .into_iter()
         .filter(|t| *t != task)
     {
+        // The member was started after `other`, so what they share is `other`'s work, not the
+        // member's; if `other` merged the member's commits too, assembly leaves it out.
+        if stack.is_design() && after == Some(other) {
+            continue;
+        }
         let later = Tip::load(conn, repo, other)?;
         let recorded: Vec<String> = if stack.is_design() {
             recorded_bases(conn, task)?
@@ -1247,10 +1325,16 @@ fn remove_in_tx(
     seen: &[i64],
     canceled: bool,
 ) -> Result<()> {
-    if layer_members(tx, stack.id)? != seen || is_pushed(tx, stack.id)? {
+    if layer_members(tx, stack.id)? != seen || (!stack.is_design() && is_pushed(tx, stack.id)?) {
         bail!(
             "stack {} changed while sr was checking; rerun the command",
             stack.name
+        );
+    }
+    if stack.is_design() && layer_was_pushed(tx, stack.id, task)? {
+        bail!(
+            "T-{task}'s layer was pushed meanwhile; rerun the command, which now refuses the \
+             cancel"
         );
     }
     let was = match seen.iter().position(|t| *t == task) {
@@ -1290,9 +1374,10 @@ pub fn done_refusal(conn: &Connection, task: i64, m: &Membership) -> Result<Stri
     let (name, carrier) = (&m.stack.name, m.stack.carrier);
     let way_out = if m.stack.is_design() {
         format!(
-            "It closes when the stack is pushed. Until then, `sr task cancel T-{task}` drops it, \
-             and canceling the stack task T-{carrier} abandons the stack and frees its tasks to \
-             finish alone."
+            "It closes when all the stack's work is on the trunk and no PR is open, at the next \
+             `sr watch --once` or `sr stack show {name}`. Until its layer is pushed, `sr task \
+             cancel T-{task}` drops it, and canceling the stack task T-{carrier} abandons the \
+             stack (before its push it frees its tasks)."
         )
     } else if m.position.is_some() && !is_pushed(conn, m.stack.id)? {
         format!(
@@ -1308,8 +1393,12 @@ pub fn done_refusal(conn: &Connection, task: i64, m: &Membership) -> Result<Stri
         (None, None) => "member".to_owned(),
     };
     Ok(format!(
-        "T-{task} is in stack {name} ({at}); a stacked task closes when the stack is pushed.\n\
-         {way_out}"
+        "T-{task} is in stack {name} ({at}); a stacked task closes {closes}.\n{way_out}",
+        closes = if m.stack.is_design() {
+            "with its stack"
+        } else {
+            "when the stack is pushed"
+        }
     ))
 }
 
@@ -1326,7 +1415,15 @@ pub fn plan_cancel(conn: &Connection, task: i64) -> Result<Option<CancelPlan>> {
         return Ok(None);
     };
     let (name, carrier) = (&m.stack.name, m.stack.carrier);
-    if is_pushed(conn, m.stack.id)? {
+    if m.stack.is_design() {
+        if layer_was_pushed(conn, m.stack.id, task)? {
+            bail!(
+                "T-{task}'s layer is in a push of stack {name}, so its PR is open or merged; \
+                 undoing it is a new task. Cancel the stack task T-{carrier} to abandon the \
+                 stack"
+            );
+        }
+    } else if is_pushed(conn, m.stack.id)? {
         bail!(
             "stack {name} is pushed; layer members are fixed after the push. Cancel the stack \
              task T-{carrier} to abandon the stack"
@@ -1391,6 +1488,94 @@ pub fn cancel_member(
     store::add_event(&tx, task, None, "canceled", "coordinator", detail, None)?;
     tx.commit()?;
     Ok(())
+}
+
+/// What canceling the stack task of a pushed design stack did to the stack's members.
+pub struct CanceledAfterPush {
+    /// Members whose PR was merged: their work is on the trunk.
+    pub done: Vec<i64>,
+    /// Members whose layers were in a push and whose PRs are still open: canceled with the stack.
+    pub canceled: Vec<i64>,
+    /// Every recorded PR of the stack that is not recorded merged; sr never closes them.
+    pub open_prs: Vec<i64>,
+}
+
+/// Cancels the stack task `carrier` of a pushed design stack. Members with a merged PR are
+/// recorded done and the other members that were in a push are canceled with it, since their
+/// work is in open PRs on sr's branches; members never pushed are left to finish alone. One
+/// transaction; no GitHub call.
+pub fn cancel_design_after_push(
+    conn: &mut Connection,
+    stack: &Stack,
+    detail: Option<&str>,
+) -> Result<CanceledAfterPush> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    store::add_event(
+        &tx,
+        stack.carrier,
+        None,
+        "canceled",
+        "coordinator",
+        detail,
+        None,
+    )?;
+    let mut out = CanceledAfterPush {
+        done: Vec::new(),
+        canceled: Vec::new(),
+        open_prs: Vec::new(),
+    };
+    for t in layer_members(&tx, stack.id)? {
+        if matches!(
+            status::task_status(&tx, t)?,
+            Status::Done | Status::Canceled
+        ) {
+            continue;
+        }
+        if let Some((pr, _)) = merged_pr(&tx, stack.id, t)? {
+            store::add_event(
+                &tx,
+                t,
+                None,
+                "done",
+                "coordinator",
+                Some(&format!(
+                    "stack {} canceled; its PR #{pr} merged and its work is on the trunk",
+                    stack.name
+                )),
+                None,
+            )?;
+            out.done.push(t);
+        } else if layer_was_pushed(&tx, stack.id, t)? {
+            store::add_event(
+                &tx,
+                t,
+                None,
+                "canceled",
+                "coordinator",
+                Some(&format!(
+                    "stack {} canceled; its work is in open PRs, which sr leaves to the user",
+                    stack.name
+                )),
+                None,
+            )?;
+            out.canceled.push(t);
+        }
+    }
+    let merged: HashSet<i64> = {
+        let mut stmt = tx.prepare("SELECT pr_number FROM stack_merged WHERE stack_id = ?1")?;
+        let rows = stmt.query_map(params![stack.id], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut seen = HashSet::new();
+    for row in crate::push::push_rows(&tx, stack.id)? {
+        for pr in row.prs.iter().flatten() {
+            if !merged.contains(pr) && seen.insert(*pr) {
+                out.open_prs.push(*pr);
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(out)
 }
 
 // ---- send-back -----------------------------------------------------------------------------
@@ -1485,6 +1670,13 @@ pub fn send_back(
     let Some(m) = membership(&ctx.conn, task)?.filter(|m| m.stack.id == stack.id) else {
         bail!("T-{task} is not a member of stack {}", stack.name);
     };
+    if let Some((pr, _)) = merged_pr(&ctx.conn, stack.id, task)? {
+        bail!(
+            "T-{task}'s PR #{pr} is merged; a fix to merged work is a new task (`sr task add`), \
+             so nothing is sent back"
+        );
+    }
+    refuse_unfinished_push(&ctx.conn, stack)?;
     let t = flow::load_task(&ctx.conn, task)?;
     if t.kind == "misc" {
         bail!(
@@ -1784,6 +1976,25 @@ pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> R
             errln!("sr: warning: a pending assembly of stack {name} could not be resolved: {e:#}")
         }
     }
+    // Only the coordinator reads GitHub, and only here and in `sr watch --once` may a landed
+    // design stack close.
+    if stack.is_design()
+        && !json
+        && flow::worker_context(&ctx.conn)?.is_none()
+        && is_pushed(&ctx.conn, stack.id)?
+        && !is_closed(&ctx.conn, &stack)?
+    {
+        match crate::stack_cleanup::close_if_landed(ctx, &w.repo, &stack) {
+            Ok(crate::stack_cleanup::Closing::Waiting(why)) => {
+                errln!("sr: note: stack {name} stays open: {why}")
+            }
+            Ok(crate::stack_cleanup::Closing::NeedsUser(why)) => {
+                errln!("sr: attention: stack {name} needs you: {why}")
+            }
+            Ok(_) => {}
+            Err(e) => errln!("sr: warning: could not check whether stack {name} landed: {e:#}"),
+        }
+    }
     let state = state_of(&ctx.conn, &stack)?;
     let complete = assemble::latest_complete(&ctx.conn, stack.id)?;
     let assembled = complete.is_some();
@@ -1791,16 +2002,23 @@ pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> R
     let layers = layer_members(&ctx.conn, stack.id)?;
     let push_rows = crate::push::push_rows(&ctx.conn, stack.id)?;
     let last_push = push_rows.iter().rev().find(|r| r.pushed_at.is_some());
-    let design_facts = if stack.is_design() && !pushed {
+    let design_facts = if stack.is_design() {
         crate::gate::load_facts(&ctx.conn, stack.carrier)?.design
     } else {
         None
+    };
+    let merged_tasks = merged_tasks(&ctx.conn, stack.id)?;
+    let pr_of_task = if stack.is_design() {
+        crate::push::recorded_prs_by_task(&ctx.conn, &stack)?
+    } else {
+        std::collections::BTreeMap::new()
     };
     let mut members = Vec::new();
     for (i, task) in layers.iter().enumerate() {
         let position = i as i64 + 1;
         let row = load_row(&ctx.conn, *task)?;
         let join = stack.is_design().then(|| match &design_facts {
+            _ if merged_tasks.contains(task) => "merged",
             Some(d) if d.passed.contains(task) => "ready_to_join",
             Some(d) if d.unjoined.iter().any(|(t, _)| t == task) => "not_finished",
             _ if complete
@@ -1817,10 +2035,14 @@ pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> R
             Some(p) => row.base_kind == "local" && row.base_task_id == Some(p),
             None => row.base_kind == "remote" && row.base == stack.trunk,
         });
-        let pr_number = last_push
-            .and_then(|r| r.prs.as_ref())
-            .and_then(|p| p.get(i))
-            .copied();
+        let pr_number = if stack.is_design() {
+            pr_of_task.get(task).copied()
+        } else {
+            last_push
+                .and_then(|r| r.prs.as_ref())
+                .and_then(|p| p.get(i))
+                .copied()
+        };
         let pr_url: Option<String> = ctx.conn.query_row(
             "SELECT pr_url FROM task WHERE id = ?1",
             params![task],
@@ -1872,7 +2094,13 @@ pub fn show(ctx: &mut Ctx, name: &str, workspace: Option<&str>, json: bool) -> R
             after: row.base_task_id.map(|t| format!("T-{t}")),
             base_is_predecessor,
             tip,
-            layer_branch: layer_branch(stack.id, &stack.name, position, *task),
+            layer_branch: complete
+                .as_ref()
+                .and_then(|c| c.layers.iter().find(|l| l.task == *task))
+                .map_or_else(
+                    || layer_branch(stack.id, &stack.name, position, *task),
+                    |l| l.branch.clone(),
+                ),
             pr_number,
             pr_url,
             fixes,

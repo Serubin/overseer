@@ -974,6 +974,12 @@ pub fn task_list(
     if let Err(e) = hint::annotate(&ctx.conn, &mut rows, held.as_ref()) {
         errln!("sr: warning: cleanup hint skipped: {e:#}");
     }
+    for r in rows.iter_mut().filter(|r| r.kind == "stack") {
+        let id: i64 = r.id.trim_start_matches("T-").parse().unwrap_or_default();
+        r.stack_note = crate::stack_cleanup::landed_note(&ctx.conn, id, Path::new(&r.repo))
+            .ok()
+            .flatten();
+    }
     if mine {
         let ids: Vec<String> = bind::mine_tasks(&ctx.conn, &bind::mine_run(ctx)?)?
             .into_iter()
@@ -1054,6 +1060,10 @@ pub fn task_list(
             .watches
             .iter()
             .fold(waits, |acc, w| format!("{acc}  {}", w.short()));
+        let waits = match &r.stack_note {
+            Some(n) => format!("{waits}  ({n})"),
+            None => waits,
+        };
         outln!(
             "{:<6} {:<16} {:<6} {:<20} {:<5} {}{}",
             r.id,
@@ -1346,6 +1356,16 @@ pub fn task_finish(
         );
     }
     let is_stack = flow::is_stack_task(&ctx.conn, id)?;
+    if kind == "done"
+        && let Some(st) = crate::stack::of_carrier(&ctx.conn, id)?.filter(|s| s.is_design())
+    {
+        bail!(
+            "T-{id} is the stack task of design stack {0}: it closes with its stack, when all the \
+             work is on the trunk and no PR is open. `sr stack show {0}` (or `sr watch --once`) \
+             closes it then; `sr task cancel` abandons the stack",
+            st.name
+        );
+    }
     if kind == "done" && is_stack {
         let stage = pipeline::derive_stage(&pipeline::load(&ctx.conn, id)?);
         if stage != Some(pipeline::Stage::Pushed) {
@@ -1373,8 +1393,39 @@ pub fn task_finish(
         (None, Some(w)) => Some(w.clone()),
         (r, None) => r.map(str::to_owned),
     };
+    let design_stack = if kind == "canceled" {
+        crate::stack::of_carrier(&ctx.conn, id)?.filter(|s| s.is_design())
+    } else {
+        None
+    };
+    let after_push = design_stack
+        .clone()
+        .filter(|s| crate::stack::is_pushed(&ctx.conn, s.id).unwrap_or(false));
     match &cancel_plan {
         Some(plan) => crate::stack::cancel_member(&mut ctx.conn, plan, id, detail.as_deref())?,
+        None if after_push.is_some() => {
+            let st = after_push.as_ref().expect("checked");
+            let r = crate::stack::cancel_design_after_push(&mut ctx.conn, st, detail.as_deref())?;
+            for t in &r.done {
+                outln!("T-{t} done (its PR merged and its work is on the trunk)");
+            }
+            for t in &r.canceled {
+                outln!(
+                    "T-{t} canceled (its work was in a pushed layer); its worktree stays until \
+                     `sr task cleanup T-{t}`"
+                );
+            }
+            if !r.open_prs.is_empty() {
+                outln!(
+                    "sr does not close PRs: close {} on GitHub",
+                    r.open_prs
+                        .iter()
+                        .map(|n| format!("#{n}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+        }
         None => {
             store::add_event(
                 &ctx.conn,
@@ -1424,6 +1475,15 @@ pub fn task_finish(
             stack_task: false,
         },
     );
+    if let Some(st) = &design_stack
+        && let Ok(path) = ctx.conn.query_row::<String, _, _>(
+            "SELECT path FROM workspace WHERE id = ?1",
+            params![st.workspace_id],
+            |r| r.get(0),
+        )
+    {
+        crate::assemble::drop_keep_refs(Path::new(&path), st.id);
+    }
     if kind == "done" {
         crate::watch::on_done(ctx, &[id]);
     }
@@ -2889,6 +2949,7 @@ fn create_worktree(
             BaseChoice::Assembled { assembly, .. } => Some(*assembly),
             _ => None,
         };
+        crate::assemble::keep_ref(repo, st.id, &start_sha)?;
         crate::stack::record_base(
             &tx,
             &st,

@@ -1334,12 +1334,23 @@ fn derive_check_stage(p: &PipelineFacts) -> Stage {
 /// The stage of a stack task: the gate on the top layer of its latest assembly. It never yields
 /// a builder or review stage, and ignores `head_moved`: a moved top means a new gate.
 fn derive_stack_stage(p: &PipelineFacts, s: &StackGateFacts) -> Option<Stage> {
+    // A design stack changes after its push: an unfinished push comes first, and a finished one
+    // is `pushed` only while nothing waits to be assembled.
+    let mut pushed_with_work = false;
     if let Some(push) = &s.push {
-        return Some(if push.complete {
-            Stage::Pushed
+        let waiting = s
+            .design
+            .as_ref()
+            .is_some_and(|d| d.ready || !d.changed.is_empty() || !d.fixing.is_empty());
+        if push.complete && waiting {
+            pushed_with_work = true;
         } else {
-            Stage::Pushing
-        });
+            return Some(if push.complete {
+                Stage::Pushed
+            } else {
+                Stage::Pushing
+            });
+        }
     }
     let gate_running = |role| {
         p.attempts
@@ -1353,7 +1364,13 @@ fn derive_stack_stage(p: &PipelineFacts, s: &StackGateFacts) -> Option<Stage> {
         return Some(Stage::Adjudicating);
     }
     if let Some(d) = &s.design {
-        return derive_design_stage(p, s, d);
+        let stage = derive_design_stage(p, s, d);
+        // The gate passed on the pushed assembly, which is not what comes next.
+        return if pushed_with_work && stage == Some(Stage::Ready) {
+            Some(Stage::Assembling)
+        } else {
+            stage
+        };
     }
     let (Some(assembly), Some(plan)) = (&s.assembly, p.plans.last()) else {
         return Some(Stage::Assembling);

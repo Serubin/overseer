@@ -496,6 +496,7 @@ mod tests {
             closed_event_id: None,
             cleanup_eligible: None,
             cleanup_hint: None,
+            stack_note: None,
             stage: None,
             stage_label: None,
             stack: None,

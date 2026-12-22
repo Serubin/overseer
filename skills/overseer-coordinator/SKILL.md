@@ -538,7 +538,8 @@ A member of an open stack reaches `awaiting_assembly`, not `ready`: never ask ab
 for it, and never push its branch or open a PR for it by hand (that stranded sanic-review #66).
 `sr task done` is refused on a member while its stack is open, and nothing closes one
 automatically. `sr task cancel` is refused for a member another is built on and once the stack is
-pushed; to abandon a stack, cancel its stack task. `sr stack show <name>` shows progress.
+pushed (for a design's stack, once that member's own layer was pushed); to abandon a stack, cancel
+its stack task. `sr stack show <name>` shows progress.
 A design's tasks join its stack (`design-t<n>`) as `sr task add` creates them, and each joins its
 assembly as it finishes: run `sr task advance <stack task>`, not `sr stack assemble`. `sr stack
 remove`, `move` and `sr task done` are refused for them.
@@ -563,8 +564,9 @@ text; do not summarize them). Ask whether to push, and only on a yes run
 `sr stack push <name> --sha <sha shown>` (12+ hex of the plan's last line). "Push it" is that
 yes, but pass the sha of the plan you showed; a re-assembly means showing it again. It creates
 the branches, opens one ready PR per layer with that text, links them as one GitHub stack and
-closes the members. Report its output, including a member left open or a cleanup it could not
-finish (`sr task cleanup T-n`).
+closes the members (a design stack's members stay open and close with the stack once the work
+is on the trunk and no PR is open). Report its output, including a member left open or a cleanup
+it could not finish (`sr task cleanup T-n`).
 
 ### Merging and cleaning up a stack
 
@@ -573,7 +575,9 @@ merge button, or `gh stack merge <n> --yes`). Never open a PR for a member by ha
 the stack is not retargeted), request reviewers, or run `gh stack rebase`, `push`, `sync`,
 `submit` or `modify`. The stack task closes on its own under the repo's done-when, which never
 deletes a branch on origin. If someone changed a layer and the rule cannot be met,
-`sr task done <stack task>` closes it, on the user's word.
+`sr task done <stack task>` closes it, on the user's word. A design's stack is the exception: it
+closes only at `sr watch --once` or `sr stack show`, once all its work is on the trunk and no PR
+is open, and `sr task done <stack task>` is refused for it.
 
 Once it is closed, offer `sr stack cleanup <name>`, which deletes the merged, landed layer
 branches on origin. It writes to a shared system: run it only on the user's go-ahead and show its
