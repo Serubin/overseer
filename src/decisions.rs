@@ -45,7 +45,7 @@ pub fn valid_session_id(s: &str) -> bool {
         })
 }
 
-fn env_session() -> Option<String> {
+pub(crate) fn env_session() -> Option<String> {
     std::env::var("CLAUDE_CODE_SESSION_ID")
         .ok()
         .filter(|s| valid_session_id(s))
@@ -105,7 +105,11 @@ fn try_record_chat(conn: &Connection, task_id: i64, command: &str) -> Result<()>
 
 /// The transcript of `session`, searched under the shared projects directories, every
 /// registered account's, and the `config_dir` the chat ran under.
-fn find_transcript(conn: &Connection, session: &str, config_dir: Option<&str>) -> Option<PathBuf> {
+pub(crate) fn find_transcript(
+    conn: &Connection,
+    session: &str,
+    config_dir: Option<&str>,
+) -> Option<PathBuf> {
     if !valid_session_id(session) {
         return None;
     }

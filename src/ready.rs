@@ -231,6 +231,26 @@ pub(crate) fn rows_for_show(conn: &Connection, stack_id: i64) -> Result<Vec<Stri
         .collect())
 }
 
+/// Whether the stack's PRs are marked ready now, from the database alone.
+pub(crate) fn marked_ready(conn: &Connection, st: &Stack) -> Result<bool> {
+    Ok(ready_rows(conn, st.id)?
+        .iter()
+        .rev()
+        .find(|r| r.done)
+        .is_some_and(|r| r.kind == "ready"))
+}
+
+/// The readiness plan's sha256 and why the design check does not allow marking ready, as
+/// `sr stack ready <name>` shows them. Reads GitHub.
+pub(crate) fn readiness(
+    conn: &Connection,
+    dir: &Path,
+    st: &Stack,
+) -> Result<(String, Option<String>)> {
+    let f = gather(conn, dir, st)?;
+    Ok((f.sha256, f.check_problem))
+}
+
 // ---- the flag ----------------------------------------------------------------------------------
 
 /// Why a design stack with ready PRs needs attention, from the database alone: no GitHub call.
@@ -987,6 +1007,15 @@ pub fn ready_cmd(
         return Ok(());
     };
     check_sha(given, &f.sha256, name)?;
+    let item_pin = format!("{} {}", st.name, &f.sha256[..12]);
+    crate::needs::guard(
+        &ctx.conn,
+        st.carrier,
+        crate::needs::Kind::StackReady,
+        0,
+        &item_pin,
+        true,
+    )?;
     refuse_if_unready(&ctx.conn, &f, &st, words, name)?;
 
     let row = match &f.unfinished {
@@ -1018,7 +1047,16 @@ pub fn ready_cmd(
             }
         }
     };
-    apply(ctx, &dir, &st, &f, &row)
+    apply(ctx, &dir, &st, &f, &row)?;
+    crate::needs::settle(
+        &ctx.conn,
+        st.carrier,
+        crate::needs::Kind::StackReady,
+        0,
+        &item_pin,
+        "approve",
+        None,
+    )
 }
 
 fn print_plan(f: &Facts, st: &Stack) {

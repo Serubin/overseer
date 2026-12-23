@@ -25,6 +25,7 @@ case "$1 $2" in
   "worktree current")
     printf '{"ok":true,"result":{"worktree":{"id":"%s::%s","repoId":"%s","path":"%s","branch":"refs/heads/main"}}}\n' "$repo" "$FAKE_WS" "$repo" "$FAKE_WS" ;;
   "orchestration reply")
+    if [ -f "$FAKE_DIR/reply_hook" ]; then sh "$FAKE_DIR/reply_hook"; fi
     if [ -f "$FAKE_DIR/reply_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
     echo '{"ok":true,"result":{}}' ;;
   "repo set")
@@ -46,6 +47,8 @@ case "$1 $2" in
     if [ "$cur" = outside ]; then echo '{"ok":false,"error":{"code":"no_active_sender_terminal","message":"Could not determine the calling terminal"}}'; exit 1; fi
     if [ "$cur" = null ]; then echo '{"ok":true,"result":{"runId":null}}'; else printf '{"ok":true,"result":{"runId":"%s"}}\n' "$cur"; fi ;;
   "orchestration run-show")
+    if [ -f "$FAKE_DIR/run_show_sleep" ]; then sleep "$(cat "$FAKE_DIR/run_show_sleep")"; fi
+    if [ -f "$FAKE_DIR/run_show_hang" ]; then exec sleep "$(cat "$FAKE_DIR/run_show_hang")"; fi
     if [ -f "$FAKE_DIR/run_show_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
     if [ -f "$FAKE_DIR/run_gone_$4" ]; then echo '{"ok":false,"error":{"code":"run_not_found","message":"Run was not found."}}'; exit 1; fi
     handle='"term_chat"'
@@ -32316,4 +32319,1839 @@ fn project_ingest_reads_a_shared_run_once() {
         assert!(one >= 1, "{needle}");
         assert_eq!(calls(&project, needle), one, "{needle}: two repos, one run");
     }
+}
+
+// ---- handoffs, needs-you items and the overview (D-47) --------------------------------------
+
+const CHIEF_SESSION: &str = "c0ffee00-0000-4000-8000-000000000001";
+const DIRECTOR_SESSION: &str = "d1ec7000-0000-4000-8000-000000000002";
+const CHIEF_RUN: &str = "run_chief";
+
+/// Project Mira with its Director on `run_fake`, and the Chief of Staff holding `run_chief`.
+fn chief_env() -> (Env, PathBuf) {
+    let (env, other) = project_env();
+    fs::write(env.root.join("run_create_id"), CHIEF_RUN).unwrap();
+    ok(&claim_as(&env, "null", &["chief-of-staff"]));
+    env.sr(&["repo", "set", "--plan-approval", "user"]);
+    (env, other)
+}
+
+fn as_chat(env: &Env, run: &str, session: &str, args: &[&str]) -> Output {
+    caller(env, run);
+    let cfg = env.root.join("home/.claude-personal");
+    env.cmd_plain(
+        &env.repo,
+        args,
+        &[
+            ("CLAUDE_CODE_SESSION_ID", session),
+            ("CLAUDE_CONFIG_DIR", cfg.to_str().unwrap()),
+        ],
+    )
+    .output()
+    .unwrap()
+}
+
+fn as_chief(env: &Env, args: &[&str]) -> Output {
+    as_chat(env, CHIEF_RUN, CHIEF_SESSION, args)
+}
+
+fn as_director(env: &Env, args: &[&str]) -> Output {
+    as_chat(env, "run_fake", DIRECTOR_SESSION, args)
+}
+
+fn write_file(env: &Env, name: &str, text: &str) -> String {
+    let p = env.root.join(name);
+    fs::write(&p, text).unwrap();
+    p.to_str().unwrap().to_owned()
+}
+
+/// A handoff of `words` to Mira's Director, added from the Chief of Staff chat.
+fn add_handoff(env: &Env, words: &str) -> Output {
+    let f = write_file(env, "words.txt", words);
+    as_chief(
+        env,
+        &["handoff", "add", "--project", "Mira", "--words-file", &f],
+    )
+}
+
+fn wake_states(env: &Env, kind: &str, reference: &str) -> Vec<String> {
+    db(env)
+        .prepare("SELECT result FROM wake_attempt WHERE kind = ?1 AND ref = ?2 ORDER BY id")
+        .unwrap()
+        .query_map([kind, reference], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn close_task(env: &Env, task: i64) {
+    db(env)
+        .execute(
+            "INSERT INTO task_event(task_id, kind, actor) VALUES (?1, 'done', 'test')",
+            [task],
+        )
+        .unwrap();
+}
+
+#[test]
+fn handoff_stores_the_words_exactly_and_wakes_the_director_once() {
+    let (env, _other) = chief_env();
+    let words = "  Add a queue\r\n\twith   odd spacing, `ticks`, $(rm -rf /) and ünïcode\n\n";
+    let out = ok(&add_handoff(&env, words));
+    assert!(out.starts_with("H-1"), "{out}");
+    let stored: String = db(&env)
+        .query_row("SELECT words FROM handoff WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, words, "stored byte for byte");
+
+    let sent = sends(&env);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(
+        sent[0].contains("--to run:run_fake --type handoff --subject sr handoff H-1"),
+        "{}",
+        sent[0]
+    );
+    assert!(
+        sent[0].contains(r#"{"sr_wake":"handoff:H-1"}"#),
+        "{}",
+        sent[0]
+    );
+    assert!(!sent[0].contains("queue"), "the words never travel in mail");
+    assert_eq!(wake_states(&env, "handoff", "H-1"), ["sending", "sent"]);
+
+    // Showing it, from either chat, sends nothing more.
+    let shown = ok(&as_director(&env, &["handoff", "show", "H-1"]));
+    assert!(
+        shown.contains("Add a queue") && shown.contains("\\u{000d}"),
+        "{shown}"
+    );
+    ok(&as_chief(&env, &["handoff", "show", "H-1"]));
+    assert_eq!(sends(&env).len(), 1);
+}
+
+#[test]
+fn handoff_is_refused_from_a_worker_and_from_a_chat_that_is_not_the_chief() {
+    let (env, _other) = chief_env();
+    let f = write_file(&env, "words.txt", "idea");
+    let args = ["handoff", "add", "--project", "Mira", "--words-file", &f];
+    let err = refused(&as_chat(&env, "run_fake", DIRECTOR_SESSION, &args));
+    assert!(err.contains("only the Chief of Staff chat"), "{err}");
+    caller(&env, CHIEF_RUN);
+    env.sr(&["task", "add", "Misc", "--kind", "misc"]);
+    let out = env.sr_in(&env.repo, &args, &[("SR_TASK", "T-1")]);
+    assert!(refused(&out).contains("worker never"), "{out:?}");
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    env.sr(&["task", "start", "T-1"]);
+    let out = env.sr_in(&wt, &args, &[]);
+    assert!(refused(&out).contains("worker never"));
+    assert_eq!(count_rows(&env, "handoff"), 0);
+    assert!(sends(&env).is_empty());
+
+    // A worker cannot show or return one either.
+    ok(&add_handoff(&env, "idea"));
+    let out = env.sr_in(&wt, &["handoff", "show", "H-1"], &[]);
+    assert!(refused(&out).contains("worker never"));
+    let reason = write_file(&env, "reason.txt", "no");
+    let out = env.sr_in(
+        &wt,
+        &["handoff", "return", "H-1", "--reason-file", &reason],
+        &[],
+    );
+    assert!(refused(&out).contains("worker never"));
+}
+
+#[test]
+fn handoff_words_reach_a_request_and_a_design_doc_and_the_state_is_derived() {
+    let (env, _other) = chief_env();
+    ok(&add_handoff(
+        &env,
+        "Make the queue cover retries.\nKeep it small.\n",
+    ));
+    caller(&env, "run_fake");
+    let none = env.sr(&["handoff", "list"]);
+    assert!(none.contains("H-1") && none.contains("open"), "{none}");
+
+    // A request made from the handoff carries the words as the user's request, verbatim.
+    let out = ok(&env
+        .cmd_plain(
+            &env.repo,
+            &[
+                "task",
+                "add",
+                "Build it",
+                "--kind",
+                "build",
+                "--handoff",
+                "H-1",
+                "--goal",
+                "Cover retries.",
+                "--done",
+                "Retries are covered.",
+            ],
+            &[],
+        )
+        .output()
+        .unwrap());
+    assert!(out.starts_with("T-1"), "{out}");
+    let brief: String = db(&env)
+        .query_row("SELECT brief FROM task WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    assert!(
+        brief.contains(
+            "## The user's request (verbatim)\n\nMake the queue cover retries.\nKeep it small."
+        ),
+        "{brief}"
+    );
+    // --request beside --handoff is refused: the handoff is the request.
+    let out = env
+        .cmd_plain(
+            &env.repo,
+            &[
+                "task",
+                "add",
+                "Again",
+                "--kind",
+                "build",
+                "--handoff",
+                "H-1",
+                "--request",
+                "mine",
+                "--goal",
+                "g",
+                "--done",
+                "d",
+            ],
+            &[],
+        )
+        .output()
+        .unwrap();
+    assert!(refused(&out).contains("--handoff supplies the request"));
+    assert_eq!(count_rows(&env, "task"), 1);
+
+    let shown = env.sr(&["handoff", "show", "H-1"]);
+    assert!(
+        shown.contains("H-1  in_progress") && shown.contains("T-1 todo"),
+        "{shown}"
+    );
+    close_task(&env, 1);
+    let shown = env.sr(&["handoff", "show", "H-1"]);
+    assert!(shown.contains("H-1  finished"), "{shown}");
+    // Progress is derived: the Director's chat was not mailed anything.
+    assert_eq!(sends(&env).len(), 1, "{:?}", sends(&env));
+
+    // A design doc made from a handoff puts the words first, then the Director's notes.
+    ok(&add_handoff(&env, "Second idea, in my words."));
+    let design = approved_design(&env, DESIGN_MD, &["--handoff", "H-2"]);
+    let brief: String = db(&env)
+        .query_row("SELECT brief FROM task WHERE id = 2", [], |r| r.get(0))
+        .unwrap();
+    let words_at = brief.find("Second idea, in my words.").unwrap();
+    assert!(
+        brief.starts_with("## The user's words (handoff H-2, verbatim)"),
+        "{brief}"
+    );
+    assert!(
+        words_at < brief.find("Write the design.").unwrap(),
+        "{brief}"
+    );
+    assert!(brief.contains("## Coordinator's notes"), "{brief}");
+
+    // The design is approved and no task builds it yet: still in progress.
+    let list = env.sr(&["handoff", "list"]);
+    assert!(list.contains("H-2  in_progress"), "{list}");
+    // A build task of the design keeps it in progress while it is open, and finishes it once done.
+    let build = build_on(&env, &design, "1");
+    let list = env.sr(&["handoff", "list"]);
+    assert!(list.contains("H-2  in_progress"), "{list}");
+    close_task(&env, build.trim_start_matches("T-").parse().unwrap());
+    let list = env.sr(&["handoff", "list"]);
+    assert!(list.contains("H-2  finished"), "{list}");
+    assert_eq!(
+        sends(&env).len(),
+        2,
+        "one wake per handoff, none for progress"
+    );
+}
+
+#[test]
+fn handoff_return_wakes_the_chief_once_and_is_refused_after_a_task() {
+    let (env, _other) = chief_env();
+    ok(&add_handoff(&env, "Do the thing"));
+    let reason = write_file(&env, "reason.txt", "Not for Mira: it belongs to Homelab.");
+    // Only the Director's chat returns it.
+    let err = refused(&as_chief(
+        &env,
+        &["handoff", "return", "H-1", "--reason-file", &reason],
+    ));
+    assert!(err.contains("only the Mira Director chat"), "{err}");
+    ok(&as_director(
+        &env,
+        &["handoff", "return", "H-1", "--reason-file", &reason],
+    ));
+    let sent = sends(&env);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(
+        sent[1].contains("--to run:run_chief --type handoff") && !sent[1].contains("Homelab"),
+        "{}",
+        sent[1]
+    );
+    let shown = ok(&as_chief(&env, &["handoff", "show", "H-1"]));
+    assert!(
+        shown.contains("returned") && shown.contains("belongs to Homelab"),
+        "{shown}"
+    );
+    assert_eq!(sends(&env).len(), 2);
+    let err = refused(&as_director(
+        &env,
+        &["handoff", "return", "H-1", "--reason-file", &reason],
+    ));
+    assert!(err.contains("already returned"), "{err}");
+    let out = env
+        .cmd_plain(
+            &env.repo,
+            &["task", "add", "x", "--kind", "misc", "--handoff", "H-1"],
+            &[],
+        )
+        .output()
+        .unwrap();
+    assert!(
+        refused(&out).contains("returned"),
+        "returned handoffs take no task"
+    );
+
+    // Once a task is made from a handoff it cannot go back.
+    ok(&add_handoff(&env, "Another"));
+    ok(&env
+        .cmd_plain(
+            &env.repo,
+            &["task", "add", "Made", "--kind", "misc", "--handoff", "H-2"],
+            &[],
+        )
+        .output()
+        .unwrap());
+    let err = refused(&as_director(
+        &env,
+        &["handoff", "return", "H-2", "--reason-file", &reason],
+    ));
+    assert!(err.contains("has tasks made from it"), "{err}");
+}
+
+#[test]
+fn handoff_to_a_closed_director_is_kept_said_at_once_and_given_to_the_next_claim() {
+    let (env, _other) = chief_env();
+    fs::write(env.root.join("run_handle_run_fake"), "null").unwrap();
+    let out = ok(&add_handoff(&env, "Idea for a closed chat"));
+    assert!(
+        out.contains("the Mira Director chat is closed") && out.contains("claims the role next"),
+        "{out}"
+    );
+    assert!(sends(&env).is_empty(), "no mail to a closed chat");
+    assert_eq!(
+        wake_states(&env, "handoff", "H-1"),
+        ["sending", "kept_closed"]
+    );
+    // Showing it again sends nothing.
+    ok(&as_chief(&env, &["handoff", "show", "H-1"]));
+    assert!(sends(&env).is_empty());
+    // The next chat to claim the role gets it.
+    let out = ok(&claim_as(&env, "null", &["director"]));
+    assert!(
+        out.contains("H-1") && out.contains("Idea for a closed chat"),
+        "{out}"
+    );
+    assert_eq!(
+        wake_states(&env, "handoff", "H-1").last().unwrap(),
+        "claimed"
+    );
+
+    // A run Orca has forgotten counts as closed, with no mail either.
+    let (env, _other) = chief_env();
+    fs::write(env.root.join("run_gone_run_fake"), "").unwrap();
+    let out = ok(&add_handoff(&env, "Idea for a forgotten run"));
+    assert!(
+        out.contains("is closed") && out.contains("forgotten"),
+        "{out}"
+    );
+    assert!(sends(&env).is_empty());
+}
+
+#[test]
+fn handoff_goes_to_the_own_director_of_an_ungrouped_repo() {
+    let env = setup(false);
+    env.init();
+    fs::write(env.root.join("run_create_id"), CHIEF_RUN).unwrap();
+    caller(&env, "run_fake");
+    env.sr(&["role", "claim", "director"]);
+    ok(&claim_as(&env, "null", &["chief-of-staff"]));
+    let f = write_file(&env, "words.txt", "A lone repo idea");
+    let ws = env.repo.to_str().unwrap();
+    let out = ok(&as_chief(
+        &env,
+        &["handoff", "add", "--workspace", ws, "--words-file", &f],
+    ));
+    assert!(out.contains("repo Director"), "{out}");
+    let sent = sends(&env);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(
+        sent[0].contains("--to run:run_fake --type handoff"),
+        "{}",
+        sent[0]
+    );
+    // The other flag is refused for a repo in a project.
+    let (env, _o) = chief_env();
+    let f = write_file(&env, "words.txt", "x");
+    let err = refused(&as_chief(
+        &env,
+        &[
+            "handoff",
+            "add",
+            "--workspace",
+            env.repo.to_str().unwrap(),
+            "--words-file",
+            &f,
+        ],
+    ));
+    assert!(err.contains("--project Mira"), "{err}");
+}
+
+#[test]
+fn handoff_wake_failure_is_warned_stored_and_retried_once_from_the_chief() {
+    let (env, _other) = chief_env();
+    fs::write(env.root.join("send_fail"), "").unwrap();
+    let out = add_handoff(&env, "Idea while Orca fails");
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("could not wake"));
+    assert_eq!(
+        wake_states(&env, "handoff", "H-1")
+            .last()
+            .unwrap()
+            .split(':')
+            .next(),
+        Some("failed")
+    );
+    // The sending chat's show retries it; the retry is the only other send, and a third show
+    // finds it sent.
+    fs::remove_file(env.root.join("send_fail")).unwrap();
+    let before = sends(&env).len();
+    ok(&as_chief(&env, &["handoff", "show", "H-1"]));
+    ok(&as_chief(&env, &["handoff", "show", "H-1"]));
+    assert_eq!(sends(&env).len(), before + 1);
+    assert_eq!(wake_states(&env, "handoff", "H-1").last().unwrap(), "sent");
+}
+
+fn now_ts(env: &Env) -> String {
+    db(env)
+        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+/// The jsonl lines of one AskUserQuestion round: the assistant's call and the user's answer.
+fn dialog(tool: &str, uuid: &str, ts: &str, question: &str, answer: &str) -> Vec<Value> {
+    vec![
+        json!({"type": "assistant", "uuid": format!("a-{uuid}"), "timestamp": ts,
+               "message": {"content": [{"type": "tool_use", "id": tool, "name": "AskUserQuestion",
+                                        "input": {"questions": [{"question": question}]}}]}}),
+        json!({"type": "user", "uuid": uuid, "timestamp": ts,
+               "message": {"content": [{"type": "tool_result", "tool_use_id": tool, "content": "ok"}]},
+               "toolUseResult": {"answers": {question: answer}}}),
+    ]
+}
+
+fn typed(uuid: &str, ts: &str, text: &str) -> Vec<Value> {
+    vec![json!({"type": "user", "uuid": uuid, "timestamp": ts, "message": {"content": text}})]
+}
+
+fn write_transcript(env: &Env, session: &str, lines: &[Vec<Value>]) {
+    let dir = env.root.join("home/.claude-personal/projects/proj");
+    fs::create_dir_all(&dir).unwrap();
+    let text: String = lines.iter().flatten().map(|v| format!("{v}\n")).collect();
+    fs::write(dir.join(format!("{session}.jsonl")), text).unwrap();
+}
+
+/// T-1, a build task whose worker submitted plan r1: it waits for the user. Returns the sha256.
+fn plan_waiting(env: &Env) -> String {
+    env.sr(&[
+        "task",
+        "add",
+        "Build it",
+        "--kind",
+        "build",
+        "--brief",
+        "Build the thing.",
+    ]);
+    env.sr(&["task", "start", "T-1"]);
+    let mut p = Pipe::new(env, "T-1");
+    p.live("ctx_fake1", "term_b");
+    let sha = submit_plan(env, &p, PLAN_MD);
+    p.ask("ctx_fake1", "Plan r1 ready");
+    sha
+}
+
+fn file_plan(env: &Env, here: &str) -> Output {
+    as_director(
+        env,
+        &[
+            "needs",
+            "file",
+            "T-1",
+            "--kind",
+            "plan",
+            "--user-here",
+            here,
+        ],
+    )
+}
+
+fn item_field(env: &Env, id: i64, column: &str) -> Option<String> {
+    db(env)
+        .query_row(
+            &format!("SELECT CAST({column} AS TEXT) FROM needs_you WHERE id = ?1"),
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn item_asked(env: &Env, id: i64) -> String {
+    item_field(env, id, "question").unwrap()
+}
+
+/// A chief item for the plan of T-1: filed, shown in the Chief of Staff chat. Returns the sha.
+fn shown_plan_item(env: &Env) -> String {
+    let sha = plan_waiting(env);
+    ok(&file_plan(env, "no"));
+    ok(&as_chief(env, &["needs", "show", "N-1"]));
+    sha
+}
+
+fn approve_choice(sha: &str) -> String {
+    format!("Approve r1 {}", &sha[..12])
+}
+
+fn chief_answers(env: &Env, session_lines: &[Vec<Value>]) -> Output {
+    write_transcript(env, CHIEF_SESSION, session_lines);
+    as_chief(env, &["needs", "answer", "N-1"])
+}
+
+#[test]
+fn needs_you_the_three_asker_rules_send_once_and_only_for_the_chief() {
+    let (env, _other) = chief_env();
+    let about = write_file(&env, "about-a.txt", "Which colour for the bike shed?");
+    let file = |here: &str, about: &str| {
+        as_director(
+            &env,
+            &[
+                "needs",
+                "file",
+                "T-1",
+                "--kind",
+                "other",
+                "--about-file",
+                about,
+                "--user-here",
+                here,
+            ],
+        )
+    };
+    env.sr(&["task", "add", "Misc", "--kind", "misc"]);
+    // The user is talking to the owning chat: it asks, nothing is mailed.
+    let out = ok(&file("yes", &about));
+    assert!(
+        out.contains("N-1 filed") && out.contains("Ask the user here"),
+        "{out}"
+    );
+    assert_eq!(item_field(&env, 1, "asker").as_deref(), Some("owner"));
+    assert!(sends(&env).is_empty());
+
+    // The Chief of Staff closed: the owning chat asks, as today. A forgotten run is closed too.
+    let about_b = write_file(&env, "about-b.txt", "Which size, then?");
+    fs::write(env.root.join("run_handle_run_chief"), "null").unwrap();
+    ok(&file("no", &about_b));
+    assert_eq!(item_field(&env, 2, "asker").as_deref(), Some("owner"));
+    assert_eq!(
+        item_field(&env, 1, "voided_by").as_deref(),
+        Some("2"),
+        "a new pin voids the old item"
+    );
+    fs::remove_file(env.root.join("run_handle_run_chief")).unwrap();
+    fs::write(env.root.join("run_gone_run_chief"), "").unwrap();
+    let about_c = write_file(&env, "about-c.txt", "And the shade?");
+    ok(&file("no", &about_c));
+    assert_eq!(item_field(&env, 3, "asker").as_deref(), Some("owner"));
+    assert!(sends(&env).is_empty());
+
+    // The Chief of Staff connected and the user elsewhere: it asks, and is woken once.
+    fs::remove_file(env.root.join("run_gone_run_chief")).unwrap();
+    let about_d = write_file(&env, "about-d.txt", "Last: matte or gloss?");
+    let out = ok(&file("no", &about_d));
+    assert_eq!(item_field(&env, 4, "asker").as_deref(), Some("chief"));
+    assert!(out.contains("The Chief of Staff asks the user"), "{out}");
+    let sent = sends(&env);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(
+        sent[0].contains("--to run:run_chief --type question --subject sr item N-4"),
+        "{}",
+        sent[0]
+    );
+    assert!(
+        !sent[0].contains("matte"),
+        "the question never travels in mail"
+    );
+    // Filing the same stop again is the same item and sends nothing.
+    let out = ok(&file("no", &about_d));
+    assert!(out.contains("N-4 already filed"), "{out}");
+    assert_eq!(count_rows(&env, "needs_you"), 4);
+    assert_eq!(sends(&env).len(), 1);
+}
+
+#[test]
+fn needs_you_an_answer_tied_to_the_item_is_accepted_once_and_wakes_the_owner_once() {
+    let (env, _other) = chief_env();
+    let sha = shown_plan_item(&env);
+    assert_eq!(sends(&env).len(), 1);
+    let q = item_asked(&env, 1);
+    assert!(
+        q.starts_with(&format!("N-1 T-1 plan r1 {}:", &sha[..12])),
+        "{q}"
+    );
+    let shown = ok(&as_chief(&env, &["needs", "show", "N-1"]));
+    assert!(
+        shown.contains("choice 1  Approve r1") && shown.contains("choice 2  Request changes"),
+        "{shown}"
+    );
+
+    let ts = now_ts(&env);
+    let out = ok(&chief_answers(
+        &env,
+        &[dialog("tu1", "u1", &ts, &q, &approve_choice(&sha))],
+    ));
+    assert!(out.contains("N-1 decided: approve via chief"), "{out}");
+    let sent = sends(&env);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(
+        sent[1].contains("--to run:run_fake --type question --subject sr item N-1 answered"),
+        "{}",
+        sent[1]
+    );
+    assert_eq!(wake_states(&env, "answer", "N-1:1"), ["sending", "sent"]);
+    // A second answer is refused with what was decided, and wakes nobody.
+    let err = refused(&as_chief(&env, &["needs", "answer", "N-1"]));
+    assert!(err.contains("already decided: approve via chief"), "{err}");
+    assert_eq!(sends(&env).len(), 2);
+
+    // The owning chat is told what to run and runs it without asking again.
+    let shown = ok(&as_director(&env, &["needs", "show", "N-1"]));
+    assert!(
+        shown.contains(&format!("sr plan approve T-1 --rev 1 --sha {}", &sha[..12])),
+        "{shown}"
+    );
+    ok(&as_director(
+        &env,
+        &["plan", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]],
+    ));
+    assert!(item_field(&env, 1, "acted_at").is_some());
+    let shown = ok(&as_director(&env, &["needs", "show", "N-1"]));
+    assert!(shown.contains("acted on"), "{shown}");
+    assert_eq!(sends(&env).len(), 2);
+}
+
+#[test]
+fn needs_you_refuses_answers_that_are_not_tied_to_the_item() {
+    let (env, _other) = chief_env();
+    let sha = plan_waiting(&env);
+    ok(&file_plan(&env, "no"));
+    let q = item_asked(&env, 1);
+    let good = approve_choice(&sha);
+    // Not shown in this chat yet.
+    let err = refused(&chief_answers(
+        &env,
+        &[dialog("tu0", "u0", &now_ts(&env), &q, &good)],
+    ));
+    assert!(err.contains("has not shown N-1"), "{err}");
+    ok(&as_chief(&env, &["needs", "show", "N-1"]));
+    let decided = || item_field(&env, 1, "decision");
+
+    // Typed words with the same text are not a dialog answer.
+    let ts = now_ts(&env);
+    let err = refused(&chief_answers(
+        &env,
+        &[typed("t1", &ts, &format!("{q} {good}"))],
+    ));
+    assert!(err.contains("typed words never count"), "{err}");
+    // An answer from before the item was shown.
+    let err = refused(&chief_answers(
+        &env,
+        &[dialog("tu2", "u2", "2026-01-01T00:00:00.000Z", &q, &good)],
+    ));
+    assert!(err.contains("before this chat showed it"), "{err}");
+    // A question that names neither the item nor its pin.
+    let ts = now_ts(&env);
+    let err = refused(&chief_answers(
+        &env,
+        &[dialog("tu3", "u3", &ts, "Approve the plan?", &good)],
+    ));
+    assert!(err.contains("do not name N-1"), "{err}");
+    // A question that names the item with another pin.
+    let other = q.replace(&sha[..12], "deadbeefdead");
+    let err = refused(&chief_answers(
+        &env,
+        &[dialog("tu4", "u4", &now_ts(&env), &other, &good)],
+    ));
+    assert!(err.contains("must start with"), "{err}");
+    // An answer typed under the dialog's Other is not one of the choices, and is not used up.
+    let err = refused(&chief_answers(
+        &env,
+        &[dialog("tu5", "u5", &now_ts(&env), &q, "yes, go ahead")],
+    ));
+    assert!(err.contains("not one of the choices"), "{err}");
+    assert_eq!(count_rows(&env, "needs_you_answer"), 0);
+    assert_eq!(decided(), None);
+    // A used answer is refused.
+    db(&env)
+        .execute(
+            "INSERT INTO needs_you_answer(session, entry_uuid, item_id) VALUES (?1, 'u6#0', 1)",
+            [CHIEF_SESSION],
+        )
+        .unwrap();
+    let err = refused(&chief_answers(
+        &env,
+        &[dialog("tu6", "u6", &now_ts(&env), &q, &good)],
+    ));
+    assert!(err.contains("already used"), "{err}");
+    assert_eq!(decided(), None);
+    // The same words from another session's transcript count for nothing.
+    write_transcript(
+        &env,
+        DIRECTOR_SESSION,
+        &[dialog("tu7", "u7", &now_ts(&env), &q, &good)],
+    );
+    fs::remove_file(
+        env.root
+            .join("home/.claude-personal/projects/proj")
+            .join(format!("{CHIEF_SESSION}.jsonl")),
+    )
+    .unwrap();
+    let err = refused(&as_chief(&env, &["needs", "answer", "N-1"]));
+    assert!(err.contains("transcript was not found"), "{err}");
+    assert_eq!(decided(), None);
+    assert_eq!(sends(&env).len(), 1, "no answer, no wake of the owner");
+
+    // `Request changes` decides changes, and approves nothing.
+    ok(&chief_answers(
+        &env,
+        &[dialog("tu8", "u8", &now_ts(&env), &q, "Request changes")],
+    ));
+    assert_eq!(decided().as_deref(), Some("changes"));
+    let shown = ok(&as_director(&env, &["needs", "show", "N-1"]));
+    assert!(
+        shown.contains("Ask them in your own chat what to change"),
+        "{shown}"
+    );
+    let err = refused(&as_director(
+        &env,
+        &["plan", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]],
+    ));
+    assert!(
+        err.contains("does the opposite") && err.contains("changes via chief"),
+        "{err}"
+    );
+}
+
+#[test]
+fn needs_you_a_new_revision_voids_the_item_before_and_after_an_answer() {
+    let (env, _other) = chief_env();
+    let sha = shown_plan_item(&env);
+    let q = item_asked(&env, 1);
+    // Before an answer: r2 arrives, the next show voids N-1 and opens N-2 for r2.
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_b");
+    submit_plan(&env, &p, PLAN_MD_R2);
+    let out = ok(&as_chief(&env, &["needs", "show", "N-1"]));
+    assert!(
+        out.contains("N-1 is void") && out.contains("N-2 replaces it"),
+        "{out}"
+    );
+    assert!(item_field(&env, 1, "voided_at").is_some());
+    assert_eq!(item_field(&env, 2, "asker").as_deref(), Some("chief"));
+    assert_eq!(sends(&env).len(), 2, "the new item wakes the Chief once");
+    // The old answer is void, even a good one.
+    let err = refused(&chief_answers(
+        &env,
+        &[dialog(
+            "tu1",
+            "u1",
+            &now_ts(&env),
+            &q,
+            &approve_choice(&sha),
+        )],
+    ));
+    assert!(err.contains("void"), "{err}");
+
+    // After an answer: r2 is answered, then r3 arrives and the decided N-2 is void.
+    ok(&as_chief(&env, &["needs", "show", "N-2"]));
+    let q2 = item_asked(&env, 2);
+    let sha2 = item_field(&env, 2, "pin").unwrap();
+    write_transcript(
+        &env,
+        CHIEF_SESSION,
+        &[dialog(
+            "tu2",
+            "u2",
+            &now_ts(&env),
+            &q2,
+            &format!("Approve {sha2}"),
+        )],
+    );
+    ok(&as_chief(&env, &["needs", "answer", "N-2"]));
+    assert_eq!(item_field(&env, 2, "decision").as_deref(), Some("approve"));
+    submit_plan(&env, &p, &PLAN_MD_R2.replace("revised", "revised again"));
+    let shown = ok(&as_director(&env, &["needs", "show", "N-2"]));
+    assert!(shown.contains("N-2 is void"), "{shown}");
+    let err = refused(&as_director(
+        &env,
+        &[
+            "plan",
+            "approve",
+            "T-1",
+            "--rev",
+            "2",
+            "--sha",
+            &sha2[3..15],
+        ],
+    ));
+    assert!(err.contains("not the latest revision"), "{err}");
+}
+
+#[test]
+fn needs_you_the_first_decision_wins_wherever_it_was_given() {
+    let (env, _other) = chief_env();
+    let sha = shown_plan_item(&env);
+    // The owner approves first; the chief's answer is then refused with that decision.
+    ok(&as_director(
+        &env,
+        &["plan", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]],
+    ));
+    assert_eq!(
+        item_field(&env, 1, "decision_via").as_deref(),
+        Some("owner")
+    );
+    let q = item_asked(&env, 1);
+    let err = refused(&chief_answers(
+        &env,
+        &[dialog(
+            "tu1",
+            "u1",
+            &now_ts(&env),
+            &q,
+            &approve_choice(&sha),
+        )],
+    ));
+    assert!(err.contains("already decided: approve via owner"), "{err}");
+    assert_eq!(sends(&env).len(), 1, "nobody is woken for a refused answer");
+}
+
+#[test]
+fn needs_you_an_answer_for_a_closed_owner_is_kept_said_at_once_and_claimed() {
+    let (env, _other) = chief_env();
+    let sha = shown_plan_item(&env);
+    let q = item_asked(&env, 1);
+    fs::write(env.root.join("run_handle_run_fake"), "null").unwrap();
+    let out = ok(&chief_answers(
+        &env,
+        &[dialog(
+            "tu1",
+            "u1",
+            &now_ts(&env),
+            &q,
+            &approve_choice(&sha),
+        )],
+    ));
+    assert!(
+        out.contains("the Mira Director chat is closed") && out.contains("claims the role next"),
+        "{out}"
+    );
+    assert_eq!(
+        sends(&env).len(),
+        1,
+        "only the item wake: the answer is kept"
+    );
+    assert_eq!(
+        wake_states(&env, "answer", "N-1:1"),
+        ["sending", "kept_closed"]
+    );
+    let out = ok(&claim_as(&env, "null", &["director"]));
+    assert!(
+        out.contains("answer") && out.contains("N-1") && out.contains("sr needs show N-1"),
+        "{out}"
+    );
+    assert_eq!(
+        wake_states(&env, "answer", "N-1:1").last().unwrap(),
+        "claimed"
+    );
+    let shown = ok(&as_chat(
+        &env,
+        "run_fake",
+        DIRECTOR_SESSION,
+        &["needs", "show", "N-1"],
+    ));
+    assert!(shown.contains("sr plan approve T-1"), "{shown}");
+}
+
+#[test]
+fn needs_you_kind_other_is_closed_by_the_owner_and_void_when_its_task_is_canceled() {
+    let (env, _other) = chief_env();
+    env.sr(&["task", "add", "Misc", "--kind", "misc"]);
+    env.sr(&["task", "add", "Misc two", "--kind", "misc"]);
+    let about = write_file(&env, "about.txt", "Push the branch now?");
+    let file = |t: &str| {
+        as_director(
+            &env,
+            &[
+                "needs",
+                "file",
+                t,
+                "--kind",
+                "other",
+                "--about-file",
+                &about,
+                "--user-here",
+                "no",
+            ],
+        )
+    };
+    ok(&file("T-1"));
+    ok(&as_chief(&env, &["needs", "show", "N-1"]));
+    let q = item_asked(&env, 1);
+    let ts = now_ts(&env);
+    ok(&chief_answers(
+        &env,
+        &[dialog("tu1", "u1", &ts, &q, "No, wait for review")],
+    ));
+    assert_eq!(
+        item_field(&env, 1, "decision_text").as_deref(),
+        Some("No, wait for review")
+    );
+    let shown = ok(&as_director(&env, &["needs", "show", "N-1"]));
+    assert!(
+        shown.contains("No, wait for review") && shown.contains("sr needs close N-1"),
+        "{shown}"
+    );
+    ok(&as_director(&env, &["needs", "close", "N-1"]));
+    assert!(item_field(&env, 1, "acted_at").is_some());
+    // A second item is void once its task is canceled.
+    ok(&file("T-2"));
+    db(&env)
+        .execute(
+            "INSERT INTO task_event(task_id, kind, actor) VALUES (2, 'canceled', 'test')",
+            [],
+        )
+        .unwrap();
+    let out = ok(&as_chief(&env, &["needs", "show", "N-2"]));
+    assert!(out.contains("N-2 is void"), "{out}");
+}
+
+#[test]
+fn needs_you_interrupt_answer_uses_the_recorded_text() {
+    let (env, _other) = chief_env();
+    env.sr(&[
+        "task",
+        "add",
+        "Build it",
+        "--kind",
+        "build",
+        "--brief",
+        "Build the thing.",
+    ]);
+    env.sr(&["task", "start", "T-1"]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_b");
+    ok(&p.in_wt(&[
+        "interrupt",
+        "raise",
+        "--dispatch",
+        "ctx_fake1",
+        "--rule",
+        "hard_to_undo",
+        "--why",
+        "It would drop a table.",
+    ]));
+    let out = ok(&as_director(
+        &env,
+        &[
+            "needs",
+            "file",
+            "T-1",
+            "--kind",
+            "interrupt",
+            "--interrupt",
+            "I-1",
+            "--user-here",
+            "no",
+        ],
+    ));
+    assert!(out.contains("N-1 filed"), "{out}");
+    ok(&as_chief(&env, &["needs", "show", "N-1"]));
+    let q = item_asked(&env, 1);
+    assert!(q.starts_with("N-1 T-1 interrupt I-1:"), "{q}");
+    ok(&chief_answers(
+        &env,
+        &[dialog("tu1", "u1", &now_ts(&env), &q, "Do not drop it")],
+    ));
+    let err = refused(&as_director(
+        &env,
+        &["interrupt", "answer", "I-1", "Drop it"],
+    ));
+    assert!(
+        err.contains("N-1 holds the user's answer") && err.contains("Do not drop it"),
+        "{err}"
+    );
+    assert_eq!(count_rows(&env, "interrupt_answer"), 0);
+    let err = refused(&as_director(
+        &env,
+        &["interrupt", "answer", "I-1", "--needs", "N-9"],
+    ));
+    assert!(err.contains("no such item"), "{err}");
+    let out = ok(&as_director(
+        &env,
+        &["interrupt", "answer", "I-1", "--needs", "N-1"],
+    ));
+    assert!(out.contains("I-1 answered"), "{out}");
+    let a: String = db(&env)
+        .query_row("SELECT answer FROM interrupt_answer", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(a, "Do not drop it");
+    assert!(item_field(&env, 1, "acted_at").is_some());
+}
+
+/// A drafted design stack (T-3, `design-t1`, pushed) with the Chief of Staff claimed.
+fn ready_item_env(check_met: bool) -> (Env, String) {
+    let env = setup(true);
+    if check_met {
+        let _p = drafted_design(&env);
+    } else {
+        let _p = design_at_ready(&env);
+        ok(&gh_sr(&env, &["task", "advance", "T-3"]));
+    }
+    fs::write(env.root.join("run_create_id"), CHIEF_RUN).unwrap();
+    ok(&claim_as(&env, "null", &["chief-of-staff"]));
+    let (_, sha) = ready_plan(&env);
+    (env, sha)
+}
+
+fn file_ready(env: &Env) -> Output {
+    as_director(
+        env,
+        &[
+            "needs",
+            "file",
+            "T-3",
+            "--kind",
+            "stack-ready",
+            "--user-here",
+            "no",
+        ],
+    )
+}
+
+fn answer_item(env: &Env, n: i64, tool: &str, answer: &str) -> Output {
+    ok(&as_chief(env, &["needs", "show", &format!("N-{n}")]));
+    let q = item_asked(env, n);
+    // Entries of one transcript accumulate: the chat keeps its earlier answers.
+    let path = env
+        .root
+        .join("home/.claude-personal/projects/proj")
+        .join(format!("{CHIEF_SESSION}.jsonl"));
+    let mut text = fs::read_to_string(&path).unwrap_or_default();
+    for v in dialog(tool, tool, &now_ts(env), &q, answer) {
+        text.push_str(&format!("{v}\n"));
+    }
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, text).unwrap();
+    as_chief(env, &["needs", "answer", &format!("N-{n}")])
+}
+
+#[test]
+fn needs_you_not_yet_holds_the_item_and_a_later_chief_decision_wakes_the_owner_again() {
+    let (env, sha) = ready_item_env(true);
+    let s12 = &sha[..12];
+    ok(&file_ready(&env));
+    let q = item_asked(&env, 1);
+    assert!(
+        q.starts_with(&format!("N-1 T-3 stack_ready {DS} {s12}:")),
+        "{q}"
+    );
+    assert_eq!(
+        item_field(&env, 1, "choices").unwrap(),
+        format!(r#"["Mark ready {DS} {s12}","Not yet"]"#)
+    );
+    let out = ok(&answer_item(&env, 1, "t1", "Not yet"));
+    assert!(out.contains("held"), "{out}");
+    assert_eq!(item_field(&env, 1, "decision").as_deref(), Some("not_yet"));
+    assert_eq!(
+        sends(&env).len(),
+        2,
+        "the item wake and the owner's wake for Not yet"
+    );
+    assert_eq!(wake_states(&env, "answer", "N-1:1"), ["sending", "sent"]);
+    // The owner is told nothing is to be run, and a ready stack stayed a draft.
+    let shown = ok(&as_director(&env, &["needs", "show", "N-1"]));
+    assert!(shown.contains("Nothing to run"), "{shown}");
+    assert!(is_draft(&env, 101));
+    // Held counts as filed: listed under needs you, never under not filed; filing returns it.
+    let ov = ok(&as_chief(&env, &["overview"]));
+    assert!(ov.contains("held: the user said not yet"), "{ov}");
+    assert!(!ov.contains("no item filed"), "{ov}");
+    let out = ok(&file_ready(&env));
+    assert!(out.contains("N-1 already filed"), "{out}");
+    assert_eq!(count_rows(&env, "needs_you"), 1);
+
+    // The user later says go ahead to the Chief of Staff: the held item takes that decision
+    // (it is not refused as decided) and the owner is woken again, for this decision.
+    let out = ok(&answer_item(
+        &env,
+        1,
+        "t2",
+        &format!("Mark ready {DS} {s12}"),
+    ));
+    assert!(out.contains("decided: approve via chief"), "{out}");
+    assert_eq!(item_field(&env, 1, "decision").as_deref(), Some("approve"));
+    assert_eq!(sends(&env).len(), 3);
+    assert_eq!(wake_states(&env, "answer", "N-1:2"), ["sending", "sent"]);
+    assert_eq!(
+        wake_states(&env, "answer", "N-1:1"),
+        ["sending", "sent"],
+        "the first wake is not repeated"
+    );
+    ok(&as_director(&env, &["stack", "ready", DS, "--sha", s12]));
+    assert!(!is_draft(&env, 101) && !is_draft(&env, 102));
+    assert!(item_field(&env, 1, "acted_at").is_some());
+}
+
+#[test]
+fn needs_you_an_owner_ready_closes_a_held_item_and_a_new_sha_voids_it() {
+    let (env, sha) = ready_item_env(true);
+    let s12 = &sha[..12];
+    ok(&file_ready(&env));
+    ok(&answer_item(&env, 1, "t1", "Not yet"));
+    // The user says go ahead in the owner's chat: ready closes the held item, via owner.
+    ok(&as_director(&env, &["stack", "ready", DS, "--sha", s12]));
+    assert_eq!(
+        item_field(&env, 1, "decision_via").as_deref(),
+        Some("owner")
+    );
+    assert_eq!(item_field(&env, 1, "decision").as_deref(), Some("approve"));
+
+    // A changed readiness sha voids a held item and opens a new one.
+    let (env, sha) = ready_item_env(true);
+    ok(&file_ready(&env));
+    ok(&answer_item(&env, 1, "t1", "Not yet"));
+    let mut p = Pipe::new(&env, "T-2");
+    fix_after_push(&env, &mut p, "T-2", "2b");
+    run_design_gate(&env, &mut p, "T-3", "2", PASS_ONE);
+    ok(&as_director(&env, &["task", "advance", "T-3"]));
+    let out = ok(&as_chief(&env, &["needs", "show", "N-1"]));
+    assert!(
+        out.contains("N-1 is void") && out.contains("N-2 replaces it"),
+        "{out}"
+    );
+    assert_ne!(item_field(&env, 2, "pin"), item_field(&env, 1, "pin"));
+    assert!(item_field(&env, 2, "pin").unwrap().starts_with(DS));
+    let _ = sha;
+}
+
+#[test]
+fn needs_you_a_failed_design_check_is_asked_with_the_label_the_owner_passes_on() {
+    let (env, sha) = ready_item_env(false);
+    let s12 = &sha[..12];
+    ok(&file_ready(&env));
+    let label = format!("Mark ready {DS} {s12} although the design check did not pass");
+    assert_eq!(
+        item_field(&env, 1, "choices").unwrap(),
+        format!(r#"["{label}","Not yet"]"#)
+    );
+    ok(&answer_item(&env, 1, "t1", &label));
+    let shown = ok(&as_director(&env, &["needs", "show", "N-1"]));
+    assert!(
+        shown.contains(&format!("--despite-design-check '{label}'")),
+        "{shown}"
+    );
+    ok(&as_director(
+        &env,
+        &[
+            "stack",
+            "ready",
+            DS,
+            "--sha",
+            s12,
+            "--despite-design-check",
+            &label,
+        ],
+    ));
+    let words: String = db(&env)
+        .query_row("SELECT words FROM stack_ready", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(words, label);
+}
+
+#[test]
+fn needs_you_a_failed_wake_is_retried_once_and_never_twice() {
+    let (env, _other) = chief_env();
+    plan_waiting(&env);
+    fs::write(env.root.join("send_fail"), "").unwrap();
+    let out = file_plan(&env, "no");
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("could not wake"));
+    assert!(
+        wake_states(&env, "item", "N-1")
+            .last()
+            .unwrap()
+            .starts_with("failed")
+    );
+    fs::remove_file(env.root.join("send_fail")).unwrap();
+    let before = sends(&env).len();
+    ok(&as_chief(&env, &["needs", "show", "N-1"]));
+    ok(&as_chief(&env, &["needs", "show", "N-1"]));
+    ok(&as_chief(&env, &["overview"]));
+    assert_eq!(sends(&env).len(), before + 1);
+    assert_eq!(wake_states(&env, "item", "N-1").last().unwrap(), "sent");
+}
+
+/// Seeds a `sending` row for wake `item:N-1` before the item exists, with the given deadline.
+fn seed_sending(env: &Env, deadline: &str) {
+    db(env)
+        .execute(
+            "INSERT INTO wake_attempt(kind, ref, run, deadline_at, result)
+             VALUES ('item', 'N-1', 'run_chief', ?1, 'sending')",
+            [deadline],
+        )
+        .unwrap();
+}
+
+#[test]
+fn needs_you_a_stale_sending_row_is_retried_once_and_a_fresh_one_is_not() {
+    let (env, _other) = chief_env();
+    plan_waiting(&env);
+    seed_sending(&env, "2000-01-01T00:00:00.000Z");
+    ok(&file_plan(&env, "no"));
+    assert_eq!(
+        sends(&env).len(),
+        1,
+        "the dead attempt is replaced by one send"
+    );
+    ok(&as_chief(&env, &["needs", "show", "N-1"]));
+    assert_eq!(sends(&env).len(), 1);
+    assert_eq!(wake_states(&env, "item", "N-1").last().unwrap(), "sent");
+
+    // A `sending` row whose deadline has not passed belongs to a live attempt: nothing is sent.
+    let (env, _other) = chief_env();
+    plan_waiting(&env);
+    let future: String = db(&env)
+        .query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+60 seconds')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    seed_sending(&env, &future);
+    ok(&file_plan(&env, "no"));
+    assert!(sends(&env).is_empty());
+    assert_eq!(wake_states(&env, "item", "N-1"), ["sending"]);
+}
+
+#[test]
+fn needs_you_two_commands_send_one_wake_even_when_the_clock_jumps() {
+    let (env, _other) = chief_env();
+    plan_waiting(&env);
+    // The first attempt fails so that it can be retried, then a slow holder keeps the retry
+    // alive while a second command runs.
+    fs::write(env.root.join("send_fail"), "").unwrap();
+    ok(&file_plan(&env, "no"));
+    fs::remove_file(env.root.join("send_fail")).unwrap();
+    let before = sends(&env).len();
+    fs::write(env.root.join("run_show_sleep"), "2").unwrap();
+    caller(&env, CHIEF_RUN);
+    let mut slow = env
+        .cmd_plain(
+            &env.repo,
+            &["needs", "show", "N-1"],
+            &[("CLAUDE_CODE_SESSION_ID", CHIEF_SESSION)],
+        )
+        .spawn()
+        .unwrap();
+    let waiting = || {
+        db(&env)
+            .query_row(
+                "SELECT count(*) FROM wake_attempt WHERE ref = 'N-1' AND result = 'sending'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    let start = std::time::Instant::now();
+    while waiting() == 0 && start.elapsed().as_secs() < 10 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(waiting(), 1, "the slow attempt is in flight");
+    // The wall clock jumps past the stored deadline while the attempt is alive: a second
+    // command sees an old `sending` row, finds the attempt's lock held, and sends nothing.
+    seed_sending(&env, "2000-01-01T00:00:00.000Z");
+    fs::remove_file(env.root.join("run_show_sleep")).unwrap();
+    ok(&as_chief(&env, &["needs", "show", "N-1"]));
+    assert!(slow.wait().unwrap().success());
+    assert_eq!(sends(&env).len(), before + 1, "{:?}", sends(&env));
+    assert_eq!(
+        wake_states(&env, "item", "N-1")
+            .iter()
+            .filter(|s| *s == "sent")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn needs_you_a_holder_slower_than_the_budget_is_killed_and_recorded_failed() {
+    let (env, _other) = chief_env();
+    fs::write(env.root.join("run_show_hang"), "5").unwrap();
+    let f = write_file(&env, "words.txt", "An idea while Orca hangs");
+    caller(&env, CHIEF_RUN);
+    let started = std::time::Instant::now();
+    let out = env
+        .cmd_plain(
+            &env.repo,
+            &["handoff", "add", "--project", "Mira", "--words-file", &f],
+            &[
+                ("SR_WATCH_CALL_MS", "500"),
+                ("CLAUDE_CODE_SESSION_ID", CHIEF_SESSION),
+            ],
+        )
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "a failed wake does not fail the command"
+    );
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    let states = wake_states(&env, "handoff", "H-1");
+    assert_eq!(states[0], "sending");
+    assert!(states[1].starts_with("failed"), "{states:?}");
+    assert!(
+        sends(&env).is_empty(),
+        "the killed read never reached the send"
+    );
+}
+
+#[test]
+fn needs_you_ingest_marks_a_wake_payload_applied() {
+    let (env, _other) = chief_env();
+    env.set_inbox(
+        json!([{"id": "msg_wake1", "run_id": "run_fake", "type": "handoff",
+        "from_handle": format!("run:{CHIEF_RUN}"), "to_handle": "run:run_fake",
+        "subject": "sr handoff H-1", "body": "Run `sr handoff show H-1`", "thread_id": "msg_wake1",
+        "created_at": "2026-11-21T10:00:00Z",
+        "payload": json!({"sr_wake": "handoff:H-1"}).to_string()}]),
+    );
+    env.sr(&["task", "list"]);
+    let applied: i64 = db(&env)
+        .query_row(
+            "SELECT count(*) FROM orca_message_applied WHERE message_id = 'msg_wake1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(applied, 1);
+}
+
+#[test]
+fn needs_you_a_question_item_answers_with_the_recorded_text() {
+    let (env, _other) = chief_env();
+    env.sr(&[
+        "task",
+        "add",
+        "Build it",
+        "--kind",
+        "build",
+        "--brief",
+        "Build the thing.",
+    ]);
+    env.sr(&["task", "start", "T-1"]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_b");
+    p.ask("ctx_fake1", "Which database should I use?");
+    let out = ok(&as_director(
+        &env,
+        &[
+            "needs",
+            "file",
+            "T-1",
+            "--kind",
+            "question",
+            "--question",
+            "Q-1",
+            "--user-here",
+            "no",
+        ],
+    ));
+    assert!(out.contains("N-1 filed"), "{out}");
+    ok(&answer_item(&env, 1, "t1", "Use sqlite"));
+    let err = refused(&as_director(&env, &["answer", "Q-1", "Use postgres"]));
+    assert!(
+        err.contains("N-1 holds the user's answer") && err.contains("Use sqlite"),
+        "{err}"
+    );
+    assert!(!env.log().contains("Use postgres"), "nothing was relayed");
+    let out = ok(&as_director(&env, &["answer", "Q-1", "--needs", "N-1"]));
+    assert!(out.contains("Q-1 answered"), "{out}");
+    assert!(env.log().contains("orchestration reply") && env.log().contains("Use sqlite"));
+    assert!(item_field(&env, 1, "acted_at").is_some());
+    let err = refused(&as_director(
+        &env,
+        &["answer", "Q-1", "words", "--needs", "N-1"],
+    ));
+    assert!(err.contains("cannot be used with"), "{err}");
+}
+
+#[test]
+fn needs_you_a_late_chief_answer_is_refused_with_the_owner_answer_text() {
+    let (env, _other) = chief_env();
+    env.sr(&[
+        "task",
+        "add",
+        "Build it",
+        "--kind",
+        "build",
+        "--brief",
+        "Build the thing.",
+    ]);
+    env.sr(&["task", "start", "T-1"]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_b");
+    p.ask("ctx_fake1", "Which database should I use?");
+    ok(&as_director(
+        &env,
+        &[
+            "needs",
+            "file",
+            "T-1",
+            "--kind",
+            "question",
+            "--question",
+            "Q-1",
+            "--user-here",
+            "no",
+        ],
+    ));
+    ok(&as_chief(&env, &["needs", "show", "N-1"]));
+    ok(&as_director(&env, &["answer", "Q-1", "Use sqlite"]));
+    let err = refused(&answer_item(&env, 1, "t1", "Use postgres"));
+    assert!(
+        err.contains("already decided") && err.contains("via owner") && err.contains("Use sqlite"),
+        "{err}"
+    );
+    assert!(!err.contains("Use postgres"), "{err}");
+}
+
+#[test]
+fn overview_lists_projects_then_ungrouped_repos_with_the_asker_and_closed_state() {
+    let (env, _other) = chief_env();
+    fs::write(env.root.join("run_create_id"), "run_home").unwrap();
+    let home = second_repo(&env, "homelab");
+    ok(&sr_at(
+        &env,
+        &home,
+        "repo3",
+        &init_args(&env, &["--new-project", "Homelab"]),
+    ));
+    fs::write(env.root.join("run_create_id"), "run_lone").unwrap();
+    let lone = second_repo(&env, "lone");
+    ok(&sr_at(&env, &lone, "repo4", &init_args(&env, &[])));
+
+    plan_waiting(&env);
+    ok(&file_plan(&env, "no"));
+    let ov = ok(&as_chief(&env, &["overview"]));
+    let at = |needle: &str| ov.find(needle).unwrap_or_else(|| panic!("{needle}: {ov}"));
+    assert!(
+        at("== project Homelab") < at("== project Mira")
+            && at("== project Mira") < at("== repo lone"),
+        "{ov}"
+    );
+    assert!(at("needs you") < at("work in progress"), "{ov}");
+    assert!(
+        ov.contains("N-1  T-1 plan r1") && ov.contains("asked by the Chief of Staff: open"),
+        "{ov}"
+    );
+    assert!(
+        at("Chief of Staff: open") < at("== project Homelab"),
+        "{ov}"
+    );
+    assert!(
+        ov.contains("chats")
+            && ov.contains("Mira Director  open")
+            && ov.contains("lone Director  open"),
+        "{ov}"
+    );
+
+    // A closed Chief of Staff is named as closed, with what to do.
+    fs::write(env.root.join("run_handle_run_chief"), "null").unwrap();
+    let ov = ok(&as_chief(&env, &["overview"]));
+    assert!(
+        ov.contains("asked by the Chief of Staff: closed")
+            && ov.contains("that chat is closed: reopen it"),
+        "{ov}"
+    );
+    // A forgotten run is shown as closed; no write came out of reading.
+    fs::write(env.root.join("run_gone_run_chief"), "").unwrap();
+    let ov = ok(&as_chief(&env, &["overview"]));
+    assert!(ov.contains("closed (run forgotten)"), "{ov}");
+    let json: Value = serde_json::from_str(&ok(&as_chief(&env, &["overview", "--json"]))).unwrap();
+    assert_eq!(json["groups"].as_array().unwrap().len(), 3);
+    assert_eq!(json["groups"][1]["name"], "project Mira");
+}
+
+#[test]
+fn overview_lists_stops_that_no_chat_has_filed() {
+    let (env, _other) = chief_env();
+    plan_waiting(&env);
+    let ov = ok(&as_chief(&env, &["overview"]));
+    assert!(
+        ov.contains("not filed")
+            && ov.contains("T-1")
+            && ov.contains("plan_approval")
+            && ov.contains("(no item filed)"),
+        "{ov}"
+    );
+    // Once filed it moves under needs you.
+    ok(&file_plan(&env, "yes"));
+    let ov = ok(&as_chief(&env, &["overview"]));
+    assert!(
+        ov.contains("N-1") && !ov.contains("(no item filed)"),
+        "{ov}"
+    );
+    assert!(ov.contains("asked by the owning chat: open"), "{ov}");
+
+    // A stale item is shown as stale, never under needs you.
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_b");
+    submit_plan(&env, &p, PLAN_MD_R2);
+    let ov = ok(&as_chief(&env, &["overview"]));
+    let stale = ov.split("stale\n").nth(1).unwrap_or_default();
+    assert!(stale.contains("N-1") && stale.contains("(stale"), "{ov}");
+    let needs = ov.split("needs you\n").nth(1).unwrap_or_default();
+    assert!(
+        !needs.split("stale").next().unwrap().contains("N-1"),
+        "{ov}"
+    );
+    // The new revision is a stop nobody filed.
+    assert!(ov.contains("(no item filed)"), "{ov}");
+    // Reading changed nothing.
+    assert_eq!(count_rows(&env, "needs_you"), 1);
+    assert!(item_field(&env, 1, "voided_at").is_none());
+}
+
+#[test]
+fn overview_lists_a_pushed_stack_that_is_not_marked_ready() {
+    let (env, _sha) = ready_item_env(true);
+    let ov = ok(&as_chief(&env, &["overview"]));
+    assert!(
+        ov.contains("T-3") && ov.contains("pushed") && ov.contains("(no item filed)"),
+        "{ov}"
+    );
+}
+
+#[test]
+fn overview_shows_unknown_and_exits_zero_when_orca_is_down() {
+    let (env, _other) = chief_env();
+    plan_waiting(&env);
+    ok(&file_plan(&env, "no"));
+    fs::write(env.root.join("run_show_err"), "").unwrap();
+    let out = as_chief(&env, &["overview"]);
+    let text = ok(&out);
+    assert!(text.contains("unknown"), "{text}");
+    assert!(text.contains("N-1"), "{text}");
+}
+
+#[test]
+fn overview_lists_open_handoffs_and_a_handoff_wake_that_was_not_delivered() {
+    let (env, _other) = chief_env();
+    fs::write(env.root.join("send_fail"), "").unwrap();
+    ok(&add_handoff(&env, "An idea nobody has seen"));
+    let ov = ok(&as_chief(&env, &["overview"]));
+    assert!(
+        ov.contains("handoffs")
+            && ov.contains("H-1  open")
+            && ov.contains("An idea nobody has seen"),
+        "{ov}"
+    );
+    assert!(ov.contains("wake handoff H-1 not delivered"), "{ov}");
+}
+
+#[test]
+fn needs_you_refuses_workers_and_chats_that_do_not_own_the_task() {
+    let (env, _other) = chief_env();
+    plan_waiting(&env);
+    let args = [
+        "needs",
+        "file",
+        "T-1",
+        "--kind",
+        "plan",
+        "--user-here",
+        "no",
+    ];
+    // Not the owning chat: the Chief of Staff holds another run.
+    let err = refused(&as_chief(&env, &args));
+    assert!(err.contains("only the chat that owns T-1"), "{err}");
+    // A worker, by its worktree or by SR_TASK.
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    caller(&env, "run_fake");
+    for cmd in [
+        vec![
+            "needs",
+            "file",
+            "T-1",
+            "--kind",
+            "plan",
+            "--user-here",
+            "no",
+        ],
+        vec!["needs", "show", "N-1"],
+        vec!["needs", "answer", "N-1"],
+        vec!["needs", "close", "N-1"],
+    ] {
+        let err = refused(&env.sr_in(&wt, &cmd, &[]));
+        assert!(err.contains("a worker never"), "{cmd:?}: {err}");
+    }
+    assert_eq!(count_rows(&env, "needs_you"), 0);
+    // A stop the task is not at is refused and files nothing.
+    let err = refused(&as_director(
+        &env,
+        &["needs", "file", "T-1", "--kind", "doc", "--user-here", "no"],
+    ));
+    assert!(err.contains("not waiting on the user for a doc"), "{err}");
+    // `answer` is the Chief of Staff's, and takes no text.
+    ok(&file_plan(&env, "no"));
+    let err = refused(&as_director(&env, &["needs", "answer", "N-1"]));
+    assert!(err.contains("is for the Chief of Staff chat"), "{err}");
+    let out = as_chief(&env, &["needs", "answer", "N-1", "Approve"]);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn needs_you_a_forgotten_owner_run_is_closed_and_the_chief_claim_lists_what_waits() {
+    let (env, _other) = chief_env();
+    let sha = shown_plan_item(&env);
+    let q = item_asked(&env, 1);
+    fs::write(env.root.join("run_gone_run_fake"), "").unwrap();
+    let out = ok(&chief_answers(
+        &env,
+        &[dialog(
+            "tu1",
+            "u1",
+            &now_ts(&env),
+            &q,
+            &approve_choice(&sha),
+        )],
+    ));
+    assert!(
+        out.contains("is closed") && out.contains("forgotten"),
+        "{out}"
+    );
+    assert_eq!(
+        wake_states(&env, "answer", "N-1:1"),
+        ["sending", "kept_closed"]
+    );
+
+    // Another item the Chief of Staff must ask, then the Chief of Staff closes: a new chat that
+    // claims the role is shown the open items.
+    let (env, _other) = chief_env();
+    plan_waiting(&env);
+    ok(&file_plan(&env, "no"));
+    fs::write(env.root.join("run_handle_run_chief"), "null").unwrap();
+    let out = ok(&claim_as(&env, "null", &["chief-of-staff"]));
+    assert!(
+        out.contains("item") && out.contains("N-1") && out.contains("T-1 plan"),
+        "{out}"
+    );
+}
+
+#[test]
+fn handoff_words_reach_a_build_task_that_is_linked_to_a_design() {
+    let (env, _other) = chief_env();
+    ok(&add_handoff(&env, "Do the first half of it."));
+    caller(&env, "run_fake");
+    let design = approved_design(&env, DESIGN_MD, &[]);
+    let out = env.sr(&[
+        "task",
+        "add",
+        "Build some of it",
+        "--kind",
+        "build",
+        "--design",
+        &design,
+        "--covers",
+        "1",
+        "--handoff",
+        "H-1",
+        "--brief",
+        "Build what the items say.",
+    ]);
+    let id: i64 = out
+        .lines()
+        .next()
+        .unwrap()
+        .trim()
+        .trim_start_matches("T-")
+        .parse()
+        .unwrap();
+    let brief: String = db(&env)
+        .query_row("SELECT brief FROM task WHERE id = ?1", [id], |r| r.get(0))
+        .unwrap();
+    assert!(
+        brief
+            .starts_with("## The user's words (handoff H-1, verbatim)\n\nDo the first half of it."),
+        "{brief}"
+    );
+    assert!(
+        brief.find("Do the first half of it.").unwrap()
+            < brief.find("Build what the items say.").unwrap(),
+        "{brief}"
+    );
+}
+
+#[test]
+fn needs_you_the_chief_is_not_told_to_ask_a_held_item_again() {
+    let (env, _sha) = ready_item_env(true);
+    ok(&file_ready(&env));
+    let before = ok(&as_chief(&env, &["needs", "show", "N-1"]));
+    assert!(
+        before.contains("Ask the user with AskUserQuestion"),
+        "{before}"
+    );
+    ok(&answer_item(&env, 1, "t1", "Not yet"));
+    let held = ok(&as_chief(&env, &["needs", "show", "N-1"]));
+    assert!(held.contains("Held: the user said not yet"), "{held}");
+    assert!(
+        !held.contains("Ask the user with AskUserQuestion"),
+        "{held}"
+    );
+    assert_eq!(
+        count_rows(&env, "needs_you_show"),
+        1,
+        "the show row is kept for a later answer"
+    );
+}
+
+#[test]
+fn needs_you_a_replacement_item_takes_its_asker_from_the_rules_again() {
+    let (env, _other) = chief_env();
+    plan_waiting(&env);
+    ok(&file_plan(&env, "no"));
+    assert_eq!(item_field(&env, 1, "asker").as_deref(), Some("chief"));
+    assert_eq!(sends(&env).len(), 1);
+    // The Chief of Staff chat closes, then a new revision arrives and the Director rechecks.
+    fs::write(env.root.join("run_handle_run_chief"), "null").unwrap();
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_b");
+    submit_plan(&env, &p, PLAN_MD_R2);
+    let out = ok(&as_director(&env, &["needs", "show", "N-1"]));
+    assert!(out.contains("N-2 replaces it"), "{out}");
+    assert_eq!(item_field(&env, 2, "asker").as_deref(), Some("owner"));
+    assert_eq!(
+        sends(&env).len(),
+        1,
+        "a closed Chief of Staff is not mailed"
+    );
+    let out = ok(&file_plan(&env, "no"));
+    assert!(
+        out.contains("N-2 already filed") && !out.contains("The Chief of Staff asks"),
+        "{out}"
+    );
+
+    // A connected Chief of Staff gets the replacement of an owner item, and one wake.
+    fs::remove_file(env.root.join("run_handle_run_chief")).unwrap();
+    submit_plan(&env, &p, &PLAN_MD_R2.replace("revised", "revised again"));
+    ok(&as_director(&env, &["needs", "show", "N-2"]));
+    assert_eq!(item_field(&env, 3, "asker").as_deref(), Some("chief"));
+    assert_eq!(sends(&env).len(), 2);
+}
+
+#[test]
+fn needs_you_a_used_latest_answer_is_refused_and_an_older_one_is_not_replayed() {
+    let (env, _sha) = ready_item_env(true);
+    let s12 = item_pin_sha(&env);
+    ok(&file_ready(&env));
+    ok(&as_chief(&env, &["needs", "show", "N-1"]));
+    let q = item_asked(&env, 1);
+    let first = now_ts(&env);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let second = now_ts(&env);
+    let mut lines = dialog("tu1", "u1", &first, &q, &format!("Mark ready {DS} {s12}"));
+    lines.extend(dialog("tu2", "u2", &second, &q, "Not yet"));
+    write_transcript(&env, CHIEF_SESSION, &[lines]);
+    // Only the user's latest word counts: Not yet holds the item.
+    ok(&as_chief(&env, &["needs", "answer", "N-1"]));
+    assert_eq!(item_field(&env, 1, "decision").as_deref(), Some("not_yet"));
+    // The latest answer is used up, so a rerun is refused; the older approval is not replayed.
+    let err = refused(&as_chief(&env, &["needs", "answer", "N-1"]));
+    assert!(err.contains("already used"), "{err}");
+    assert_eq!(item_field(&env, 1, "decision").as_deref(), Some("not_yet"));
+    assert_eq!(count_rows(&env, "needs_you_answer"), 1);
+}
+
+fn item_pin_sha(env: &Env) -> String {
+    let pin: String = db(env)
+        .query_row("SELECT pin FROM needs_you WHERE id = 1", [], |r| r.get(0))
+        .unwrap_or_default();
+    pin.rsplit(' ').next().unwrap_or_default().to_owned()
+}
+
+#[test]
+fn needs_you_a_chief_answer_that_lands_during_the_relay_is_not_marked_acted() {
+    let (env, _other) = chief_env();
+    env.sr(&[
+        "task",
+        "add",
+        "Build it",
+        "--kind",
+        "build",
+        "--brief",
+        "Build the thing.",
+    ]);
+    env.sr(&["task", "start", "T-1"]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_b");
+    p.ask("ctx_fake1", "Which database should I use?");
+    ok(&as_director(
+        &env,
+        &[
+            "needs",
+            "file",
+            "T-1",
+            "--kind",
+            "question",
+            "--question",
+            "Q-1",
+            "--user-here",
+            "no",
+        ],
+    ));
+    // While the reply is on its way to the worker, the Chief of Staff records another answer.
+    let hook = format!(
+        "sqlite3 '{}' \"UPDATE needs_you SET decision = 'answer', decision_text = 'Use postgres', \
+         decision_via = 'chief', decision_seq = decision_seq + 1, \
+         decided_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = 1\"\n",
+        env.db.display()
+    );
+    fs::write(env.root.join("reply_hook"), hook).unwrap();
+    let err = refused(&as_director(&env, &["answer", "Q-1", "Use sqlite"]));
+    assert!(err.contains("N-1 holds the user's answer"), "{err}");
+    assert!(
+        item_field(&env, 1, "acted_at").is_none(),
+        "the chief's answer was not acted on"
+    );
+    assert_eq!(
+        item_field(&env, 1, "decision_text").as_deref(),
+        Some("Use postgres")
+    );
 }

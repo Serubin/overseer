@@ -72,6 +72,18 @@ enum Cmd {
     /// Roles: which chat is a project's Director or the Chief of Staff.
     #[command(subcommand)]
     Role(RoleCmd),
+    /// Handoffs: an idea passed from the Chief of Staff to a Director, in the user's own words.
+    #[command(subcommand)]
+    Handoff(HandoffCmd),
+    /// Needs-you items: each stop that waits for the user, asked once by one chat.
+    #[command(subcommand)]
+    Needs(NeedsCmd),
+    /// Where every project and ungrouped repo stands: what needs the user first, then work in
+    /// progress, then which chats are closed.
+    Overview {
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage tasks.
     #[command(subcommand)]
     Task(TaskCmd),
@@ -151,7 +163,11 @@ enum Cmd {
     Answer {
         /// Question id, Q-n.
         question: String,
-        text: String,
+        #[arg(required_unless_present = "needs", conflicts_with = "needs")]
+        text: Option<String>,
+        /// Use the answer the user gave the Chief of Staff, recorded on this item (N-n).
+        #[arg(long, value_name = "ITEM")]
+        needs: Option<String>,
         /// Required to act on a task in another workspace: that workspace's path or Orca id.
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
@@ -916,7 +932,11 @@ enum InterruptCmd {
         /// Interrupt id, I-n.
         interrupt: String,
         /// The user's answer.
-        text: String,
+        #[arg(required_unless_present = "needs", conflicts_with = "needs")]
+        text: Option<String>,
+        /// Use the answer the user gave the Chief of Staff, recorded on this item (N-n).
+        #[arg(long, value_name = "ITEM")]
+        needs: Option<String>,
         /// Required to act on a task in another workspace: that workspace's path or Orca id.
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
@@ -1094,6 +1114,10 @@ enum TaskCmd {
         /// re-reviews of the changes.
         #[arg(long)]
         review: bool,
+        /// Make the task from this handoff (H-n): its words go into the brief, or become the
+        /// request of a build or debug task. Refused from a worker.
+        #[arg(long, value_name = "HANDOFF")]
+        handoff: Option<String>,
         /// Bind the task to this chat's Orca run (created if the chat has none), so its
         /// workers wake only this chat.
         #[arg(long)]
@@ -1296,6 +1320,78 @@ enum TaskCmd {
 }
 
 #[derive(Subcommand)]
+enum HandoffCmd {
+    /// Chief of Staff: pass an idea to a Director, in the user's exact words, and wake it once.
+    Add {
+        /// The project whose Director takes it.
+        #[arg(long, conflicts_with = "workspace")]
+        project: Option<String>,
+        /// A repo in no project: its own Director takes it.
+        #[arg(long)]
+        workspace: Option<String>,
+        /// The user's words, exactly as they wrote them (a file, or `-` for stdin).
+        #[arg(long, value_name = "PATH")]
+        words_file: PathBuf,
+        /// The Chief of Staff's own notes, kept apart from the words.
+        #[arg(long, value_name = "PATH")]
+        notes_file: Option<PathBuf>,
+    },
+    /// Print a handoff: the words, the notes, its state and the tasks made from it.
+    Show { handoff: String },
+    /// List the handoffs of this Director's repos.
+    List {
+        /// Every project.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Director: give a handoff back to the Chief of Staff with a reason. Refused once a task
+    /// is made from it.
+    Return {
+        handoff: String,
+        #[arg(long, value_name = "PATH")]
+        reason_file: PathBuf,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum YesNo {
+    Yes,
+    No,
+}
+
+#[derive(Subcommand)]
+enum NeedsCmd {
+    /// The chat that owns a task: file the stop that waits for the user. One stop is one item;
+    /// filing it again returns the open one.
+    File {
+        task: String,
+        #[arg(long, value_enum)]
+        kind: sr::needs::Kind,
+        /// With --kind interrupt: the interrupt, I-n.
+        #[arg(long, value_name = "I-N")]
+        interrupt: Option<String>,
+        /// With --kind question: the question, Q-n.
+        #[arg(long, value_name = "Q-N")]
+        question: Option<String>,
+        /// With --kind other: what the user is asked.
+        #[arg(long, value_name = "PATH")]
+        about_file: Option<PathBuf>,
+        /// Whether the user's last message started this chat's turn (yes), as opposed to mail
+        /// from Orca (no). The Chief of Staff asks only when it is no.
+        #[arg(long, value_enum)]
+        user_here: YesNo,
+    },
+    /// Print an item, checking its pin. In the asking chat it also marks the item as shown, so
+    /// the user's answer from then on can count; in the owning chat it says what to run.
+    Show { item: String },
+    /// Chief of Staff: take the user's dialog answer to an item from this chat's transcript.
+    /// Takes no answer text: typed words never count.
+    Answer { item: String },
+    /// Owner: close an `other` item once its answer was acted on.
+    Close { item: String },
+}
+
+#[derive(Subcommand)]
 enum RoleCmd {
     /// Claim a role for this chat: it holds the Orca run sr stores for the role, its title is
     /// set, and the open work is printed. Run it when a chat starts, and after /clear.
@@ -1324,7 +1420,9 @@ impl Cmd {
             Cmd::Interrupt(i) => !matches!(i, InterruptCmd::Show { .. }),
             Cmd::Repo(RepoCmd::Set { .. }) => true,
             Cmd::Repo(RepoCmd::Show { .. }) => false,
-            Cmd::Role(_) => true,
+            Cmd::Role(_) | Cmd::Needs(_) => true,
+            Cmd::Handoff(h) => matches!(h, HandoffCmd::Add { .. } | HandoffCmd::Return { .. }),
+            Cmd::Overview { .. } => false,
             Cmd::Task(t) => match t {
                 TaskCmd::Add { .. }
                 | TaskCmd::Start { .. }
@@ -1425,6 +1523,52 @@ fn run(cli: Cli) -> Result<()> {
             },
             take_over,
         ),
+        Cmd::Handoff(h) => match h {
+            HandoffCmd::Add {
+                project,
+                workspace,
+                words_file,
+                notes_file,
+            } => sr::handoff::add(
+                &mut ctx,
+                sr::handoff::AddArgs {
+                    project: project.as_deref(),
+                    workspace: workspace.as_deref(),
+                    words_file: &words_file,
+                    notes_file: notes_file.as_deref(),
+                },
+            ),
+            HandoffCmd::Show { handoff } => sr::handoff::show(&mut ctx, &handoff),
+            HandoffCmd::List { all } => sr::handoff::list(&mut ctx, all),
+            HandoffCmd::Return {
+                handoff,
+                reason_file,
+            } => sr::handoff::return_to_chief(&mut ctx, &handoff, &reason_file),
+        },
+        Cmd::Needs(n) => match n {
+            NeedsCmd::File {
+                task,
+                kind,
+                interrupt,
+                question,
+                about_file,
+                user_here,
+            } => sr::needs::file(
+                &mut ctx,
+                sr::needs::FileArgs {
+                    task: &task,
+                    kind,
+                    interrupt: interrupt.as_deref(),
+                    question: question.as_deref(),
+                    about_file: about_file.as_deref(),
+                    user_here: matches!(user_here, YesNo::Yes),
+                },
+            ),
+            NeedsCmd::Show { item } => sr::needs::show(&mut ctx, &item),
+            NeedsCmd::Answer { item } => sr::needs::answer(&mut ctx, &item),
+            NeedsCmd::Close { item } => sr::needs::close(&mut ctx, &item),
+        },
+        Cmd::Overview { json } => sr::overview::run(&mut ctx, json),
         Cmd::Repo(r) => match r {
             RepoCmd::Set {
                 done_when,
@@ -1455,6 +1599,7 @@ fn run(cli: Cli) -> Result<()> {
                 brief,
                 brief_file,
                 review,
+                handoff,
                 local_bind,
                 stack,
                 design_doc,
@@ -1501,6 +1646,7 @@ fn run(cli: Cli) -> Result<()> {
                             goal: goal.as_deref(),
                             done: &done,
                         },
+                        handoff: handoff.as_deref(),
                     },
                 )
             }
@@ -1987,8 +2133,15 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Interrupt(InterruptCmd::Answer {
             interrupt,
             text,
+            needs,
             confirm_workspace,
-        }) => sr::interrupt::answer(&mut ctx, &interrupt, &text, confirm_workspace.as_deref()),
+        }) => sr::interrupt::answer(
+            &mut ctx,
+            &interrupt,
+            text.as_deref(),
+            needs.as_deref(),
+            confirm_workspace.as_deref(),
+        ),
         Cmd::Interrupt(InterruptCmd::Show { interrupt }) => {
             sr::interrupt::show(&mut ctx, &interrupt)
         }
@@ -1996,8 +2149,15 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Answer {
             question,
             text,
+            needs,
             confirm_workspace,
-        } => app::answer(&mut ctx, &question, &text, confirm_workspace.as_deref()),
+        } => app::answer(
+            &mut ctx,
+            &question,
+            text.as_deref(),
+            needs.as_deref(),
+            confirm_workspace.as_deref(),
+        ),
         Cmd::Questions {
             all,
             all_workspaces,

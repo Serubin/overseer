@@ -358,7 +358,7 @@ pub fn raise(ctx: &mut Ctx, dispatch: &str, rule: Rule, why: &str) -> Result<()>
     Ok(())
 }
 
-fn by_name(conn: &Connection, name: &str) -> Result<Interrupt> {
+pub(crate) fn by_name(conn: &Connection, name: &str) -> Result<Interrupt> {
     let id = name
         .strip_prefix("I-")
         .or_else(|| name.strip_prefix("i-"))
@@ -390,7 +390,13 @@ pub fn show(ctx: &mut Ctx, name: &str) -> Result<()> {
 }
 
 /// `sr interrupt answer`: the user's, relayed to the worker that raised it.
-pub fn answer(ctx: &mut Ctx, name: &str, text: &str, confirm: Option<&str>) -> Result<()> {
+pub fn answer(
+    ctx: &mut Ctx,
+    name: &str,
+    text: Option<&str>,
+    needs: Option<&str>,
+    confirm: Option<&str>,
+) -> Result<()> {
     ctx.ingest();
     if let Some(why) = flow::worker_context(&ctx.conn)? {
         bail!(
@@ -398,8 +404,19 @@ pub fn answer(ctx: &mut Ctx, name: &str, text: &str, confirm: Option<&str>) -> R
              by the coordinator; a worker never answers one"
         );
     }
-    let text = text_of(text, "answer")?;
     let i = by_name(&ctx.conn, name)?;
+    let text = match (needs, text) {
+        (Some(n), None) => crate::needs::recorded_answer(
+            &ctx.conn,
+            n,
+            crate::needs::Kind::Interrupt,
+            i.id,
+            i.task_id,
+        )?,
+        (Some(_), Some(_)) => bail!("pass the answer text or --needs N-n, not both"),
+        (None, Some(t)) => text_of(t, "answer")?,
+        (None, None) => bail!("give the user's answer, or --needs N-n to use the one recorded"),
+    };
     require_task(&ctx.conn, i.task_id)?;
     let cross = check_workspace(
         &ctx.conn,
@@ -413,6 +430,14 @@ pub fn answer(ctx: &mut Ctx, name: &str, text: &str, confirm: Option<&str>) -> R
     let t = load_task(&ctx.conn, i.task_id)?;
     require_open(&ctx.conn, &t)?;
     let id = i.id;
+    crate::needs::guard_answer(
+        &ctx.conn,
+        t.id,
+        crate::needs::Kind::Interrupt,
+        id,
+        &format!("I-{id}"),
+        &text,
+    )?;
     match &i.answer {
         None if i.plan_id.is_some() => bail!(
             "I-{id} came from a plan review: answer it with `sr plan approve` or `sr plan \
@@ -426,6 +451,14 @@ pub fn answer(ctx: &mut Ctx, name: &str, text: &str, confirm: Option<&str>) -> R
             record_cross(&tx, t.id, "coordinator", cross)?;
             crate::decisions::record_chat(&tx, t.id, "interrupt answer");
             record_answer(&tx, &i, &text, "coordinator")?;
+            crate::needs::settle_answer(
+                &tx,
+                t.id,
+                crate::needs::Kind::Interrupt,
+                id,
+                &format!("I-{id}"),
+                &text,
+            )?;
             tx.commit()?;
             outln!("I-{id} answered");
         }

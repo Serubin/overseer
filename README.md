@@ -1951,7 +1951,9 @@ sr role claim director --take-over   # only when the user asked for it
 
 `sr role claim` makes this chat the role: the chat holds the Orca run sr stores for it. The run is
 the chat's own, else the stored run (`run-use`), else a new one. Run it when the chat starts and
-after `/clear`. It prints the open tasks, questions and interrupts and renames the chat's
+after `/clear`. It prints the open tasks, questions and interrupts, the handoffs not yet taken and
+the answers the user gave the Chief of Staff that are not acted on (the Chief of Staff's claim prints
+its open items and returned handoffs), and renames the chat's
 terminal (`<Project> Director`, `<repo> Director`, `Chief of Staff`; a failed rename only warns).
 
 - A closed holder (no coordinator handle, or its terminal disconnected or stale) needs no flag.
@@ -1965,6 +1967,45 @@ terminal (`<Project> Director`, `<repo> Director`, `Chief of Staff`; a failed re
   when its terminal is ended or stale and no process of it is found; the claim then prints
   `sr task start T-n` or `sr task advance T-n`. Otherwise it stays running: end the worker, then
   rerun the claim, which retries.
+
+### Handoffs, needs-you items and the overview
+
+The Chief of Staff chat hands an idea to a Director once, in the user's words, and asks the user
+what needs them once (D-47). Mail only wakes a chat and points at a record in `sr`:
+
+```sh
+sr handoff add --project Mira --words-file words.txt [--notes-file notes.txt]   # Chief of Staff
+sr handoff add --workspace /abs/lone-repo --words-file words.txt                # a repo in no project
+sr handoff show H-1                       # the words (escaped), the notes, the state, the tasks
+sr handoff list [--all]
+sr task add "Cover retries" --kind doc --design-doc --handoff H-1      # words go first in the brief
+sr task add "Fix it" --kind build --handoff H-1 --goal "..." --done "..."   # the words are the request
+sr handoff return H-1 --reason-file why.txt                            # Director, before any task
+```
+
+A handoff's state is derived (`open`, `returned`, `in_progress`, `finished`); nothing is mailed
+when it changes. A closed Director (or one Orca forgot) is not mailed: the sender is told at once,
+and the next `sr role claim director` prints the handoff.
+
+```sh
+sr needs file T-12 --kind plan --user-here no       # the owning chat; kinds: plan, doc, gate,
+sr needs file T-12 --kind interrupt --interrupt I-3 --user-here no   # interrupt, question,
+sr needs file T-12 --kind other --about-file q.txt --user-here no     # stack-ready, other
+sr needs show N-4        # the question and choices; in the owning chat, what to run
+sr needs answer N-4      # Chief of Staff: reads the user's dialog answer from its transcript
+sr needs close N-4       # owner: an `other` item, once acted on
+sr overview [--json]     # every project and ungrouped repo: what needs the user, then the work
+```
+
+Each stop that waits for the user is one item with one asker: the owning chat when `--user-here
+yes` (the user's message started its turn), else the Chief of Staff when its chat is connected,
+else the owning chat. The question starts with `N-n T-m <kind> <pin>:` and an answer counts only
+when it is a dialog answer in the Chief of Staff's transcript to that question, given after the
+chat showed the item. Approvals take the printed choices only (`Approve r3 <sha>`, `Request
+changes`; `Mark ready <stack> <sha>`, `Not yet`, which holds the item). Then the owning chat is
+woken and runs the usual command (`plan approve`, `doc approve`, `stack ready`, `interrupt
+answer I-n --needs N-n`, `answer Q-n --needs N-n`) without asking again. A changed revision or sha
+voids the item. The first answer, wherever given, closes it.
 
 ### Tasks in other workspaces
 
