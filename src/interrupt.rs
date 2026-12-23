@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::{CrossWorkspace, Ctx, check_workspace, record_cross, require_task, resolve_task};
 use crate::design::escape;
+use crate::feature::Owner;
 use crate::flow::{self, load_task, require_open};
 use crate::pipeline::{self, Role};
 use crate::relay::{self, About, Delivery};
@@ -419,14 +420,28 @@ pub fn answer(
     };
     require_task(&ctx.conn, i.task_id)?;
     let cross = check_workspace(
-        &ctx.conn,
+        ctx,
         i.task_id,
         &CrossWorkspace {
             action: "interrupt answer",
             confirm,
             implicit: false,
+            owner: Owner::Skip("answer applies the reply rule below"),
         },
     )?;
+    let raised_on: Option<String> = match i.attempt_id {
+        Some(a) => ctx
+            .conn
+            .query_row(
+                "SELECT orca_run_id FROM attempt WHERE id = ?1",
+                rusqlite::params![a],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten(),
+        None => None,
+    };
+    crate::feature::guard_with(ctx, i.task_id, "interrupt answer", raised_on.as_deref())?;
     let t = load_task(&ctx.conn, i.task_id)?;
     require_open(&ctx.conn, &t)?;
     let id = i.id;

@@ -13,6 +13,7 @@ use crate::app::{
     require_task, resolve_task,
 };
 use crate::config::{self, ConfigRole, Overrides};
+use crate::feature::Owner;
 use crate::flow::{
     self, Decision, TaskRow, decision_text, load_task, open_question_after, read_input,
     require_open, shell_quote, short, worker_context,
@@ -554,12 +555,13 @@ pub fn submit(ctx: &mut Ctx, file: &Path) -> Result<()> {
     let (id, implicit) = resolve_task(&ctx.conn, None)?;
     require_task(&ctx.conn, id)?;
     let cross = check_workspace(
-        &ctx.conn,
+        ctx,
         id,
         &CrossWorkspace {
             action: "doc submit",
             confirm: None,
             implicit,
+            owner: Owner::Skip("a worker command"),
         },
     )?;
     let t = load_task(&ctx.conn, id)?;
@@ -905,12 +907,13 @@ pub fn decide(ctx: &mut Ctx, a: Decide<'_>) -> Result<()> {
     let id = store::parse_task_id(a.task)?;
     require_task(&ctx.conn, id)?;
     let cross = check_workspace(
-        &ctx.conn,
+        ctx,
         id,
         &CrossWorkspace {
             action,
             confirm: a.confirm,
             implicit: false,
+            owner: Owner::Guard,
         },
     )?;
     let rerun = app::rerun_workspace(&ctx.conn, id, &cross)?;

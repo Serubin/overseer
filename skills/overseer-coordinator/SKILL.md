@@ -808,7 +808,8 @@ sr questions --mine              # questions you can answer
 - Do not use it from a worker; `sr` refuses.
 - When a chat closes, `sr task show T-n` reports `chat closed`. From a live chat run
   `sr task bind T-n --take` (or `sr task unbind T-n` for the workspace run). A worker already
-  running keeps its old run and its questions are answered only from that run's chat.
+  running keeps its old run and its questions are answered only from that run's chat. A task of a
+  design with a claimed feature chat refuses both; the Director runs `sr feature take-back T-n`.
 - Without the flag nothing changes: the task uses the workspace run.
 
 ## Questions and interrupts

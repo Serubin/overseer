@@ -684,6 +684,7 @@ pub fn cleanup_cmd(
     refuse_worker(ctx, "sr stack cleanup")?;
     let w = stack::locate(ctx, workspace)?;
     let st = stack::require_stack(&ctx.conn, w.ws, name)?;
+    crate::feature::guard_owner(ctx, st.carrier, "sr stack cleanup")?;
     if !stack::is_closed(&ctx.conn, &st)? {
         anyhow::bail!(
             "stack {name} is still open (its stack task T-{c} is {}); close it first: it closes on \

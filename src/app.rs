@@ -124,7 +124,25 @@ pub struct InitArgs {
     pub project: Option<project::InitArg>,
 }
 
+fn refuse_feature_worktree(conn: &Connection, path: &str) -> Result<()> {
+    let hit: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM feature_chat WHERE worktree = ?1)",
+        params![path],
+        |r| r.get(0),
+    )?;
+    if hit {
+        bail!(
+            "{path} is a feature chat's worktree, not a workspace; run `sr init` in the repo \
+             itself"
+        );
+    }
+    Ok(())
+}
+
 pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
+    if args.workspace.is_none() {
+        refuse_feature_worktree(&ctx.conn, &cwd_top()?)?;
+    }
     let (cur, source) = match &args.workspace {
         Some(sel) => (
             ctx.orca
@@ -145,6 +163,7 @@ pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
     let field = |k: &str| wt.get(k).and_then(Value::as_str).map(str::to_owned);
     let orca_id = field("id").with_context(|| format!("{source}: no id"))?;
     let ws_path = field("path").with_context(|| format!("{source}: no path"))?;
+    refuse_feature_worktree(&ctx.conn, &ws_path)?;
     let ws_name = field("displayName").unwrap_or_else(|| ws_path.clone());
     let orca_repo_id = field("repoId");
     let branch = field("branch").map(|b| b.strip_prefix("refs/heads/").unwrap_or(&b).to_owned());
@@ -682,12 +701,13 @@ pub(crate) fn cwd_top() -> Result<String> {
     Ok(git::toplevel(&here).unwrap_or_else(|| here.to_string_lossy().into_owned()))
 }
 
-/// The workspace registered at `top`, or owning the task worktree at `top`.
+/// The workspace registered at `top`, or owning the task worktree or feature worktree at `top`.
 fn workspace_at(conn: &Connection, top: &str) -> Result<Option<i64>> {
     Ok(conn
         .query_row(
             "SELECT id FROM workspace WHERE path = ?1
-             UNION ALL SELECT workspace_id FROM task WHERE worktree = ?1 LIMIT 1",
+             UNION ALL SELECT workspace_id FROM task WHERE worktree = ?1
+             UNION ALL SELECT workspace_id FROM feature_chat WHERE worktree = ?1 LIMIT 1",
             params![top],
             |r| r.get(0),
         )
@@ -753,6 +773,8 @@ fn task_title_and_workspace(conn: &Connection, task_id: i64) -> Result<(String, 
     Ok((title, workspace_ref(conn, ws_id)?))
 }
 
+pub use crate::feature::Owner;
+
 /// A state-changing command's permission to act on a task in another workspace.
 pub struct CrossWorkspace<'a> {
     /// What the caller is doing, e.g. `task start`; goes into the error and the event.
@@ -761,15 +783,25 @@ pub struct CrossWorkspace<'a> {
     pub confirm: Option<&'a str>,
     /// The id came from `$SR_TASK` or the enclosing worktree rather than the command line.
     pub implicit: bool,
+    /// Whether the owner guard runs after the workspace check; every caller chooses.
+    pub owner: Owner,
 }
 
 /// Refuses to act on a task outside the current workspace unless `confirm` names its
 /// workspace. Returns the `cross_workspace` event body when the action does cross.
 pub(crate) fn check_workspace(
-    conn: &Connection,
+    ctx: &Ctx,
     task_id: i64,
     x: &CrossWorkspace,
 ) -> Result<Option<String>> {
+    let cross = workspace_check(&ctx.conn, task_id, x)?;
+    if matches!(x.owner, Owner::Guard) {
+        crate::feature::guard_owner(ctx, task_id, x.action)?;
+    }
+    Ok(cross)
+}
+
+fn workspace_check(conn: &Connection, task_id: i64, x: &CrossWorkspace) -> Result<Option<String>> {
     let (title, target) = task_title_and_workspace(conn, task_id)?;
     if let Some(sel) = x.confirm {
         let named = lookup_workspace(conn, sel)?
@@ -970,10 +1002,22 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
     let bind_resolved = local_bind
         .then(|| bind::resolve_for_new_task(ctx, title.trim()))
         .transpose()?;
+    let from_feature = crate::feature::caller_feature(ctx)?;
     let tx = ctx
         .conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let resolved = crate::design::resolve(&tx, ws, &plan)?;
+    let design_root = crate::feature::root_of_add(&tx, &resolved)?;
+    if let Some(f) = &from_feature
+        && design_root != Some(f.design)
+    {
+        bail!(
+            "this chat is the feature chat for design T-{}; it adds that design's tasks (`sr task \
+             add --design T-{}`) and its revisions. Ask the Director for any other task",
+            f.design,
+            f.design
+        );
+    }
     let design_join = resolved
         .link
         .as_ref()
@@ -1023,6 +1067,11 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
     let bound = bind_resolved
         .map(|res| bind::apply_bind(&tx, id, res, false))
         .transpose()?;
+    if bound.is_none()
+        && let Some(root) = design_root
+    {
+        crate::feature::bind_new(&tx, id, root)?;
+    }
     let position = joining
         .as_ref()
         .map(|s| crate::stack::append_new_task(&tx, s, id))
@@ -1454,12 +1503,13 @@ pub fn task_finish(
         "task cancel"
     };
     let cross = check_workspace(
-        &ctx.conn,
+        ctx,
         id,
         &CrossWorkspace {
             action,
             confirm,
             implicit: false,
+            owner: Owner::Guard,
         },
     )?;
     let st = status::task_status(&ctx.conn, id)?;
@@ -1665,12 +1715,13 @@ pub fn task_cleanup(ctx: &mut Ctx, task: &str, args: CleanupArgs) -> Result<()> 
         crate::stack_cleanup::refuse_worker(ctx, "sr task cleanup")?;
     }
     let cross = check_workspace(
-        &ctx.conn,
+        ctx,
         id,
         &CrossWorkspace {
             action: "task cleanup",
             confirm: args.confirm,
             implicit: false,
+            owner: Owner::Guard,
         },
     )?;
     let st = status::task_status(&ctx.conn, id)?;
@@ -1743,12 +1794,13 @@ pub fn task_cleanup_all(ctx: &mut Ctx, confirm: Option<&str>) -> Result<()> {
             continue;
         }
         let cross = check_workspace(
-            &ctx.conn,
+            ctx,
             id,
             &CrossWorkspace {
                 action: "task cleanup",
                 confirm,
                 implicit: false,
+                owner: Owner::Skip("bulk housekeeping"),
             },
         )?;
         let rerun_workspace = rerun_workspace(&ctx.conn, id, &cross)?;
@@ -1797,6 +1849,7 @@ pub fn task_cleanup_all(ctx: &mut Ctx, confirm: Option<&str>) -> Result<()> {
     for (id, line) in lines {
         outln!("  T-{id:<5} {line}");
     }
+    crate::feature::cleanup_worktrees(ctx, scope.ids())?;
     if !failed.is_empty() {
         bail!("cleanup failed for {}; see above", failed.join("; "));
     }
@@ -2127,12 +2180,13 @@ fn resolve_after(
         None
     } else {
         check_workspace(
-            &ctx.conn,
+            ctx,
             pred,
             &CrossWorkspace {
                 action: &format!("task start --after T-{pred}"),
                 confirm,
                 implicit: false,
+                owner: Owner::Skip("it only reads the predecessor; the started task is guarded"),
             },
         )?
     };
@@ -2188,12 +2242,13 @@ fn start_task(ctx: &mut Ctx, task: &str, args: StartArgs, acting: Option<i64>) -
         None
     } else {
         check_workspace(
-            &ctx.conn,
+            ctx,
             id,
             &CrossWorkspace {
                 action: "task start",
                 confirm: own_confirm,
                 implicit: false,
+                owner: Owner::Guard,
             },
         )?
     };
@@ -2230,7 +2285,7 @@ fn start_task(ctx: &mut Ctx, task: &str, args: StartArgs, acting: Option<i64>) -
         use crate::pipeline::Stage;
         match stage {
             Stage::AwaitingBuild => {
-                bind_and_guard(ctx, id, &args)?;
+                bind_and_guard(ctx, id, &args, acting.is_some())?;
                 record_cross(&ctx.conn, id, "coordinator", cross)?;
                 crate::decisions::record_chat(&ctx.conn, id, "task start");
                 let t = flow::load_task(&ctx.conn, id)?;
@@ -2266,7 +2321,7 @@ fn start_task(ctx: &mut Ctx, task: &str, args: StartArgs, acting: Option<i64>) -
             ),
         }
     }
-    bind_and_guard(ctx, id, &args)?;
+    bind_and_guard(ctx, id, &args, acting.is_some())?;
     record_cross(&ctx.conn, id, "coordinator", cross)?;
     if let Some(b) = base_cross {
         errln!("sr: starting T-{id} after a task in another workspace: {b}");
@@ -2296,11 +2351,16 @@ fn start_task(ctx: &mut Ctx, task: &str, args: StartArgs, acting: Option<i64>) -
 
 /// `--local-bind`, then the guard for a task bound to another chat's run; both before sr
 /// changes anything else.
-fn bind_and_guard(ctx: &mut Ctx, id: i64, args: &StartArgs) -> Result<()> {
+fn bind_and_guard(ctx: &mut Ctx, id: i64, args: &StartArgs, fired: bool) -> Result<()> {
     if args.local_bind {
         bind::bind_local(ctx, id, args.take)?;
     }
-    bind::guard_task(ctx, &flow::load_task(&ctx.conn, id)?)
+    let t = flow::load_task(&ctx.conn, id)?;
+    if fired {
+        bind::guard_task_fired(ctx, &t)
+    } else {
+        bind::guard_task(ctx, &t)
+    }
 }
 
 /// The steps of `task start`; `stage` names the step in progress for the failure event.
@@ -2963,7 +3023,7 @@ const HINT_PROBE: Duration = Duration::from_secs(15);
 
 /// The remote start ref for `base`, fetched from origin; the error says how to use a local
 /// branch instead when origin positively has no such branch and a local one exists.
-fn fetch_remote_base(repo: &Path, base: &str) -> Result<String> {
+pub(crate) fn fetch_remote_base(repo: &Path, base: &str) -> Result<String> {
     let r = format!("origin/{base}");
     let fetched = git::run(repo, &["fetch", "--quiet", "origin", base]);
     if fetched.is_ok() && git::ref_exists(repo, &format!("refs/remotes/{r}")) {
@@ -3143,19 +3203,43 @@ pub(crate) fn attach_worktree(ctx: &Ctx, a: &Attach, stage: &mut &'static str) -
     })?;
 
     *stage = "orca_worktree_set";
-    let parent = format!("path:{}", a.ws_path);
-    orca::retry_until(budget, orca::is_selector_not_found, || {
+    let set_parent = |parent: &str| {
         ctx.orca.run([
             "worktree",
             "set",
             "--worktree",
             selector.as_str(),
             "--parent-worktree",
-            parent.as_str(),
+            parent,
             "--display-name",
             a.display,
             "--json",
         ])
+    };
+    if let Some(feature_wt) = crate::feature::parent_for(&ctx.conn, a.id)? {
+        match set_parent(&format!("path:{feature_wt}")) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                let body = format!("{feature_wt}: {e:#}");
+                errln!(
+                    "sr: warning: Orca refused the feature worktree as parent ({e:#}); grouping \
+                     under the workspace instead"
+                );
+                store::add_event(
+                    &ctx.conn,
+                    a.id,
+                    None,
+                    "feature_parent_fallback",
+                    "sr",
+                    Some(&body),
+                    None,
+                )?;
+            }
+        }
+    }
+    let parent = format!("path:{}", a.ws_path);
+    orca::retry_until(budget, orca::is_selector_not_found, || {
+        set_parent(parent.as_str())
     })?;
     Ok(())
 }
@@ -3276,12 +3360,13 @@ pub fn answer(
     };
     let action = format!("answer Q-{qid}");
     let cross = check_workspace(
-        &ctx.conn,
+        ctx,
         task_id,
         &CrossWorkspace {
             action: &action,
             confirm,
             implicit: false,
+            owner: Owner::Skip("answer applies the reply rule below"),
         },
     )?;
     crate::needs::guard_answer(
@@ -3315,6 +3400,9 @@ pub fn answer(
         bind::guard_reply(ctx, &format!("T-{task_id}"), r, ws_run.as_deref())?;
         cmd.extend(["--run", r]);
     }
+    if run.is_none() || run.as_deref() == ws_run.as_deref() {
+        crate::feature::guard_with(ctx, task_id, &action, run.as_deref())?;
+    }
     record_cross(&ctx.conn, task_id, "coordinator", cross)?;
     crate::decisions::record_chat(&ctx.conn, task_id, "answer");
     ctx.orca.run(&cmd)?;
@@ -3345,12 +3433,17 @@ pub fn note(ctx: &mut Ctx, task: Option<&str>, text: &str, confirm: Option<&str>
     let (id, from_worker) = resolve_task(&ctx.conn, task)?;
     require_task(&ctx.conn, id)?;
     let cross = check_workspace(
-        &ctx.conn,
+        ctx,
         id,
         &CrossWorkspace {
             action: "note",
             confirm,
             implicit: from_worker,
+            owner: if from_worker {
+                Owner::Skip("a worker's note")
+            } else {
+                Owner::Guard
+            },
         },
     )?;
     let actor = if from_worker { "worker" } else { "coordinator" };

@@ -21,9 +21,17 @@ struct Chat {
 }
 
 #[derive(Serialize)]
+struct FeatureChat {
+    title: String,
+    design: String,
+    state: String,
+}
+
+#[derive(Serialize)]
 struct Group {
     name: String,
     director: Chat,
+    feature_chats: Vec<FeatureChat>,
     needs_you: Vec<String>,
     not_filed: Vec<String>,
     handoffs: Vec<String>,
@@ -156,9 +164,26 @@ fn build(ctx: &Ctx) -> Result<Report> {
             state: chats.word(run.as_deref()),
         };
         let in_scope = |task: i64| ws_of_task(conn, task).is_ok_and(|w| sc.members.contains(&w));
+        let mut feature_chats = Vec::new();
+        for f in crate::feature::open_features(conn)? {
+            if sc.members.contains(&f.ws) {
+                feature_chats.push(FeatureChat {
+                    title: crate::feature::title(conn, &f)?,
+                    design: format!("T-{}", f.design),
+                    state: match &f.run {
+                        Some(r) => match chats.word(Some(r)).as_str() {
+                            "open" => "connected".to_owned(),
+                            w => w.to_owned(),
+                        },
+                        None => "not claimed".to_owned(),
+                    },
+                });
+            }
+        }
         let mut g = Group {
             name: sc.name.clone(),
             director,
+            feature_chats,
             needs_you: Vec::new(),
             not_filed: Vec::new(),
             handoffs: Vec::new(),
@@ -363,12 +388,16 @@ fn print_text(r: &Report) {
     outln!("  Chief of Staff  {}", r.chief_of_staff.state);
     for g in &r.groups {
         outln!("  {}  {}", g.director.title, g.director.state);
+        for f in &g.feature_chats {
+            outln!("  {}  {} (design {})", escape(&f.title), f.state, f.design);
+        }
     }
 }
 
 /// `sr overview [--json]`.
 pub fn run(ctx: &mut Ctx, json: bool) -> Result<()> {
     ctx.try_ingest();
+    crate::feature::refresh(&ctx.conn)?;
     handoff::redeliver(ctx)?;
     let report = build(ctx)?;
     if json {

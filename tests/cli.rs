@@ -20,6 +20,9 @@ fail_left() {
 case "$1 $2" in
   "worktree show"|"worktree set")
     if [ -f "$FAKE_DIR/err_$2" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
+    if [ "$2" = set ] && [ -f "$FAKE_DIR/refuse_parent" ]; then
+      case " $* " in *" --parent-worktree path:$(cat "$FAKE_DIR/refuse_parent") "*) echo '{"ok":false,"error":{"code":"invalid_argument","message":"parent worktree is not a main worktree"}}'; exit 1 ;; esac
+    fi
     if fail_left "$2"; then echo '{"ok":false,"error":{"code":"selector_not_found","message":"worktree not found"}}'; exit 1; fi
     printf '{"ok":true,"result":{"worktree":{"id":"%s::%s","repoId":"%s","path":"%s","branch":"refs/heads/main"}}}\n' "$repo" "$FAKE_WS" "$repo" "$FAKE_WS" ;;
   "worktree current")
@@ -3603,6 +3606,15 @@ impl<'a> Pipe<'a> {
         w["state"] = json!(outcome);
         w["liveness"] = json!(if keep_open { "live" } else { "exited" });
         self.workers.insert(dispatch.into(), w);
+        self.flush();
+    }
+
+    /// A worker whose terminal has exited, as a finished design writer is.
+    fn ended(&mut self, dispatch: &str) {
+        self.workers.insert(
+            dispatch.into(),
+            json!({"dispatchId": dispatch, "state": "succeeded", "liveness": "exited"}),
+        );
         self.flush();
     }
 
@@ -34154,4 +34166,1333 @@ fn needs_you_a_chief_answer_that_lands_during_the_relay_is_not_marked_acted() {
         item_field(&env, 1, "decision_text").as_deref(),
         Some("Use postgres")
     );
+}
+
+// ---- feature chats: a chat that runs one design's tasks (D-48) -----------------------------
+
+const LEAD_RUN: &str = "run_lead";
+
+/// `sr` run in `dir` by the chat whose Orca run is `run`.
+fn chat_in(env: &Env, run: &str, dir: &Path, args: &[&str]) -> Output {
+    caller(env, run);
+    env.sr_in(dir, args, &[("ORCA_TERMINAL_HANDLE", "term_feature")])
+}
+
+/// `sr` run by the Director's chat.
+fn boss(env: &Env, args: &[&str]) -> Output {
+    chat_in(env, "run_fake", &env.repo, args)
+}
+
+/// `sr` run by the feature chat beside the Director.
+fn lead(env: &Env, args: &[&str]) -> Output {
+    chat_in(env, LEAD_RUN, &env.repo, args)
+}
+
+/// An approved design T-1 and one build task per `covers`, whose stack task takes the next number.
+fn feature_design(covers: &[&str]) -> Env {
+    let env = setup(true);
+    design_with_tasks(&env, covers);
+    env
+}
+
+fn open_feature(env: &Env) -> String {
+    ok(&boss(
+        env,
+        &["feature", "open", "T-1", "--name", "queue covers"],
+    ))
+}
+
+fn claim_feature(env: &Env) -> String {
+    ok(&lead(env, &["role", "claim", "feature", "T-1"]))
+}
+
+/// A design with one build task, a feature chat beside the Director, and its claim.
+fn feature_claimed(covers: &[&str]) -> Env {
+    let env = feature_design(covers);
+    open_feature(&env);
+    claim_feature(&env);
+    env
+}
+
+/// The approved design's writer has exited, so no worker runs on the design.
+fn design_writer_ended(env: &Env) {
+    Pipe::new(env, "T-1").ended("ctx_fake1");
+}
+
+fn first_line(out: &str) -> String {
+    out.lines().next().unwrap().trim().to_owned()
+}
+
+fn add_build(env: &Env, run: &str, covers: &str) -> Output {
+    chat_in(
+        env,
+        run,
+        &env.repo,
+        &[
+            "task",
+            "add",
+            "More of it",
+            "--kind",
+            "build",
+            "--design",
+            "T-1",
+            "--covers",
+            covers,
+            "--brief",
+            "Build it.",
+        ],
+    )
+}
+
+#[test]
+fn feature_chat_beside_director_adds_lists_starts_and_closes_its_tasks() {
+    let env = feature_design(&["1"]);
+    let out = open_feature(&env);
+    assert!(out.contains("repo Lead: queue covers"), "{out}");
+    assert_eq!(task_run(&env, 2), None, "tasks stay with the Director");
+
+    let out = claim_feature(&env);
+    assert!(out.contains("role       feature (design T-1)"), "{out}");
+    assert!(out.contains("T-2") && out.contains("T-3"), "{out}");
+    assert_eq!(task_run(&env, 2).as_deref(), Some(LEAD_RUN));
+    assert_eq!(task_run(&env, 3).as_deref(), Some(LEAD_RUN));
+    assert!(
+        env.log()
+            .contains("terminal rename --terminal term_feature --title repo Lead: queue covers"),
+        "{}",
+        env.log()
+    );
+
+    let added = ok(&add_build(&env, LEAD_RUN, "2,3"));
+    let new = first_line(&added);
+    assert_eq!(new, "T-4", "{added}");
+    assert_eq!(task_run(&env, 4).as_deref(), Some(LEAD_RUN));
+    let list = ok(&lead(&env, &["task", "list"]));
+    assert!(
+        list.contains("T-4") && list.contains("More of it"),
+        "{list}"
+    );
+
+    ok(&lead(&env, &["task", "start", "T-2"]));
+    assert!(
+        starts(&env).last().unwrap().contains("--run run_lead"),
+        "{:?}",
+        starts(&env)
+    );
+    ok(&lead(&env, &["task", "cancel", "T-4"]));
+    for t in ["T-2", "T-4"] {
+        assert!(events_of(&env, t, "cross_workspace").is_empty());
+    }
+}
+
+fn lead_worktree(env: &Env) -> PathBuf {
+    env.repo.join(".claude/worktrees/lead-t1")
+}
+
+/// A feature chat in its own worktree, claimed from there.
+fn feature_in_worktree(covers: &[&str]) -> (Env, PathBuf) {
+    let env = feature_design(covers);
+    ok(&boss(
+        &env,
+        &[
+            "feature",
+            "open",
+            "T-1",
+            "--worktree",
+            "--name",
+            "queue covers",
+        ],
+    ));
+    let wt = lead_worktree(&env);
+    ok(&chat_in(&env, LEAD_RUN, &wt, &["role", "claim", "feature"]));
+    (env, wt)
+}
+
+#[test]
+fn feature_chat_in_worktree_adds_lists_starts_and_closes_its_tasks() {
+    let env = feature_design(&["1"]);
+    let out = ok(&boss(
+        &env,
+        &[
+            "feature",
+            "open",
+            "T-1",
+            "--worktree",
+            "--name",
+            "queue covers",
+        ],
+    ));
+    let wt = lead_worktree(&env);
+    assert!(wt.is_dir(), "{out}");
+    assert!(out.contains("repo Lead: queue covers"), "{out}");
+    // Detached: no branch is made for others to build on.
+    let head = git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    assert_eq!(head.trim(), "HEAD");
+    assert!(!branch_exists(&env, "sr/lead-t1"));
+    // It has its own sidebar entry: named, with no parent.
+    let log = env.log();
+    let set = log
+        .lines()
+        .find(|l| {
+            l.starts_with("worktree set")
+                && l.contains(&format!("path:{}", wt.display()))
+                && l.contains("--display-name")
+        })
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(
+        !set.contains("--parent-worktree") && set.contains("repo Lead: queue covers"),
+        "{set}"
+    );
+    let trusted = fs::read_to_string(&env.cfg_trusted).unwrap();
+    assert!(trusted.contains(wt.to_str().unwrap()), "{trusted}");
+
+    let out = ok(&chat_in(&env, LEAD_RUN, &wt, &["role", "claim", "feature"]));
+    assert!(out.contains("design T-1"), "{out}");
+    assert_eq!(task_run(&env, 2).as_deref(), Some(LEAD_RUN));
+
+    // From the worktree: add, list, start and close with no --confirm-workspace.
+    let add = chat_in(
+        &env,
+        LEAD_RUN,
+        &wt,
+        &[
+            "task",
+            "add",
+            "More of it",
+            "--kind",
+            "build",
+            "--design",
+            "T-1",
+            "--covers",
+            "2,3",
+            "--brief",
+            "Build it.",
+        ],
+    );
+    assert_eq!(first_line(&ok(&add)), "T-4");
+    let list = ok(&chat_in(&env, LEAD_RUN, &wt, &["task", "list"]));
+    assert!(list.contains("T-4") && list.contains("T-2"), "{list}");
+    ok(&chat_in(&env, LEAD_RUN, &wt, &["task", "start", "T-2"]));
+    assert!(env.repo.join(".claude/worktrees/t-2").is_dir());
+    ok(&chat_in(&env, LEAD_RUN, &wt, &["task", "cancel", "T-4"]));
+    assert!(events_of(&env, "T-2", "cross_workspace").is_empty());
+}
+
+#[test]
+fn feature_chat_groups_task_worktrees_under_its_worktree() {
+    let (env, wt) = feature_in_worktree(&["1"]);
+    ok(&chat_in(&env, LEAD_RUN, &wt, &["task", "start", "T-2"]));
+    let task_wt = env.repo.join(".claude/worktrees/t-2");
+    let log = env.log();
+    let set = log
+        .lines()
+        .find(|l| {
+            l.starts_with("worktree set") && l.contains(&format!("path:{}", task_wt.display()))
+        })
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(
+        set.contains(&format!("--parent-worktree path:{}", wt.display())),
+        "{set}"
+    );
+}
+
+#[test]
+fn feature_chat_leaves_repo_base_and_done_when_unchanged() {
+    let (env, wt) = feature_in_worktree(&["1"]);
+    let repo_row = |env: &Env| -> String {
+        db(env)
+            .query_row(
+                "SELECT r.default_base || '|' || r.done_when || '|' || coalesce(w.branch, '-')
+                 FROM repo r JOIN workspace w ON w.repo_id = r.id",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let before = repo_row(&env);
+    let shown = env.sr(&["repo", "show"]);
+    // A commit on the feature worktree's detached HEAD must not become anyone's base.
+    git(&wt, &["commit", "-q", "--allow-empty", "-m", "scratch"]);
+    ok(&chat_in(&env, LEAD_RUN, &wt, &["task", "start", "T-2"]));
+    assert_eq!(repo_row(&env), before);
+    assert_eq!(env.sr(&["repo", "show"]), shown);
+    let (start, base): (String, String) = db(&env)
+        .query_row("SELECT start_sha, base FROM task WHERE id = 2", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(base, "main");
+    assert_eq!(start, git(&env.repo, &["rev-parse", "origin/main"]).trim());
+    assert_ne!(start, git(&wt, &["rev-parse", "HEAD"]).trim());
+}
+
+#[test]
+fn feature_task_start_falls_back_when_orca_refuses_the_feature_parent() {
+    let (env, wt) = feature_in_worktree(&["1"]);
+    fs::write(env.root.join("refuse_parent"), wt.to_str().unwrap()).unwrap();
+    let out = chat_in(&env, LEAD_RUN, &wt, &["task", "start", "T-2"]);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    ok(&out);
+    assert!(err.contains("Orca refused the feature worktree"), "{err}");
+    let log = env.log();
+    let task_wt = env.repo.join(".claude/worktrees/t-2");
+    let sets: Vec<&str> = log
+        .lines()
+        .filter(|l| {
+            l.starts_with("worktree set") && l.contains(&format!("path:{}", task_wt.display()))
+        })
+        .collect();
+    assert_eq!(sets.len(), 2, "{sets:?}");
+    assert!(
+        sets[1].contains(&format!("--parent-worktree path:{}", env.repo.display())),
+        "{sets:?}"
+    );
+    assert_eq!(events_of(&env, "T-2", "feature_parent_fallback").len(), 1);
+}
+
+#[test]
+fn feature_init_refused_in_a_feature_worktree() {
+    let (env, wt) = feature_in_worktree(&["1"]);
+    let out = env.sr_in(
+        &wt,
+        &init_args(&env, &[]),
+        &[("FAKE_WS", wt.to_str().unwrap())],
+    );
+    let err = refused(&out);
+    assert!(err.contains("feature chat's worktree"), "{err}");
+    assert_eq!(
+        db(&env)
+            .query_row("SELECT count(*) FROM workspace", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn feature_new_tasks_of_the_design_go_to_the_feature_chat() {
+    let env = feature_design(&[]);
+    open_feature(&env);
+    claim_feature(&env);
+    // A build task, and the design stack task made when it joins.
+    assert_eq!(first_line(&ok(&add_build(&env, LEAD_RUN, "1"))), "T-2");
+    assert_eq!(task_run(&env, 2).as_deref(), Some(LEAD_RUN));
+    let carrier: i64 = db(&env)
+        .query_row(
+            "SELECT carrier_task_id FROM stack WHERE kind = 'design'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(task_run(&env, carrier).as_deref(), Some(LEAD_RUN));
+    // A debug task.
+    let out = ok(&lead(
+        &env,
+        &[
+            "task", "add", "Fix it", "--kind", "debug", "--design", "T-1", "--covers", "2",
+            "--brief", "Fix.",
+        ],
+    ));
+    let debug = store_id(&first_line(&out));
+    assert_eq!(task_run(&env, debug).as_deref(), Some(LEAD_RUN));
+    // A task of the design added by the Director lands with the feature chat too.
+    let out = ok(&boss(
+        &env,
+        &[
+            "task",
+            "add",
+            "Director's",
+            "--kind",
+            "build",
+            "--design",
+            "T-1",
+            "--covers",
+            "3",
+            "--brief",
+            "Build.",
+        ],
+    ));
+    assert_eq!(
+        task_run(&env, store_id(&first_line(&out))).as_deref(),
+        Some(LEAD_RUN)
+    );
+    // A revision of the design.
+    let out = ok(&lead(
+        &env,
+        &[
+            "task",
+            "add",
+            "Design v2",
+            "--kind",
+            "doc",
+            "--design-doc",
+            "--revises",
+            "T-1",
+            "--brief",
+            "Revise it.",
+        ],
+    ));
+    assert_eq!(
+        task_run(&env, store_id(&first_line(&out))).as_deref(),
+        Some(LEAD_RUN)
+    );
+    for t in [2, carrier, debug] {
+        assert_eq!(events_of(&env, &format!("T-{t}"), "run_bound").len(), 1);
+    }
+}
+
+fn store_id(task: &str) -> i64 {
+    task.trim_start_matches("T-").parse().unwrap()
+}
+
+#[test]
+fn feature_director_refused_on_feature_tasks() {
+    let env = feature_claimed(&["1"]);
+    let about = write_file(&env, "about.txt", "Which colour?");
+    let before = (starts(&env).len(), count_rows(&env, "task_event"));
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["task", "start", "T-2"],
+        vec!["task", "advance", "T-2"],
+        vec!["task", "done", "T-2"],
+        vec!["task", "cancel", "T-2"],
+        vec!["task", "cleanup", "T-2"],
+        vec!["task", "bind", "T-2", "--take"],
+        vec!["task", "unbind", "T-2"],
+        vec!["task", "start", "T-2", "--local-bind", "--take"],
+        vec![
+            "needs",
+            "file",
+            "T-2",
+            "--kind",
+            "other",
+            "--about-file",
+            &about,
+            "--user-here",
+            "no",
+        ],
+        vec!["note", "T-2", "from the Director"],
+    ];
+    for args in cases {
+        let err = refused(&boss(&env, &args));
+        assert!(
+            err.contains("belongs to the feature chat") && err.contains("take-back"),
+            "{args:?}: {err}"
+        );
+    }
+    assert_eq!((starts(&env).len(), count_rows(&env, "task_event")), before);
+    assert_eq!(task_run(&env, 2).as_deref(), Some(LEAD_RUN));
+    // The feature chat can run the same commands, and reading stays open to both.
+    ok(&lead(&env, &["task", "bind", "T-2"]));
+    ok(&boss(&env, &["task", "show", "T-2"]));
+    ok(&boss(&env, &["task", "list"]));
+    // --take is refused even for the chat that owns the task.
+    let err = refused(&lead(&env, &["task", "bind", "T-2", "--take"]));
+    assert!(err.contains("--take does not move it"), "{err}");
+}
+
+#[test]
+fn feature_workers_submit_and_note_on_feature_tasks() {
+    let env = feature_claimed(&["1"]);
+    ok(&lead(&env, &["task", "start", "T-2"]));
+    let mut p = Pipe::new(&env, "T-2").on_run(LEAD_RUN);
+    p.live("ctx_fake2", "term_w2");
+    caller(&env, "run_worker");
+    ok(&p.in_wt(&["note", "a worker's note"]));
+    let sha = submit_plan(&env, &p, PLAN_MD);
+    assert_eq!(sha.len(), 64);
+    assert_eq!(events_of(&env, "T-2", "note").len(), 1);
+}
+
+#[test]
+fn feature_director_refused_on_the_feature_design_stack() {
+    let env = feature_claimed(&["1"]);
+    let name = "design-t1";
+    for args in [
+        vec!["stack", "assemble", name, "--lead-message", "x"],
+        vec!["stack", "push", name],
+        vec!["stack", "ready", name],
+        vec!["stack", "cleanup", name],
+        vec!["stack", "move", name, "T-2", "--to", "1"],
+        vec!["stack", "remove", name, "T-2"],
+        vec!["stack", "add", "mine", "T-2"],
+    ] {
+        let err = refused(&boss(&env, &args));
+        assert!(
+            err.contains("belongs to the feature chat"),
+            "{args:?}: {err}"
+        );
+    }
+    let err = refused(&boss(&env, &["design", "check", "T-1"]));
+    assert!(err.contains("belongs to the feature chat"), "{err}");
+    // The feature chat is not refused by the guard (the stack command itself may refuse).
+    let err = refused(&lead(&env, &["stack", "push", name]));
+    assert!(!err.contains("belongs to the feature chat"), "{err}");
+}
+
+#[test]
+fn feature_director_refused_on_amend_validation_decisions_and_watches() {
+    let env = feature_claimed(&["1"]);
+    let file = write_file(&env, "v.md", "1. `cargo test` passes.\n");
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["plan", "amend-validation", "T-2", "--file", &file],
+        vec![
+            "plan",
+            "approve",
+            "T-2",
+            "--rev",
+            "1",
+            "--sha",
+            "abcdef123456",
+        ],
+        vec!["decisions", "drop", "T-2", "k1", "--reason", "r"],
+        vec!["decisions", "restore", "T-2", "k1"],
+        vec![
+            "decisions",
+            "add",
+            "T-2",
+            "--quote",
+            "use sqlite",
+            "--reason",
+            "r",
+        ],
+        vec![
+            "watch", "add", "--when", "done", "T-1", "--then", "start", "T-2",
+        ],
+    ];
+    for args in cases {
+        let err = refused(&boss(&env, &args));
+        assert!(
+            err.contains("belongs to the feature chat"),
+            "{args:?}: {err}"
+        );
+    }
+    assert_eq!(count_rows(&env, "watch"), 0);
+}
+
+#[test]
+fn feature_chat_refused_on_tasks_outside_its_design() {
+    let env = feature_claimed(&["1"]);
+    ok(&boss(
+        &env,
+        &["task", "add", "Director's own", "--kind", "misc"],
+    ));
+    let own = "T-4";
+    for args in [
+        vec!["task", "start", own],
+        vec!["task", "cancel", own],
+        vec!["task", "done", own],
+        vec!["note", own, "x"],
+        vec!["task", "bind", own],
+    ] {
+        let err = refused(&lead(&env, &args));
+        assert!(
+            err.contains("feature chat") && err.contains("is not a task of that design"),
+            "{args:?}: {err}"
+        );
+    }
+    // New tasks outside the design are the Director's to add.
+    let err = refused(&lead(&env, &["task", "add", "Other", "--kind", "misc"]));
+    assert!(err.contains("Ask the Director"), "{err}");
+    let err = refused(&lead(
+        &env,
+        &[
+            "task",
+            "add",
+            "Own request",
+            "--kind",
+            "build",
+            "--request",
+            "Do a thing.",
+            "--goal",
+            "g",
+            "--done",
+            "d",
+            "--brief",
+            "b",
+        ],
+    ));
+    assert!(err.contains("Ask the Director"), "{err}");
+    assert_eq!(task_run(&env, 4), None);
+    ok(&boss(&env, &["task", "start", own]));
+}
+
+const LEAD_SESSION: &str = "1ead0000-0000-4000-8000-000000000003";
+
+fn as_lead(env: &Env, args: &[&str]) -> Output {
+    as_chat(env, LEAD_RUN, LEAD_SESSION, args)
+}
+
+/// A claimed feature chat and a claimed Chief of Staff.
+fn feature_with_chief(covers: &[&str]) -> Env {
+    let env = feature_claimed(covers);
+    fs::write(env.root.join("run_create_id"), CHIEF_RUN).unwrap();
+    ok(&claim_as(&env, "null", &["chief-of-staff"]));
+    env
+}
+
+/// The feature chat files an `other` item about T-2, which the Chief of Staff asks.
+fn file_other_for_t2(env: &Env) {
+    let about = write_file(env, "about.txt", "Which colour for the bike shed?");
+    ok(&as_lead(
+        env,
+        &[
+            "needs",
+            "file",
+            "T-2",
+            "--kind",
+            "other",
+            "--about-file",
+            &about,
+            "--user-here",
+            "no",
+        ],
+    ));
+}
+
+#[test]
+fn feature_worker_questions_and_wakes_reach_only_the_feature_chat() {
+    let env = feature_with_chief(&["1"]);
+    ok(&lead(&env, &["task", "start", "T-2"]));
+    let mut p = Pipe::new(&env, "T-2").on_run(LEAD_RUN);
+    p.live("ctx_fake2", "term_w2");
+    p.ask("ctx_fake2", "Which database?");
+    let mine = ok(&lead(&env, &["questions", "--mine"]));
+    assert!(mine.contains("Which database?"), "{mine}");
+    let theirs = ok(&boss(&env, &["questions", "--mine"]));
+    assert!(!theirs.contains("Which database?"), "{theirs}");
+    let err = refused(&boss(&env, &["answer", "Q-1", "sqlite"]));
+    assert!(err.contains("is on run_lead"), "{err}");
+    ok(&lead(&env, &["answer", "Q-1", "sqlite"]));
+    assert!(
+        replies(&env).last().unwrap().contains("--run run_lead"),
+        "{:?}",
+        replies(&env)
+    );
+
+    // An item the Chief of Staff asks, and its answer, wake the feature chat and nobody else.
+    file_other_for_t2(&env);
+    ok(&as_chief(&env, &["needs", "show", "N-1"]));
+    let q = item_asked(&env, 1);
+    ok(&chief_answers(
+        &env,
+        &[dialog("tu1", "u1", &now_ts(&env), &q, "Matte")],
+    ));
+    let sent = sends(&env);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[0].contains("--to run:run_chief"), "{}", sent[0]);
+    assert!(
+        sent[1].contains("--to run:run_lead --type question --subject sr item N-1 answered"),
+        "{}",
+        sent[1]
+    );
+    assert!(sent.iter().all(|s| !s.contains("run:run_fake")), "{sent:?}");
+    // The Director is refused the item's owner commands.
+    let err = refused(&boss(&env, &["needs", "close", "N-1"]));
+    assert!(err.contains("belongs to the feature chat"), "{err}");
+    ok(&as_lead(&env, &["needs", "close", "N-1"]));
+}
+
+#[test]
+fn feature_chat_refused_across_projects_with_confirm_workspace() {
+    let env = setup(true);
+    env.design_checks();
+    ok(&env.sr_in(&env.repo, &init_args(&env, &["--new-project", "Mira"]), &[]));
+    give_identity(&env);
+    approved_design(&env, DESIGN_MD, &[]);
+    build_on(&env, "T-1", "1");
+    fs::write(env.root.join("run_create_id"), "run_lone").unwrap();
+    let lone = second_repo(&env, "lone");
+    ok(&sr_at(&env, &lone, "repo3", &init_args(&env, &[])));
+    ok(&sr_at(
+        &env,
+        &lone,
+        "repo3",
+        &["task", "add", "Lone task", "--kind", "misc"],
+    ));
+    open_feature(&env);
+    let out = claim_feature(&env);
+    assert!(out.contains("design T-1"), "{out}");
+    let l = lone.to_str().unwrap();
+    let err = refused(&lead(
+        &env,
+        &["task", "cancel", "T-4", "--confirm-workspace", l],
+    ));
+    assert!(err.contains("is not a task of that design"), "{err}");
+    assert_eq!(env.task("T-4")["task"]["status"], "todo");
+    // The Director's confirmed cancel of another project's task is as it was.
+    let out = boss(&env, &["task", "cancel", "T-4", "--confirm-workspace", l]);
+    ok(&out);
+    assert_eq!(env.task("T-4")["task"]["status"], "canceled");
+    assert_eq!(events_of(&env, "T-4", "cross_workspace").len(), 1);
+}
+
+#[test]
+fn feature_director_answers_a_worker_it_started_before_the_claim() {
+    let env = feature_claimed(&["1"]);
+    ok(&lead(&env, &["task", "start", "T-2"]));
+    // The worker is on the Director's run, as a start racing the claim leaves it.
+    let conn = db(&env);
+    let trigger: String = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger'
+               AND sql LIKE '%attempt identity and outcome%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    conn.execute_batch(&format!("DROP TRIGGER {trigger}"))
+        .unwrap();
+    conn.execute(
+        "UPDATE attempt SET orca_run_id = 'run_fake' WHERE orca_dispatch_id = 'ctx_fake2'",
+        [],
+    )
+    .unwrap();
+    let mut p = Pipe::new(&env, "T-2").on_run("run_fake");
+    p.live("ctx_fake2", "term_w2");
+    p.ask("ctx_fake2", "Which database?");
+    ok(&boss(&env, &["questions"]));
+    ok(&boss(&env, &["answer", "Q-1", "sqlite"]));
+    assert!(
+        replies(&env).last().unwrap().contains("--run run_fake"),
+        "{:?}",
+        replies(&env)
+    );
+    // The task is still the feature chat's: the Director cannot act on it.
+    let err = refused(&boss(&env, &["task", "advance", "T-2"]));
+    assert!(err.contains("belongs to the feature chat"), "{err}");
+    // A later claim names the worker that runs elsewhere.
+    let out = claim_feature(&env);
+    assert!(
+        out.contains("worker ctx_fake2 runs on run_fake") && out.contains("still answered"),
+        "{out}"
+    );
+}
+
+#[test]
+fn feature_take_back_refused_while_a_worker_runs() {
+    let env = feature_claimed(&["1"]);
+    // A worker still running on a closed task of the design blocks it too.
+    let err = refused(&boss(&env, &["feature", "take-back", "T-1"]));
+    assert!(err.contains("ctx_fake1"), "{err}");
+    assert_eq!(task_run(&env, 2).as_deref(), Some(LEAD_RUN));
+    ok(&lead(&env, &["task", "start", "T-2"]));
+    let mut p = Pipe::new(&env, "T-2").on_run(LEAD_RUN);
+    p.ended("ctx_fake1");
+    p.live("ctx_fake2", "term_w2");
+    let err = refused(&boss(&env, &["feature", "take-back", "T-1"]));
+    assert!(
+        err.contains("ctx_fake2") && !err.contains("ctx_fake1"),
+        "{err}"
+    );
+    assert_eq!(task_run(&env, 2).as_deref(), Some(LEAD_RUN));
+    assert_eq!(
+        count_rows(&env, "feature_chat WHERE closed_at IS NOT NULL"),
+        0
+    );
+    // The feature chat cannot take its own design back.
+    let err = refused(&lead(&env, &["feature", "take-back", "T-1"]));
+    assert!(err.contains("from the Director's chat"), "{err}");
+    p.done("ctx_fake2", "succeeded", false);
+    ok(&boss(&env, &["feature", "take-back", "T-1"]));
+}
+
+#[test]
+fn feature_take_back_returns_tasks_to_the_director() {
+    let (env, wt) = feature_in_worktree(&["1"]);
+    ok(&chat_in(&env, LEAD_RUN, &wt, &["task", "start", "T-2"]));
+    let mut p = Pipe::new(&env, "T-2").on_run(LEAD_RUN);
+    p.ended("ctx_fake1");
+    p.live("ctx_fake2", "term_w2");
+    p.done("ctx_fake2", "succeeded", false);
+    let out = ok(&boss(&env, &["feature", "take-back", "T-1"]));
+    assert!(out.contains("taken back"), "{out}");
+    for t in [2, 3] {
+        assert_eq!(task_run(&env, t), None);
+        assert_eq!(events_of(&env, &format!("T-{t}"), "run_unbound").len(), 1);
+    }
+    let how: String = db(&env)
+        .query_row("SELECT closed_how FROM feature_chat", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(how, "taken_back");
+    // The task's worktree is grouped under the workspace again.
+    let log = env.log();
+    let task_wt = env.repo.join(".claude/worktrees/t-2");
+    let last = log
+        .lines()
+        .rfind(|l| {
+            l.starts_with("worktree set") && l.contains(&format!("path:{}", task_wt.display()))
+        })
+        .unwrap();
+    assert!(
+        last.contains(&format!("--parent-worktree path:{}", env.repo.display())),
+        "{last}"
+    );
+    // The Director acts on the tasks again, and the feature chat is refused as a stranger.
+    ok(&boss(&env, &["task", "bind", "T-2"]));
+    assert_eq!(first_line(&ok(&add_build(&env, "run_fake", "2,3"))), "T-4");
+    assert_eq!(task_run(&env, 4), None);
+    let err = refused(&boss(&env, &["feature", "take-back", "T-1"]));
+    assert!(err.contains("no open feature chat"), "{err}");
+}
+
+#[test]
+fn feature_take_back_hands_kept_answers_to_the_director() {
+    let env = feature_with_chief(&["1"]);
+    file_other_for_t2(&env);
+    ok(&as_chief(&env, &["needs", "show", "N-1"]));
+    // The feature chat closes before the user's answer arrives.
+    fs::write(env.root.join("run_handle_run_lead"), "null").unwrap();
+    let q = item_asked(&env, 1);
+    ok(&chief_answers(
+        &env,
+        &[dialog("tu1", "u1", &now_ts(&env), &q, "Matte")],
+    ));
+    assert_eq!(
+        wake_states(&env, "answer", "N-1:1"),
+        ["sending", "kept_closed"]
+    );
+    design_writer_ended(&env);
+    let out = ok(&boss(&env, &["feature", "take-back", "T-1"]));
+    assert!(
+        out.contains("answer   N-1") && out.contains("Matte") || out.contains("N-1"),
+        "{out}"
+    );
+    assert_eq!(
+        wake_states(&env, "answer", "N-1:1")
+            .last()
+            .map(String::as_str),
+        Some("claimed")
+    );
+    // The Director now closes the item it was handed.
+    ok(&boss(&env, &["needs", "close", "N-1"]));
+    assert!(item_field(&env, 1, "acted_at").is_some());
+}
+
+#[test]
+fn feature_closed_chat_keeps_wakes_for_the_next_claim() {
+    let env = feature_with_chief(&["1"]);
+    file_other_for_t2(&env);
+    ok(&as_chief(&env, &["needs", "show", "N-1"]));
+    fs::write(env.root.join("run_handle_run_lead"), "null").unwrap();
+    let q = item_asked(&env, 1);
+    let out = ok(&chief_answers(
+        &env,
+        &[dialog("tu1", "u1", &now_ts(&env), &q, "Matte")],
+    ));
+    assert!(out.contains("closed"), "{out}");
+    assert_eq!(
+        wake_states(&env, "answer", "N-1:1"),
+        ["sending", "kept_closed"]
+    );
+    // The next chat to claim the role gets the answer.
+    let out = ok(&chat_in(
+        &env,
+        "run_next",
+        &env.repo,
+        &["role", "claim", "feature", "T-1"],
+    ));
+    assert!(out.contains("answer   N-1"), "{out}");
+    assert_eq!(
+        wake_states(&env, "answer", "N-1:1")
+            .last()
+            .map(String::as_str),
+        Some("claimed")
+    );
+    assert_eq!(task_run(&env, 2).as_deref(), Some("run_next"));
+}
+
+#[test]
+fn feature_claim_refused_from_worker_and_while_another_chat_holds_it() {
+    let env = feature_design(&["1"]);
+    open_feature(&env);
+    caller(&env, LEAD_RUN);
+    let out = env.sr_in(
+        &env.repo,
+        &["role", "claim", "feature", "T-1"],
+        &[("SR_TASK", "T-2")],
+    );
+    assert!(refused(&out).contains("worker cannot claim a role"));
+    let err = refused(&chat_in(
+        &env,
+        "outside",
+        &env.repo,
+        &["role", "claim", "feature", "T-1"],
+    ));
+    assert!(err.contains("needs an Orca chat"), "{err}");
+    assert!(claim_rows(&env).is_empty());
+
+    claim_feature(&env);
+    let rows = claim_rows(&env);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].0.as_str(), rows[0].1.as_str()),
+        ("feature", LEAD_RUN)
+    );
+
+    // Another chat is refused while the holder is connected, or not known to be gone.
+    let claim = |run: &str, extra: &[&str]| {
+        let mut a = vec!["role", "claim", "feature", "T-1"];
+        a.extend_from_slice(extra);
+        chat_in(&env, run, &env.repo, &a)
+    };
+    for run in ["run_other", "null"] {
+        let err = refused(&claim(run, &[]));
+        assert!(
+            err.contains("--take-over") && err.contains(LEAD_RUN),
+            "{err}"
+        );
+    }
+    fs::write(env.root.join("terminal_unknown_term_chat"), "").unwrap();
+    let err = refused(&claim("run_other", &[]));
+    assert!(
+        err.contains("does not say whether it is connected"),
+        "{err}"
+    );
+    fs::remove_file(env.root.join("terminal_unknown_term_chat")).unwrap();
+    assert_eq!(claim_rows(&env).len(), 1);
+    assert_eq!(task_run(&env, 2).as_deref(), Some(LEAD_RUN));
+
+    // A chat that holds the Director's run, or another role's, cannot take it.
+    let err = refused(&claim("run_fake", &["--take-over"]));
+    assert!(err.contains("stored run of the Director"), "{err}");
+    let err = refused(&chat_in(
+        &env,
+        LEAD_RUN,
+        &env.repo,
+        &["role", "claim", "director"],
+    ));
+    assert!(err.contains("feature chat"), "{err}");
+    assert_eq!(claim_rows(&env).len(), 1);
+
+    // Taking over when the user asked moves the tasks.
+    ok(&claim("run_other", &["--take-over"]));
+    assert_eq!(task_run(&env, 2).as_deref(), Some("run_other"));
+    assert_eq!(task_run(&env, 3).as_deref(), Some("run_other"));
+    let rows = claim_rows(&env);
+    assert_eq!(rows[1].3, "took-over");
+    // A closed holder needs no flag.
+    fs::write(env.root.join("run_handle_run_other"), "null").unwrap();
+    ok(&claim("run_third", &[]));
+    assert_eq!(task_run(&env, 2).as_deref(), Some("run_third"));
+    assert_eq!(claim_rows(&env)[2].3, "adopted");
+    // The claim never touched the Director's run.
+    assert_eq!(workspace_runs(&env), [Some("run_fake".to_owned())]);
+}
+
+#[test]
+fn feature_claim_replaces_a_forgotten_run_and_tasks_follow() {
+    let env = feature_claimed(&["1"]);
+    ok(&lead(&env, &["task", "start", "T-2"]));
+    env.set_workers(json!([{"dispatchId": "ctx_fake2", "taskId": "task_fake2",
+                            "state": "ready", "liveness": "live", "terminal": "term_feat_gone"}]));
+    env.sr(&["task", "list"]);
+    fs::write(env.root.join("run_gone_run_lead"), "").unwrap();
+    fs::write(env.root.join("run_create_id"), "run_new").unwrap();
+    env.set_workers(json!([]));
+    fs::write(env.root.join("worker_gone"), "").unwrap();
+    fs::write(env.root.join("terminal_gone_term_feat_gone"), "").unwrap();
+    calibrate(&env);
+    assert_eq!(running_workers(&env, "T-2"), 1);
+
+    let out = ok(&claim_cal(&env, "null", &["feature", "T-1"]));
+    assert!(out.contains("run        run_new"), "{out}");
+    assert!(
+        out.contains("replaced run_lead, which Orca has forgotten"),
+        "{out}"
+    );
+    assert!(
+        out.contains("T-2") && out.contains("forgotten run"),
+        "{out}"
+    );
+    for t in [2, 3] {
+        assert_eq!(task_run(&env, t).as_deref(), Some("run_new"));
+    }
+    assert_eq!(workspace_runs(&env), [Some("run_fake".to_owned())]);
+    let rows = claim_rows(&env);
+    assert_eq!(
+        rows.last().unwrap(),
+        &(
+            "feature".to_owned(),
+            "run_new".to_owned(),
+            Some(LEAD_RUN.to_owned()),
+            "replaced-forgotten".to_owned()
+        )
+    );
+    assert_eq!(running_workers(&env, "T-2"), 0);
+    assert_eq!(events_of(&env, "T-2", "worker_ended_proven").len(), 1);
+    // The Director's own run was not touched, so a feature claim never forgets its workers.
+    assert_eq!(claim_rows(&env).len(), 2);
+}
+
+#[test]
+fn feature_claim_changes_nothing_when_orca_is_unreachable() {
+    let env = feature_claimed(&["1"]);
+    let snapshot = |env: &Env| {
+        let events: i64 = db(env)
+            .query_row("SELECT count(*) FROM task_event", [], |r| r.get(0))
+            .unwrap();
+        let run: Option<String> = db(env)
+            .query_row("SELECT orca_run_id FROM feature_chat", [], |r| r.get(0))
+            .unwrap();
+        (
+            claim_rows(env),
+            events,
+            run,
+            task_run(env, 2),
+            task_run(env, 3),
+        )
+    };
+    let before = snapshot(&env);
+    let log_before = env.log().lines().count();
+    for (file, why) in [
+        ("run_show_err", "could not read run"),
+        ("terminal_err", "could not read run"),
+        ("fail_workers", "could not read Orca's worker list"),
+    ] {
+        fs::write(env.root.join(file), "").unwrap();
+        let err = refused(&chat_in(
+            &env,
+            "run_other",
+            &env.repo,
+            &["role", "claim", "feature", "T-1", "--take-over"],
+        ));
+        assert!(err.contains(why), "{file}: {err}");
+        fs::remove_file(env.root.join(file)).unwrap();
+        assert_eq!(snapshot(&env), before, "{file}");
+    }
+    fs::write(env.root.join("terminal_closed_term_chat"), "").unwrap();
+    fs::write(env.root.join("run_use_err"), "").unwrap();
+    refused(&chat_in(
+        &env,
+        "null",
+        &env.repo,
+        &["role", "claim", "feature", "T-1"],
+    ));
+    assert_eq!(snapshot(&env), before);
+    let added = env
+        .log()
+        .lines()
+        .skip(log_before)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !added.contains("terminal rename") && !added.contains("run-create"),
+        "{added}"
+    );
+}
+
+#[test]
+fn feature_first_claim_refused_while_a_design_worker_runs_on_the_director_run() {
+    let env = feature_design(&["1"]);
+    open_feature(&env);
+    ok(&boss(&env, &["task", "start", "T-2"]));
+    let mut p = Pipe::new(&env, "T-2");
+    p.live("ctx_fake2", "term_w2");
+    let creates = run_creates(&env);
+    let err = refused(&chat_in(
+        &env,
+        "null",
+        &env.repo,
+        &["role", "claim", "feature", "T-1"],
+    ));
+    assert!(
+        err.contains("ctx_fake2") && err.contains("running on run_fake"),
+        "{err}"
+    );
+    assert_eq!(run_creates(&env), creates, "no run was made");
+    assert!(claim_rows(&env).is_empty());
+    assert_eq!(task_run(&env, 2), None);
+    let run: Option<String> = db(&env)
+        .query_row("SELECT orca_run_id FROM feature_chat", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(run, None);
+    p.done("ctx_fake2", "succeeded", false);
+    claim_feature(&env);
+    assert_eq!(task_run(&env, 2).as_deref(), Some(LEAD_RUN));
+}
+
+#[test]
+fn feature_open_refused_from_worker_non_director_twice_or_unapproved() {
+    let env = feature_design(&["1"]);
+    caller(&env, "run_fake");
+    let out = env.sr_in(
+        &env.repo,
+        &["feature", "open", "T-1"],
+        &[("SR_TASK", "T-2")],
+    );
+    assert!(refused(&out).contains("refusing `feature open`"));
+    let err = refused(&lead(&env, &["feature", "open", "T-1"]));
+    assert!(err.contains("Director's chat"), "{err}");
+    let err = refused(&chat_in(
+        &env,
+        "outside",
+        &env.repo,
+        &["feature", "open", "T-1"],
+    ));
+    assert!(err.contains("Director's chat"), "{err}");
+    let err = refused(&boss(&env, &["feature", "open", "T-2"]));
+    assert!(err.contains("not a design doc task"), "{err}");
+    env.sr(&[
+        "task",
+        "add",
+        "Draft",
+        "--kind",
+        "doc",
+        "--design-doc",
+        "--brief",
+        "x",
+    ]);
+    let err = refused(&boss(&env, &["feature", "open", "T-4"]));
+    assert!(err.contains("no approved revision"), "{err}");
+    for bad in ["", "a\u{202E}b", &"x".repeat(41)] {
+        let err = refused(&boss(&env, &["feature", "open", "T-1", "--name", bad]));
+        assert!(
+            err.contains("1 to 40") || err.contains("invisible"),
+            "{bad:?}: {err}"
+        );
+    }
+    assert_eq!(count_rows(&env, "feature_chat"), 0);
+
+    open_feature(&env);
+    let err = refused(&boss(&env, &["feature", "open", "T-1", "--worktree"]));
+    assert!(err.contains("already has the feature chat"), "{err}");
+    assert_eq!(count_rows(&env, "feature_chat"), 1);
+    assert!(!lead_worktree(&env).exists());
+    // The unique index is the backstop.
+    let conn = db(&env);
+    let dup = conn.execute(
+        "INSERT INTO feature_chat(design_task_id, workspace_id, label) VALUES (1, 1, 'x')",
+        [],
+    );
+    assert!(dup.is_err());
+    let outside = conn.execute(
+        "INSERT INTO feature_chat(design_task_id, workspace_id, label, worktree, start_sha)
+         VALUES (4, 1, 'x', '/elsewhere/wt', 'abc')",
+        [],
+    );
+    assert!(outside.is_err());
+}
+
+#[test]
+fn feature_ends_when_its_design_closes() {
+    let env = setup(true);
+    design_with(&env, &["1,2,3"]);
+    open_feature(&env);
+    let mut p = Pipe::new(&env, "T-2");
+    built_and_checked(&env, &mut p, "T-2", &[1, 2, 3]);
+    land(&env, "T-2");
+    let ov = ok(&boss(&env, &["overview"]));
+    assert!(ov.contains("repo Lead: queue covers"), "{ov}");
+    design_check_of(&env, &mut p, &all_met("T-2.rs"));
+    assert!(design_shown(&env).contains("design check: met"));
+    let ov = ok(&boss(&env, &["overview"]));
+    assert!(!ov.contains("repo Lead: queue covers"), "{ov}");
+    let how: String = db(&env)
+        .query_row("SELECT closed_how FROM feature_chat", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(how, "design_closed");
+    let err = refused(&lead(&env, &["role", "claim", "feature", "T-1"]));
+    assert!(err.contains("no open feature chat"), "{err}");
+    // New tasks of the design go to the Director again.
+    assert_eq!(task_run(&env, 2), None);
+    ok(&add_build(&env, "run_fake", "1"));
+    assert_eq!(task_run(&env, 6), None);
+}
+
+#[test]
+fn feature_overview_shows_the_feature_chat_open_and_closed() {
+    let env = feature_design(&["1"]);
+    open_feature(&env);
+    let state = |env: &Env| -> (String, String, String) {
+        let v: Value = serde_json::from_str(&ok(&boss(env, &["overview", "--json"]))).unwrap();
+        let f = &v["groups"][0]["feature_chats"][0];
+        (
+            f["title"].as_str().unwrap().to_owned(),
+            f["design"].as_str().unwrap().to_owned(),
+            f["state"].as_str().unwrap().to_owned(),
+        )
+    };
+    assert_eq!(
+        state(&env),
+        (
+            "repo Lead: queue covers".into(),
+            "T-1".into(),
+            "not claimed".into()
+        )
+    );
+    claim_feature(&env);
+    assert_eq!(state(&env).2, "connected");
+    let text = ok(&boss(&env, &["overview"]));
+    assert!(
+        text.contains("repo Lead: queue covers  connected (design T-1)"),
+        "{text}"
+    );
+    fs::write(env.root.join("run_handle_run_lead"), "null").unwrap();
+    assert_eq!(state(&env).2, "closed");
+    let text = ok(&boss(&env, &["overview"]));
+    assert!(
+        text.contains("repo Lead: queue covers  closed (design T-1)"),
+        "{text}"
+    );
+    fs::write(env.root.join("run_gone_run_lead"), "").unwrap();
+    assert_eq!(state(&env).2, "closed (run forgotten)");
+}
+
+#[test]
+fn feature_cleanup_keeps_a_dirty_committed_or_connected_feature_worktree() {
+    let ended = |env: &Env, wt: &Path| {
+        design_writer_ended(env);
+        ok(&boss(env, &["feature", "take-back", "T-1"]));
+        assert!(wt.is_dir());
+    };
+    let cleanup = |env: &Env| ok(&boss(env, &["task", "cleanup", "--all"]));
+
+    // Connected: kept. Closed and clean: removed with its trust.
+    let (env, wt) = feature_in_worktree(&["1"]);
+    ended(&env, &wt);
+    let out = cleanup(&env);
+    assert!(out.contains("kept") && out.contains("connected"), "{out}");
+    assert!(wt.is_dir());
+    fs::write(env.root.join("run_handle_run_lead"), "null").unwrap();
+    let out = cleanup(&env);
+    assert!(
+        out.contains("removed") && out.contains("feature chat"),
+        "{out}"
+    );
+    assert!(!wt.exists(), "{out}");
+    let trusted = fs::read_to_string(&env.cfg_trusted).unwrap();
+    assert!(!trusted.contains(wt.to_str().unwrap()), "{trusted}");
+
+    // Dirty: kept.
+    let (env, wt) = feature_in_worktree(&["1"]);
+    ended(&env, &wt);
+    fs::write(env.root.join("run_handle_run_lead"), "null").unwrap();
+    fs::write(wt.join("scratch.txt"), "notes\n").unwrap();
+    let out = cleanup(&env);
+    assert!(out.contains("kept") && out.contains("uncommitted"), "{out}");
+    assert!(wt.is_dir());
+
+    // A commit on the detached HEAD that no branch holds: kept.
+    let (env, wt) = feature_in_worktree(&["1"]);
+    ended(&env, &wt);
+    fs::write(env.root.join("run_handle_run_lead"), "null").unwrap();
+    git(&wt, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+    let out = cleanup(&env);
+    assert!(
+        out.contains("kept") && out.contains("no branch has"),
+        "{out}"
+    );
+    assert!(wt.is_dir());
+    // Once a branch holds it, the worktree can go.
+    git(
+        &env.repo,
+        &["branch", "keep-it", &git(&wt, &["rev-parse", "HEAD"])],
+    );
+    let out = cleanup(&env);
+    assert!(out.contains("removed"), "{out}");
+    assert!(!wt.exists());
+}
+
+/// `chat_in` with the auto-detect sync on, as a chat's ordinary `sr` call runs it.
+fn chat_detect(env: &Env, run: &str, args: &[&str]) -> Output {
+    caller(env, run);
+    env.sr_in(
+        &env.repo,
+        args,
+        &[
+            ("ORCA_TERMINAL_HANDLE", "term_feature"),
+            ("SR_DETECT_MAX", "2"),
+        ],
+    )
+}
+
+/// T-2 built and checked by the Director, a watch of the Director's that starts T-4 once T-2 is
+/// done, then the feature chat opened and claimed, and T-2's work merged on origin.
+fn feature_with_armed_start_watch() -> Env {
+    let env = feature_design(&["1", "2"]);
+    free_design_tasks(&env);
+    let mut p = Pipe::new(&env, "T-2");
+    built_and_checked(&env, &mut p, "T-2", &[1]);
+    add_watch(&env, &["--when", "done", "T-2", "--then", "start", "T-4"]);
+    open_feature(&env);
+    claim_feature(&env);
+    git(
+        &env.repo,
+        &["merge", "-q", "--no-ff", "-m", "merge", "sr/t-2"],
+    );
+    git(&env.repo, &["push", "-q", "origin", "main"]);
+    env
+}
+
+#[test]
+fn feature_start_watch_fires_only_from_the_feature_chat() {
+    // The feature chat's own sync closes T-2, and the Director's watch starts T-4: the owner
+    // guard never refuses a watch that fires.
+    let env = feature_with_armed_start_watch();
+    let before = starts(&env).len();
+    let out = chat_detect(&env, LEAD_RUN, &["task", "list"]);
+    ok(&out);
+    assert_eq!(env.task("T-2")["task"]["status"], "done");
+    assert_eq!(wstate(&env, "W-1"), "fired");
+    let s = starts(&env);
+    assert_eq!(s.len(), before + 1, "{s:?}");
+    assert!(
+        s.last().unwrap().contains("t-4")
+            && s.last().unwrap().contains(&format!("--run {LEAD_RUN}")),
+        "{}",
+        s.last().unwrap()
+    );
+    assert_eq!(events_of(&env, "T-4", "watch_fired").len(), 1);
+
+    // The Director's sync closes T-2 as well, but the bound run is the feature chat's, so
+    // nothing starts and the watch asks for attention instead of being refused as an owner.
+    let env = feature_with_armed_start_watch();
+    let before = starts(&env).len();
+    ok(&chat_detect(&env, "run_fake", &["task", "list"]));
+    assert_eq!(env.task("T-2")["task"]["status"], "done");
+    assert_eq!(starts(&env).len(), before);
+    assert_ne!(wstate(&env, "W-1"), "fired");
+    assert!(
+        !wreason(&env, "W-1").contains("belongs to the feature chat"),
+        "{}",
+        wreason(&env, "W-1")
+    );
+    assert_eq!(task_run(&env, 4).as_deref(), Some(LEAD_RUN));
+    assert_eq!(wstate(&env, "W-1"), "needs_attention");
+    assert!(
+        wreason(&env, "W-1").contains("is bound to run_lead, not this chat's run (run_fake)"),
+        "{}",
+        wreason(&env, "W-1")
+    );
+}
+
+#[test]
+fn feature_first_claim_rebinds_tasks_bound_to_another_chat() {
+    let env = feature_design(&["1"]);
+    open_feature(&env);
+    ok(&chat_in(
+        &env,
+        "run_other",
+        &env.repo,
+        &["task", "bind", "T-2"],
+    ));
+    assert_eq!(task_run(&env, 2).as_deref(), Some("run_other"));
+    claim_feature(&env);
+    assert_eq!(task_run(&env, 2).as_deref(), Some(LEAD_RUN));
+    assert_eq!(events_of(&env, "T-2", "run_bound").len(), 2);
+    ok(&lead(&env, &["task", "start", "T-2"]));
+}
+
+#[test]
+fn feature_director_refused_on_watch_cancel_and_rearm() {
+    let env = feature_with_armed_start_watch();
+    for args in [["watch", "cancel", "W-1"], ["watch", "re-arm", "W-1"]] {
+        let err = refused(&boss(&env, &args));
+        assert!(
+            err.contains("belongs to the feature chat"),
+            "{args:?}: {err}"
+        );
+    }
+    assert_eq!(wstate(&env, "W-1"), "pending");
+    ok(&lead(&env, &["watch", "cancel", "W-1"]));
+    assert_eq!(wstate(&env, "W-1"), "canceled");
 }

@@ -179,6 +179,13 @@ pub(crate) fn print_bound(task_ref: &str, b: &Bound) {
 /// `sr task bind` and `--local-bind` on `task start`: binds the task to this chat's run.
 pub fn bind_local(ctx: &mut Ctx, id: i64, take: bool) -> Result<()> {
     let task_ref = format!("T-{id}");
+    crate::feature::guard_owner(ctx, id, "task bind")?;
+    if take && crate::feature::claimed_owner(&ctx.conn, id)?.is_some() {
+        bail!(
+            "{task_ref} belongs to a feature chat; --take does not move it. The Director takes \
+             the design back with `sr feature take-back`"
+        );
+    }
     let plan = plan_for_caller(ctx)?;
     let (title, cur, _) = task_runs(&ctx.conn, id)?;
     // A refusal must come before run-create, so a refused bind leaves no stray run.
@@ -216,6 +223,7 @@ pub fn unbind(ctx: &mut Ctx, task: &str) -> Result<()> {
     ctx.sync(None);
     let id = store::parse_task_id(task)?;
     app::require_task(&ctx.conn, id)?;
+    crate::feature::guard_owner(ctx, id, "task unbind")?;
     let (_, cur, ws_run) = task_runs(&ctx.conn, id)?;
     let Some(old) = cur else {
         outln!("T-{id} is not bound; it uses the workspace run");
@@ -269,6 +277,17 @@ fn require_caller_on(
 /// Guard before a dispatch for `t`: a task bound to a non-workspace run is dispatched only
 /// from the chat bound to it. Fails first with a clear message; Orca fences it too.
 pub(crate) fn guard_task(ctx: &Ctx, t: &TaskRow) -> Result<()> {
+    crate::feature::guard_owner(ctx, t.id, "dispatch")?;
+    guard_task_run(ctx, t)
+}
+
+/// `guard_task` for a watch that fires: it acts as the owner of the task it was armed for, so
+/// only the bound-run check applies (D-48).
+pub(crate) fn guard_task_fired(ctx: &Ctx, t: &TaskRow) -> Result<()> {
+    guard_task_run(ctx, t)
+}
+
+fn guard_task_run(ctx: &Ctx, t: &TaskRow) -> Result<()> {
     let Some(run) = t.bound_run() else {
         return Ok(());
     };

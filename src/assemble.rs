@@ -1459,6 +1459,7 @@ pub fn assemble_cmd(
     stack::refuse_worker(ctx, "sr stack assemble")?;
     let w = stack::locate(ctx, workspace)?;
     let st = stack::require_stack(&ctx.conn, w.ws, name)?;
+    crate::feature::guard_owner(ctx, st.carrier, "sr stack assemble")?;
     ctx.ingest();
     refuse_while_gating(&ctx.conn, &st)?;
     // The gate text is resolved before anything is written, so none or a bad one writes nothing.

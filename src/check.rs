@@ -3055,6 +3055,7 @@ pub fn design_check(ctx: &mut Ctx, task: &str, agent: &str, ov: &Overrides) -> R
     if design::approved_design(&ctx.conn, id)?.is_none() {
         bail!("T-{id} has no approved design");
     }
+    crate::feature::guard_owner(ctx, id, "design check")?;
     let head = head_of(&ctx.conn, id)?;
     let design = design::approved_design(&ctx.conn, head)?.context("internal: no design")?;
     if design.origin != "doc" {
@@ -3124,6 +3125,9 @@ pub fn design_check(ctx: &mut Ctx, task: &str, agent: &str, ov: &Overrides) -> R
     )?;
     let check = tx.last_insert_rowid();
     store::add_event(&tx, check, None, "created", "coordinator", None, None)?;
+    if let Some(root) = crate::feature::design_root(&tx, head)? {
+        crate::feature::bind_new(&tx, check, root)?;
+    }
     store::add_event(
         &tx,
         check,
