@@ -1020,6 +1020,9 @@ pub fn add(ctx: &mut Ctx, a: AddArgs) -> Result<()> {
     ctx.ingest();
     let ws = app::resolve_workspace(&ctx.conn, a.workspace)?;
     let spec = spec_of(&a)?;
+    if let Some(t) = spec.target {
+        crate::feature::guard_owner(ctx, t, "watch add")?;
+    }
     let lim = Limits::from_env();
     let pin = build_pin(&ctx.conn, ws, &spec, &lim)?;
     let json = pin.json()?;
@@ -1208,6 +1211,9 @@ pub fn show(ctx: &mut Ctx, id: &str, json: bool) -> Result<()> {
 pub fn cancel(ctx: &mut Ctx, id: &str, reason: Option<&str>) -> Result<()> {
     refuse_worker(ctx, "watch cancel")?;
     let w = load(&ctx.conn, parse_watch_id(id)?)?;
+    if let Some(t) = w.target {
+        crate::feature::guard_owner(ctx, t, "watch cancel")?;
+    }
     let tx = ctx
         .conn
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1248,6 +1254,9 @@ pub fn rearm(
     refuse_worker(ctx, "watch re-arm")?;
     ctx.ingest();
     let w = load(&ctx.conn, parse_watch_id(id)?)?;
+    if let Some(t) = w.target {
+        crate::feature::guard_owner(ctx, t, "watch re-arm")?;
+    }
     let ws = app::resolve_workspace(&ctx.conn, workspace)?;
     if w.workspace != ws {
         bail!("{} belongs to another workspace; pass --workspace", w.r());
@@ -2327,7 +2336,7 @@ fn report_hand_marked(ctx: &mut Ctx, ws: Option<i64>, lim: &Limits) -> usize {
         let text = found.text(&st.name);
         errln!("sr: {text}");
         attention += 1;
-        if fresh && let Err(e) = tell_run(ctx, st.workspace_id, &st.name, &text, lim) {
+        if fresh && let Err(e) = tell_run(ctx, st.carrier, &st.name, &text, lim) {
             errln!(
                 "sr: warning: could not tell the coordinator about stack {}: {e:#}",
                 st.name
@@ -2343,13 +2352,10 @@ fn report_hand_marked(ctx: &mut Ctx, ws: Option<i64>, lim: &Limits) -> usize {
     attention
 }
 
-/// One Orca status to the workspace's run.
-fn tell_run(ctx: &Ctx, workspace: i64, stack: &str, text: &str, lim: &Limits) -> Result<()> {
-    let run: Option<String> = ctx.conn.query_row(
-        "SELECT orca_run_id FROM workspace WHERE id = ?1",
-        params![workspace],
-        |r| r.get(0),
-    )?;
+/// One Orca status to the run that owns the stack's task: the feature chat's, else the
+/// workspace's.
+fn tell_run(ctx: &Ctx, carrier: i64, stack: &str, text: &str, lim: &Limits) -> Result<()> {
+    let run = crate::needs::owner_run(&ctx.conn, carrier)?;
     let run = run.context("the workspace has no Orca run; rerun `sr init`")?;
     let subject = format!("sr: stack {stack} has PRs marked ready outside sr");
     let args = [

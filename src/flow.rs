@@ -16,6 +16,7 @@ use crate::app::{
     require_task, resolve_task,
 };
 use crate::config::{self, ConfigRole, Overrides};
+use crate::feature::Owner;
 use crate::interrupt;
 use crate::pipeline::{
     self, MAX_PLAN_BYTES, PipelineFacts, ReviewReport, Role, RoundRules, Stage, StepOutcome,
@@ -813,12 +814,13 @@ pub fn plan_submit(ctx: &mut Ctx, file: &Path) -> Result<()> {
     let (id, implicit) = resolve_task(&ctx.conn, None)?;
     require_task(&ctx.conn, id)?;
     let cross = check_workspace(
-        &ctx.conn,
+        ctx,
         id,
         &CrossWorkspace {
             action: "plan submit",
             confirm: None,
             implicit,
+            owner: Owner::Skip("a worker command"),
         },
     )?;
     let t = load_task(&ctx.conn, id)?;
@@ -900,12 +902,13 @@ pub fn plan_amend_validation(
     let id = store::parse_task_id(task)?;
     require_task(&ctx.conn, id)?;
     let cross = check_workspace(
-        &ctx.conn,
+        ctx,
         id,
         &CrossWorkspace {
             action: "plan amend-validation",
             confirm,
             implicit: false,
+            owner: Owner::Guard,
         },
     )?;
     let t = load_task(&ctx.conn, id)?;
@@ -1393,12 +1396,13 @@ pub fn plan_decide(
     let id = store::parse_task_id(task)?;
     require_task(&ctx.conn, id)?;
     let cross = check_workspace(
-        &ctx.conn,
+        ctx,
         id,
         &CrossWorkspace {
             action,
             confirm,
             implicit: false,
+            owner: Owner::Guard,
         },
     )?;
     let t = load_task(&ctx.conn, id)?;
@@ -1891,12 +1895,13 @@ pub fn task_advance(ctx: &mut Ctx, task: &str, args: AdvanceArgs<'_>) -> Result<
     let id = store::parse_task_id(task)?;
     require_task(&ctx.conn, id)?;
     let cross = check_workspace(
-        &ctx.conn,
+        ctx,
         id,
         &CrossWorkspace {
             action: "task advance",
             confirm: args.confirm,
             implicit: false,
+            owner: Owner::Guard,
         },
     )?;
     let t = load_task(&ctx.conn, id)?;
@@ -4048,12 +4053,13 @@ pub fn validate_decide(ctx: &mut Ctx, d: ValidateDecide<'_>) -> Result<()> {
     let id = store::parse_task_id(d.task)?;
     require_task(&ctx.conn, id)?;
     let cross = check_workspace(
-        &ctx.conn,
+        ctx,
         id,
         &CrossWorkspace {
             action,
             confirm: d.confirm,
             implicit: false,
+            owner: Owner::Guard,
         },
     )?;
     let t = load_task(&ctx.conn, id)?;

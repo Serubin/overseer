@@ -268,7 +268,9 @@ sr questions --mine                 # questions this chat can answer
 - A failed attempt on another run than the next start's is not retried with `--retry-of` (Orca
   refuses a retry across runs); the start is a fresh one.
 - `sr task show` prints the bound run and whether its chat is still connected. If a chat
-  closed, `sr task unbind` or `sr task bind --take` from a live chat moves the task.
+  closed, `sr task unbind` or `sr task bind --take` from a live chat moves the task. A task of a
+  design with a claimed [feature chat](#feature-chats) is the exception: it is refused both, and
+  `sr feature take-back` returns it.
 - `--local-bind` is refused from a worker. Tasks that never use it behave as before and make no
   extra Orca calls.
 
@@ -1954,7 +1956,7 @@ the chat's own, else the stored run (`run-use`), else a new one. Run it when the
 after `/clear`. It prints the open tasks, questions and interrupts, the handoffs not yet taken and
 the answers the user gave the Chief of Staff that are not acted on (the Chief of Staff's claim prints
 its open items and returned handoffs), and renames the chat's
-terminal (`<Project> Director`, `<repo> Director`, `Chief of Staff`; a failed rename only warns).
+terminal (`<Project> Director`, `<repo> Director`, `Chief of Staff`, `<Project> Lead: <label>`; a failed rename only warns).
 
 - A closed holder (no coordinator handle, or its terminal disconnected or stale) needs no flag.
   A connected holder, or one Orca does not describe, refuses the claim unless `--take-over` is
@@ -1967,6 +1969,39 @@ terminal (`<Project> Director`, `<repo> Director`, `Chief of Staff`; a failed re
   when its terminal is ended or stale and no process of it is found; the claim then prints
   `sr task start T-n` or `sr task advance T-n`. Otherwise it stays running: end the worker, then
   rerun the claim, which retries.
+
+### Feature chats
+
+A feature chat is a chat of its own that runs one approved design's tasks, so the Director stays
+free for the rest of the project (D-48).
+
+```sh
+sr feature open T-1 --worktree --name "queue covers"   # the Director's chat, on the user's decision
+sr role claim feature T-1                              # the new chat; run it in the feature worktree
+sr feature take-back T-1                               # the Director, when no worker runs
+```
+
+- `sr feature open T-n [--worktree] [--name <label>]` is the Director's alone and needs an
+  approved design with no open feature chat. `--worktree` makes a detached worktree at
+  `<repo>/.claude/worktrees/lead-t<n>` from the fetched base, trusts it and names its sidebar entry
+  `<Project> Lead: <label>`. Without it the feature chat works beside the Director in the repo.
+- `sr role claim feature [T-n] [--take-over]` stores the chat's Orca run on the feature chat.
+  The design's open tasks, and every task of the design added later (builds, debug, a revision
+  doc, the design stack's task, the whole-design check), are bound to that run, so workers,
+  questions and wakes reach the feature chat. A first claim is refused while a worker of an open
+  task of the design runs on another run.
+- From then on the Director is refused every command that changes those tasks, their stack,
+  plan, validation, decisions, needs items or watches, and the message names the chat and
+  `sr feature take-back T-n`. The feature chat is refused tasks outside its design. Reading,
+  and a watch that fires, are not refused: a Director's start watch fires from the feature chat's
+  sync and starts the task.
+- `sr feature take-back T-n` is refused while a worker runs on any task of the design. It
+  returns the tasks to the Director and hands kept answers back.
+- The feature ends by itself when no task of the design is open and the whole-design check is
+  met. `sr init` is refused in a feature worktree. Task worktrees are grouped under the feature
+  worktree, or under the workspace when Orca refuses the parent. `sr task cleanup --all` removes
+  an ended feature's worktree only when its chat is closed, the tree is clean and its HEAD is
+  reachable from the base or a local branch.
 
 ### Handoffs, needs-you items and the overview
 

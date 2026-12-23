@@ -2093,6 +2093,7 @@ pub fn push_cmd(
     stack::refuse_worker(ctx, "sr stack push")?;
     let w = stack::locate(ctx, workspace)?;
     let st = stack::require_stack(&ctx.conn, w.ws, name)?;
+    crate::feature::guard_owner(ctx, st.carrier, "sr stack push")?;
     ctx.ingest();
     if st.is_design() && despite_design_check.is_some() {
         bail!(

@@ -710,6 +710,9 @@ pub fn add(ctx: &mut Ctx, a: AddArgs) -> Result<()> {
     if tasks.is_empty() {
         bail!("name at least one task to add");
     }
+    for t in &tasks {
+        crate::feature::guard_owner(ctx, *t, "sr stack add")?;
+    }
     let existing = find(&ctx.conn, w.ws, a.name)?;
     if existing.as_ref().is_some_and(Stack::is_design) && a.at.is_some() {
         bail!(
@@ -1106,6 +1109,7 @@ pub fn apply_design_join(conn: &Connection, plan: DesignJoin, id: i64) -> Result
                 Some(&title),
                 None,
             )?;
+            crate::feature::bind_new(conn, carrier, root)?;
             conn.execute(
                 "INSERT INTO stack(workspace_id, name, trunk, carrier_task_id, kind,
                                    design_task_id)
@@ -1187,6 +1191,7 @@ pub fn move_to(
     let w = locate(ctx, workspace)?;
     let id = store::parse_task_id(task)?;
     let stack = require_stack(&ctx.conn, w.ws, name)?;
+    crate::feature::guard_owner(ctx, stack.carrier, "sr stack move")?;
     refuse_design_membership(&stack, "sr stack move")?;
     require_changeable(&ctx.conn, &stack, false, "sr stack move")?;
     let members = layer_members(&ctx.conn, stack.id)?;
@@ -1240,6 +1245,7 @@ pub fn remove(ctx: &mut Ctx, name: &str, task: &str, workspace: Option<&str>) ->
     let w = locate(ctx, workspace)?;
     let id = store::parse_task_id(task)?;
     let stack = require_stack(&ctx.conn, w.ws, name)?;
+    crate::feature::guard_owner(ctx, stack.carrier, "sr stack remove")?;
     refuse_design_membership(&stack, "sr stack remove")?;
     require_changeable(&ctx.conn, &stack, true, "sr stack remove")?;
     let members = layer_members(&ctx.conn, stack.id)?;

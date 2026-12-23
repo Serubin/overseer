@@ -239,6 +239,12 @@ fn owner_title(conn: &Connection, task: i64) -> Result<String> {
         params![task],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    if let Some(f) = crate::feature::owner_of(conn, task)?
+        && f.run.is_some()
+        && f.run == bound
+    {
+        return crate::feature::title(conn, &f);
+    }
     Ok(match bound {
         Some(run) => format!("chat bound to {run}"),
         None => role::director_title(conn, ws)?,
@@ -731,6 +737,7 @@ pub fn file(ctx: &mut Ctx, a: FileArgs<'_>) -> Result<()> {
     ctx.sync(None);
     let task = store::parse_task_id(a.task)?;
     app::require_task(&ctx.conn, task)?;
+    crate::feature::guard_owner(ctx, task, "needs file")?;
     let owner = owner_run(&ctx.conn, task)?;
     if !role::caller_holds(ctx, owner.as_deref())? {
         bail!(
@@ -1342,6 +1349,7 @@ pub fn close(ctx: &mut Ctx, name: &str) -> Result<()> {
             it.kind.as_str()
         );
     }
+    crate::feature::guard_owner(ctx, it.task, "needs close")?;
     if !role::caller_holds(ctx, owner_run(&ctx.conn, it.task)?.as_deref())? {
         bail!("only the chat that owns T-{} closes {}", it.task, it.name());
     }
@@ -1586,6 +1594,20 @@ pub fn claim_for_scope(conn: &Connection, scope: &[i64]) -> Result<Vec<Item>> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         if !scope.contains(&ws) || bound.is_some() {
+            continue;
+        }
+        wake::mark_claimed(conn, "answer", &format!("{}:{}", it.name(), it.seq))?;
+        out.push(it);
+    }
+    Ok(out)
+}
+
+/// Hands the chief-decided items of `tasks` to the chat that now owns them, marking their kept
+/// wakes `claimed`. Unlike `claim_for_scope`, a task bound to a run counts.
+pub fn claim_for_tasks(conn: &Connection, tasks: &[i64]) -> Result<Vec<Item>> {
+    let mut out = Vec::new();
+    for it in unacted(conn)? {
+        if !tasks.contains(&it.task) {
             continue;
         }
         wake::mark_claimed(conn, "answer", &format!("{}:{}", it.name(), it.seq))?;

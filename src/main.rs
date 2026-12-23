@@ -72,6 +72,10 @@ enum Cmd {
     /// Roles: which chat is a project's Director or the Chief of Staff.
     #[command(subcommand)]
     Role(RoleCmd),
+    /// Feature chats: a chat that runs one design's tasks, beside the Director or in its own
+    /// worktree.
+    #[command(subcommand)]
+    Feature(FeatureCmd),
     /// Handoffs: an idea passed from the Chief of Staff to a Director, in the user's own words.
     #[command(subcommand)]
     Handoff(HandoffCmd),
@@ -1392,13 +1396,33 @@ enum NeedsCmd {
 }
 
 #[derive(Subcommand)]
+enum FeatureCmd {
+    /// Director: record a feature chat for an approved design, when the user decided on one. The
+    /// design's tasks stay with the Director until a chat runs `sr role claim feature`.
+    Open {
+        /// The design's doc task.
+        task: String,
+        /// Make the chat a worktree of its own, with its own entry in Orca's sidebar.
+        #[arg(long)]
+        worktree: bool,
+        /// The label in the chat title ("<Project> Lead: <label>"); default: the design's title.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Director: take the design back from its feature chat. Refused while a worker runs on it.
+    TakeBack { task: String },
+}
+
+#[derive(Subcommand)]
 enum RoleCmd {
     /// Claim a role for this chat: it holds the Orca run sr stores for the role, its title is
     /// set, and the open work is printed. Run it when a chat starts, and after /clear.
     Claim {
-        /// `director` (this workspace's project, or its repo) or `chief-of-staff`.
+        /// `director` (this workspace's project, or its repo), `chief-of-staff`, or `feature`.
         #[arg(value_enum)]
         role: RoleArg,
+        /// For `feature`: the design's doc task (implied inside a feature worktree).
+        task: Option<String>,
         /// Take the role from a chat that is still connected. Pass it only when the user asked
         /// for it: sr cannot check.
         #[arg(long)]
@@ -1410,6 +1434,7 @@ enum RoleCmd {
 enum RoleArg {
     Director,
     ChiefOfStaff,
+    Feature,
 }
 
 impl Cmd {
@@ -1420,7 +1445,7 @@ impl Cmd {
             Cmd::Interrupt(i) => !matches!(i, InterruptCmd::Show { .. }),
             Cmd::Repo(RepoCmd::Set { .. }) => true,
             Cmd::Repo(RepoCmd::Show { .. }) => false,
-            Cmd::Role(_) | Cmd::Needs(_) => true,
+            Cmd::Role(_) | Cmd::Needs(_) | Cmd::Feature(_) => true,
             Cmd::Handoff(h) => matches!(h, HandoffCmd::Add { .. } | HandoffCmd::Return { .. }),
             Cmd::Overview { .. } => false,
             Cmd::Task(t) => match t {
@@ -1515,14 +1540,26 @@ fn run(cli: Cli) -> Result<()> {
                     .or_else(|| project.map(sr::project::InitArg::Join)),
             },
         ),
-        Cmd::Role(RoleCmd::Claim { role, take_over }) => sr::role::claim(
+        Cmd::Role(RoleCmd::Claim {
+            role,
+            task,
+            take_over,
+        }) => sr::role::claim(
             &mut ctx,
             match role {
                 RoleArg::Director => sr::role::Kind::Director,
                 RoleArg::ChiefOfStaff => sr::role::Kind::ChiefOfStaff,
+                RoleArg::Feature => sr::role::Kind::Feature,
             },
+            task.as_deref(),
             take_over,
         ),
+        Cmd::Feature(FeatureCmd::Open {
+            task,
+            worktree,
+            name,
+        }) => sr::feature::open(&mut ctx, &task, worktree, name.as_deref()),
+        Cmd::Feature(FeatureCmd::TakeBack { task }) => sr::feature::take_back(&mut ctx, &task),
         Cmd::Handoff(h) => match h {
             HandoffCmd::Add {
                 project,

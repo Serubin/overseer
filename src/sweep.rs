@@ -9,6 +9,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use crate::app::{self, CrossWorkspace, Ctx};
 use crate::cleanup::{self, Scratch, raw_commit};
 use crate::done::{DoneWhen, Found, Gate, classify, short};
+use crate::feature::Owner;
 use crate::project::Scope;
 use crate::status::{self, Status};
 use crate::{detect, store, view, worker};
@@ -277,12 +278,13 @@ fn mark_done(
         return Ok(Marked::Skipped(why));
     }
     let cross = app::check_workspace(
-        &ctx.conn,
+        ctx,
         id,
         &CrossWorkspace {
             action: "task sweep",
             confirm,
             implicit: false,
+            owner: Owner::Skip("bulk housekeeping"),
         },
     )?;
     let trunk: String = ctx.conn.query_row(

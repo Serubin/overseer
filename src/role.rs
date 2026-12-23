@@ -9,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::app::{self, Ctx};
 use crate::bind::{self, Chat};
 use crate::cleanup::{self, Orphan};
+use crate::feature::{self, Feature};
 use crate::orca::{self, Caller};
 use crate::pipeline::Stage;
 use crate::project::{self, Project, Scope};
@@ -19,6 +20,7 @@ use crate::{flow, handoff, interrupt, needs, store, view, wake};
 pub enum Kind {
     Director,
     ChiefOfStaff,
+    Feature,
 }
 
 impl Kind {
@@ -26,6 +28,7 @@ impl Kind {
         match self {
             Kind::Director => "director",
             Kind::ChiefOfStaff => "chief-of-staff",
+            Kind::Feature => "feature",
         }
     }
 }
@@ -40,6 +43,10 @@ struct Target {
     scope: Vec<i64>,
     stored: Option<String>,
     title: String,
+    /// The feature chat a `feature` claim is for.
+    feature: Option<Feature>,
+    /// The design's tasks, for a `feature` claim: the scope of its run and its orphans.
+    tasks: Option<Vec<i64>>,
 }
 
 /// What Orca says about the run sr has stored for the role.
@@ -144,8 +151,73 @@ fn decide(
     }
 }
 
-fn target(ctx: &Ctx, kind: Kind) -> Result<Target> {
+fn feature_target(ctx: &Ctx, task: Option<&str>) -> Result<Target> {
     let conn = &ctx.conn;
+    feature::refresh(conn)?;
+    let top = app::cwd_top()?;
+    let here = feature::open_at_worktree(conn, &top)?;
+    let named = match task {
+        Some(t) => {
+            let id = store::parse_task_id(t)?;
+            app::require_task(conn, id)?;
+            Some(
+                feature::design_root(conn, id)?
+                    .with_context(|| format!("T-{id} belongs to no design"))?,
+            )
+        }
+        None => None,
+    };
+    let root = match (&here, named) {
+        (Some(h), Some(n)) if h.design != n => bail!(
+            "this is the worktree of the feature chat for design T-{}, not T-{n}'s",
+            h.design
+        ),
+        (Some(h), _) => h.design,
+        (None, Some(n)) => n,
+        (None, None) => {
+            bail!("name the design: `sr role claim feature T-n` (the design's doc task)")
+        }
+    };
+    let f = feature::open_of_design(conn, root)?.with_context(|| {
+        format!(
+            "design T-{root} has no open feature chat; the Director opens one with `sr feature \
+             open T-{root}`"
+        )
+    })?;
+    if let Some(wt) = &f.worktree
+        && here.is_none()
+    {
+        bail!(
+            "the feature chat for design T-{root} has its own worktree {wt}; claim from a chat started there"
+        );
+    }
+    let cur = app::current_workspace_id(conn)?
+        .context("this directory is in no sr workspace; run it in the design's repo")?;
+    if !project::same_scope(conn, cur, f.ws)? {
+        bail!("design T-{root} belongs to another workspace; claim from its repo");
+    }
+    let project = project::of_workspace(conn, f.ws)?;
+    let scope = project::scope_of(conn, f.ws)?.ids().to_vec();
+    Ok(Target {
+        kind: Kind::Feature,
+        home: Some(f.ws),
+        project,
+        scope,
+        stored: f.run.clone(),
+        title: feature::title(conn, &f)?,
+        tasks: Some(feature::design_tasks(conn, root)?),
+        feature: Some(f),
+    })
+}
+
+fn target(ctx: &Ctx, kind: Kind, task: Option<&str>) -> Result<Target> {
+    let conn = &ctx.conn;
+    if task.is_some() && kind != Kind::Feature {
+        bail!("a task is named only for the `feature` role");
+    }
+    if kind == Kind::Feature {
+        return feature_target(ctx, task);
+    }
     if kind == Kind::ChiefOfStaff {
         let stored = conn
             .query_row(
@@ -161,6 +233,8 @@ fn target(ctx: &Ctx, kind: Kind) -> Result<Target> {
             scope: Vec::new(),
             stored,
             title: "Chief of Staff".to_owned(),
+            feature: None,
+            tasks: None,
         });
     }
     let ws = app::current_workspace_id(conn)?
@@ -209,6 +283,8 @@ fn target(ctx: &Ctx, kind: Kind) -> Result<Target> {
         scope,
         stored,
         title,
+        feature: None,
+        tasks: None,
     })
 }
 
@@ -265,7 +341,12 @@ fn read_stored(ctx: &Ctx, stored: Option<&str>) -> Result<Stored> {
 
 /// The other role whose stored run is `run`, if any.
 fn other_role_of(conn: &Connection, t: &Target, run: &str) -> Result<Option<String>> {
-    let scope = Scope::ids_json(&t.scope);
+    // A feature claim excludes no workspace: the chat holding any Director's run is refused.
+    let scope = Scope::ids_json(if t.kind == Kind::Feature {
+        &[]
+    } else {
+        &t.scope
+    });
     let ws: Option<(String, Option<String>)> = conn
         .query_row(
             "SELECT w.path, (SELECT p.name FROM project p WHERE p.id = w.project_id)
@@ -294,16 +375,36 @@ fn other_role_of(conn: &Connection, t: &Target, run: &str) -> Result<Option<Stri
             return Ok(Some("the Chief of Staff".to_owned()));
         }
     }
+    if let Some(f) = feature::open_with_run(conn, run)?
+        && t.feature.as_ref().map(|m| m.id) != Some(f.id)
+    {
+        return Ok(Some(format!(
+            "the feature chat {:?}",
+            feature::title(conn, &f)?
+        )));
+    }
     Ok(None)
 }
 
 /// Running dispatches on `run` for tasks of the role's workspaces.
 fn running_on(conn: &Connection, t: &Target, run: &str) -> Result<Vec<String>> {
+    if let Some(tasks) = &t.tasks {
+        return running_on_run_of(conn, tasks, run);
+    }
     let mut out = Vec::new();
     for ws in &t.scope {
         out.extend(project::running_on_run(conn, *ws, run)?);
     }
     Ok(out)
+}
+
+/// Dispatches shown running on `run` for any of `tasks`.
+fn running_on_run_of(conn: &Connection, tasks: &[i64], run: &str) -> Result<Vec<String>> {
+    Ok(feature::running_elsewhere(conn, tasks, None)?
+        .into_iter()
+        .filter(|(_, _, r)| r == run)
+        .map(|(_, d, _)| d)
+        .collect())
 }
 
 /// An attempt still shown running on a run Orca forgot.
@@ -344,6 +445,7 @@ fn orphans(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows
         .into_iter()
+        .filter(|(task, ..)| t.tasks.as_ref().is_none_or(|ts| ts.contains(task)))
         .filter(|(_, _, _, run, started)| match run {
             Some(r) => runs.contains(r) || replacing == Some(r.as_str()),
             None => replacing.is_some() || unrecorded_before.is_some_and(|b| started.as_str() <= b),
@@ -362,13 +464,14 @@ fn forgotten_before(conn: &Connection, t: &Target) -> Result<(Vec<String>, Optio
     let Some(home) = t.home else {
         return Ok((Vec::new(), None));
     };
+    let feature_id = t.feature.as_ref().map(|f| f.id);
     let rows: Vec<(String, String)> = conn
         .prepare(
             "SELECT previous_run, at FROM role_claim
              WHERE role = ?1 AND workspace_id = ?2 AND how = 'replaced-forgotten'
-               AND previous_run IS NOT NULL ORDER BY id",
+               AND previous_run IS NOT NULL AND feature_chat_id IS ?3 ORDER BY id",
         )?
-        .query_map(params![t.kind.as_str(), home], |r| {
+        .query_map(params![t.kind.as_str(), home, feature_id], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -376,12 +479,12 @@ fn forgotten_before(conn: &Connection, t: &Target) -> Result<(Vec<String>, Optio
     Ok((rows.into_iter().map(|r| r.0).collect(), last))
 }
 
-/// `sr role claim director|chief-of-staff [--take-over]`.
-pub fn claim(ctx: &mut Ctx, kind: Kind, take_over: bool) -> Result<()> {
+/// `sr role claim director|chief-of-staff|feature [T-n] [--take-over]`.
+pub fn claim(ctx: &mut Ctx, kind: Kind, task: Option<&str>, take_over: bool) -> Result<()> {
     if let Some(why) = flow::worker_context(&ctx.conn)? {
         bail!("a worker cannot claim a role ({why})");
     }
-    let t = target(ctx, kind)?;
+    let t = target(ctx, kind, task)?;
     let role = kind.as_str();
 
     // Every Orca read comes before any write, so an unreachable Orca changes nothing.
@@ -411,6 +514,10 @@ pub fn claim(ctx: &mut Ctx, kind: Kind, take_over: bool) -> Result<()> {
         _ => Vec::new(),
     };
     let (plan, how) = decide(caller.as_deref(), &stored, take_over, &running, role)?;
+
+    if t.kind == Kind::Feature && t.stored.is_none() {
+        refuse_first_claim_with_workers(&ctx.conn, &t, &plan)?;
+    }
 
     let (earlier, last_at) = forgotten_before(&ctx.conn, &t)?;
     let replacing = match &stored {
@@ -444,6 +551,17 @@ pub fn claim(ctx: &mut Ctx, kind: Kind, take_over: bool) -> Result<()> {
     outln!("role       {role} ({})", describe(&t));
     outln!("run        {run} ({})", how_words(how, previous.as_deref()));
     set_title(ctx, &t.title);
+    if let Some(wt) = t.feature.as_ref().and_then(|f| f.worktree.as_deref()) {
+        feature::reparent(ctx, &moved, wt);
+    }
+    if let Some(tasks) = &t.tasks {
+        for (task, dispatch, on) in feature::running_elsewhere(&ctx.conn, tasks, Some(&run))? {
+            outln!(
+                "T-{task}       worker {dispatch} runs on {on}, not on this chat's run; it is \
+                 still answered from the chat that holds {on}"
+            );
+        }
+    }
     let scan = cleanup::ScanCell::default();
     let mut restart = Vec::new();
     let mut waiting = Vec::new();
@@ -479,9 +597,32 @@ pub fn claim(ctx: &mut Ctx, kind: Kind, take_over: bool) -> Result<()> {
     print_open_work(ctx, &t)
 }
 
+/// A feature chat's first claim binds the design's tasks to its run, so a worker running on
+/// another run would mail a chat that no longer owns its task.
+fn refuse_first_claim_with_workers(conn: &Connection, t: &Target, plan: &Plan) -> Result<()> {
+    let Some(f) = &t.feature else {
+        return Ok(());
+    };
+    let tasks = feature::open_design_tasks(conn, f.design)?;
+    let allowed = match plan {
+        Plan::Held(r) | Plan::Adopt(r) | Plan::Use(r) => Some(r.as_str()),
+        Plan::Create => None,
+    };
+    let running = feature::running_elsewhere(conn, &tasks, allowed)?;
+    if let Some((task, dispatch, on)) = running.first() {
+        bail!(
+            "T-{task} has worker {dispatch} running on {on}; the claim binds the design's tasks \
+             to this chat's run, so that worker would mail a chat that no longer owns its task. \
+             Let it end, then claim again; nothing was changed"
+        );
+    }
+    Ok(())
+}
+
 fn describe(t: &Target) -> String {
     match (&t.project, t.kind) {
         (_, Kind::ChiefOfStaff) => "all projects".to_owned(),
+        (_, Kind::Feature) => format!("design T-{}", t.feature.as_ref().map_or(0, |f| f.design)),
         (Some(p), _) => format!("project {}", p.name),
         (None, _) => "one repo, in no project".to_owned(),
     }
@@ -508,9 +649,50 @@ fn store_claim(
     previous: Option<&str>,
     how: How,
 ) -> Result<Vec<i64>> {
-    let tx = ctx.conn.transaction()?;
+    let tx = ctx
+        .conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut moved = Vec::new();
-    if previous.is_some() || t.stored.is_none() {
+    if let (Some(f), Some(tasks)) = (&t.feature, &t.tasks) {
+        if previous.is_some() || t.stored.is_none() {
+            tx.execute(
+                "UPDATE feature_chat SET orca_run_id = ?2 WHERE id = ?1",
+                params![f.id, run],
+            )?;
+        }
+        for id in tasks {
+            let (bound, closed): (Option<String>, bool) = tx.query_row(
+                "SELECT orca_run_id,
+                        EXISTS(SELECT 1 FROM task_event e WHERE e.task_id = task.id
+                               AND e.kind IN ('done', 'canceled'))
+                 FROM task WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let follows = t.stored.is_none() || bound.is_none() || bound.as_deref() == previous;
+            if closed || !follows || bound.as_deref() == Some(run) {
+                continue;
+            }
+            tx.execute(
+                "UPDATE task SET orca_run_id = ?2 WHERE id = ?1",
+                params![id, run],
+            )?;
+            store::add_event(
+                &tx,
+                *id,
+                None,
+                "run_bound",
+                "coordinator",
+                Some(&format!(
+                    "{run} (feature chat claim: {}; was {})",
+                    how.as_str(),
+                    bound.as_deref().unwrap_or("the workspace run")
+                )),
+                None,
+            )?;
+            moved.push(*id);
+        }
+    } else if previous.is_some() || t.stored.is_none() {
         match t.kind {
             Kind::ChiefOfStaff => {
                 tx.execute(
@@ -519,6 +701,7 @@ fn store_claim(
                     params![run],
                 )?;
             }
+            Kind::Feature => {}
             Kind::Director => {
                 let scope = Scope::ids_json(&t.scope);
                 tx.execute(
@@ -565,15 +748,17 @@ fn store_claim(
         }
     }
     tx.execute(
-        "INSERT INTO role_claim(role, project_id, workspace_id, run, previous_run, how)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO role_claim(role, project_id, workspace_id, run, previous_run, how,
+                                feature_chat_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             t.kind.as_str(),
             t.project.as_ref().map(|p| p.id),
             t.home,
             run,
             previous,
-            how.as_str()
+            how.as_str(),
+            t.feature.as_ref().map(|f| f.id)
         ],
     )?;
     tx.commit()?;
@@ -621,6 +806,9 @@ fn restart_hint(conn: &Connection, id: i64) -> Result<String> {
 
 /// The open tasks, questions and interrupts of the role's workspaces.
 fn print_open_work(ctx: &Ctx, t: &Target) -> Result<()> {
+    if let Some(tasks) = &t.tasks {
+        return feature::print_open_work(ctx, tasks, false);
+    }
     needs::refresh_all(&ctx.conn)?;
     if t.kind == Kind::ChiefOfStaff {
         let items = needs::chief_open(&ctx.conn)?;

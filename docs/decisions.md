@@ -802,6 +802,8 @@ except to add a `Superseded by` line.
   Nothing detects a closed chat on its own.
 - **Superseded by:** D-46 in part: a workspace has one run for its project; a task bound to the project run falls back
   to the workspace run when its repo joins.
+- **Superseded by:** D-48 in part: `sr task bind --take` is refused on a task of a design whose feature chat is claimed,
+  because the run binding is the feature chat's.
 
 ## D-21: Reclaiming build output from kept and open worktrees
 
@@ -2482,6 +2484,7 @@ except to add a `Superseded by` line.
 - **Out of scope:** Handoffs, needs-you items, the overview, closed-chat notices, feature chats,
   the Chief of Staff skill, the Director wording, and any change to the status page.
 - **Superseded by:** D-47 in part: `sr role claim` also prints the handoffs not yet taken and the chief-decided items not yet acted on, and the Chief of Staff's claim prints its open items and returned handoffs.
+- **Superseded by:** D-48 in part: a feature chat is a third role; a claim for any role is refused to a chat that holds a feature chat's run, and a feature claim is refused to the Director's or Chief of Staff's run.
 
 ## D-47: Ideas go down once, questions are asked once, and one command shows where everything is
 
@@ -2556,3 +2559,57 @@ except to add a `Superseded by` line.
   or show a handoff, or file, show, answer or close an item.
 - **Out of scope:** Feature chats, the Chief of Staff skill, the Director wording, moving a
   question to another chat, timers, and any change to the status page or the watch notice.
+- **Superseded by:** D-48 in part: `needs::owner_title` names the feature chat for a task it owns, and `sr overview` lists the
+  feature chats of each group.
+
+## D-48: A feature chat runs its design's tasks
+
+- **Date:** 2026-12-23
+- **Decision:** Migration 0031 adds `feature_chat` and rebuilds `role_claim` to allow a third
+  role, `feature`, with a `feature_chat_id`. Supersedes D-20 in part (`sr task bind --take` is
+  refused on a feature task), D-46 in part (a third role; claims refuse a chat that holds a
+  feature run) and D-47 in part (owner names and the overview list the feature chats). Builds
+  items 9 and 10 of design T-317.
+  - **One feature chat per approved design.** `sr feature open T-n [--worktree] [--name <label>]`
+    is the Director's alone, and records that the Director opened it on the user's decision. With
+    `--worktree` it makes a detached worktree at `<repo>/.claude/worktrees/lead-t<n>` from the
+    fetched base, trusts it and names its sidebar entry `<Project> Lead: <label>`. A design has
+    one open feature chat (a unique index); it ends when no task of the design is open and the
+    whole-design check is met (`design_closed`), or when the Director runs `sr feature
+    take-back T-n` (`taken_back`).
+  - **The run is the owner.** A claim, `sr role claim feature [T-n] [--take-over]`, stores the chat's
+    Orca run on the feature chat. The open tasks of the design, and every task of it added later
+    (builds, debug, a revision doc, the design stack's task and the whole-design check), are bound
+    to that run with the existing per-task run binding, so each reader of `coalesce(task.orca_run_id,
+    workspace.orca_run_id)` sends workers, questions and wakes to the feature chat unchanged.
+    A first claim is refused while a worker of an open task of the design runs on another run; a
+    first claim also rebinds an open task that was bound to another chat's run; a later claim
+    moves the tasks and names workers still running elsewhere.
+  - **Owner guard.** The Director, and any chat that is not the feature chat, is refused every
+    command that changes a task, stack, plan, validation, decision list, needs item or watch of a
+    claimed feature, with a message that names the chat and `sr feature take-back T-n`. The
+    feature chat is refused tasks outside its design and may add only tasks of it. Reading
+    stays open. A worker's own commands, `sr answer` on a question asked on the Director's run,
+    bulk cleanup and a watch that fires are not guarded: a watch acts as the owner it was armed
+    for, so only the bound-run check applies to it, and a start watch of the Director's fires
+    from the feature chat's sync and starts the task.
+  - **Take-back** is refused while a worker runs on any task of the design, returns the tasks
+    to the Director's run, hands kept answers back, and re-parents task worktrees under the
+    workspace.
+  - **Worktrees.** A feature chat with its own worktree groups its task worktrees under it. If Orca
+    refuses the parent, the task worktree falls back to the workspace parent and a
+    `feature_parent_fallback` event is recorded. `sr init` is refused in a feature worktree.
+    `sr task cleanup --all` removes the worktree of an ended feature only when its chat is closed,
+    the tree is clean and its HEAD is the start commit or reachable from the base or a local
+    branch; it also removes the trust.
+- **Why:** The user asked for a chat of its own to run a design's tasks while the Director stays
+  free for the rest of the project.
+- **Trade-offs accepted:** `sr` cannot prove who calls it (D-14), so the guard stops mistakes
+  between chats, not a hostile process under the same account. The approved-design check is made
+  in code when the feature opens, not in the migration's trigger, which cannot read the design's
+  revisions. A running worker on a closed task does not block a first claim.
+- **Threat model:** Chat names, labels and Orca output are data: validated, escaped when printed
+  and passed to Orca and git as arguments. A worker cannot open, claim or take back a feature
+  chat.
+- **Out of scope:** Moving a task between feature chats, more than one feature chat per design,
+  and a feature chat for a design that is not approved.

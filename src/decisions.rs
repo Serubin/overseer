@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::app::{CrossWorkspace, Ctx, check_workspace, record_cross, require_task};
 use crate::config;
+use crate::feature::Owner;
 use crate::flow::TaskRow;
 use crate::{sha256, spec, store};
 
@@ -1394,12 +1395,13 @@ fn coordinator_only(ctx: &Ctx, t: &TaskRow, what: &str, confirm: Option<&str>) -
     }
     let action = format!("decisions {what}");
     let cross = check_workspace(
-        &ctx.conn,
+        ctx,
         t.id,
         &CrossWorkspace {
             action: &action,
             confirm,
             implicit: false,
+            owner: Owner::Guard,
         },
     )?;
     record_chat(&ctx.conn, t.id, &action);
