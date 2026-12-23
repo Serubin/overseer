@@ -38,7 +38,7 @@ fn describe(c: &Caller) -> String {
 /// Refuses `--local-bind` from a worker or outside Orca; otherwise whether the chat has a run.
 fn plan_for_caller(ctx: &Ctx) -> Result<Plan> {
     if let Some(why) = flow::worker_context(&ctx.conn)? {
-        bail!("--local-bind runs in a coordinator chat, not a worker ({why})");
+        bail!("--local-bind runs in a Director chat, not a worker ({why})");
     }
     match orca::current_run(&ctx.orca)? {
         Caller::Bound(r) => Ok(Plan::Reuse(r)),

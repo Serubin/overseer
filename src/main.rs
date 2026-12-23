@@ -37,9 +37,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Register the current Orca workspace as a coordinator workspace.
+    /// Register the current Orca workspace as a Director workspace.
     Init {
-        /// Orca worktree selector for the coordinator workspace (e.g. path:/repo). Default: path:<git toplevel>.
+        /// Orca worktree selector for the Director workspace (e.g. path:/repo). Default: path:<git toplevel>.
         #[arg(long)]
         workspace: Option<String>,
         /// Claude config to trust the repo and its task worktrees in; repeatable.
@@ -95,11 +95,11 @@ enum Cmd {
     /// and write sr's own records and local git only.
     #[command(subcommand)]
     Stack(StackCmd),
-    /// Plans of build and debug tasks: workers submit them, the coordinator records the
+    /// Plans of build and debug tasks: workers submit them, the Director records the
     /// user's decision.
     #[command(subcommand)]
     Plan(PlanCmd),
-    /// The user's decisions mined from the coordinator chat, which reviewers check the work
+    /// The user's decisions mined from the Director chat, which reviewers check the work
     /// against: see the log, mine it again, drop or add an entry.
     #[command(subcommand)]
     Decisions(DecisionsCmd),
@@ -277,7 +277,7 @@ struct WatchArgs {
 
 #[derive(Subcommand)]
 enum WatchCmd {
-    /// Coordinator: add a watch. Pairs: `--when pr-ready T-n --then merge|notify`, `--when done
+    /// Director: add a watch. Pairs: `--when pr-ready T-n --then merge|notify`, `--when done
     /// T-n --then start T-m|notify`, `--when merged T-n --then rebase T-m|notify`. An acting
     /// watch (merge, start, rebase) first prints the exact action and a pin digest and stores
     /// nothing; rerun with `--confirm <digest>` to approve exactly that. Refused from a worker.
@@ -322,13 +322,13 @@ enum WatchCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Coordinator: cancel a pending or needs_attention watch. Refused from a worker.
+    /// Director: cancel a pending or needs_attention watch. Refused from a worker.
     Cancel {
         watch: String,
         #[arg(long)]
         reason: Option<String>,
     },
-    /// Coordinator: return a needs_attention watch to pending after the user re-approves it.
+    /// Director: return a needs_attention watch to pending after the user re-approves it.
     /// Prints the current pin, its digest and its difference from the approved pin; an acting
     /// watch needs `--confirm <digest>`. Refused from a worker.
     ReArm {
@@ -448,7 +448,7 @@ enum ConfigCmd {
 
 #[derive(Subcommand)]
 enum StackCmd {
-    /// Coordinator: create the stack if the name is new (with its stack task), then add tasks in
+    /// Director: create the stack if the name is new (with its stack task), then add tasks in
     /// the order given, on top or at --at. Refused if a task would sit below a task it is built
     /// on, or from a worker.
     Add {
@@ -467,7 +467,7 @@ enum StackCmd {
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
-    /// Coordinator: move a member to another position. Refused if it would sit below a task it
+    /// Director: move a member to another position. Refused if it would sit below a task it
     /// is built on, or above one built on it.
     Move {
         name: String,
@@ -478,14 +478,14 @@ enum StackCmd {
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
-    /// Coordinator: take a member out of the stack. Refused while another member is built on it.
+    /// Director: take a member out of the stack. Refused while another member is built on it.
     Remove {
         name: String,
         task: String,
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
-    /// Coordinator: send a member at awaiting_assembly back to its builder with a note, through
+    /// Director: send a member at awaiting_assembly back to its builder with a note, through
     /// the builder fix round (review and validation run again). The note is untrusted data in
     /// the builder's spec. Refused from a worker, and for a task at any other stage.
     SendBack {
@@ -500,7 +500,7 @@ enum StackCmd {
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
-    /// Coordinator: build one squashed layer branch per member on the trunk, `sr/stack/s<id>-<name>/<k>-t-<n>`,
+    /// Director: build one squashed layer branch per member on the trunk, `sr/stack/s<id>-<name>/<k>-t-<n>`,
     /// and give the stack task a detached worktree at the top. Nothing is pushed. Refused from a
     /// worker, for an unready, dirty or running member, and after a push; a conflict or an empty
     /// layer stops it with a report that `sr stack send-back` can pass to the member's builder.
@@ -517,7 +517,7 @@ enum StackCmd {
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
-    /// Coordinator: push an assembled stack that passed the gate: every layer branch atomically
+    /// Director: push an assembled stack that passed the gate: every layer branch atomically
     /// (create-only on the first push), one PR per layer with the approved text, one `gh stack
     /// link` for two or more PRs, then a check through GitHub's API. A by-hand stack's PRs open
     /// ready and need `--sha` from `sr stack show <name> --push-plan`, which the user has seen.
@@ -537,7 +537,7 @@ enum StackCmd {
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
-    /// Coordinator: mark a design stack's draft PRs ready, once the whole-design check passed on
+    /// Director: mark a design stack's draft PRs ready, once the whole-design check passed on
     /// the assembly they hold. Without `--sha` it prints the check result and each PR as GitHub
     /// shows it (number, commit, title, body) with the plan's sha256; the user sees that. `--sha`
     /// runs it; a rerun with the same sha finishes a partial run. In a repo that refuses drafts it
@@ -558,7 +558,7 @@ enum StackCmd {
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
-    /// Coordinator: clean up a closed stack task: its worktree, local layer refs, and the layer
+    /// Director: clean up a closed stack task: its worktree, local layer refs, and the layer
     /// branches on origin whose PR merged and whose work landed (each only at the sha sr pushed,
     /// with no open PR based on it). Deletes on origin: only on the user's go-ahead. Refused
     /// from a worker and while the stack task is open.
@@ -639,7 +639,7 @@ enum PlanCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Coordinator: record that the user approved the latest revision and relay it. A builder
+    /// Director: record that the user approved the latest revision and relay it. A builder
     /// that wrote the plan builds it; after a planner, approve starts a fresh builder. Refused
     /// from a task worktree or with SR_TASK set.
     Approve {
@@ -666,7 +666,7 @@ enum PlanCmd {
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
     },
-    /// Coordinator: replace only the VALIDATION section of the approved plan, for the user to
+    /// Director: replace only the VALIDATION section of the approved plan, for the user to
     /// approve, when a step is already known to be wrong. The new revision must equal the
     /// approved one outside that section (sr checks it); approving it keeps the build and a
     /// passed review while HEAD is still the reviewed commit, and the next `sr task advance`
@@ -682,7 +682,7 @@ enum PlanCmd {
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
     },
-    /// Coordinator: record that the user wants changes to the latest revision, and relay them.
+    /// Director: record that the user wants changes to the latest revision, and relay them.
     RequestChanges {
         task: String,
         #[arg(long)]
@@ -710,7 +710,7 @@ enum DecisionsCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Coordinator: mine the task's chats now and show the result, so the log can be checked
+    /// Director: mine the task's chats now and show the result, so the log can be checked
     /// before a review. Reviews mine on their own. Refused from a worker.
     Mine {
         task: String,
@@ -720,7 +720,7 @@ enum DecisionsCmd {
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
     },
-    /// Coordinator: drop a mined entry that is wrong or does not bear on the task. A later
+    /// Director: drop a mined entry that is wrong or does not bear on the task. A later
     /// mining that quotes the same span stays dropped. Refused from a worker.
     Drop {
         task: String,
@@ -733,7 +733,7 @@ enum DecisionsCmd {
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
     },
-    /// Coordinator: bring back a dropped entry. Refused from a worker.
+    /// Director: bring back a dropped entry. Refused from a worker.
     Restore {
         task: String,
         key: String,
@@ -743,7 +743,7 @@ enum DecisionsCmd {
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
     },
-    /// Coordinator: add a decision the miner missed, in the user's own words. Refused from a
+    /// Director: add a decision the miner missed, in the user's own words. Refused from a
     /// worker.
     Add {
         task: String,
@@ -787,7 +787,7 @@ enum DesignCmd {
         #[arg(long, value_name = "T-n")]
         confirm_landed: Option<String>,
     },
-    /// Coordinator: start a fresh checker on a whole design, once every task that covers it has
+    /// Director: start a fresh checker on a whole design, once every task that covers it has
     /// landed or is in one assembled stack that passed its gate. Refused from a worker.
     Check {
         task: String,
@@ -882,7 +882,7 @@ enum DocCmd {
         #[arg(long)]
         to: Option<i64>,
     },
-    /// Coordinator: record that the user approved the latest revision. That closes the task: a
+    /// Director: record that the user approved the latest revision. That closes the task: a
     /// doc has no branch to push and no done-when rule. Refused from a task worktree or with
     /// SR_TASK set.
     Approve {
@@ -900,7 +900,7 @@ enum DocCmd {
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
     },
-    /// Coordinator: record that the user wants changes to the latest revision, and relay them.
+    /// Director: record that the user wants changes to the latest revision, and relay them.
     RequestChanges {
         task: String,
         #[arg(long)]
@@ -931,7 +931,7 @@ enum InterruptCmd {
         #[arg(long)]
         why: String,
     },
-    /// Coordinator: record the user's answer and relay it to the worker that raised it.
+    /// Director: record the user's answer and relay it to the worker that raised it.
     Answer {
         /// Interrupt id, I-n.
         interrupt: String,
@@ -1053,7 +1053,7 @@ enum ValidateCmd {
     },
     /// Builder or reviewer: flag a VALIDATION step you believe is itself wrong. It changes no
     /// stage; `sr task show` and `sr task list` show it, and `sr task advance` holds the gate
-    /// until the coordinator amends the step or overrides the flag. Do not edit the plan or
+    /// until the Director amends the step or overrides the flag. Do not edit the plan or
     /// work around the step.
     Suspect {
         /// Your dispatch id, from the Orca preamble.
@@ -1066,7 +1066,7 @@ enum ValidateCmd {
         #[arg(long)]
         evidence: String,
     },
-    /// Coordinator: record that the user accepts a validation's step_invalid results. Real
+    /// Director: record that the user accepts a validation's step_invalid results. Real
     /// failures in the same verdict then go to the builder (`sr task advance`); with none, the
     /// task is ready.
     Accept {
@@ -1086,7 +1086,7 @@ enum ValidateCmd {
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
     },
-    /// Coordinator: record that the user wants a new plan revision because a validation step is
+    /// Director: record that the user wants a new plan revision because a validation step is
     /// wrong. `sr task start` then starts the planner, which reads the evidence in
     /// `sr plan status`.
     Revise {

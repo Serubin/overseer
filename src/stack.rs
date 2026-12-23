@@ -561,7 +561,7 @@ pub(crate) fn locate(ctx: &Ctx, workspace: Option<&str>) -> Result<Where> {
 pub(crate) fn refuse_worker(ctx: &Ctx, what: &str) -> Result<()> {
     if let Some(why) = flow::worker_context(&ctx.conn)? {
         bail!(
-            "refusing `{what}`: {why}. Stack membership is the coordinator's; a worker never \
+            "refusing `{what}`: {why}. Stack membership is the Director's; a worker never \
              reorders or empties a stack"
         );
     }

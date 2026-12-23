@@ -3046,7 +3046,7 @@ pub(crate) fn record_ready_override(
 /// `sr design check`.
 pub fn design_check(ctx: &mut Ctx, task: &str, agent: &str, ov: &Overrides) -> Result<()> {
     if let Some(why) = flow::worker_context(&ctx.conn)? {
-        bail!("refusing `design check`: {why}. The coordinator starts a whole-design check");
+        bail!("refusing `design check`: {why}. The Director starts a whole-design check");
     }
     ov.validate()?;
     ctx.sync(None);

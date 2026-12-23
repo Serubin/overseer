@@ -710,7 +710,7 @@ pub(crate) fn refuse_worker(ctx: &Ctx, what: &str) -> Result<()> {
     if let Some(why) = flow::worker_context(&ctx.conn)? {
         anyhow::bail!(
             "refusing `{what}`: {why}. It can delete branches on origin, which only the \
-             coordinator does on the user's go-ahead"
+             Director does on the user's go-ahead"
         );
     }
     Ok(())

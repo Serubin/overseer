@@ -30,6 +30,9 @@ struct FeatureChat {
 #[derive(Serialize)]
 struct Group {
     name: String,
+    /// The workspace of a repo in no project: what `sr handoff add --workspace` takes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
     director: Chat,
     feature_chats: Vec<FeatureChat>,
     needs_you: Vec<String>,
@@ -65,6 +68,7 @@ impl Chats<'_> {
 
 struct Scope {
     name: String,
+    path: Option<String>,
     director_ws: i64,
     members: Vec<i64>,
 }
@@ -75,29 +79,37 @@ fn scopes(conn: &Connection) -> Result<Vec<Scope>> {
         if let Some(p) = crate::project::by_name(conn, &name)? {
             out.push(Scope {
                 name: format!("project {}", p.name),
+                path: None,
                 director_ws: p.director_workspace,
                 members: crate::project::members(conn, p.id)?,
             });
         }
     }
-    let mut lone: Vec<(String, i64)> = Vec::new();
-    for (id, path) in conn
+    let mut lone: Vec<(String, i64, String)> = Vec::new();
+    for (id, repo_path, ws_path) in conn
         .prepare(
-            "SELECT w.id, r.path FROM workspace w JOIN repo r ON r.id = w.repo_id
+            "SELECT w.id, r.path, w.path FROM workspace w JOIN repo r ON r.id = w.repo_id
              WHERE w.project_id IS NULL ORDER BY w.id",
         )?
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?
     {
-        let name = std::path::Path::new(&path)
+        let name = std::path::Path::new(&repo_path)
             .file_name()
-            .map_or(path.clone(), |n| n.to_string_lossy().into_owned());
-        lone.push((name, id));
+            .map_or(repo_path.clone(), |n| n.to_string_lossy().into_owned());
+        lone.push((name, id, ws_path));
     }
     lone.sort();
-    for (name, id) in lone {
+    for (name, id, path) in lone {
         out.push(Scope {
             name: format!("repo {name}"),
+            path: Some(path),
             director_ws: id,
             members: vec![id],
         });
@@ -182,6 +194,7 @@ fn build(ctx: &Ctx) -> Result<Report> {
         }
         let mut g = Group {
             name: sc.name.clone(),
+            path: sc.path.clone(),
             director,
             feature_chats,
             needs_you: Vec::new(),
@@ -362,7 +375,11 @@ fn print_text(r: &Report) {
     }
     for g in &r.groups {
         outln!("");
-        outln!("== {} (Director: {}) ==", g.name, g.director.state);
+        let path = g
+            .path
+            .as_ref()
+            .map_or(String::new(), |p| format!(" ({})", escape(p)));
+        outln!("== {}{path} (Director: {}) ==", g.name, g.director.state);
         let sections = [
             ("needs you", &g.needs_you),
             (

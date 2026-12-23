@@ -895,7 +895,7 @@ pub fn plan_amend_validation(
     ctx.ingest();
     if let Some(why) = worker_context(&ctx.conn)? {
         bail!(
-            "refusing `plan amend-validation`: {why}. Amending VALIDATION is the coordinator's, \
+            "refusing `plan amend-validation`: {why}. Amending VALIDATION is the Director's, \
              approved by the user; a worker never amends its own plan"
         );
     }
@@ -1390,7 +1390,7 @@ pub fn plan_decide(
     if let Some(why) = worker_context(&ctx.conn)? {
         bail!(
             "refusing `{action}`: {why}. Plan decisions are the user's, recorded by the \
-             coordinator from its own workspace; a worker never decides its own plan"
+             Director from its own workspace; a worker never decides its own plan"
         );
     }
     let id = store::parse_task_id(task)?;
@@ -1524,7 +1524,7 @@ pub fn plan_decide(
         crate::plan_review::record_skip(&tx, &t, &p, &review_facts)?;
     }
     let skipped = if approve && skip_review {
-        " (plan review skipped by the coordinator)"
+        " (plan review skipped by the Director)"
     } else {
         ""
     };
@@ -1915,7 +1915,7 @@ pub fn task_advance(ctx: &mut Ctx, task: &str, args: AdvanceArgs<'_>) -> Result<
     {
         bail!(
             "refusing `task advance {}`: {why}. Only the user allows more rounds, recorded by \
-             the coordinator; a worker never does",
+             the Director; a worker never does",
             if args.replan {
                 "--replan"
             } else {
@@ -4047,7 +4047,7 @@ pub fn validate_decide(ctx: &mut Ctx, d: ValidateDecide<'_>) -> Result<()> {
     if let Some(why) = worker_context(&ctx.conn)? {
         bail!(
             "refusing `{action}`: {why}. A step_invalid decision is the user's, recorded by the \
-             coordinator from its own workspace; a worker never decides on its own validation"
+             Director from its own workspace; a worker never decides on its own validation"
         );
     }
     let id = store::parse_task_id(d.task)?;

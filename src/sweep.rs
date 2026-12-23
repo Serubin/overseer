@@ -29,7 +29,7 @@ struct Tally {
 
 pub fn run(ctx: &mut Ctx, apply: bool, confirm: Option<&str>) -> Result<()> {
     if let Some(why) = worker::context_at(&ctx.conn, &app::cwd_top()?)? {
-        bail!("sr task sweep is a coordinator command, and this looks like a worker: {why}");
+        bail!("sr task sweep is a Director command, and this looks like a worker: {why}");
     }
     let scope = app::list_scope(&ctx.conn, confirm)?;
     ctx.auto_reclaim = false;

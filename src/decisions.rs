@@ -1090,7 +1090,7 @@ pub struct InForce {
 fn no_log_reason(m: &Mining) -> String {
     match m.status.as_str() {
         "disabled" => "decision mining is disabled (decisions.enabled is false)".to_owned(),
-        "no_chat" => "no coordinator chat is recorded for this task".to_owned(),
+        "no_chat" => "no Director chat is recorded for this task".to_owned(),
         "no_transcript" => "the recorded chat transcript(s) could not be found".to_owned(),
         "failed" => format!(
             "mining failed ({}) and there is no earlier result",
@@ -1389,7 +1389,7 @@ fn task_for(ctx: &mut Ctx, task: &str) -> Result<TaskRow> {
 fn coordinator_only(ctx: &Ctx, t: &TaskRow, what: &str, confirm: Option<&str>) -> Result<()> {
     if let Some(why) = crate::flow::worker_context(&ctx.conn)? {
         bail!(
-            "`sr decisions {what}` changes what reviewers are told; it runs in the coordinator \
+            "`sr decisions {what}` changes what reviewers are told; it runs in the Director \
              chat, not a worker ({why})"
         );
     }
