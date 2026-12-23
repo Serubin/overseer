@@ -895,6 +895,8 @@ pub struct TaskAdd<'a> {
     pub stack: Option<&'a str>,
     /// The design the task is judged against, or the request that stands in for one (D-34).
     pub design: crate::design::AddDesign<'a>,
+    /// The handoff (H-n) whose words the task carries (D-47).
+    pub handoff: Option<&'a str>,
 }
 
 pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
@@ -907,6 +909,7 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
         local_bind,
         stack,
         design,
+        handoff,
     } = a;
     ctx.sync(None);
     if title.trim().is_empty() {
@@ -927,8 +930,37 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
              creates one"
         );
     }
-    let plan = crate::design::plan_add(kind, &design, brief)?;
     let ws = resolve_workspace(&ctx.conn, workspace)?;
+    let from_handoff = match handoff {
+        Some(h) => {
+            if let Some(why) = crate::flow::worker_context(&ctx.conn)? {
+                bail!("refusing --handoff: {why}. A worker never takes a handoff");
+            }
+            if design.request.is_some() {
+                bail!(
+                    "--handoff supplies the request: the handoff's words, verbatim. Drop \
+                     --request and --request-file"
+                );
+            }
+            Some(crate::handoff::for_add(&ctx.conn, h, ws)?)
+        }
+        None => None,
+    };
+    let composed;
+    let with_words;
+    let (design, brief) = match &from_handoff {
+        // The words are the request (D-34); the flags still say the goal and the done items.
+        Some(h) if matches!(kind, "build" | "debug") && design.design.is_none() => {
+            with_words = design.with_request(&h.words);
+            (&with_words, brief)
+        }
+        Some(h) => {
+            composed = crate::handoff::brief_with_words(h, brief);
+            (&design, composed.as_str())
+        }
+        None => (&design, brief),
+    };
+    let plan = crate::design::plan_add(kind, design, brief)?;
     // A task linked to a design doc joins that design's stack, which the transaction picks.
     let joining = stack
         .filter(|_| plan.link.is_none())
@@ -985,6 +1017,9 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
         None,
     )?;
     crate::design::write_add(&tx, id, &plan, &resolved)?;
+    if let Some(h) = &from_handoff {
+        crate::handoff::link(&tx, h, id)?;
+    }
     let bound = bind_resolved
         .map(|res| bind::apply_bind(&tx, id, res, false))
         .transpose()?;
@@ -3191,7 +3226,13 @@ pub(crate) fn write_spec(data_dir: &Path, task_ref: &str, spec: &str) -> Result<
 
 // ---- answer / note ------------------------------------------------------------------------
 
-pub fn answer(ctx: &mut Ctx, question: &str, text: &str, confirm: Option<&str>) -> Result<()> {
+pub fn answer(
+    ctx: &mut Ctx,
+    question: &str,
+    text: Option<&str>,
+    needs: Option<&str>,
+    confirm: Option<&str>,
+) -> Result<()> {
     ctx.sync(None);
     let qid = store::parse_question_id(question)?;
     type QuestionRef = (i64, String, Option<String>, Option<String>, Option<i64>);
@@ -3217,6 +3258,22 @@ pub fn answer(ctx: &mut Ctx, question: &str, text: &str, confirm: Option<&str>) 
     let Some((task_id, msg_id, existing, ws_run, attempt)) = row else {
         bail!("no such question Q-{qid}")
     };
+    let recorded;
+    let text = match (needs, text) {
+        (Some(n), None) => {
+            recorded = crate::needs::recorded_answer(
+                &ctx.conn,
+                n,
+                crate::needs::Kind::Question,
+                qid,
+                task_id,
+            )?;
+            recorded.as_str()
+        }
+        (Some(_), Some(_)) => bail!("pass the answer text or --needs N-n, not both"),
+        (None, Some(t)) => t,
+        (None, None) => bail!("give the user's answer, or --needs N-n to use the one recorded"),
+    };
     let action = format!("answer Q-{qid}");
     let cross = check_workspace(
         &ctx.conn,
@@ -3226,6 +3283,14 @@ pub fn answer(ctx: &mut Ctx, question: &str, text: &str, confirm: Option<&str>) 
             confirm,
             implicit: false,
         },
+    )?;
+    crate::needs::guard_answer(
+        &ctx.conn,
+        task_id,
+        crate::needs::Kind::Question,
+        qid,
+        &format!("Q-{qid}"),
+        text,
     )?;
     if let Some(a) = existing {
         bail!("Q-{qid} is already answered: {a}");
@@ -3254,6 +3319,19 @@ pub fn answer(ctx: &mut Ctx, question: &str, text: &str, confirm: Option<&str>) 
     crate::decisions::record_chat(&ctx.conn, task_id, "answer");
     ctx.orca.run(&cmd)?;
     store::record_answer(&ctx.conn, qid, text, "coordinator")?;
+    let tx = ctx
+        .conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    crate::needs::settle_answer(
+        &tx,
+        task_id,
+        crate::needs::Kind::Question,
+        qid,
+        &format!("Q-{qid}"),
+        text,
+    )
+    .context("the reply already went to the worker")?;
+    tx.commit()?;
     crate::relay::answered_by_hand(&ctx.conn, task_id, qid)?;
     outln!("Q-{qid} answered");
     Ok(())

@@ -1440,6 +1440,13 @@ pub fn plan_decide(
         );
     }
     let note = note.map(str::trim).filter(|n| !n.is_empty());
+    let item_kind = if t.kind == "stack" {
+        crate::needs::Kind::Gate
+    } else {
+        crate::needs::Kind::Plan
+    };
+    let item_pin = format!("r{rev} {}", &p.sha256[..SHA_PREFIX_MIN]);
+    crate::needs::guard(&ctx.conn, id, item_kind, 0, &item_pin, approve)?;
     if !approve && note.is_none() {
         bail!("say which changes the user wants");
     }
@@ -1526,6 +1533,15 @@ pub fn plan_decide(
         "INSERT INTO plan_decision(plan_id, decision, note, actor, event_id)
          VALUES (?1, ?2, ?3, 'coordinator', ?4)",
         params![p.id, decision, note, ev],
+    )?;
+    crate::needs::settle(
+        &tx,
+        id,
+        item_kind,
+        0,
+        &item_pin,
+        if approve { "approve" } else { "changes" },
+        None,
     )?;
     let open: Vec<i64> = tx
         .prepare(

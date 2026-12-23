@@ -230,10 +230,10 @@ pub fn apply(
 
 /// Returns false when the message's dispatch is not (yet) one of ours, so it is retried later.
 fn apply_message(conn: &Connection, m: &Msg) -> Result<bool> {
-    // A watch's status message to the coordinator touches no task and is never retried.
+    // A watch's status message or a wake (D-47) touches no task and is never retried.
     if m.payload
         .as_ref()
-        .is_some_and(|p| p.get("sr_watch").is_some())
+        .is_some_and(|p| p.get("sr_watch").is_some() || p.get("sr_wake").is_some())
     {
         return Ok(true);
     }

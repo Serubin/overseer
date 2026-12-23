@@ -13,7 +13,7 @@ use crate::orca::{self, Caller};
 use crate::pipeline::Stage;
 use crate::project::{self, Project, Scope};
 use crate::status::{self, Status};
-use crate::{flow, interrupt, store, view};
+use crate::{flow, handoff, interrupt, needs, store, view, wake};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -210,6 +210,41 @@ fn target(ctx: &Ctx, kind: Kind) -> Result<Target> {
         stored,
         title,
     })
+}
+
+/// The chat title of the Director of workspace `ws`: its project's, else its repo's.
+pub(crate) fn director_title(conn: &Connection, ws: i64) -> Result<String> {
+    if let Some(p) = project::of_workspace(conn, ws)? {
+        return Ok(format!("{} Director", p.name));
+    }
+    let repo: String = conn.query_row(
+        "SELECT r.path FROM workspace w JOIN repo r ON r.id = w.repo_id WHERE w.id = ?1",
+        params![ws],
+        |r| r.get(0),
+    )?;
+    let name = Path::new(&repo)
+        .file_name()
+        .map_or_else(|| repo.clone(), |n| n.to_string_lossy().into_owned());
+    Ok(format!("{name} Director"))
+}
+
+/// The run sr stores for the Chief of Staff.
+pub(crate) fn chief_run(conn: &Connection) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT orca_run_id FROM chief_of_staff WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Whether the calling chat holds `run`.
+pub(crate) fn caller_holds(ctx: &Ctx, run: Option<&str>) -> Result<bool> {
+    let Some(run) = run else {
+        return Ok(false);
+    };
+    Ok(matches!(orca::current_run(&ctx.orca)?, Caller::Bound(r) if r == run))
 }
 
 /// Reads the stored run from Orca; only `run_not_found` means Orca forgot it.
@@ -586,8 +621,27 @@ fn restart_hint(conn: &Connection, id: i64) -> Result<String> {
 
 /// The open tasks, questions and interrupts of the role's workspaces.
 fn print_open_work(ctx: &Ctx, t: &Target) -> Result<()> {
+    needs::refresh_all(&ctx.conn)?;
     if t.kind == Kind::ChiefOfStaff {
-        outln!("open work  none tracked for the Chief of Staff yet");
+        let items = needs::chief_open(&ctx.conn)?;
+        let returned = handoff::returned_unseen(&ctx.conn)?;
+        if items.is_empty() && returned.is_empty() {
+            outln!("open work  nothing waits on the Chief of Staff");
+        }
+        for it in &items {
+            outln!(
+                "  item     {} (`sr needs show {}`)",
+                needs::line(&ctx.conn, it)?,
+                it.name()
+            );
+        }
+        for h in &returned {
+            outln!(
+                "  returned {} (`sr handoff show {}`)",
+                handoff::line(&ctx.conn, h)?,
+                h.name()
+            );
+        }
         return Ok(());
     }
     let scope = Scope::from_ids(t.scope.clone());
@@ -616,6 +670,21 @@ fn print_open_work(ctx: &Ctx, t: &Target) -> Result<()> {
     }
     for q in view::questions(&ctx.conn, None, Some(&scope), true, None)? {
         outln!("  {} {} ({}) {}", q.id, q.task, q.kind, q.text);
+    }
+    for h in handoff::untaken_in(&ctx.conn, &t.scope)? {
+        outln!(
+            "  handoff  {} (`sr handoff show {}`)",
+            handoff::line(&ctx.conn, &h)?,
+            h.name()
+        );
+        wake::mark_claimed(&ctx.conn, "handoff", &h.name())?;
+    }
+    for it in needs::claim_for_scope(&ctx.conn, &t.scope)? {
+        outln!(
+            "  answer   {} (`sr needs show {}`)",
+            needs::line(&ctx.conn, &it)?,
+            it.name()
+        );
     }
     Ok(())
 }

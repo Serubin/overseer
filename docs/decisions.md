@@ -1127,6 +1127,7 @@ except to add a `Superseded by` line.
   sandboxing a reviewer from transcripts; chats `sr` never saw a command from; redacting
   secrets inside a decision.
 - **Superseded by:** D-35 in part: a plan review of an `auto` task is given the decision log too.
+- **Superseded by:** D-47 in part: an `AskUserQuestion` answer in the Chief of Staff's own transcript also authorises a needs-you decision when it names the item and its pin, and was given after `sr` showed the item there.
 
 ## D-25: Cleanup removes ignored directories that already have a durable copy
 
@@ -2114,6 +2115,7 @@ except to add a `Superseded by` line.
   check report; worker templates and the web UI.
 - **Superseded by:** D-39 in part: a contradicted decision is asked about once, and `awaiting_replan` asks nothing.
 - **Superseded by:** D-42 in part: a design stack's task is sent back mid-merge without asking.
+- **Superseded by:** D-47 in part: the Director files each stop that waits for the user as a needs-you item, and the Chief of Staff may ask it when the user is not in the owning chat.
 
 ## D-39: The known leftovers of the design-approval stack are fixed
 
@@ -2479,3 +2481,78 @@ except to add a `Superseded by` line.
   detection. A hostile process under the same account is out of scope (D-14).
 - **Out of scope:** Handoffs, needs-you items, the overview, closed-chat notices, feature chats,
   the Chief of Staff skill, the Director wording, and any change to the status page.
+- **Superseded by:** D-47 in part: `sr role claim` also prints the handoffs not yet taken and the chief-decided items not yet acted on, and the Chief of Staff's claim prints its open items and returned handoffs.
+
+## D-47: Ideas go down once, questions are asked once, and one command shows where everything is
+
+- **Date:** 2026-12-22
+- **Decision:** Migration 0030 adds `handoff`, `handoff_task`, `needs_you`, `needs_you_show`,
+  `needs_you_answer` and `wake_attempt`. Supersedes D-24 in part (a transcript answer also
+  authorises a needs-you decision), D-38 in part (the Director files each stop as an item) and
+  D-46 in part (claims print handoffs and items). Builds items 1 to 4, 7 and 8 of design T-317.
+  - **A handoff** is the user's exact words (64 KiB, no NUL, stored byte for byte and printed
+    escaped) with the Chief of Staff's notes kept apart (16 KiB). `sr handoff add --project
+    <name> | --workspace <path>` is the Chief of Staff chat's alone (`run-current` is the stored
+    Chief of Staff run); a repo in no project takes one for its own Director. The words never
+    travel in mail. `sr task add --handoff H-n` (from the target's Director scope, never a
+    worker) makes the words the request of a build or debug task (`--request` beside it is
+    refused), or puts them first in a doc or misc task's brief, before the Director's notes. Its
+    state is derived (`open`, `returned`, `in_progress`, `finished`, `canceled`) from the linked
+    tasks, and for a design doc from the build and debug tasks of its design and newer
+    revisions; nothing is mailed when it changes. `sr handoff return` gives it back with a
+    reason, once, and only while no task is linked.
+  - **A needs-you item** is one stop that waits for the user: `plan`, `doc`, `gate`,
+    `interrupt`, `question`, `stack_ready` or `other`. The owning chat files it (`sr needs file`),
+    sr derives the pin from the task's state (`r3 <sha12>`, `I-n`, `Q-n`, `<stack> <sha12>`,
+    `<stage> <sha12 of the text>`) and refuses a stop the task is not at. One open item exists
+    per stop; filing the same pin returns it, a new pin voids the old one. The asker is fixed
+    at filing: the owner when the filer says the user is talking to it, else the Chief of Staff
+    when its run's holder is connected, else the owner. Only a chief item wakes anyone.
+  - **An answer to the Chief of Staff** counts only when `sr needs answer` finds it in that
+    chat's own transcript: a dialog answer (`Kind::Answer`, never typed text) given after the
+    chat's first `sr needs show` of the item, to a question starting with the exact prefix
+    `N-n T-m <kind> <pin>:`, not used before (`needs_you_answer`, unique per session and entry).
+    Approval kinds decide only on an exact choice (`Approve <pin>` or `Mark ready <pin>`, which
+    approves; `Request changes`, which decides `changes`; `Not yet` for a stack, which holds the
+    item). Any other text, such as an Other answer, decides nothing and is not used up. A held
+    item stays open and counts as filed, accepts a later chief decision, and ends when the owner
+    runs `sr stack ready` for that pin or the stack changes. Free kinds take any answer.
+  - **A changed pin voids** the item before or after an answer, checked by every `needs` command
+    and the claim, and opens a new one while the task still waits; the new item takes its asker from the three
+    rules again, with the original `--user-here`. The first decision closes
+    the item wherever it was given; a second is refused with what was decided. The owner acts
+    with today's commands, which close the item as decided via the owner or mark a chief
+    decision acted, and refuse one that contradicts a final chief decision, and
+    `interrupt answer` and `answer` refuse text that differs from the answer the user gave the
+    Chief of Staff for the same pin. Both take `--needs N-n`.
+  - **A wake** is one of four mails: a new handoff and an item for the Chief of Staff to ask
+    (`--type handoff` and `question`), a returned handoff, and an answer for the owner. Each is
+    one `(kind, ref)` in the append-only `wake_attempt` table; an answer's ref carries the
+    decision's number, so a held item's later decision wakes the owner again. Before a send,
+    `holder` reads the run: a closed chat or a run Orca forgot is not mailed, the wake is
+    `kept_closed`, the sender is told at once, and the next `sr role claim` for that role prints
+    the record and marks the wake `claimed`. An attempt is one `sending` row with a wall-clock
+    deadline, taken under a record lock on `<db>.wake.lock` that the kernel drops when the
+    process dies; a `sending` row is retried only when its deadline passed by 5 seconds and the
+    lock is free, so a clock jump cannot make two commands send. All Orca calls of an attempt
+    share one `SR_WATCH_CALL_MS` deadline. `show`, `needs show` and `overview` from the sending
+    chat try its failed wakes again. A crash after Orca accepted a mail and before `sent` was
+    written can send it twice; the mail only points at `sr handoff show` or `sr needs show`,
+    which print the record's current state, so the second wake shows nothing to do. Wake mail
+    carries `{"sr_wake": ...}`, which ingest marks applied.
+  - **`sr overview [--json]`** lists, per project and then per ungrouped repo: what needs the
+    user (open items with the asking chat and whether it is closed, decided items not acted on,
+    undelivered wakes), stops no chat has filed (including a pushed design stack not marked
+    ready and an unmet whole-design check), handoffs, work in progress and stale items, then the
+    chats. It reads each run's holder once; Orca down shows `unknown` and exits 0.
+- **Why:** The user asked to hand an idea down once, to be asked each question once, and to see
+  every project in one place, without giving the Chief of Staff the power to decide for them.
+- **Trade-offs accepted:** `sr` cannot prove who calls it (D-14): the checks stop mistakes and
+  injected text, not a hostile process under the same account. A chat that wrongly says the
+  user is talking to it leaves the question in that chat, where the overview shows it. A closed
+  chat is noticed only when something is sent to it or someone looks.
+- **Threat model:** Handoff words, item questions, transcripts and Orca output are data: escaped
+  when printed, passed to Orca as arguments, never through a shell. Workers cannot add, return
+  or show a handoff, or file, show, answer or close an item.
+- **Out of scope:** Feature chats, the Chief of Staff skill, the Director wording, moving a
+  question to another chat, timers, and any change to the status page or the watch notice.

@@ -947,6 +947,15 @@ pub fn decide(ctx: &mut Ctx, a: Decide<'_>) -> Result<()> {
         );
     }
     let note = a.note.map(str::trim).filter(|n| !n.is_empty());
+    let item_pin = format!("r{rev} {}", &d.sha256[..SHA_PREFIX_MIN]);
+    crate::needs::guard(
+        &ctx.conn,
+        id,
+        crate::needs::Kind::Doc,
+        0,
+        &item_pin,
+        a.approve,
+    )?;
     if !a.approve && note.is_none() {
         bail!("say which changes the user wants");
     }
@@ -988,6 +997,15 @@ pub fn decide(ctx: &mut Ctx, a: Decide<'_>) -> Result<()> {
         "INSERT INTO doc_decision(doc_id, decision, note, actor, event_id)
          VALUES (?1, ?2, ?3, 'coordinator', ?4)",
         params![d.id, decision, note, ev],
+    )?;
+    crate::needs::settle(
+        &tx,
+        id,
+        crate::needs::Kind::Doc,
+        0,
+        &item_pin,
+        if a.approve { "approve" } else { "changes" },
+        None,
     )?;
     close_approval_waits(&tx, id, &format!("r{rev} {decision}"), "coordinator")?;
     if a.approve {

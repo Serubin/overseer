@@ -1,6 +1,8 @@
 //! Binding tasks to the calling chat's Orca run (D-20): `--local-bind`, `task bind`/`unbind`,
 //! and the guard that keeps a task's dispatches in the chat bound to its run.
 
+use std::time::Instant;
+
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -405,18 +407,24 @@ impl Chat {
 /// The chat that coordinates `run`, from `run-show` and `terminal show`. Any Orca failure,
 /// including a run Orca has forgotten (`run_not_found`), is an error for the caller to word.
 pub(crate) fn holder(ctx: &Ctx, run: &str) -> Result<Chat> {
-    let show = ctx
-        .orca
-        .json(["orchestration", "run-show", "--id", run, "--json", "--full"])?;
+    holder_by(ctx, run, None)
+}
+
+/// `holder`, with both Orca reads killed at `deadline` when one is given.
+pub(crate) fn holder_by(ctx: &Ctx, run: &str, deadline: Option<Instant>) -> Result<Chat> {
+    let show = ctx.orca.json_by(
+        ["orchestration", "run-show", "--id", run, "--json", "--full"],
+        deadline,
+    )?;
     let handle = match orca::find_key(&show, "coordinator_handle") {
         Some(Value::String(h)) => h,
         Some(Value::Null) => return Ok(Chat::Closed),
         _ => return Ok(Chat::Unknown),
     };
-    match ctx
-        .orca
-        .json(["terminal", "show", "--terminal", handle, "--json"])
-    {
+    match ctx.orca.json_by(
+        ["terminal", "show", "--terminal", handle, "--json"],
+        deadline,
+    ) {
         Ok(term) => Ok(
             match orca::find_key(&term, "connected").and_then(Value::as_bool) {
                 Some(true) => Chat::Connected,

@@ -644,6 +644,19 @@ pub struct AddDesign<'a> {
 }
 
 impl AddDesign<'_> {
+    /// The same flags with `text` as the user's request.
+    pub fn with_request<'b>(&'b self, text: &'b str) -> AddDesign<'b> {
+        AddDesign {
+            design_doc: self.design_doc,
+            revises: self.revises,
+            design: self.design,
+            covers: self.covers,
+            request: Some(text),
+            goal: self.goal,
+            done: self.done,
+        }
+    }
+
     pub fn is_set(&self) -> bool {
         self.design_doc
             || self.revises.is_some()

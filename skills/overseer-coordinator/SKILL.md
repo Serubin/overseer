@@ -836,6 +836,20 @@ On `worker_done`, read `sr task show T-n` and check the result against the worke
 advancing. Escalations appear as questions; answering one clears `needs_attention`. A question
 from a task outside your workspace's project needs `--confirm-workspace`.
 
+## Handoffs and needs-you items
+
+A handoff is the user's idea, given to you once by the Chief of Staff. `sr role claim` and a wake
+mail only point at it: run `sr handoff show H-n` and use the words exactly. Start the work with
+`sr task add ... --handoff H-n` (the words become the request, or come first in the brief). If it
+does not belong to your project, `sr handoff return H-n --reason-file why.txt` before any task.
+
+Every stop that waits for the user is one item. File it with `sr needs file T-n --kind <kind>
+--user-here yes|no` (`yes` only when the user's message started this turn), then follow what it
+prints: ask here, or leave it to the Chief of Staff. When woken for an answer, `sr needs show N-n`
+gives the decision and the command to run (`plan approve`, `doc approve`, `stack ready`,
+`interrupt answer I-n --needs N-n`, `answer Q-n --needs N-n`, `needs close N-n`). Do not ask again.
+A held item (`Not yet`) stays open. `sr overview` shows every project and what needs the user.
+
 ## Notes
 
 `sr note T-3 "$(cat note.txt)"` appends a coordinator note. Workers run `sr note "text"` from their
