@@ -39,13 +39,29 @@ impl Limits {
     }
 }
 
-/// Checks the workspace's candidate tasks and closes those that meet the rule; returns the ids
-/// it closed. Never fails: errors are printed as warnings, and each probe's result is recorded
+/// What one command has left to spend across every workspace it checks.
+struct Spend {
+    /// Probes still allowed.
+    left: usize,
+    /// Set when the first workspace starts probing.
+    deadline: Option<Instant>,
+}
+
+/// Checks the candidate tasks of each workspace in `scope` and closes those that meet the rule;
+/// returns the ids it closed. The probe count and time budget are the command's, not each
+/// workspace's. Never fails: errors are printed as warnings, and each probe's result is recorded
 /// on its task.
-pub fn run(conn: &mut Connection, orca: &Orca, ws_id: i64, exclude: Option<i64>) -> Vec<i64> {
+pub fn run(conn: &mut Connection, orca: &Orca, scope: &[i64], exclude: Option<i64>) -> Vec<i64> {
+    let limits = Limits::from_env();
+    let mut spend = Spend {
+        left: limits.max,
+        deadline: None,
+    };
     let mut closed = Vec::new();
-    if let Err(e) = try_run(conn, orca, ws_id, exclude, &Limits::from_env(), &mut closed) {
-        errln!("sr: warning: automatic done detection failed: {e:#}");
+    for &ws_id in scope {
+        if let Err(e) = try_run(conn, orca, ws_id, exclude, &limits, &mut spend, &mut closed) {
+            errln!("sr: warning: automatic done detection failed: {e:#}");
+        }
     }
     closed
 }
@@ -71,9 +87,10 @@ fn try_run(
     ws_id: i64,
     exclude: Option<i64>,
     limits: &Limits,
+    spend: &mut Spend,
     closed: &mut Vec<i64>,
 ) -> Result<()> {
-    if limits.max == 0 {
+    if spend.left == 0 {
         return Ok(());
     }
     let repo = conn.query_row(
@@ -98,8 +115,11 @@ fn try_run(
         return Ok(());
     };
     let dw = DoneWhen::parse(dw)?;
-    let candidates = candidates(conn, &repo, ws_id, exclude, limits)?;
-    let deadline = Instant::now() + limits.budget;
+    let candidates = candidates(conn, &repo, ws_id, exclude, limits, spend.left)?;
+    spend.left -= candidates.len();
+    let deadline = *spend
+        .deadline
+        .get_or_insert_with(|| Instant::now() + limits.budget);
     for c in candidates {
         if Instant::now() >= deadline {
             break;
@@ -205,10 +225,11 @@ fn candidates(
     ws_id: i64,
     exclude: Option<i64>,
     limits: &Limits,
+    max: usize,
 ) -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
     for (id, branch, start_sha, base, age, outcome, detail) in open_rows(conn, ws_id)? {
-        if out.len() >= limits.max {
+        if out.len() >= max {
             break;
         }
         if Some(id) == exclude {

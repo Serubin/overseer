@@ -139,6 +139,8 @@ rerun with `--workspace path:/abs/path`. Other options:
 | `--base <branch>` | origin's `HEAD`, else `main` or `master` |
 | `--objective <text>` | `Overseer coordinator for <workspace path>` |
 | `--done-when pushed\|pr\|merged` | required while the repo has none; a rerun without it keeps the stored rule |
+| `--new-project <name>` | none; makes this workspace the Director's home of a new [project](#projects-and-roles) |
+| `--project <name>` | none; joins this repo to an existing project, from its Director's chat |
 
 `--done-when` says when a task's work is done, which decides what cleanup may remove and
 when sr closes a task on its own (D-13):
@@ -221,8 +223,8 @@ Orca error fails at once. Options:
   the repo has an origin. For work built on a branch that is not pushed.
 - `--after T-n`: start from the branch of task T-n, as it is, with no fetch. T-n must have
   started and not be canceled (a done one is fine), and its branch must still exist. A task in
-  another workspace of the repo needs `--confirm-workspace` naming that workspace; one in
-  another repo is refused. `--base`, `--base-local` and `--after` exclude each other, and
+  another workspace of the repo needs `--confirm-workspace` naming that workspace, unless both
+  are in one [project](#projects-and-roles); one in another repo is refused. `--base`, `--base-local` and `--after` exclude each other, and
   `--base-local` and `--after` are refused on a task that already has a worktree: the base is
   fixed when the worktree is created. `sr task show` prints it (`base`, `base_kind`,
   `base_task` in `--json`).
@@ -1916,13 +1918,61 @@ out in a worktree with changes is left alone and the reason is recorded (`sr rep
 no worktree has checked out moves with a compare-and-swap `git update-ref`; a clean checked-out
 one with `git merge --ff-only`. Useful for small repos; leave it off for large ones.
 
+### Projects and roles
+
+A project is a named group of repos with one Director: the chat that coordinates them all on one
+Orca run (D-46). Create it from the Director's workspace and join the other repos from the
+Director's chat:
+
+```sh
+sr init --new-project Mira --done-when pr          # in the Director's repo
+sr init --project Mira --workspace path:/abs/other-repo --done-when pr
+```
+
+`--project` only joins: an unknown name is refused with the existing names, so a typo creates
+nothing. The join must come from the project's Director chat (its run is the project's), makes
+the repo's tasks run on the project's run, and is refused while sr shows a worker running on
+the repo's old run or Orca's worker list cannot be read. Tasks bound to the project run fall back
+to the repo's run (now the same); tasks bound to another chat's run keep their binding. Leaving
+or renaming a project is not built. A repo in no project works as it always did.
+
+Inside a project, the Director adds, starts, advances, answers and cleans up tasks of every repo
+with no `--confirm-workspace`. `sr task list`, `sr questions`, `sr stack list`, `sr design list`,
+`sr doc list` and `sr watch list` show every repo of the project (an explicit `--workspace`
+shows exactly that one; `--all` shows everything); `sr task cleanup --all`, `sr task sweep` and
+`sr gc` cover the project, and automatic done detection runs over it with one `SR_DETECT_MAX`
+and one `SR_DETECT_BUDGET_MS` for the whole command.
+
+```sh
+sr role claim director            # this workspace's project, or its repo when it has none
+sr role claim chief-of-staff
+sr role claim director --take-over   # only when the user asked for it
+```
+
+`sr role claim` makes this chat the role: the chat holds the Orca run sr stores for it. The run is
+the chat's own, else the stored run (`run-use`), else a new one. Run it when the chat starts and
+after `/clear`. It prints the open tasks, questions and interrupts and renames the chat's
+terminal (`<Project> Director`, `<repo> Director`, `Chief of Staff`; a failed rename only warns).
+
+- A closed holder (no coordinator handle, or its terminal disconnected or stale) needs no flag.
+  A connected holder, or one Orca does not describe, refuses the claim unless `--take-over` is
+  given. sr cannot check that the user asked: pass it only on their words.
+- Refused from a worker, outside an Orca chat, from a chat that holds another role's run, and
+  when the stored run still has running workers and the chat holds a different run.
+- Orca is read first and written second: if it cannot be reached, nothing changes.
+- A stored run Orca has forgotten is replaced, and the role's open tasks follow it (a
+  `run_bound` event each). A worker sr still shows running on the forgotten run is settled only
+  when its terminal is ended or stale and no process of it is found; the claim then prints
+  `sr task start T-n` or `sr task advance T-n`. Otherwise it stays running: end the worker, then
+  rerun the claim, which retries.
+
 ### Tasks in other workspaces
 
 Task and question ids are global: every workspace shares one `T-n` and `Q-n` sequence. So a
 mistyped id cannot reach into another repo, `sr task start|done|cancel|cleanup`, `sr answer`
-and `sr note` refuse a task (or a question's task) whose workspace is not the current one (D-11).
-The current workspace is `SR_WORKSPACE` if set, else the workspace or task worktree enclosing
-the current directory.
+and `sr note` refuse a task (or a question's task) whose workspace is not the current one or
+in its [project](#projects-and-roles) (D-11, D-46). The current workspace is `SR_WORKSPACE` if
+set, else the workspace or task worktree enclosing the current directory.
 
 - If the id was a typo, fix it.
 - If you mean that task, rerun with `--confirm-workspace <path|orca-id>` naming the task's
@@ -1930,8 +1980,8 @@ the current directory.
   task as a `cross_workspace` event naming the workspace you acted from.
 - Outside every registered workspace, a typed id always needs the flag. A worker's own task,
   from `SR_TASK` or its worktree, needs nothing.
-- `sr questions` lists only the current workspace's questions; `--all-workspaces` shows the
-  rest, each labelled with its workspace.
+- `sr questions` lists only the current workspace's (or project's) questions;
+  `--all-workspaces` shows the rest, each labelled with its workspace.
 - `sr task show` works for any task. For a task elsewhere it starts with `!!` lines naming its
   workspace and the flag to use; `--json` carries `workspace`, `current_workspace` and
   `other_workspace`.

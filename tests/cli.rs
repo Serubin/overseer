@@ -46,7 +46,18 @@ case "$1 $2" in
     if [ "$cur" = outside ]; then echo '{"ok":false,"error":{"code":"no_active_sender_terminal","message":"Could not determine the calling terminal"}}'; exit 1; fi
     if [ "$cur" = null ]; then echo '{"ok":true,"result":{"runId":null}}'; else printf '{"ok":true,"result":{"runId":"%s"}}\n' "$cur"; fi ;;
   "orchestration run-show")
-    printf '{"ok":true,"result":{"run":{"id":"%s","coordinator_handle":"term_chat"}}}\n' "$4" ;;
+    if [ -f "$FAKE_DIR/run_show_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
+    if [ -f "$FAKE_DIR/run_gone_$4" ]; then echo '{"ok":false,"error":{"code":"run_not_found","message":"Run was not found."}}'; exit 1; fi
+    handle='"term_chat"'
+    if [ -f "$FAKE_DIR/run_handle_$4" ]; then handle=$(cat "$FAKE_DIR/run_handle_$4"); fi
+    printf '{"ok":true,"result":{"run":{"id":"%s","coordinator_handle":%s}}}\n' "$4" "$handle" ;;
+  "orchestration run-use")
+    if [ -f "$FAKE_DIR/run_use_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
+    echo "$4" > "$FAKE_DIR/run_current"
+    printf '{"ok":true,"result":{"runId":"%s"}}\n' "$4" ;;
+  "terminal rename")
+    if [ -f "$FAKE_DIR/rename_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
+    echo '{"ok":true,"result":{}}' ;;
   "orchestration inbox")
     if [ -f "$FAKE_DIR/inbox.json" ]; then cat "$FAKE_DIR/inbox.json"; else echo '{"ok":true,"result":{"messages":[]}}'; fi ;;
   "orchestration worker-list")
@@ -64,6 +75,9 @@ case "$1 $2" in
     meta=""
     if [ -f "$FAKE_DIR/runtime_id" ]; then meta=",\"_meta\":{\"runtimeId\":\"$(cat "$FAKE_DIR/runtime_id")\"}"; fi
     if [ -f "$FAKE_DIR/terminal_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
+    if [ -f "$FAKE_DIR/terminal_gone_$4" ]; then echo '{"ok":false,"error":{"code":"terminal_handle_stale","message":"terminal_handle_stale"}'"$meta"'}'; exit 1; fi
+    if [ -f "$FAKE_DIR/terminal_closed_$4" ]; then echo '{"ok":true,"result":{"terminal":{"handle":"'"$4"'","connected":false,"writable":false,"orphaned":true,"exitCause":{"kind":"operator_close"}}}'"$meta"'}'; exit 0; fi
+    if [ -f "$FAKE_DIR/terminal_unknown_$4" ]; then echo '{"ok":true,"result":{"terminal":{"handle":"'"$4"'"}}'"$meta"'}'; exit 0; fi
     if [ -f "$FAKE_DIR/terminal_gone" ]; then echo '{"ok":false,"error":{"code":"terminal_handle_stale","message":"terminal_handle_stale"}'"$meta"'}'; exit 1; fi
     if [ -f "$FAKE_DIR/terminal_closed" ]; then echo '{"ok":true,"result":{"terminal":{"handle":"'"$4"'","connected":false,"writable":false,"orphaned":true,"exitCause":{"kind":"operator_close"}}}'"$meta"'}'; exit 0; fi
     if [ -f "$FAKE_DIR/terminal_detached" ]; then echo '{"ok":true,"result":{"terminal":{"handle":"'"$4"'","connected":false}}'"$meta"'}'; exit 0; fi
@@ -31291,4 +31305,1015 @@ fn task_list_warns_without_timer_for_a_pushed_design_stack() {
     ok(&gh_sr(&env, &["watch", "--once"]));
     let list = env.sr(&["task", "list"]);
     assert!(!list.contains("run only from `sr watch --once`"), "{list}");
+}
+
+// ---- projects and roles (D-46) --------------------------------------------------------------
+
+/// A second git repo `<root>/<name>`, not registered anywhere.
+fn second_repo(env: &Env, name: &str) -> PathBuf {
+    let dir = env.root.join(name);
+    fs::create_dir(&dir).unwrap();
+    git(&dir, &["init", "-q", "-b", "main"]);
+    fs::write(dir.join("README"), format!("{name}\n")).unwrap();
+    git(&dir, &["add", "README"]);
+    git(&dir, &["commit", "-q", "-m", "init"]);
+    dir
+}
+
+/// `sr` run in `dir`, a registered workspace Orca calls `repo_id`.
+fn sr_at(env: &Env, dir: &Path, repo_id: &str, args: &[&str]) -> Output {
+    env.sr_in(
+        dir,
+        args,
+        &[("FAKE_WS", dir.to_str().unwrap()), ("FAKE_REPO", repo_id)],
+    )
+}
+
+fn init_args<'a>(env: &'a Env, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut a = vec!["init"];
+    a.extend_from_slice(extra);
+    a.extend(["--done-when", "merged", "--claude-config"]);
+    a.push(env.cfg_trusted.to_str().unwrap());
+    a
+}
+
+/// `repo` registered as the Director's workspace of project Mira, and `other` joined to it.
+fn project_env() -> (Env, PathBuf) {
+    let env = setup(false);
+    ok(&env.sr_in(&env.repo, &init_args(&env, &["--new-project", "Mira"]), &[]));
+    env.old_flow();
+    let other = second_repo(&env, "other");
+    ok(&sr_at(
+        &env,
+        &other,
+        "repo2",
+        &init_args(&env, &["--project", "Mira"]),
+    ));
+    (env, other)
+}
+
+fn workspace_runs(env: &Env) -> Vec<Option<String>> {
+    db(env)
+        .prepare("SELECT orca_run_id FROM workspace ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn project_of(env: &Env, ws: i64) -> Option<String> {
+    use rusqlite::OptionalExtension;
+    db(env)
+        .query_row(
+            "SELECT p.name FROM workspace w JOIN project p ON p.id = w.project_id WHERE w.id = ?1",
+            [ws],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap()
+}
+
+#[test]
+fn project_director_runs_two_repos_on_one_run() {
+    let (env, other) = project_env();
+    let o = other.to_str().unwrap();
+    assert_eq!(run_creates(&env), 1, "the join created no run");
+    assert_eq!(
+        workspace_runs(&env),
+        [Some("run_fake".to_owned()), Some("run_fake".to_owned())]
+    );
+    assert_eq!(project_of(&env, 1).as_deref(), Some("Mira"));
+    assert_eq!(project_of(&env, 2).as_deref(), Some("Mira"));
+
+    // The Director's chat adds, starts and advances in both repos with no --confirm-workspace.
+    let mut next = 1;
+    for (n, ws) in [(1, None), (2, Some(o))] {
+        let wt = ws.map_or(env.repo.clone(), PathBuf::from);
+        let mut add = vec!["task", "add", "Build it", "--kind", "build", "--brief", "b"];
+        if let Some(o) = ws {
+            add.extend(["--workspace", o]);
+        }
+        ok(&env.sr_in(&env.repo, &add, &[]));
+        env.sr(&["task", "start", &format!("T-{n}")]);
+        let mut p = Pipe::new(&env, &format!("T-{n}"));
+        p.wt = wt.join(format!(".claude/worktrees/t-{n}"));
+        p.live(&format!("ctx_fake{next}"), "term_b");
+        plan_and_approve(&env, &mut p, n, &format!("ctx_fake{next}"));
+        p.commit("work.rs");
+        p.done(&format!("ctx_fake{next}"), "succeeded", true);
+        env.sr(&["task", "advance", &format!("T-{n}")]);
+        next += 2;
+        assert!(events_of(&env, &format!("T-{n}"), "cross_workspace").is_empty());
+    }
+    let s = starts(&env);
+    assert_eq!(s.len(), 4, "{s:?}");
+    for l in &s {
+        assert!(l.contains("--run run_fake"), "{l}");
+    }
+    assert!(other.join(".claude/worktrees/t-2").is_dir());
+}
+
+#[test]
+fn project_lists_cover_every_member() {
+    let (env, other) = project_env();
+    let o = other.to_str().unwrap();
+    env.sr(&["task", "add", "Home one"]);
+    ok(&env.sr_in(
+        &env.repo,
+        &["task", "add", "Far one", "--workspace", o],
+        &[],
+    ));
+    let list = env.sr(&["task", "list"]);
+    assert!(
+        list.contains("Home one") && list.contains("Far one"),
+        "{list}"
+    );
+    // From the member's directory too.
+    let list = ok(&sr_at(&env, &other, "repo2", &["task", "list"]));
+    assert!(
+        list.contains("Home one") && list.contains("Far one"),
+        "{list}"
+    );
+    // An explicit workspace means exactly that one.
+    let list = env.sr(&["task", "list", "--workspace", o]);
+    assert!(
+        !list.contains("Home one") && list.contains("Far one"),
+        "{list}"
+    );
+    let list = env.sr(&["task", "list", "--workspace", env.repo.to_str().unwrap()]);
+    assert!(
+        list.contains("Home one") && !list.contains("Far one"),
+        "{list}"
+    );
+
+    // A third repo in no project stays out.
+    let lone = second_repo(&env, "lone");
+    ok(&sr_at(&env, &lone, "repo3", &init_args(&env, &[])));
+    ok(&sr_at(&env, &lone, "repo3", &["task", "add", "Lone one"]));
+    let list = env.sr(&["task", "list"]);
+    assert!(!list.contains("Lone one"), "{list}");
+    let list = env.sr(&["task", "list", "--all"]);
+    assert!(
+        list.contains("Lone one") && list.contains("Far one"),
+        "{list}"
+    );
+
+    // Other lists: docs follow the same scope; the rest run without error.
+    ok(&env.sr_in(
+        &env.repo,
+        &["task", "add", "Home doc", "--kind", "doc"],
+        &[],
+    ));
+    ok(&env.sr_in(
+        &env.repo,
+        &["task", "add", "Far doc", "--kind", "doc", "--workspace", o],
+        &[],
+    ));
+    let docs = env.sr(&["doc", "list"]);
+    assert!(
+        docs.contains("Home doc") && docs.contains("Far doc"),
+        "{docs}"
+    );
+    let docs = env.sr(&["doc", "list", "--workspace", o]);
+    assert!(
+        !docs.contains("Home doc") && docs.contains("Far doc"),
+        "{docs}"
+    );
+    env.sr(&["design", "list"]);
+    env.sr(&["stack", "list"]);
+    env.sr(&["watch", "list"]);
+    env.sr(&["questions"]);
+}
+
+/// T-1 in `repo` and T-2 in `other`, both started, committed and cherry-picked onto their
+/// trunks, with both workers finished. Returns the two worktrees.
+fn landed_in_both(env: &Env, other: &Path) -> (PathBuf, PathBuf) {
+    let o = other.to_str().unwrap();
+    env.sr(&["task", "add", "Home", "--kind", "misc"]);
+    ok(&env.sr_in(
+        &env.repo,
+        &["task", "add", "Far", "--kind", "misc", "--workspace", o],
+        &[],
+    ));
+    env.sr(&["task", "start", "T-1"]);
+    env.sr(&["task", "start", "T-2"]);
+    env.set_workers(json!([
+        {"dispatchId": "ctx_fake1", "taskId": "task_fake1", "state": "succeeded", "liveness": "exited"},
+        {"dispatchId": "ctx_fake2", "taskId": "task_fake2", "state": "succeeded", "liveness": "exited"}
+    ]));
+    let w1 = env.repo.join(".claude/worktrees/t-1");
+    let w2 = other.join(".claude/worktrees/t-2");
+    commit_in(&w1, "home.txt");
+    commit_in(&w2, "far.txt");
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    git(other, &["cherry-pick", "sr/t-2"]);
+    (w1, w2)
+}
+
+#[test]
+fn project_auto_done_covers_every_member() {
+    let (env, other) = project_env();
+    let (w1, w2) = landed_in_both(&env, &other);
+    ok(&env.sr_detect(&["task", "list"], &[]));
+    assert_eq!(status_of(&env, "T-1"), "done");
+    assert_eq!(status_of(&env, "T-2"), "done");
+    assert!(!w1.exists() && !w2.exists());
+    assert!(events_of(&env, "T-2", "done")[0].starts_with("auto: "));
+}
+
+#[test]
+fn project_auto_done_shares_one_probe_limit() {
+    let (env, other) = project_env();
+    let (w1, w2) = landed_in_both(&env, &other);
+    let done = |env: &Env| {
+        ["T-1", "T-2"]
+            .iter()
+            .filter(|t| {
+                let d: i64 = db(env)
+                    .query_row(
+                        "SELECT count(*) FROM task_event WHERE task_id = ?1 AND kind = 'done'",
+                        [t.trim_start_matches("T-")],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                d > 0
+            })
+            .count()
+    };
+    ok(&env.sr_in(&env.repo, &["task", "list"], &[("SR_DETECT_MAX", "1")]));
+    assert_eq!(
+        done(&env),
+        1,
+        "one command probes one task, across both repos"
+    );
+    assert_eq!(usize::from(w1.exists()) + usize::from(w2.exists()), 1);
+    ok(&env.sr_in(&env.repo, &["task", "list"], &[("SR_DETECT_MAX", "1")]));
+    assert_eq!(done(&env), 2);
+}
+
+#[test]
+fn project_gc_reclaims_in_every_member() {
+    let (env, other) = project_env();
+    let o = other.to_str().unwrap();
+    ok(&env.sr_in(
+        &env.repo,
+        &["task", "add", "Far", "--kind", "misc", "--workspace", o],
+        &[],
+    ));
+    env.sr(&["task", "start", "T-1"]);
+    let wt = other.join(".claude/worktrees/t-1");
+    ignore_in(&wt, "target/\n");
+    output_at(&wt, "target/debug/x", 64 * 1024);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "failed", "liveness": "exited"}]));
+    let out = env.sr(&["gc"]);
+    assert!(out.contains("T-1") && out.contains(o), "{out}");
+    assert!(!wt.join("target").exists(), "{out}");
+    assert_eq!(gc_event(&env, "T-1").len(), 1);
+}
+
+#[test]
+fn project_cleanup_all_and_sweep_cover_every_member() {
+    let (env, other) = project_env();
+    let (w1, w2) = landed_in_both(&env, &other);
+    let out = env.sr(&["task", "sweep"]);
+    assert!(out.contains("T-1") && out.contains("T-2"), "{out}");
+    assert!(out.contains(other.to_str().unwrap()), "{out}");
+    assert_eq!(status_of(&env, "T-2"), "review");
+    env.set_workers(json!([
+        {"dispatchId": "ctx_fake1", "taskId": "task_fake1", "state": "ready", "liveness": "live"},
+        {"dispatchId": "ctx_fake2", "taskId": "task_fake2", "state": "ready", "liveness": "live"}
+    ]));
+    env.sr(&["task", "done", "T-1"]);
+    env.sr(&["task", "done", "T-2"]);
+    assert!(w1.is_dir() && w2.is_dir(), "a live worker keeps both");
+    env.set_workers(json!([
+        {"dispatchId": "ctx_fake1", "taskId": "task_fake1", "state": "succeeded", "liveness": "exited"},
+        {"dispatchId": "ctx_fake2", "taskId": "task_fake2", "state": "succeeded", "liveness": "exited"}
+    ]));
+    let out = env.sr(&["task", "cleanup", "--all"]);
+    assert!(!w1.exists() && !w2.exists(), "{out}");
+    assert!(out.contains("2 cleaned up"), "{out}");
+    assert!(events_of(&env, "T-2", "cross_workspace").is_empty());
+
+    // `sweep --apply` closes the landed tasks of both repos.
+    let (env, other) = project_env();
+    let (w1, w2) = landed_in_both(&env, &other);
+    let out = env.sr(&["task", "sweep", "--apply"]);
+    assert_eq!(status_of(&env, "T-1"), "done", "{out}");
+    assert_eq!(status_of(&env, "T-2"), "done", "{out}");
+    assert!(!w1.exists() && !w2.exists(), "{out}");
+}
+
+#[test]
+fn project_task_outside_needs_confirm_workspace() {
+    let (env, _other) = project_env();
+    let lone = second_repo(&env, "lone");
+    ok(&sr_at(&env, &lone, "repo3", &init_args(&env, &[])));
+    ok(&sr_at(&env, &lone, "repo3", &["task", "add", "Lone"]));
+    let err = env.sr_err(&["task", "start", "T-1"]);
+    assert!(err.contains("--confirm-workspace"), "{err}");
+    assert!(!lone.join(".claude/worktrees/t-1").exists());
+    ok(&env.sr_in(
+        &env.repo,
+        &[
+            "task",
+            "start",
+            "T-1",
+            "--confirm-workspace",
+            lone.to_str().unwrap(),
+        ],
+        &[],
+    ));
+    assert_eq!(events_of(&env, "T-1", "cross_workspace").len(), 1);
+}
+
+/// `other` registered on a run of its own, then the chat's run set back to the project's.
+fn lone_other(env: &Env) -> PathBuf {
+    fs::write(env.root.join("run_create_id"), "run_other").unwrap();
+    let other = second_repo(env, "other");
+    ok(&sr_at(env, &other, "repo2", &init_args(env, &[])));
+    fs::remove_file(env.root.join("run_create_id")).unwrap();
+    caller(env, "run_fake");
+    other
+}
+
+fn project_env_with_lone_other() -> (Env, PathBuf) {
+    let env = setup(false);
+    ok(&env.sr_in(&env.repo, &init_args(&env, &["--new-project", "Mira"]), &[]));
+    env.old_flow();
+    let other = lone_other(&env);
+    (env, other)
+}
+
+#[test]
+fn project_join_refused_while_worker_runs_on_old_run() {
+    let (env, other) = project_env_with_lone_other();
+    assert_eq!(
+        workspace_runs(&env),
+        [Some("run_fake".to_owned()), Some("run_other".to_owned())]
+    );
+    ok(&sr_at(
+        &env,
+        &other,
+        "repo2",
+        &["task", "add", "Far", "--kind", "misc"],
+    ));
+    ok(&sr_at(&env, &other, "repo2", &["task", "start", "T-1"]));
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "ready", "liveness": "live"}]));
+    let err = refused(&sr_at(
+        &env,
+        &other,
+        "repo2",
+        &init_args(&env, &["--project", "Mira"]),
+    ));
+    assert!(
+        err.contains("ctx_fake1") && err.contains("run_other"),
+        "{err}"
+    );
+    assert_eq!(project_of(&env, 2), None);
+    assert_eq!(workspace_runs(&env)[1].as_deref(), Some("run_other"));
+
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "succeeded", "liveness": "exited"}]));
+    ok(&sr_at(
+        &env,
+        &other,
+        "repo2",
+        &init_args(&env, &["--project", "Mira"]),
+    ));
+    assert_eq!(project_of(&env, 2).as_deref(), Some("Mira"));
+    assert_eq!(workspace_runs(&env)[1].as_deref(), Some("run_fake"));
+    assert_eq!(run_creates(&env), 2, "the join created no run");
+}
+
+#[test]
+fn project_join_refused_when_orca_unreachable() {
+    let (env, other) = project_env_with_lone_other();
+    fs::write(env.root.join("fail_workers"), "").unwrap();
+    let err = refused(&sr_at(
+        &env,
+        &other,
+        "repo2",
+        &init_args(&env, &["--project", "Mira"]),
+    ));
+    assert!(err.contains("could not read Orca's worker list"), "{err}");
+    assert_eq!(project_of(&env, 2), None);
+    assert_eq!(workspace_runs(&env)[1].as_deref(), Some("run_other"));
+}
+
+#[test]
+fn project_join_keeps_tasks_bound_to_another_chat() {
+    let (env, other) = project_env_with_lone_other();
+    caller(&env, "run_chat");
+    ok(&sr_at(
+        &env,
+        &other,
+        "repo2",
+        &["task", "add", "Chat", "--kind", "misc", "--local-bind"],
+    ));
+    caller(&env, "run_fake");
+    ok(&sr_at(
+        &env,
+        &other,
+        "repo2",
+        &["task", "add", "Project", "--kind", "misc", "--local-bind"],
+    ));
+    ok(&sr_at(
+        &env,
+        &other,
+        "repo2",
+        &["task", "add", "Plain", "--kind", "misc"],
+    ));
+    assert_eq!(task_run(&env, 1).as_deref(), Some("run_chat"));
+    assert_eq!(task_run(&env, 2).as_deref(), Some("run_fake"));
+    assert_eq!(task_run(&env, 3), None);
+
+    ok(&sr_at(
+        &env,
+        &other,
+        "repo2",
+        &init_args(&env, &["--project", "Mira"]),
+    ));
+    assert_eq!(
+        task_run(&env, 1).as_deref(),
+        Some("run_chat"),
+        "another chat's binding stays"
+    );
+    assert_eq!(
+        task_run(&env, 2),
+        None,
+        "the project run is now the workspace's"
+    );
+    assert_eq!(task_run(&env, 3), None);
+    assert_eq!(events_of(&env, "T-2", "run_unbound").len(), 1);
+    assert!(events_of(&env, "T-1", "run_unbound").is_empty());
+}
+
+#[test]
+fn project_join_unknown_name_is_refused_and_creates_nothing() {
+    let (env, _other) = project_env();
+    let third = second_repo(&env, "third");
+    let before_creates = run_creates(&env);
+    let log_before = env
+        .log()
+        .lines()
+        .filter(|l| l.starts_with("repo set"))
+        .count();
+    let cfg_before = fs::read(&env.cfg_trusted).unwrap();
+    let err = refused(&sr_at(
+        &env,
+        &third,
+        "repo3",
+        &init_args(&env, &["--project", "Mirra"]),
+    ));
+    assert!(err.contains("no project named"), "{err}");
+    assert!(
+        err.contains("Mira") && err.contains("--new-project"),
+        "{err}"
+    );
+    let count = |t: &str| -> i64 {
+        db(&env)
+            .query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!((count("workspace"), count("project")), (2, 1));
+    assert_eq!(run_creates(&env), before_creates);
+    assert_eq!(
+        env.log()
+            .lines()
+            .filter(|l| l.starts_with("repo set"))
+            .count(),
+        log_before,
+        "Orca's repo settings stay as they were"
+    );
+    assert_eq!(
+        fs::read(&env.cfg_trusted).unwrap(),
+        cfg_before,
+        "no trust was written"
+    );
+}
+
+#[test]
+fn project_join_refused_from_a_chat_not_the_director() {
+    let (env, _other) = project_env();
+    let third = second_repo(&env, "third");
+    for who in ["run_elsewhere", "null", "outside"] {
+        caller(&env, who);
+        let err = refused(&sr_at(
+            &env,
+            &third,
+            "repo3",
+            &init_args(&env, &["--project", "Mira"]),
+        ));
+        assert!(
+            err.contains("must come from its Director's chat")
+                && err.contains(env.repo.to_str().unwrap()),
+            "{who}: {err}"
+        );
+    }
+    assert_eq!(
+        db(&env)
+            .query_row("SELECT count(*) FROM workspace", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    caller(&env, "run_fake");
+    ok(&sr_at(
+        &env,
+        &third,
+        "repo3",
+        &init_args(&env, &["--project", "Mira"]),
+    ));
+    assert_eq!(project_of(&env, 3).as_deref(), Some("Mira"));
+}
+
+#[test]
+fn project_new_refused_when_name_exists_or_workspace_is_a_member() {
+    let (env, other) = project_env();
+    let third = second_repo(&env, "third");
+    let err = refused(&sr_at(
+        &env,
+        &third,
+        "repo3",
+        &init_args(&env, &["--new-project", "mira"]),
+    ));
+    assert!(err.contains("exists"), "{err}");
+    let err = refused(&sr_at(
+        &env,
+        &other,
+        "repo2",
+        &init_args(&env, &["--new-project", "Other"]),
+    ));
+    assert!(err.contains("already in project Mira"), "{err}");
+    for bad in ["", "   ", &"x".repeat(41), "a\u{202e}b", "a\nb"] {
+        let err = refused(&sr_at(
+            &env,
+            &third,
+            "repo3",
+            &init_args(&env, &["--new-project", bad]),
+        ));
+        assert!(err.contains("project name"), "{bad:?}: {err}");
+    }
+    let err = refused(&env.sr_in(
+        &third,
+        &init_args(&env, &["--new-project", "A", "--project", "B"]),
+        &[],
+    ));
+    assert!(err.contains("cannot be used with"), "{err}");
+    let worker = [
+        ("FAKE_WS", third.to_str().unwrap()),
+        ("FAKE_REPO", "repo3"),
+        ("SR_TASK", "T-1"),
+    ];
+    let err = refused(&env.sr_in(
+        &third,
+        &init_args(&env, &["--new-project", "Third"]),
+        &worker,
+    ));
+    assert!(err.contains("not a worker's"), "{err}");
+    assert_eq!(
+        db(&env)
+            .query_row("SELECT count(*) FROM project", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+
+    // A new project of its own works, and its Director's workspace is that repo.
+    ok(&sr_at(
+        &env,
+        &third,
+        "repo3",
+        &init_args(&env, &["--new-project", "Third"]),
+    ));
+    assert_eq!(project_of(&env, 3).as_deref(), Some("Third"));
+}
+
+#[test]
+fn ungrouped_workspace_unchanged_without_project() {
+    let env = setup(false);
+    env.init();
+    let lone = second_repo(&env, "lone");
+    ok(&sr_at(&env, &lone, "repo2", &init_args(&env, &[])));
+    let count = |t: &str| -> i64 {
+        db(&env)
+            .query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!((count("project"), count("role_claim")), (0, 0));
+    assert_eq!(project_of(&env, 1), None);
+    env.sr(&["task", "add", "Mine"]);
+    ok(&sr_at(&env, &lone, "repo2", &["task", "add", "Theirs"]));
+    let list = env.sr(&["task", "list"]);
+    assert!(list.contains("Mine") && !list.contains("Theirs"), "{list}");
+    let err = env.sr_err(&["task", "start", "T-2"]);
+    assert!(err.contains("--confirm-workspace"), "{err}");
+    env.sr(&["task", "start", "T-1"]);
+    let out = env.sr(&[
+        "init",
+        "--done-when",
+        "merged",
+        "--claude-config",
+        env.cfg_trusted.to_str().unwrap(),
+    ]);
+    assert!(!out.contains("project "), "{out}");
+}
+
+/// `sr role claim ...` from the Director's workspace, in a chat whose run is `run`
+/// (`null` for a chat with none).
+fn claim_as(env: &Env, run: &str, args: &[&str]) -> Output {
+    claim_with(env, run, args, &[])
+}
+
+fn claim_with(env: &Env, run: &str, args: &[&str], extra: &[(&str, &str)]) -> Output {
+    caller(env, run);
+    let mut a = vec!["role", "claim"];
+    a.extend(args);
+    let mut vars = vec![("ORCA_TERMINAL_HANDLE", "term_me")];
+    vars.extend_from_slice(extra);
+    env.sr_in(&env.repo, &a, &vars)
+}
+
+/// `(role, run, previous run, how)` of every claim, oldest first.
+fn claim_rows(env: &Env) -> Vec<(String, String, Option<String>, String)> {
+    db(env)
+        .prepare("SELECT role, run, previous_run, how FROM role_claim ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn role_claim_after_holder_closed_prints_open_work() {
+    let (env, _other) = project_env();
+    env.sr(&["task", "add", "Open one"]);
+    fs::write(env.root.join("run_handle_run_fake"), "null").unwrap();
+    let out = ok(&claim_as(&env, "null", &["director"]));
+    assert!(out.contains("role       director (project Mira)"), "{out}");
+    assert!(out.contains("run        run_fake"), "{out}");
+    assert!(out.contains("T-1") && out.contains("Open one"), "{out}");
+    assert!(
+        env.log().contains("orchestration run-use --id run_fake"),
+        "{}",
+        env.log()
+    );
+    assert!(
+        env.log()
+            .contains("terminal rename --terminal term_me --title Mira Director"),
+        "{}",
+        env.log()
+    );
+    assert_eq!(
+        claim_rows(&env),
+        [("director".into(), "run_fake".into(), None, "adopted".into())]
+    );
+    // The chat now holds the run, so a repeat is the holder's own and changes nothing.
+    let out = ok(&claim_as(&env, "run_fake", &["director"]));
+    assert!(out.contains("already this chat's"), "{out}");
+    assert_eq!(claim_rows(&env).len(), 2);
+    assert_eq!(claim_rows(&env)[1].3, "held");
+    assert!(events_of(&env, "T-1", "run_bound").is_empty());
+}
+
+#[test]
+fn role_claim_treats_a_stale_handle_as_closed() {
+    let (env, _other) = project_env();
+    fs::write(env.root.join("terminal_gone_term_chat"), "").unwrap();
+    ok(&claim_as(&env, "null", &["director"]));
+    assert_eq!(claim_rows(&env)[0].3, "adopted");
+
+    // A handle Orca reports as disconnected is closed too.
+    let (env, _other) = project_env();
+    fs::write(env.root.join("terminal_closed_term_chat"), "").unwrap();
+    ok(&claim_as(&env, "null", &["director"]));
+    assert_eq!(claim_rows(&env)[0].3, "adopted");
+}
+
+#[test]
+fn role_claim_refused_from_worker() {
+    let (env, _other) = project_env();
+    env.sr(&["task", "add", "Build", "--kind", "misc"]);
+    env.sr(&["task", "start", "T-1"]);
+    let out = claim_with(&env, "null", &["director"], &[("SR_TASK", "T-1")]);
+    assert!(refused(&out).contains("worker cannot claim a role"));
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    let out = env.sr_in(&wt, &["role", "claim", "chief-of-staff"], &[]);
+    assert!(refused(&out).contains("worker cannot claim a role"));
+    let out = claim_as(&env, "outside", &["director"]);
+    assert!(refused(&out).contains("needs an Orca chat"));
+    assert!(claim_rows(&env).is_empty());
+    assert!(!env.log().contains("run-use") && !env.log().contains("terminal rename"));
+}
+
+#[test]
+fn role_claim_refused_while_another_chat_holds_it() {
+    let (env, _other) = project_env();
+    let err = refused(&claim_as(&env, "null", &["director"]));
+    assert!(
+        err.contains("--take-over") && err.contains("run_fake"),
+        "{err}"
+    );
+    // A chat with a run of its own is refused the same way.
+    let err = refused(&claim_as(&env, "run_mine", &["director"]));
+    assert!(err.contains("--take-over"), "{err}");
+    // Orca not saying whether the holder is connected is not permission.
+    fs::write(env.root.join("terminal_unknown_term_chat"), "").unwrap();
+    let err = refused(&claim_as(&env, "null", &["director"]));
+    assert!(
+        err.contains("does not say whether it is connected"),
+        "{err}"
+    );
+    assert!(claim_rows(&env).is_empty());
+    assert!(!env.log().contains("run-use"), "{}", env.log());
+    assert_eq!(workspace_runs(&env)[0].as_deref(), Some("run_fake"));
+}
+
+#[test]
+fn role_claim_take_over_when_user_asked() {
+    let (env, _other) = project_env();
+    ok(&claim_as(&env, "null", &["director", "--take-over"]));
+    assert_eq!(
+        claim_rows(&env),
+        [(
+            "director".into(),
+            "run_fake".into(),
+            None,
+            "took-over".into()
+        )]
+    );
+    assert!(env.log().contains("run-use --id run_fake"));
+    // A chat with another run takes the role onto that run; open tasks follow.
+    env.sr(&["task", "add", "Follows"]);
+    let out = ok(&claim_as(&env, "run_mine", &["director", "--take-over"]));
+    assert!(out.contains("run        run_mine"), "{out}");
+    assert_eq!(
+        workspace_runs(&env),
+        [Some("run_mine".to_owned()), Some("run_mine".to_owned())]
+    );
+    assert_eq!(events_of(&env, "T-1", "run_bound").len(), 1);
+    assert_eq!(claim_rows(&env)[1].2.as_deref(), Some("run_fake"));
+}
+
+#[test]
+fn role_claim_refused_when_chat_holds_another_roles_run() {
+    let (env, _other) = project_env();
+    fs::write(env.root.join("run_create_id"), "run_lone").unwrap();
+    let lone = second_repo(&env, "lone");
+    ok(&sr_at(&env, &lone, "repo3", &init_args(&env, &[])));
+    fs::write(env.root.join("run_handle_run_fake"), "null").unwrap();
+
+    // The Director of Mira cannot be claimed from the chat that holds another Director's run.
+    let err = refused(&claim_as(&env, "run_lone", &["director"]));
+    assert!(err.contains("stored run of the Director of"), "{err}");
+    // Nor the Chief of Staff from the chat that holds Mira's.
+    let err = refused(&claim_as(&env, "run_fake", &["chief-of-staff"]));
+    assert!(err.contains("stored run of the Director of Mira"), "{err}");
+    assert!(claim_rows(&env).is_empty());
+    assert_eq!(workspace_runs(&env)[0].as_deref(), Some("run_fake"));
+}
+
+/// A build task T-1 started in `repo` whose worker has a terminal, then Orca forgets the run.
+fn forgotten_run_with_builder(env: &Env, terminal: &str) {
+    env.sr(&["task", "add", "Build it", "--kind", "build", "--brief", "b"]);
+    env.sr(&["task", "start", "T-1"]);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "ready", "liveness": "live", "terminal": terminal}]));
+    env.sr(&["task", "list"]);
+    forget_run(env, terminal);
+}
+
+/// Orca forgets the run, and so its dispatches; `terminal` answers as stale.
+fn forget_run(env: &Env, terminal: &str) {
+    fs::write(env.root.join("run_gone_run_fake"), "").unwrap();
+    fs::write(env.root.join("run_create_id"), "run_new").unwrap();
+    env.set_workers(json!([]));
+    fs::write(env.root.join("worker_gone"), "").unwrap();
+    fs::write(env.root.join(format!("terminal_gone_{terminal}")), "").unwrap();
+    calibrate(env);
+}
+
+fn claim_cal(env: &Env, run: &str, args: &[&str]) -> Output {
+    let rt = runtime_of(env);
+    claim_with(env, run, args, &[("ORCA_RUNTIME_SOURCE_INCARNATION", &rt)])
+}
+
+fn running_workers(env: &Env, task: &str) -> i64 {
+    env.task(task)["task"]["running_workers"].as_i64().unwrap()
+}
+
+#[test]
+fn role_claim_replaces_forgotten_run_and_tasks_follow() {
+    let (env, other) = project_env();
+    forgotten_run_with_builder(&env, "term_role_replace");
+    ok(&env.sr_in(
+        &env.repo,
+        &[
+            "task",
+            "add",
+            "Far",
+            "--kind",
+            "misc",
+            "--workspace",
+            other.to_str().unwrap(),
+        ],
+        &[],
+    ));
+    assert_eq!(running_workers(&env, "T-1"), 1);
+
+    let out = ok(&claim_cal(&env, "null", &["director"]));
+    assert!(out.contains("run        run_new"), "{out}");
+    assert!(
+        out.contains("replaced run_fake, which Orca has forgotten"),
+        "{out}"
+    );
+    assert!(out.contains("`sr task start T-1`"), "{out}");
+    assert_eq!(
+        workspace_runs(&env),
+        [Some("run_new".to_owned()), Some("run_new".to_owned())]
+    );
+    assert_eq!(
+        claim_rows(&env),
+        [(
+            "director".into(),
+            "run_new".into(),
+            Some("run_fake".into()),
+            "replaced-forgotten".into()
+        )]
+    );
+    assert_eq!(events_of(&env, "T-1", "run_bound").len(), 1);
+    assert_eq!(events_of(&env, "T-2", "run_bound").len(), 1);
+    // The orphaned attempt is settled by proof, with no liveness written.
+    let (outcome, liveness): (Option<String>, Option<String>) = db(&env)
+        .query_row(
+            "SELECT outcome, liveness FROM attempt WHERE orca_dispatch_id = 'ctx_fake1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(outcome.as_deref(), Some("failed"));
+    assert_eq!(liveness.as_deref(), Some("live"));
+    assert_eq!(events_of(&env, "T-1", "worker_ended_proven").len(), 1);
+    assert_eq!(events_of(&env, "T-1", "worker_released").len(), 1);
+    assert_eq!(running_workers(&env, "T-1"), 0);
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(
+        !shown.contains("stage      building") && !shown.contains("stage planning"),
+        "{shown}"
+    );
+
+    // The restart is fresh on the new run.
+    env.sr(&["task", "start", "T-1"]);
+    let s = starts(&env);
+    assert!(s.last().unwrap().contains("--run run_new"), "{s:?}");
+}
+
+#[test]
+fn role_claim_forgotten_run_reviewer_orphan_hints_advance() {
+    let (env, _other) = project_env();
+    env.sr(&["task", "add", "Build it", "--kind", "build", "--brief", "b"]);
+    env.sr(&["task", "start", "T-1"]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_b");
+    plan_and_approve(&env, &mut p, 1, "ctx_fake1");
+    p.commit("work.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_role_review");
+    env.sr(&["task", "list"]);
+    forget_run(&env, "term_role_review");
+    fs::remove_file(env.root.join("worker_gone")).unwrap();
+    fs::write(env.root.join("worker_abandoned"), "").unwrap();
+    p.workers.remove("ctx_fake2");
+    p.flush();
+
+    let out = ok(&claim_cal(&env, "null", &["director"]));
+    assert!(out.contains("`sr task advance T-1`"), "{out}");
+    assert!(!out.contains("`sr task start T-1`"), "{out}");
+    assert_eq!(events_of(&env, "T-1", "worker_ended_proven").len(), 1);
+    assert_eq!(running_workers(&env, "T-1"), 0);
+}
+
+#[test]
+fn role_claim_forgotten_run_keeps_a_worker_whose_process_is_found() {
+    let (env, _other) = project_env();
+    forgotten_run_with_builder(&env, "term_role_probe");
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    ignore_in(&wt, "target/\n");
+    output_at(&wt, "target/debug/x", 64 * 1024);
+    let mut sleeper = Sleeper::spawn(Some("term_role_probe"), &env.root);
+    // Wait until the scan can see the process's environment.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+
+    let out = ok(&claim_cal(&env, "null", &["director"]));
+    assert!(
+        out.contains(
+            "end worker ctx_fake1 (its process is still found), then rerun `sr role claim director`"
+        ),
+        "{out}"
+    );
+    assert_eq!(running_workers(&env, "T-1"), 1, "still shown running");
+    assert!(events_of(&env, "T-1", "worker_released").is_empty());
+    env.sr(&["gc"]);
+    assert!(
+        wt.join("target/debug/x").exists(),
+        "gc skips a running worker's worktree"
+    );
+    assert_eq!(claim_rows(&env)[0].3, "replaced-forgotten");
+
+    sleeper.kill();
+    let out = ok(&claim_cal(&env, "run_new", &["director"]));
+    assert!(out.contains("`sr task start T-1`"), "{out}");
+    assert_eq!(running_workers(&env, "T-1"), 0);
+    assert_eq!(events_of(&env, "T-1", "worker_ended_proven").len(), 1);
+    assert_eq!(claim_rows(&env)[1].3, "held");
+}
+
+#[test]
+fn role_claim_changes_nothing_when_orca_unreachable() {
+    let (env, _other) = project_env();
+    forgotten_run_with_builder(&env, "term_role_down");
+    fs::remove_file(env.root.join("run_gone_run_fake")).unwrap();
+    env.sr(&["task", "add", "Open"]);
+    let snapshot = |env: &Env| {
+        let events: i64 = db(env)
+            .query_row("SELECT count(*) FROM task_event", [], |r| r.get(0))
+            .unwrap();
+        (workspace_runs(env), claim_rows(env), events)
+    };
+    let before = snapshot(&env);
+    let log_before = env.log().lines().count();
+    for (file, why) in [
+        ("run_show_err", "could not read run"),
+        ("terminal_err", "could not read run"),
+        ("fail_workers", "could not read Orca's worker list"),
+    ] {
+        fs::write(env.root.join(file), "").unwrap();
+        let err = refused(&claim_cal(&env, "null", &["director", "--take-over"]));
+        assert!(err.contains(why), "{file}: {err}");
+        fs::remove_file(env.root.join(file)).unwrap();
+        assert_eq!(snapshot(&env), before, "{file}");
+    }
+    // A run-use that fails after the reads changes nothing either.
+    fs::write(env.root.join("terminal_closed_term_chat"), "").unwrap();
+    fs::write(env.root.join("run_use_err"), "").unwrap();
+    refused(&claim_cal(&env, "null", &["director"]));
+    assert_eq!(snapshot(&env), before);
+    let added = env
+        .log()
+        .lines()
+        .skip(log_before)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !added.contains("terminal rename") && !added.contains("run-create"),
+        "{added}"
+    );
+}
+
+#[test]
+fn role_claim_chief_of_staff_and_a_repo_without_a_project() {
+    let env = setup(false);
+    env.init();
+    // A repo in no project is its own Director role, titled by the repo's directory.
+    caller(&env, "run_fake");
+    let out = ok(&env.sr_in(
+        &env.repo,
+        &["role", "claim", "director"],
+        &[("ORCA_TERMINAL_HANDLE", "term_me")],
+    ));
+    assert!(out.contains("one repo, in no project"), "{out}");
+    assert!(env.log().contains("--title repo Director"), "{}", env.log());
+    // The Chief of Staff gets a run of its own, created for an unbound chat.
+    fs::write(env.root.join("run_create_id"), "run_chief").unwrap();
+    let out = ok(&claim_as(&env, "null", &["chief-of-staff"]));
+    assert!(out.contains("run        run_chief (created)"), "{out}");
+    assert!(env.log().contains("--title Chief of Staff"));
+    let stored: String = db(&env)
+        .query_row("SELECT orca_run_id FROM chief_of_staff", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, "run_chief");
+    // A second chat is refused while the first is connected.
+    let err = refused(&claim_as(&env, "null", &["chief-of-staff"]));
+    assert!(err.contains("--take-over"), "{err}");
+}
+
+#[test]
+fn project_ingest_reads_a_shared_run_once() {
+    let calls = |env: &Env, needle: &str| {
+        let before = count_in_log(env, needle);
+        env.sr(&["task", "list"]);
+        count_in_log(env, needle) - before
+    };
+    let single = setup(false);
+    single.init();
+    let (project, _other) = project_env();
+    for needle in ["orchestration worker-list", "orchestration inbox"] {
+        let one = calls(&single, needle);
+        assert!(one >= 1, "{needle}");
+        assert_eq!(calls(&project, needle), one, "{needle}: two repos, one run");
+    }
 }

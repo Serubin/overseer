@@ -6,6 +6,7 @@ use serde::Serialize;
 
 use crate::flow::PinnedBase;
 use crate::pipeline::{Role, Stage};
+use crate::project::Scope;
 use crate::status::{self, Status};
 use crate::usage::{self, AttemptUsage, Tokens};
 
@@ -146,12 +147,12 @@ pub struct WorkerRow {
     pub started_at: String,
 }
 
-pub fn tasks(conn: &Connection, workspace_id: Option<i64>) -> Result<Vec<TaskRow>> {
+pub fn tasks(conn: &Connection, workspace_id: Option<&Scope>) -> Result<Vec<TaskRow>> {
     let mut stmt = conn.prepare(
         "SELECT t.id, t.title, t.kind, r.path, w.path, t.worktree, t.branch, t.pr_url,
                 t.orca_run_id, t.plan_approval
          FROM task t JOIN workspace w ON w.id = t.workspace_id JOIN repo r ON r.id = w.repo_id
-         WHERE ?1 IS NULL OR t.workspace_id = ?1 ORDER BY t.id",
+         WHERE ?1 IS NULL OR t.workspace_id IN (SELECT value FROM json_each(?1)) ORDER BY t.id",
     )?;
     let base = stmt
         .query_map(params![workspace_id], |r| {
@@ -342,7 +343,7 @@ pub struct QuestionRow {
 pub fn questions(
     conn: &Connection,
     task_id: Option<i64>,
-    workspace_id: Option<i64>,
+    workspace_id: Option<&Scope>,
     open_only: bool,
     run: Option<&str>,
 ) -> Result<Vec<QuestionRow>> {
@@ -351,7 +352,7 @@ pub fn questions(
          FROM question q JOIN task t ON t.id = q.task_id JOIN workspace w ON w.id = t.workspace_id
          LEFT JOIN orca_message m ON m.id = q.orca_message_id
          LEFT JOIN attempt a ON a.id = q.attempt_id
-         WHERE (?1 IS NULL OR q.task_id = ?1) AND (?2 IS NULL OR t.workspace_id = ?2)
+         WHERE (?1 IS NULL OR q.task_id = ?1) AND (?2 IS NULL OR t.workspace_id IN (SELECT value FROM json_each(?2)))
            AND (?3 = 0 OR q.answer IS NULL)
            AND (?4 IS NULL OR coalesce(m.run_id, a.orca_run_id, w.orca_run_id) = ?4)
          ORDER BY q.id",

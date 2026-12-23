@@ -56,10 +56,22 @@ enum Cmd {
         /// Required the first time; a rerun without it keeps the stored value.
         #[arg(long, value_enum)]
         done_when: Option<DoneWhenArg>,
+        /// Make this workspace the Director's home of a new project of that name; refused when
+        /// the name exists.
+        #[arg(long, value_name = "NAME", conflicts_with = "project")]
+        new_project: Option<String>,
+        /// Join an existing project: this repo's tasks then run on the project's run, and the
+        /// project's Director covers them without --confirm-workspace. Run it from the
+        /// Director's chat.
+        #[arg(long, value_name = "NAME")]
+        project: Option<String>,
     },
     /// Show or change the current workspace's repo settings.
     #[command(subcommand)]
     Repo(RepoCmd),
+    /// Roles: which chat is a project's Director or the Chief of Staff.
+    #[command(subcommand)]
+    Role(RoleCmd),
     /// Manage tasks.
     #[command(subcommand)]
     Task(TaskCmd),
@@ -106,10 +118,10 @@ enum Cmd {
         /// Show what would be deleted and how much space it would free; delete nothing.
         #[arg(long)]
         dry_run: bool,
-        /// Every workspace, not only the current one.
+        /// Every workspace, not only the current one (or its project).
         #[arg(long)]
         all: bool,
-        /// Workspace path or Orca id [env: SR_WORKSPACE]
+        /// Only this workspace, not its project. Workspace path or Orca id [env: SR_WORKSPACE]
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
         /// Only tasks in this status; repeatable. Replaces the default: todo, review, ready,
@@ -144,7 +156,7 @@ enum Cmd {
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
     },
-    /// List open questions in the current workspace.
+    /// List open questions in the current workspace, or in every repo of its project.
     Questions {
         /// Include answered questions.
         #[arg(long)]
@@ -1120,7 +1132,7 @@ enum TaskCmd {
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
-    /// List tasks in the current workspace.
+    /// List tasks in the current workspace, or in every repo of its project.
     List {
         /// All workspaces.
         #[arg(long)]
@@ -1283,6 +1295,27 @@ enum TaskCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum RoleCmd {
+    /// Claim a role for this chat: it holds the Orca run sr stores for the role, its title is
+    /// set, and the open work is printed. Run it when a chat starts, and after /clear.
+    Claim {
+        /// `director` (this workspace's project, or its repo) or `chief-of-staff`.
+        #[arg(value_enum)]
+        role: RoleArg,
+        /// Take the role from a chat that is still connected. Pass it only when the user asked
+        /// for it: sr cannot check.
+        #[arg(long)]
+        take_over: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum RoleArg {
+    Director,
+    ChiefOfStaff,
+}
+
 impl Cmd {
     /// Whether the command changes state, so rerunning it to recover lost output is unsafe.
     fn changes_state(&self) -> bool {
@@ -1291,6 +1324,7 @@ impl Cmd {
             Cmd::Interrupt(i) => !matches!(i, InterruptCmd::Show { .. }),
             Cmd::Repo(RepoCmd::Set { .. }) => true,
             Cmd::Repo(RepoCmd::Show { .. }) => false,
+            Cmd::Role(_) => true,
             Cmd::Task(t) => match t {
                 TaskCmd::Add { .. }
                 | TaskCmd::Start { .. }
@@ -1368,6 +1402,8 @@ fn run(cli: Cli) -> Result<()> {
             base,
             objective,
             done_when,
+            new_project,
+            project,
         } => app::init(
             &mut ctx,
             InitArgs {
@@ -1376,7 +1412,18 @@ fn run(cli: Cli) -> Result<()> {
                 base,
                 objective,
                 done_when: done_when.map(Into::into),
+                project: new_project
+                    .map(sr::project::InitArg::New)
+                    .or_else(|| project.map(sr::project::InitArg::Join)),
             },
+        ),
+        Cmd::Role(RoleCmd::Claim { role, take_over }) => sr::role::claim(
+            &mut ctx,
+            match role {
+                RoleArg::Director => sr::role::Kind::Director,
+                RoleArg::ChiefOfStaff => sr::role::Kind::ChiefOfStaff,
+            },
+            take_over,
         ),
         Cmd::Repo(r) => match r {
             RepoCmd::Set {

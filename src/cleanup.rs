@@ -923,6 +923,108 @@ enum Released {
     },
 }
 
+/// Records that attempt `aid` ended without Orca releasing it, so reclaim stops protecting its
+/// worktree; returns the note.
+fn record_cleared(conn: &Connection, id: i64, aid: i64, c: &Cleared) -> Result<String> {
+    let (events, text) = if c.proven {
+        (
+            [
+                ("worker_ended_proven", "sr", c.note.clone()),
+                (
+                    "worker_released",
+                    "sr",
+                    format!("{}; nothing to release", c.note),
+                ),
+            ],
+            c.note.clone(),
+        )
+    } else {
+        let confirmed = format!(
+            "{}; the coordinator confirmed it ended (--worker-ended)",
+            c.note
+        );
+        (
+            [
+                ("worker_ended_confirmed", "coordinator", confirmed.clone()),
+                (
+                    "worker_released",
+                    "sr",
+                    format!("{confirmed}; nothing to release"),
+                ),
+            ],
+            confirmed,
+        )
+    };
+    for (kind, actor, body) in events {
+        store::add_event(conn, id, Some(aid), kind, actor, Some(&body), None)?;
+    }
+    Ok(text)
+}
+
+/// What became of a worker whose run Orca forgot.
+pub(crate) enum Orphan {
+    /// The process probe proved it ended; the attempt is now `failed` and released.
+    Settled,
+    /// Left exactly as it was. `process_found` when a process of the worker was seen.
+    Running { process_found: bool },
+}
+
+const PROCESS_FOUND: &str = "processes of it are still running";
+
+/// Settles the attempt `aid` (`dispatch` of task `id`) on a forgotten run, through the proof
+/// cleanup uses (D-27). Nothing is written unless the probe proves the worker ended.
+pub(crate) fn settle_orphan(
+    conn: &Connection,
+    orca: &Orca,
+    id: i64,
+    aid: i64,
+    dispatch: &str,
+    scan: &ScanCell,
+) -> Result<Orphan> {
+    let (terminal, worktree): (Option<String>, Option<String>) = conn.query_row(
+        "SELECT a.terminal, t.worktree FROM attempt a JOIN task t ON t.id = a.task_id
+         WHERE a.id = ?1",
+        params![aid],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let opts = Options {
+        keep_worktree: false,
+        orca_state_fresh: true,
+        worker_ended: false,
+        rerun_workspace: None,
+        deadline: None,
+        to_stderr: false,
+        expect_tip: None,
+        scan: scan.clone(),
+        remote_layers: false,
+        stack_task: false,
+    };
+    let worktree = worktree.map(PathBuf::from);
+    match unreported(
+        orca,
+        id,
+        dispatch,
+        terminal.as_deref(),
+        worktree.as_deref(),
+        &opts,
+    ) {
+        Ok(c) if c.proven => {
+            record_cleared(conn, id, aid, &c)?;
+            conn.execute(
+                "UPDATE attempt SET outcome = 'failed' WHERE id = ?1 AND outcome IS NULL",
+                params![aid],
+            )?;
+            Ok(Orphan::Settled)
+        }
+        Ok(_) => Ok(Orphan::Running {
+            process_found: false,
+        }),
+        Err(h) => Ok(Orphan::Running {
+            process_found: h.why().contains(PROCESS_FOUND),
+        }),
+    }
+}
+
 /// A worker that counts as ended without Orca releasing it.
 struct Cleared {
     note: String,
@@ -1038,38 +1140,7 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
         });
     }
     for (aid, c) in gone.into_iter().chain(confirmed_reported) {
-        let (events, text) = if c.proven {
-            (
-                [
-                    ("worker_ended_proven", "sr", c.note.clone()),
-                    (
-                        "worker_released",
-                        "sr",
-                        format!("{}; nothing to release", c.note),
-                    ),
-                ],
-                c.note.clone(),
-            )
-        } else {
-            let confirmed = format!(
-                "{}; the coordinator confirmed it ended (--worker-ended)",
-                c.note
-            );
-            (
-                [
-                    ("worker_ended_confirmed", "coordinator", confirmed.clone()),
-                    (
-                        "worker_released",
-                        "sr",
-                        format!("{confirmed}; nothing to release"),
-                    ),
-                ],
-                confirmed,
-            )
-        };
-        for (kind, actor, body) in events {
-            store::add_event(conn, id, Some(aid), kind, actor, Some(&body), None)?;
-        }
+        let text = record_cleared(conn, id, aid, &c)?;
         confirmed_ids.push(aid);
         released.push(text);
     }
@@ -1287,7 +1358,7 @@ fn evidence(
                 String::new()
             };
             Evidence::Block(format!(
-                "processes of it are still running ({}){close}; stop them, then rerun `{}`; \
+                "{PROCESS_FOUND} ({}){close}; stop them, then rerun `{}`; \
                  --worker-ended does not cover a process sr can see",
                 names.join("; "),
                 rerun_plain(id, opts)

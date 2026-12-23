@@ -382,27 +382,54 @@ pub(crate) fn mine_run(ctx: &Ctx) -> Result<String> {
     }
 }
 
-/// Whether the chat that coordinates `run` is still connected, from `run-show` and
-/// `terminal show`; `unknown` when either read fails.
-pub(crate) fn chat_status(ctx: &Ctx, run: &str) -> &'static str {
-    let probe = || -> Result<&'static str> {
-        let show = ctx
-            .orca
-            .json(["orchestration", "run-show", "--id", run, "--json", "--full"])?;
-        let Some(handle) = orca::find_key(&show, "coordinator_handle").and_then(Value::as_str)
-        else {
-            return Ok("unknown");
-        };
-        let term = ctx
-            .orca
-            .json(["terminal", "show", "--terminal", handle, "--json"])?;
-        Ok(
-            match orca::find_key(&term, "connected").and_then(Value::as_bool) {
-                Some(true) => "connected",
-                Some(false) => "closed",
-                None => "unknown",
-            },
-        )
+/// Whether the chat that coordinates a run is still there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Chat {
+    Connected,
+    /// No coordinator handle, or its terminal is disconnected or stale (D-12).
+    Closed,
+    /// The terminal answers without saying whether it is connected.
+    Unknown,
+}
+
+impl Chat {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Chat::Connected => "connected",
+            Chat::Closed => "closed",
+            Chat::Unknown => "unknown",
+        }
+    }
+}
+
+/// The chat that coordinates `run`, from `run-show` and `terminal show`. Any Orca failure,
+/// including a run Orca has forgotten (`run_not_found`), is an error for the caller to word.
+pub(crate) fn holder(ctx: &Ctx, run: &str) -> Result<Chat> {
+    let show = ctx
+        .orca
+        .json(["orchestration", "run-show", "--id", run, "--json", "--full"])?;
+    let handle = match orca::find_key(&show, "coordinator_handle") {
+        Some(Value::String(h)) => h,
+        Some(Value::Null) => return Ok(Chat::Closed),
+        _ => return Ok(Chat::Unknown),
     };
-    probe().unwrap_or("unknown")
+    match ctx
+        .orca
+        .json(["terminal", "show", "--terminal", handle, "--json"])
+    {
+        Ok(term) => Ok(
+            match orca::find_key(&term, "connected").and_then(Value::as_bool) {
+                Some(true) => Chat::Connected,
+                Some(false) => Chat::Closed,
+                None => Chat::Unknown,
+            },
+        ),
+        Err(e) if orca::failure_code(&e) == Some("terminal_handle_stale") => Ok(Chat::Closed),
+        Err(e) => Err(e),
+    }
+}
+
+/// `holder`'s word for `sr task show`; `unknown` when Orca cannot be read.
+pub(crate) fn chat_status(ctx: &Ctx, run: &str) -> &'static str {
+    holder(ctx, run).map_or("unknown", Chat::as_str)
 }

@@ -10,6 +10,7 @@ use rusqlite::{Connection, params};
 
 use crate::cleanup::{self, ScanCell};
 use crate::git;
+use crate::project::Scope;
 use crate::view::TaskRow;
 
 /// How long a cached check is trusted before a listing re-checks it.
@@ -31,13 +32,13 @@ struct Held {
 
 /// Closed tasks of `workspace` (every workspace when `None`) holding a worktree or branch, with
 /// the age of their cached check. One `git for-each-ref` per repo, no more.
-fn held(conn: &Connection, workspace: Option<i64>) -> Result<Vec<Held>> {
+fn held(conn: &Connection, workspace: Option<&Scope>) -> Result<Vec<Held>> {
     let mut stmt = conn.prepare(
         "SELECT t.id, t.worktree, t.branch, r.path,
                 (julianday('now') - julianday(h.checked_at)) * 86400.0
          FROM task t JOIN workspace w ON w.id = t.workspace_id JOIN repo r ON r.id = w.repo_id
               LEFT JOIN cleanup_hint h ON h.task_id = t.id
-         WHERE (?1 IS NULL OR t.workspace_id = ?1)
+         WHERE (?1 IS NULL OR t.workspace_id IN (SELECT value FROM json_each(?1)))
            AND EXISTS (SELECT 1 FROM task_event e
                        WHERE e.task_id = t.id AND e.kind IN ('done', 'canceled'))
            AND (t.worktree IS NOT NULL OR t.branch IS NOT NULL)
@@ -81,7 +82,7 @@ fn held(conn: &Connection, workspace: Option<i64>) -> Result<Vec<Held>> {
 
 /// Re-checks, oldest first and within the time budget, the held tasks whose cached check is
 /// older than the TTL. Returns the ids of every held task.
-pub fn refresh(conn: &Connection, workspace: Option<i64>) -> Result<HashSet<i64>> {
+pub fn refresh(conn: &Connection, workspace: Option<&Scope>) -> Result<HashSet<i64>> {
     let held = held(conn, workspace)?;
     let ids: HashSet<i64> = held.iter().map(|h| h.id).collect();
     let mut due: Vec<&Held> = held
@@ -175,19 +176,24 @@ fn ago(secs: f64) -> String {
     }
 }
 
-/// One footer line per workspace with eligible tasks; `current` is the acting workspace's
-/// path, so any other gets `--confirm-workspace`.
-pub fn footers(rows: &[TaskRow], current: Option<&str>) -> Vec<String> {
+/// One footer line for the acting scope's eligible tasks, and one per other workspace; `scope`
+/// holds the paths `sr task cleanup --all` covers without `--confirm-workspace`.
+pub fn footers(rows: &[TaskRow], scope: &[String]) -> Vec<String> {
     let mut per: Vec<(&str, usize)> = Vec::new();
     for r in rows.iter().filter(|r| r.cleanup_eligible == Some(true)) {
-        match per.iter_mut().find(|(w, _)| *w == r.workspace) {
+        let key = if scope.contains(&r.workspace) {
+            ""
+        } else {
+            r.workspace.as_str()
+        };
+        match per.iter_mut().find(|(w, _)| *w == key) {
             Some((_, n)) => *n += 1,
-            None => per.push((&r.workspace, 1)),
+            None => per.push((key, 1)),
         }
     }
     per.into_iter()
         .map(|(ws, n)| {
-            let confirm = if Some(ws) == current {
+            let confirm = if ws.is_empty() {
                 String::new()
             } else {
                 format!(" --confirm-workspace {ws}")

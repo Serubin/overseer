@@ -1799,7 +1799,7 @@ pub fn list(ctx: &mut Ctx, workspace: Option<&str>, all: bool, json: bool) -> Re
     let ws = if all {
         None
     } else {
-        Some(app::resolve_workspace(&ctx.conn, workspace)?)
+        Some(app::list_scope(&ctx.conn, workspace)?)
     };
     let stacks: Vec<(Stack, String, i64)> = ctx
         .conn
@@ -1807,7 +1807,7 @@ pub fn list(ctx: &mut Ctx, workspace: Option<&str>, all: bool, json: bool) -> Re
             "SELECT {STACK_COLS}, w.path,
                     (SELECT count(*) FROM stack_member m WHERE m.stack_id = s.id)
              FROM stack s JOIN workspace w ON w.id = s.workspace_id
-             WHERE ?1 IS NULL OR s.workspace_id = ?1 ORDER BY s.id"
+             WHERE ?1 IS NULL OR s.workspace_id IN (SELECT value FROM json_each(?1)) ORDER BY s.id"
         ))?
         .query_map(params![ws], |r| {
             Ok((stack_from_row(r)?, r.get(7)?, r.get(8)?))
