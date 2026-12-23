@@ -16,6 +16,7 @@ use crate::assemble::escape;
 use crate::cleanup::{self, raw_commit};
 use crate::config::Overrides;
 use crate::done::{self, Checks, DoneWhen, Found, Gate};
+use crate::project::Scope;
 use crate::status::{self, Status};
 use crate::{flow, git, procs, reclaim, sha256, store, worker};
 
@@ -1091,10 +1092,10 @@ fn approved_pin(conn: &Connection, w: &Watch) -> Result<(Pin, String)> {
     Ok((pin, digest))
 }
 
-fn selected(conn: &Connection, ws: Option<i64>, all: bool) -> Result<Vec<Watch>> {
+fn selected(conn: &Connection, ws: Option<&Scope>, all: bool) -> Result<Vec<Watch>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {WATCH_COLS} FROM watch w
-         WHERE (?1 IS NULL OR w.workspace_id = ?1)
+         WHERE (?1 IS NULL OR w.workspace_id IN (SELECT value FROM json_each(?1)))
            AND (?2 = 1 OR w.state IN ('pending', 'firing', 'needs_attention'))
          ORDER BY w.id"
     ))?;
@@ -1105,8 +1106,8 @@ fn selected(conn: &Connection, ws: Option<i64>, all: bool) -> Result<Vec<Watch>>
 }
 
 pub fn list(ctx: &mut Ctx, workspace: Option<&str>, all: bool, json: bool) -> Result<()> {
-    let ws = app::resolve_workspace(&ctx.conn, workspace)?;
-    let rows = selected(&ctx.conn, Some(ws), all)?;
+    let ws = app::list_scope(&ctx.conn, workspace)?;
+    let rows = selected(&ctx.conn, Some(&ws), all)?;
     if json {
         let v: Vec<Value> = rows
             .iter()
@@ -2455,10 +2456,11 @@ impl WatchRef {
 }
 
 /// Watches that are live, or fired in the last 24 hours, by the tasks they read or act on.
-pub fn refs_by_task(conn: &Connection, ws: Option<i64>) -> Result<HashMap<i64, Vec<WatchRef>>> {
+pub fn refs_by_task(conn: &Connection, ws: Option<&Scope>) -> Result<HashMap<i64, Vec<WatchRef>>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {WATCH_COLS} FROM watch w
-         WHERE (?1 IS NULL OR w.workspace_id = ?1) AND w.state != 'canceled'
+         WHERE (?1 IS NULL OR w.workspace_id IN (SELECT value FROM json_each(?1)))
+           AND w.state != 'canceled'
            AND (w.state != 'fired' OR EXISTS (
                  SELECT 1 FROM watch_event e WHERE e.watch_id = w.id AND e.kind = 'fired'
                    AND e.created_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 day')))
@@ -2486,7 +2488,7 @@ pub fn refs_by_task(conn: &Connection, ws: Option<i64>) -> Result<HashMap<i64, V
 }
 
 /// One line per watch that needs the user, for `sr task list`.
-pub fn attention_footers(conn: &Connection, ws: Option<i64>) -> Result<Vec<String>> {
+pub fn attention_footers(conn: &Connection, ws: Option<&Scope>) -> Result<Vec<String>> {
     Ok(selected(conn, ws, false)?
         .into_iter()
         .filter(|w| w.state == "needs_attention")
@@ -2531,20 +2533,22 @@ fn heartbeat(conn: &Connection) -> Result<Option<(f64, String)>> {
 }
 
 /// The line `sr task list` prints when a watch or base sync needs the timer and it is not running.
-pub fn stale_timer_line(conn: &Connection, ws: Option<i64>) -> Result<Option<String>> {
+pub fn stale_timer_line(conn: &Connection, ws: Option<&Scope>) -> Result<Option<String>> {
     let needed: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM watch w WHERE w.state = 'pending'
                           AND w.condition IN ('pr_ready', 'merged')
-                          AND (?1 IS NULL OR w.workspace_id = ?1))
+                          AND (?1 IS NULL OR w.workspace_id IN (SELECT value FROM json_each(?1))))
              OR EXISTS (SELECT 1 FROM stack s
-                        WHERE s.kind = 'design' AND (?1 IS NULL OR s.workspace_id = ?1)
+                        WHERE s.kind = 'design'
+                          AND (?1 IS NULL OR s.workspace_id IN (SELECT value FROM json_each(?1)))
                           AND EXISTS (SELECT 1 FROM stack_push p WHERE p.stack_id = s.id
                                       AND p.completed_at IS NOT NULL)
                           AND NOT EXISTS (SELECT 1 FROM task_event e
                                           WHERE e.task_id = s.carrier_task_id
                                             AND e.kind IN ('done', 'canceled')))
              OR EXISTS (SELECT 1 FROM repo r WHERE r.sync_base = 1
-                          AND (?1 IS NULL OR r.id = (SELECT repo_id FROM workspace WHERE id = ?1)))",
+                          AND (?1 IS NULL OR r.id IN (SELECT repo_id FROM workspace
+                                                      WHERE id IN (SELECT value FROM json_each(?1)))))",
         params![ws],
         |r| r.get(0),
     )?;

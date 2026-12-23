@@ -13,6 +13,7 @@ use crate::done::{self, DoneWhen};
 use crate::lean;
 use crate::orca::{self, Orca};
 use crate::pipeline::{self, Role};
+use crate::project::{self, Scope};
 use crate::status::{self, Status};
 use crate::{
     adjudicate, bind, cleanup, db, decisions, detect, doc, flow, git, hint, ingest, spec, store,
@@ -88,7 +89,9 @@ impl Ctx {
         if fresh {
             match detection_workspace(&self.conn) {
                 Ok(Some(ws)) => {
-                    let closed = detect::run(&mut self.conn, &self.orca, ws, exclude);
+                    let scope = project::scope_of(&self.conn, ws)
+                        .map_or_else(|_| vec![ws], |s| s.ids().to_vec());
+                    let closed = detect::run(&mut self.conn, &self.orca, &scope, exclude);
                     crate::watch::on_done(self, &closed);
                 }
                 Ok(None) => {}
@@ -117,6 +120,8 @@ pub struct InitArgs {
     pub base: Option<String>,
     pub objective: Option<String>,
     pub done_when: Option<DoneWhen>,
+    /// `--new-project <name>` or `--project <name>` (D-46).
+    pub project: Option<project::InitArg>,
 }
 
 pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
@@ -143,6 +148,10 @@ pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
     let ws_name = field("displayName").unwrap_or_else(|| ws_path.clone());
     let orca_repo_id = field("repoId");
     let branch = field("branch").map(|b| b.strip_prefix("refs/heads/").unwrap_or(&b).to_owned());
+    let project_plan = match &args.project {
+        Some(arg) => Some(project::plan_init(ctx, arg, &orca_id)?),
+        None => None,
+    };
 
     let repo_path = git::repo_root(Path::new(&ws_path))?;
     let remote = git::origin_url(Path::new(&repo_path));
@@ -211,9 +220,10 @@ pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
         )
         .optional()?
         .flatten();
-    let run_id = match existing_run {
-        Some(r) => r,
-        None => {
+    let run_id = match (&project_plan, existing_run) {
+        (Some(project::InitPlan::Join { run, .. }), _) => run.clone(),
+        (_, Some(r)) => r,
+        (_, None) => {
             let objective = args
                 .objective
                 .unwrap_or_else(|| format!("Overseer coordinator for {ws_path}"));
@@ -253,6 +263,23 @@ pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
         params![orca_id],
         |r| r.get(0),
     )?;
+    match &project_plan {
+        Some(project::InitPlan::New { name }) => {
+            tx.execute(
+                "INSERT INTO project(name, director_workspace_id) VALUES (?1, ?2)",
+                params![name, ws_id],
+            )?;
+            let pid = tx.last_insert_rowid();
+            tx.execute(
+                "UPDATE workspace SET project_id = ?2 WHERE id = ?1",
+                params![ws_id, pid],
+            )?;
+        }
+        Some(project::InitPlan::Join { project, run }) => {
+            project::join(&tx, ws_id, project, run)?;
+        }
+        None => {}
+    }
     tx.execute(
         "DELETE FROM workspace_claude_config WHERE workspace_id = ?1",
         params![ws_id],
@@ -287,6 +314,17 @@ pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
         .optional()?
         .flatten();
     print_gate(gate.as_deref(), &repo_path);
+    if let Some(p) = project::of_workspace(&ctx.conn, ws_id)? {
+        let home = if p.director_workspace == ws_id {
+            "the Director's workspace".to_owned()
+        } else {
+            format!(
+                "a member; the Director's workspace is {}",
+                project_home(&ctx.conn, &p)?
+            )
+        };
+        outln!("project    {} ({home})", p.name);
+    }
     outln!("orca run   {run_id}");
     if configs.is_empty() {
         outln!(
@@ -297,6 +335,14 @@ pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
         outln!("trust      {c}");
     }
     Ok(())
+}
+
+fn project_home(conn: &Connection, p: &project::Project) -> Result<String> {
+    Ok(conn.query_row(
+        "SELECT path FROM workspace WHERE id = ?1",
+        params![p.director_workspace],
+        |r| r.get(0),
+    )?)
 }
 
 /// `path:<toplevel of cwd>`, so a nested worktree never resolves to a registered ancestor.
@@ -586,6 +632,26 @@ pub fn resolve_workspace(conn: &Connection, explicit: Option<&str>) -> Result<i6
         .with_context(|| format!("{top} is not an sr workspace; run `sr init` or pass --workspace"))
 }
 
+/// The paths of the workspaces `sr task cleanup --all` covers from here without a flag.
+fn scope_paths(conn: &Connection) -> Vec<String> {
+    let Ok(Some(cur)) = current_workspace(conn) else {
+        return Vec::new();
+    };
+    let ids = project::scope_of(conn, cur.id).map_or_else(|_| vec![cur.id], |s| s.ids().to_vec());
+    ids.into_iter()
+        .filter_map(|id| workspace_ref(conn, id).ok().map(|w| w.path))
+        .collect()
+}
+
+/// What a list shows: the named workspace alone, else the current workspace's project (D-46).
+pub fn list_scope(conn: &Connection, explicit: Option<&str>) -> Result<Scope> {
+    let ws = resolve_workspace(conn, explicit)?;
+    match explicit {
+        Some(_) => Ok(Scope::one(ws)),
+        None => crate::project::scope_of(conn, ws),
+    }
+}
+
 /// Finds a workspace by Orca id or path, tolerating a trailing slash or a relative path.
 fn lookup_workspace(conn: &Connection, sel: &str) -> Result<Option<i64>> {
     let mut candidates = vec![sel.to_owned()];
@@ -667,6 +733,11 @@ fn current_workspace(conn: &Connection) -> Result<Option<WorkspaceRef>> {
     id.map(|id| workspace_ref(conn, id)).transpose()
 }
 
+/// The id of the acting workspace, as `current_workspace` finds it.
+pub(crate) fn current_workspace_id(conn: &Connection) -> Result<Option<i64>> {
+    Ok(current_workspace(conn)?.map(|w| w.id))
+}
+
 /// The workspace automatic done detection may act on: the acting one, run as coordinator.
 fn detection_workspace(conn: &Connection) -> Result<Option<i64>> {
     let ws = current_workspace(conn)?.map(|w| w.id);
@@ -712,6 +783,11 @@ pub(crate) fn check_workspace(
         }
     }
     let current = current_workspace(conn)?;
+    if let Some(c) = &current
+        && project::same_scope(conn, c.id, target.id)?
+    {
+        return Ok(None);
+    }
     let here = match &current {
         Some(c) if c.id == target.id => return Ok(None),
         None if x.implicit => return Ok(None),
@@ -961,8 +1037,9 @@ pub fn task_list(
     let ws = if all || (mine && workspace.is_none()) {
         None
     } else {
-        Some(resolve_workspace(&ctx.conn, workspace)?)
+        Some(list_scope(&ctx.conn, workspace)?)
     };
+    let ws = ws.as_ref();
     let held = match hint::refresh(&ctx.conn, ws) {
         Ok(h) => Some(h),
         Err(e) => {
@@ -1012,14 +1089,8 @@ pub fn task_list(
         "STAGE",
         "NEED"
     );
-    let footers = hint::footers(
-        &rows,
-        current_workspace(&ctx.conn)
-            .ok()
-            .flatten()
-            .map(|w| w.path)
-            .as_deref(),
-    );
+    let footers = hint::footers(&rows, &scope_paths(&ctx.conn));
+    let show_repo = ws.is_some_and(|s| s.ids().len() > 1);
     for r in rows {
         let waits = if r.waits.is_empty() {
             String::new()
@@ -1052,6 +1123,14 @@ pub fn task_list(
         let waits = match &r.stack {
             Some(st) => format!("{waits}  stack:{}", st.short()),
             None => waits,
+        };
+        let waits = if show_repo {
+            let name = Path::new(&r.repo)
+                .file_name()
+                .map_or_else(|| r.repo.clone(), |n| n.to_string_lossy().into_owned());
+            format!("{waits}  repo:{name}")
+        } else {
+            waits
         };
         let waits = match &r.run {
             Some(run) => format!("{waits}  @{run}"),
@@ -1122,7 +1201,10 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
         errln!("sr: warning: {e:#}");
         None
     });
-    let elsewhere = current.as_ref().is_none_or(|c| c.id != target.id);
+    let elsewhere = match &current {
+        Some(c) => !project::same_scope(&ctx.conn, c.id, target.id)?,
+        None => true,
+    };
     let run_chat = row.run.as_deref().map(|r| bind::chat_status(ctx, r));
     let (base, base_kind, base_task): (Option<String>, String, Option<i64>) = ctx.conn.query_row(
         "SELECT base, base_kind, base_task_id FROM task WHERE id = ?1",
@@ -1601,12 +1683,12 @@ pub fn task_cleanup_all(ctx: &mut Ctx, confirm: Option<&str>) -> Result<()> {
             "sr task cleanup --all is a coordinator command, and this looks like a worker: {why}"
         );
     }
-    let ws = resolve_workspace(&ctx.conn, confirm)?;
+    let scope = list_scope(&ctx.conn, confirm)?;
     let fresh = ctx.sync(None);
     let scan = cleanup::ScanCell::default();
     let (mut cleaned, mut kept, mut nothing_left, mut failed) =
         (Vec::new(), Vec::new(), 0, Vec::new());
-    for row in view::tasks(&ctx.conn, Some(ws))? {
+    for row in view::tasks(&ctx.conn, Some(&scope))? {
         if !matches!(row.status, Status::Done | Status::Canceled) {
             continue;
         }
@@ -3213,10 +3295,10 @@ pub fn questions(
     let ws = if all_workspaces || (mine && workspace.is_none()) {
         None
     } else {
-        Some(resolve_workspace(&ctx.conn, workspace)?)
+        Some(list_scope(&ctx.conn, workspace)?)
     };
     let run = mine.then(|| bind::mine_run(ctx)).transpose()?;
-    let qs = view::questions(&ctx.conn, None, ws, !all, run.as_deref())?;
+    let qs = view::questions(&ctx.conn, None, ws.as_ref(), !all, run.as_deref())?;
     if json {
         outln!("{}", serde_json::to_string_pretty(&qs)?);
         return Ok(());

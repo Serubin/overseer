@@ -754,7 +754,8 @@ small repos only.
 
 Task and question ids are global: every workspace shares one `T-n` and `Q-n` sequence. To
 stop a mistyped id from reaching into another repo, `sr task start|done|cancel|cleanup`,
-`sr answer` and `sr note` refuse a task (or a question's task) whose workspace is not the current one.
+`sr answer` and `sr note` refuse a task (or a question's task) whose workspace is neither the
+current one nor in the same project (`sr init --project`; see the README, "Projects and roles").
 The error names the task, its title, its workspace and yours. The current workspace is
 `SR_WORKSPACE` if set, else the workspace or task worktree enclosing the current directory.
 
@@ -833,7 +834,7 @@ relay tells you to.
 
 On `worker_done`, read `sr task show T-n` and check the result against the worker's report before
 advancing. Escalations appear as questions; answering one clears `needs_attention`. A question
-from another workspace's task needs `--confirm-workspace`.
+from a task outside your workspace's project needs `--confirm-workspace`.
 
 ## Notes
 

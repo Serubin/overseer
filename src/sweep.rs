@@ -9,6 +9,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use crate::app::{self, CrossWorkspace, Ctx};
 use crate::cleanup::{self, Scratch, raw_commit};
 use crate::done::{DoneWhen, Found, Gate, classify, short};
+use crate::project::Scope;
 use crate::status::{self, Status};
 use crate::{detect, store, view, worker};
 
@@ -18,11 +19,18 @@ struct Candidate {
     branch: String,
 }
 
+/// Failed lookups and failed closes, summed over the workspaces swept.
+#[derive(Default)]
+struct Tally {
+    lookups: usize,
+    closes: usize,
+}
+
 pub fn run(ctx: &mut Ctx, apply: bool, confirm: Option<&str>) -> Result<()> {
     if let Some(why) = worker::context_at(&ctx.conn, &app::cwd_top()?)? {
         bail!("sr task sweep is a coordinator command, and this looks like a worker: {why}");
     }
-    let ws = app::resolve_workspace(&ctx.conn, confirm)?;
+    let scope = app::list_scope(&ctx.conn, confirm)?;
     ctx.auto_reclaim = false;
     if !ctx.try_ingest() {
         bail!(
@@ -30,6 +38,24 @@ pub fn run(ctx: &mut Ctx, apply: bool, confirm: Option<&str>) -> Result<()> {
              was changed (if orca is not on PATH, set SR_ORCA or `sr config set orca.bin <path>`)"
         );
     }
+    let mut total = Tally::default();
+    for &ws in scope.ids() {
+        if scope.ids().len() > 1 {
+            let path: String = ctx.conn.query_row(
+                "SELECT path FROM workspace WHERE id = ?1",
+                params![ws],
+                |r| r.get(0),
+            )?;
+            outln!("workspace {path}");
+        }
+        let t = sweep_workspace(ctx, ws, apply, confirm)?;
+        total.lookups += t.lookups;
+        total.closes += t.closes;
+    }
+    finish(total.lookups, total.closes)
+}
+
+fn sweep_workspace(ctx: &mut Ctx, ws: i64, apply: bool, confirm: Option<&str>) -> Result<Tally> {
     let (repo_path, trunk, has_remote): (String, String, bool) = ctx.conn.query_row(
         "SELECT r.path, r.default_base, r.remote IS NOT NULL
          FROM workspace w JOIN repo r ON r.id = w.repo_id WHERE w.id = ?1",
@@ -38,7 +64,7 @@ pub fn run(ctx: &mut Ctx, apply: bool, confirm: Option<&str>) -> Result<()> {
     )?;
     let repo = Path::new(&repo_path);
     let mut candidates = Vec::new();
-    for row in view::tasks(&ctx.conn, Some(ws))? {
+    for row in view::tasks(&ctx.conn, Some(&Scope::one(ws)))? {
         let (Some(branch), true) = (
             row.branch.clone(),
             !matches!(row.status, Status::Done | Status::Canceled)
@@ -54,7 +80,7 @@ pub fn run(ctx: &mut Ctx, apply: bool, confirm: Option<&str>) -> Result<()> {
     }
     if candidates.is_empty() {
         outln!("no open tasks with a branch");
-        return Ok(());
+        return Ok(Tally::default());
     }
     if !has_remote {
         outln!("{repo_path} has no origin remote, so only landed work can be found");
@@ -137,7 +163,10 @@ pub fn run(ctx: &mut Ctx, apply: bool, confirm: Option<&str>) -> Result<()> {
                  merged and landed tasks done and clean them up"
             );
         }
-        return finish(failed, 0);
+        return Ok(Tally {
+            lookups: failed,
+            closes: 0,
+        });
     }
 
     let mut close_failed = 0;
@@ -185,7 +214,10 @@ pub fn run(ctx: &mut Ctx, apply: bool, confirm: Option<&str>) -> Result<()> {
         }
     }
     crate::watch::on_done(ctx, &closed);
-    finish(failed, close_failed)
+    Ok(Tally {
+        lookups: failed,
+        closes: close_failed,
+    })
 }
 
 fn finish(lookups: usize, closes: usize) -> Result<()> {

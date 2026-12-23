@@ -168,7 +168,7 @@ pub fn render_with(
                 })
                 .collect::<Vec<Lane>>();
             let mut lanes = lanes;
-            let hints = crate::hint::footers(&rows, None);
+            let hints = crate::hint::footers(&rows, &[]);
             let at = ["done", "canceled"]
                 .iter()
                 .find_map(|st| lanes.iter().position(|l| l.status == *st));

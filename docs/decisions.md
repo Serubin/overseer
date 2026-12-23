@@ -26,6 +26,8 @@ except to add a `Superseded by` line.
 - **Consequence:** Orca Tasks and Runs still exist underneath: one Run per coordinator
   workspace (always passed as `--run`), one `attempt` row per dispatch, retries via
   `--retry-of`.
+- **Superseded by:** D-46 in part: a project's repos share one Orca run, held by its Director, instead of one run per
+  workspace.
 
 ## D-3: `waiting` is one derived status with reasons
 
@@ -147,6 +149,8 @@ except to add a `Superseded by` line.
 - **Trade-off accepted:** The refusal prints the flag with the task's workspace filled in, so
   a careless caller can still paste it; the check makes the crossing deliberate and recorded,
   not impossible.
+- **Superseded by:** D-46 in part: the scope of a command is the current workspace's project, so a task in a repo of
+  the same project needs no `--confirm-workspace`.
 
 ## D-12: Cleanup on `sr task done` and `sr task cancel`
 
@@ -365,6 +369,8 @@ except to add a `Superseded by` line.
   by one Stacks API call), and its automatic close never deletes a branch on origin.
 - **Superseded by:** D-37 in part: a task with a design check is an automatic-done candidate only once the check passed, and
   the probe records the first landing it sees for a design doc's tasks.
+- **Superseded by:** D-46 in part: automatic done detection covers every repo of the current workspace's project, with
+  one probe limit and time budget for the command.
 
 ## D-14: Plan, review and validation-gate pipeline for build and debug tasks
 
@@ -794,6 +800,8 @@ except to add a `Superseded by` line.
 - **Trade-off accepted:** A chat bound to a local run cannot dispatch unbound tasks (Orca
   fences the workspace run), and a task whose chat closed needs `unbind` or `bind --take`.
   Nothing detects a closed chat on its own.
+- **Superseded by:** D-46 in part: a workspace has one run for its project; a task bound to the project run falls back
+  to the workspace run when its repo joins.
 
 ## D-21: Reclaiming build output from kept and open worktrees
 
@@ -2414,3 +2422,60 @@ except to add a `Superseded by` line.
   marked again between them.
 - **Out of scope:** Turning a PR back from the watcher, `git spr` support, and by-hand or
   `before` stacks beyond the `pr-ready` draft rule.
+
+## D-46: Projects group repos under one Director, and chats claim roles
+
+- **Date:** 2026-12-22
+- **Decision:** Migration 0029 adds `project`, `workspace.project_id`, `chief_of_staff` and
+  `role_claim`. Supersedes D-11 in part (the scope is the project), D-2 and D-20 in part (one
+  run per project, not per workspace) and D-13 in part (automatic done covers the project).
+  Builds items 5 and 6 of design T-317.
+  - **A project** is a name (1 to 40 characters, no control or invisible ones, unique without
+    regard to case), its workspaces, and the one where its Director runs. Every member's
+    `workspace.orca_run_id` is the Director workspace's run, so every reader of that column is
+    unchanged.
+  - **Creating and joining are separate.** `sr init --new-project <name>` makes the workspace
+    being initialised the Director's home, on its own run. `sr init --project <name>` only joins
+    and refuses an unknown name (it lists the projects and names `--new-project`), so a typo
+    creates nothing. A join must come from the project's Director chat (`run-current` is the
+    project run), runs no `run-create`, and is refused while sr's attempts show a worker running
+    on the workspace's old run, or when a fresh ingest fails. Tasks bound to the project run
+    fall back to the workspace run; tasks bound to another chat's run keep their binding. A
+    worker cannot do either; leaving, moving and renaming are not built.
+  - **The scope** is the current workspace's project, or that workspace alone. A task in it
+    needs no `--confirm-workspace` and leaves no `cross_workspace` event. A task outside it is
+    refused as before. `sr task list`, `questions`, `stack list`, `design list`, `doc list` and
+    `watch list` default to the scope; an explicit `--workspace` means exactly that one, and
+    `--all` is unchanged. `sr task cleanup --all`, `sr task sweep` and `sr gc` cover the scope.
+    Automatic done detection covers it with one `SR_DETECT_MAX` and one
+    `SR_DETECT_BUDGET_MS` for the command.
+  - **`sr role claim director|chief-of-staff [--take-over]`.** A role is the Orca run sr stores
+    for it, and the chat holding that run has the role; titles are labels only. All Orca reads
+    (a fresh ingest, `run-current`, `run-show` of the stored run, `terminal show` of its
+    coordinator handle) come before any write, so an unreachable Orca changes nothing. The run is
+    the one the chat holds, else the stored run if Orca has it (`run-use`), else a new one. The
+    holder is closed when `coordinator_handle` is null or the terminal is disconnected or stale
+    (D-12); connected or unknown holders need `--take-over`. A stored run that still has running
+    workers is not replaced by another run. A chat that holds another role's run is refused.
+    Workers and shells outside Orca are refused. The claim moves the role's open tasks to the new
+    run with a `run_bound` event each, writes a `role_claim` row, renames the chat's terminal
+    (`<Project> Director`, `<repo> Director` or `Chief of Staff`; a failure warns) and prints the
+    open tasks, questions and interrupts.
+  - **A run Orca forgot** (`run_not_found`) is replaced. Its running attempts go through
+    cleanup's proof (D-27): only a stale or ended terminal with no process of the worker found
+    settles one, as `failed` with `worker_ended_proven` and `worker_released`, and no liveness
+    write. The claim prints `sr task start` or `sr task advance` for the task's stage. An attempt
+    that is not proven stays running, so gc, reclaim, cleanup, task start and the join check keep
+    treating it so; the claim says to end the worker and rerun it, and every later claim of the
+    role retries the proof. No `--worker-ended` route exists for these.
+- **Why:** One Director over several repos needs one run and one scope, or every cross-repo task
+  costs a flag and a second chat. A role has to survive a closed chat and a run Orca forgot
+  without giving the role to a second live chat or settling a worker nobody proved ended.
+- **Trade-offs accepted:** A mistyped id inside one project is no longer refused. `--take-over`
+  is the chat's word that the user asked; sr cannot verify it (D-14). An attempt that never
+  recorded its run counts as on the forgotten run only when it started before the claim.
+- **Threat model:** Project names and Orca output are validated or printed escaped, and go to
+  Orca as arguments, never through a shell. Workers are refused by the existing worker
+  detection. A hostile process under the same account is out of scope (D-14).
+- **Out of scope:** Handoffs, needs-you items, the overview, closed-chat notices, feature chats,
+  the Chief of Staff skill, the Director wording, and any change to the status page.

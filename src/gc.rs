@@ -42,8 +42,9 @@ pub fn run(ctx: &mut Ctx, args: Args) -> Result<()> {
     let ws = if args.all {
         None
     } else {
-        Some(app::resolve_workspace(&ctx.conn, args.workspace)?)
+        Some(app::list_scope(&ctx.conn, args.workspace)?)
     };
+    let many = args.all || ws.as_ref().is_some_and(|s| s.ids().len() > 1);
     // Ingest only: unlike `sync`, this never runs done detection, so gc closes nothing.
     if !ctx.try_ingest() {
         bail!(
@@ -54,7 +55,7 @@ pub fn run(ctx: &mut Ctx, args: Args) -> Result<()> {
     let mut ground = Ground::new(&ctx.conn)?;
     let mut seen = Inodes::new();
     let (mut bytes, mut cleared, mut failed) = (0, 0, 0);
-    for row in view::tasks(&ctx.conn, ws)? {
+    for row in view::tasks(&ctx.conn, ws.as_ref())? {
         let id = store::parse_task_id(&row.id)?;
         // A worktree or target dir that is gone has nothing to reclaim, so it gets no line.
         let on_disk = |p: &str| std::fs::symlink_metadata(p).is_ok();
@@ -63,7 +64,7 @@ pub fn run(ctx: &mut Ctx, args: Args) -> Result<()> {
         if !statuses.contains(&row.status) || (wt.is_none() && target.is_none()) {
             continue;
         }
-        let head = if args.all {
+        let head = if many {
             format!("{:<5} {:<8} {}", row.id, row.status, row.workspace)
         } else {
             format!("{:<5} {:<8}", row.id, row.status)

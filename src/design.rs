@@ -1763,12 +1763,13 @@ pub fn list(ctx: &mut Ctx, all: bool, json: bool, workspace: Option<&str>) -> Re
     let ws = if all {
         None
     } else {
-        Some(app::resolve_workspace(&ctx.conn, workspace)?)
+        Some(app::list_scope(&ctx.conn, workspace)?)
     };
     let ids: Vec<i64> = ctx
         .conn
         .prepare(
-            "SELECT id FROM task WHERE design_doc = 1 AND (?1 IS NULL OR workspace_id = ?1)
+            "SELECT id FROM task WHERE design_doc = 1
+               AND (?1 IS NULL OR workspace_id IN (SELECT value FROM json_each(?1)))
              ORDER BY id",
         )?
         .query_map(params![ws], |r| r.get(0))?
