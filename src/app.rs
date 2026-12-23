@@ -245,7 +245,7 @@ pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
         (_, None) => {
             let objective = args
                 .objective
-                .unwrap_or_else(|| format!("Overseer coordinator for {ws_path}"));
+                .unwrap_or_else(|| format!("Overseer Director for {ws_path}"));
             let out = ctx.orca.json([
                 "orchestration",
                 "run-create",
@@ -315,7 +315,7 @@ pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
     outln!("workspace  {ws_name} ({ws_path}) [{orca_id}]");
     if args.workspace.is_none() {
         outln!(
-            "           from `{source}`; pass --workspace <selector> if this is not the coordinator"
+            "           from `{source}`; pass --workspace <selector> if this is not the Director"
         );
     }
     outln!(
@@ -476,14 +476,14 @@ pub fn repo_set(ctx: &mut Ctx, workspace: Option<&str>, set: RepoSet) -> Result<
     if touches_gate && let Some(why) = crate::flow::worker_context(&ctx.conn)? {
         bail!(
             "refusing `sr repo set --gate`: {why}. The gate runs repo commands with the user's \
-             permissions; setting it is the coordinator's, and a worker never changes it"
+             permissions; setting it is the Director's, and a worker never changes it"
         );
     }
     if set.sync_base.is_some()
         && let Some(why) = crate::flow::worker_context(&ctx.conn)?
     {
         bail!(
-            "refusing `sr repo set --sync-base`: {why}. Base sync moves a branch of the user's              checkout; setting it is the coordinator's"
+            "refusing `sr repo set --sync-base`: {why}. Base sync moves a branch of the user's              checkout; setting it is the Director's"
         );
     }
     if set.plan_approval.is_some()
@@ -491,7 +491,7 @@ pub fn repo_set(ctx: &mut Ctx, workspace: Option<&str>, set: RepoSet) -> Result<
     {
         bail!(
             "refusing `sr repo set --plan-approval`: {why}. Who approves plans is the user's \
-             setting, kept by the coordinator; a worker never changes it"
+             setting, kept by the Director; a worker never changes it"
         );
     }
     if let Some(d) = set.done_when {
@@ -958,7 +958,7 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
     {
         bail!(
             "refusing to add a task with a design or a request: {why}. The design a task is \
-             judged against is set by the coordinator from the user's words; a worker never \
+             judged against is set by the Director from the user's words; a worker never \
              creates one"
         );
     }
@@ -1765,9 +1765,7 @@ pub fn task_cleanup(ctx: &mut Ctx, task: &str, args: CleanupArgs) -> Result<()> 
 /// what was removed and what was kept and why. Tasks kept with `--keep-worktree` are left alone.
 pub fn task_cleanup_all(ctx: &mut Ctx, confirm: Option<&str>) -> Result<()> {
     if let Some(why) = crate::worker::context_at(&ctx.conn, &cwd_top()?)? {
-        bail!(
-            "sr task cleanup --all is a coordinator command, and this looks like a worker: {why}"
-        );
+        bail!("sr task cleanup --all is a Director command, and this looks like a worker: {why}");
     }
     let scope = list_scope(&ctx.conn, confirm)?;
     let fresh = ctx.sync(None);

@@ -1995,7 +1995,7 @@ fn worker_orca_forgot_needs_worker_ended_even_once_its_terminal_is_gone() {
         c[0]["body"]
             .as_str()
             .unwrap()
-            .contains("coordinator confirmed"),
+            .contains("Director confirmed"),
         "{c:?}"
     );
 }
@@ -7143,10 +7143,7 @@ fn skip_review_approves_an_unreviewed_doc_and_says_so() {
         "--skip-review",
     ]);
     let ev = db_events(&env, "doc_approved");
-    assert!(
-        ev[0].contains("review skipped by the coordinator"),
-        "{ev:?}"
-    );
+    assert!(ev[0].contains("review skipped by the Director"), "{ev:?}");
     assert_eq!(env.task("T-1")["task"]["status"], "done");
 }
 
@@ -11083,28 +11080,26 @@ fn user_decisions_no_chat_reviews_normally() {
     built_for_review(&env, &mut p, false);
     let out = env.sr(&["task", "advance", "T-1"]);
     assert!(
-        out.contains("decisions none (no coordinator chat is recorded"),
+        out.contains("decisions none (no Director chat is recorded"),
         "{out}"
     );
     assert_eq!(env.claude_calls(), 0);
     let spec = fs::read_to_string(env.root.join("spec2.md")).unwrap();
     assert!(!spec.contains("<<<SR-DECISIONS-"));
     assert!(
-        spec.contains(
-            "No decision log is available for this review (no coordinator chat is recorded"
-        )
+        spec.contains("No decision log is available for this review (no Director chat is recorded")
     );
     p.live("ctx_fake2", "term_r1");
     let rows = r#"{"result":"pass","findings":[],"decisions":[{"id":"u-1","status":"kept","evidence":"e","location":"plan"}]}"#;
     assert!(refused(&p.submit("review", "ctx_fake2", rows)).contains("no decision log"));
     let out = ok(&p.submit("review", "ctx_fake2", CLEAN));
     assert!(
-        out.contains("decisions: none (no coordinator chat is recorded"),
+        out.contains("decisions: none (no Director chat is recorded"),
         "{out}"
     );
     let shown = env.sr(&["task", "show", "T-1"]);
     assert!(
-        shown.contains("decisions  none (no coordinator chat is recorded for this task)"),
+        shown.contains("decisions  none (no Director chat is recorded for this task)"),
         "{shown}"
     );
 
@@ -12238,7 +12233,7 @@ fn sweep_is_refused_in_worker_context() {
     let out = env.sr_in(&wts[0], &["task", "sweep", "--apply"], &[]);
     let err = refused(&out);
     assert!(
-        err.contains("coordinator command") && err.contains("worker"),
+        err.contains("Director command") && err.contains("worker"),
         "{err}"
     );
     assert!(events_of(&env, "T-1", "done").is_empty());
@@ -12508,7 +12503,7 @@ fn cleanup_all_is_refused_in_worker_context() {
     let wts = many_tasks(&env, "merged", 1);
     env.sr(&["task", "done", "T-1"]);
     let err = refused(&env.sr_in(&wts[0], &["task", "cleanup", "--all"], &[]));
-    assert!(err.contains("coordinator command"), "{err}");
+    assert!(err.contains("Director command"), "{err}");
     assert!(wts[0].is_dir());
 }
 
@@ -21447,11 +21442,11 @@ fn plan_review_can_be_skipped_by_config_or_per_approval() {
     );
     assert!(
         events_of(&env, "T-2", "plan_approved")[0]
-            .contains("(plan review skipped by the coordinator)")
+            .contains("(plan review skipped by the Director)")
     );
     let summary = env.sr(&["plan", "show", "T-2", "--summary"]);
     assert!(
-        summary.contains("plan review skipped by the coordinator"),
+        summary.contains("plan review skipped by the Director"),
         "{summary}"
     );
 }
@@ -26157,7 +26152,15 @@ fn sr_flags(path: &[&str], out: &mut std::collections::BTreeSet<String>) {
 
 #[test]
 fn skill_commands_exist() {
-    let skill = include_str!("../skills/overseer-coordinator/SKILL.md");
+    commands_of_skill_exist(include_str!("../skills/overseer-coordinator/SKILL.md"), 60);
+    commands_of_skill_exist(
+        include_str!("../skills/overseer-chief-of-staff/SKILL.md"),
+        8,
+    );
+}
+
+/// Every `sr` command and flag a skill names exists, and it names at least `floor` of them.
+fn commands_of_skill_exist(skill: &str, floor: usize) {
     let mut any = std::collections::BTreeSet::new();
     sr_flags(&[], &mut any);
     let word = |w: &&str| {
@@ -26213,7 +26216,7 @@ fn skill_commands_exist() {
             }
         }
     }
-    assert!(checked > 60, "only {checked} commands found");
+    assert!(checked > floor, "only {checked} commands found");
 }
 
 // ---- leftovers of the design-approval stack (D-39) ----------------------------------------
@@ -33819,6 +33822,31 @@ fn overview_lists_projects_then_ungrouped_repos_with_the_asker_and_closed_state(
     let json: Value = serde_json::from_str(&ok(&as_chief(&env, &["overview", "--json"]))).unwrap();
     assert_eq!(json["groups"].as_array().unwrap().len(), 3);
     assert_eq!(json["groups"][1]["name"], "project Mira");
+}
+
+#[test]
+fn overview_prints_the_path_of_a_repo_in_no_project() {
+    let (env, _other) = chief_env();
+    fs::write(env.root.join("run_create_id"), "run_lone").unwrap();
+    let lone = second_repo(&env, "lone");
+    ok(&sr_at(&env, &lone, "repo4", &init_args(&env, &[])));
+
+    let json: Value = serde_json::from_str(&ok(&as_chief(&env, &["overview", "--json"]))).unwrap();
+    let group = json["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "repo lone")
+        .unwrap();
+    let path = group["path"].as_str().unwrap();
+    assert!(Path::new(path).ends_with("lone"), "{group}");
+    let ov = ok(&as_chief(&env, &["overview"]));
+    assert!(
+        ov.contains(&format!("== repo lone ({path}) (Director: ")),
+        "{ov}"
+    );
+    // A project names no path: a handoff to it goes by `--project`.
+    assert!(json["groups"][0].get("path").is_none(), "{json}");
 }
 
 #[test]

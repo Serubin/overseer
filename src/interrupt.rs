@@ -402,7 +402,7 @@ pub fn answer(
     if let Some(why) = flow::worker_context(&ctx.conn)? {
         bail!(
             "refusing `interrupt answer`: {why}. An interrupt is the user's to answer, recorded \
-             by the coordinator; a worker never answers one"
+             by the Director; a worker never answers one"
         );
     }
     let i = by_name(&ctx.conn, name)?;

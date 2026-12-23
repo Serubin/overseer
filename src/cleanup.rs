@@ -940,7 +940,7 @@ fn record_cleared(conn: &Connection, id: i64, aid: i64, c: &Cleared) -> Result<S
         )
     } else {
         let confirmed = format!(
-            "{}; the coordinator confirmed it ended (--worker-ended)",
+            "{}; the Director confirmed it ended (--worker-ended)",
             c.note
         );
         (

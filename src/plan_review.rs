@@ -868,7 +868,7 @@ pub(crate) fn summary(
         return Ok(make("passed", format!("passed in round {}", i + 1)));
     }
     if was_skipped(conn, t.id, p)? {
-        return Ok(make("skipped", "skipped by the coordinator".to_owned()));
+        return Ok(make("skipped", "skipped by the Director".to_owned()));
     }
     let failed_rounds = facts.plan_review_rounds(&cycle);
     if rows.iter().any(|v| v.plan_id == p.id && !v.pass) {
@@ -905,7 +905,7 @@ pub(crate) fn status_line(
         "off" | "not_required" => "off".to_owned(),
         "passed" => "passed".to_owned(),
         "pending" => "pending".to_owned(),
-        "skipped" => "skipped by the coordinator".to_owned(),
+        "skipped" => "skipped by the Director".to_owned(),
         "failed" => {
             let cycle = facts.review_cycle_of(p.id);
             let rows = cycle_verdicts(conn, t.id, &cycle)?;

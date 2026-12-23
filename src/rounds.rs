@@ -729,7 +729,7 @@ pub(crate) fn record_user(
         "round_limit_override",
         "coordinator",
         Some(&format!(
-            "the user {what} at {stage}, recorded by the coordinator"
+            "the user {what} at {stage}, recorded by the Director"
         )),
         None,
     )?;

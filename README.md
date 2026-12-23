@@ -1,19 +1,54 @@
 # Overseer
 
-Overseer coordinates Claude workers on top of Orca. One
-coordinator runs per Orca workspace and manages many tasks. The `sr` CLI owns task state in
-SQLite; Orca owns the workers and their messages. A read-only local web page shows who is on
-what and what needs you.
+Overseer runs Claude workers on top of Orca. You give ideas to one **Chief of Staff** chat and
+see the state of every project there. Each project has one **Director** chat that plans and
+runs its work. The `sr` CLI owns the facts they share, in SQLite; Orca owns the workers and the
+messages that wake a chat. A read-only local web page shows who is on what and what needs you.
 
 The design is in [docs/PLAN.md](docs/PLAN.md) and the reasoning behind it in
-[docs/decisions.md](docs/decisions.md) (cited below as D-n). The coordinator's operating
-rules are in [skills/overseer-coordinator/SKILL.md](skills/overseer-coordinator/SKILL.md).
+[docs/decisions.md](docs/decisions.md) (cited below as D-n). The Director's operating rules are
+in [skills/overseer-coordinator/SKILL.md](skills/overseer-coordinator/SKILL.md) and the Chief of
+Staff's in [skills/overseer-chief-of-staff/SKILL.md](skills/overseer-chief-of-staff/SKILL.md).
 
-You approve designs and check results (D-38). The coordinator speaks to you in four cases: a
-design to approve; an interrupt (something only you can decide or do); each task's design check,
-with the push decision (for a `misc` task, its result); and the whole-design check. Plan verdicts,
-review kickbacks, failed rounds and passed gates are not relayed. A repo that sets `sr repo set
---plan-approval user` also asks you to approve each plan.
+## The three chats
+
+- **Chief of Staff:** one chat for everything. It routes your ideas to a project's Director, asks
+  you what needs you, and answers "where are we?". It creates no tasks, starts no workers, and
+  pushes or posts nothing.
+- **Director:** one chat per project (`Mira Director`). A project is a named group of repos; a
+  repo in no project is its own project. The Director adds tasks, starts workers, answers their
+  questions and runs the pipeline, as the one coordinating chat of a workspace always did.
+- **Feature chat:** optional, for one large design (`Mira Lead: queue covers`). It does a
+  Director's job for that design only.
+
+You can open any chat from Orca's sidebar by its title and talk to it directly. `sr` holds what
+the chats share, and Orca mail only wakes a chat and points at a record in `sr`:
+
+| Event | Wakes |
+|---|---|
+| A new handoff | the project's Director |
+| A returned handoff | the Chief of Staff |
+| A new item the Chief of Staff must ask | the Chief of Staff |
+| Your answer, given to the Chief of Staff | the chat that owns the work |
+
+Everything else is only a record: items asked in their own chat, progress, passed checks, notes
+and finished handoffs. No chat polls and `sr` runs no model to route or watch.
+
+You approve designs and check results (D-38), and the Director's questions to you are the same
+four cases as ever: a design to approve; an interrupt (something only you can decide or do); each
+task's design check, with the push decision (for a `misc` task, its result); and the whole-design
+check. Each is one **needs-you item**, asked once, by one chat. Plan verdicts, review kickbacks,
+failed rounds and passed gates are not relayed. A repo that sets `sr repo set --plan-approval
+user` also asks you to approve each plan. [Handoffs, needs-you items and the
+overview](#handoffs-needs-you-items-and-the-overview) has the details.
+
+Who decides what:
+
+- **The Chief of Staff alone:** which project an idea belongs to, and how it groups what it shows.
+- **The Director alone:** everything a coordinating chat may do without you, including opening a
+  design stack's draft PRs and pushing fixes to them.
+- **Always you:** design and doc approvals, marking PRs ready, interrupts, and every other stop
+  the Director's skill reserves for you. No chat answers one from its own judgment.
 
 ## Install
 
@@ -41,12 +76,17 @@ ln -s ~/.cargo/bin/sr ~/.local/bin/sr
 sr --version
 ```
 
-Install the coordinator skill by symlinking it into the Claude skills directory, so the
-coordinator session picks up edits to the repo copy:
+Install the two skills by symlinking them into the Claude skills directory, so the chats pick
+up edits to the repo copies:
 
 ```sh
 ln -s "$PWD/skills/overseer-coordinator" ~/.claude/skills/overseer-coordinator
+ln -s "$PWD/skills/overseer-chief-of-staff" ~/.claude/skills/overseer-chief-of-staff
 ```
+
+The Director's skill keeps its name, `overseer-coordinator`, and its trigger word "coordinate",
+so an existing symlink keeps working. Start the Chief of Staff chat with "chief of staff"; it does
+not load the Director's skill.
 
 `sr` also needs `orca` and `git` on `PATH`, and `gh` (signed in) for a repo whose done-when
 rule is `pr`.
@@ -86,7 +126,7 @@ did not create, so `sr init` runs
 orca repo set --repo path:<repo root> --external-worktree-visibility show
 ```
 
-which makes task worktrees appear in Orca, nested under the coordinator workspace. The
+which makes task worktrees appear in Orca, nested under the Director workspace. The
 trade-off is that any other worktree under the repo becomes visible too, and Orca's repo
 setup hooks do not run for task worktrees (D-5).
 
@@ -114,7 +154,7 @@ settings and hooks run under every configured account, not only the one you trus
 
 ## Quickstart
 
-Run these in the coordinator workspace: the Orca workspace the coordinator chat works in.
+Run these in the Director workspace: the Orca workspace the Director chat works in.
 By default every task's workers wake that chat; [Local binding](#local-binding) lets a
 shorter-lived chat coordinate chosen tasks instead.
 
@@ -129,7 +169,7 @@ one, below), Orca run and one `trust` line per Claude config.
 The workspace comes from `orca worktree show --worktree path:<git toplevel of the current
 directory>`. While Orca reports no worktree at that path, `sr init` retries for up to
 `SR_ORCA_WAIT_MS`, so a just-created worktree has time to appear; any other Orca error fails at
-once. If the workspace it prints is not the coordinator workspace, or Orca never finds one,
+once. If the workspace it prints is not the Director workspace, or Orca never finds one,
 rerun with `--workspace path:/abs/path`. Other options:
 
 | Flag | Default |
@@ -137,7 +177,7 @@ rerun with `--workspace path:/abs/path`. Other options:
 | `--workspace <selector>` | `path:<git toplevel>` |
 | `--claude-config <path>` (repeatable) | every `~/.claude-*/.claude.json` |
 | `--base <branch>` | origin's `HEAD`, else `main` or `master` |
-| `--objective <text>` | `Overseer coordinator for <workspace path>` |
+| `--objective <text>` | `Overseer Director for <workspace path>` |
 | `--done-when pushed\|pr\|merged` | required while the repo has none; a rerun without it keeps the stored rule |
 | `--new-project <name>` | none; makes this workspace the Director's home of a new [project](#projects-and-roles) |
 | `--project <name>` | none; joins this repo to an existing project, from its Director's chat |
@@ -210,7 +250,7 @@ sr task start T-1
 
 The first start creates the worktree `<repo>/.claude/worktrees/t-1` on branch `sr/t-1` from
 `origin/<base>` (or local `<base>` when there is no remote), trusts it, attaches it under the
-coordinator workspace in Orca, and starts the worker. It waits up to `SR_ORCA_WAIT_MS` for
+Director workspace in Orca, and starts the worker. It waits up to `SR_ORCA_WAIT_MS` for
 Orca to discover the new worktree, retrying only while Orca reports it not found; any other
 Orca error fails at once. Options:
 
@@ -235,12 +275,12 @@ Orca error fails at once. Options:
 - `--confirm-workspace <path|orca-id>`: act on a task from another workspace (see
   [Tasks in other workspaces](#tasks-in-other-workspaces)).
 
-After starting workers, end the coordinator's turn. Orca wakes it when a worker asks or
+After starting workers, end the Director's turn. Orca wakes it when a worker asks or
 finishes; do not poll.
 
 ### Local binding
 
-By default a task dispatches on the workspace's single Orca run, so one coordinator chat
+By default a task dispatches on the workspace's single Orca run, so one Director chat
 receives every task's messages. `--local-bind` binds a task to the calling chat's own run
 instead, and that task's workers (planner, builder, reviewer, validator, doc writer) wake only
 this chat (D-20).
@@ -302,7 +342,7 @@ Status is derived, never set by hand: `todo`, `in_progress`, `review`, `ready`, 
 (see [Build and debug pipeline](#build-and-debug-pipeline) and [Doc tasks](#doc-tasks)). The skill has the
 [table of meanings](skills/overseer-coordinator/SKILL.md#status).
 
-Notes: `sr note T-1 "text"` adds a coordinator note. Workers run `sr note "text"` inside their
+Notes: `sr note T-1 "text"` adds a Director note. Workers run `sr note "text"` inside their
 worktree, where the task comes from `SR_TASK` or the path.
 
 ### Build and debug pipeline
@@ -341,8 +381,8 @@ state change goes through `sr`.
    round's findings. A cycle is a revision and the undecided revisions before it; any approval or `request-changes` ends it. On a pass the task is
    `waiting` on `plan_approval` as before, and `sr plan show T-1 --summary` carries a `plan
    review` line (`passed in round 2`, `failed, round 2 of 2`, `pending (stage)`, `skipped by
-   the coordinator`, `off`) and the remaining `minor` and `follow_up` findings by round, which
-   the coordinator shows with the plan. On a `user` task a passed review is not an approval; on an
+   the Director`, `off`) and the remaining `minor` and `follow_up` findings by round, which
+   the Director shows with the plan. On a `user` task a passed review is not an approval; on an
    `auto` task it can be (see **Automatic approval** below). The reviewer runs
    on the `plan-reviewer` setting for the first review and every re-review; plans stored
    before plan review existed are never reviewed, and neither are `sr plan amend-validation`
@@ -360,7 +400,7 @@ state change goes through `sr`.
    shipped use `user`.
 
 2. **Approve.** On an `auto` task the passing plan review is the approval and nothing is shown.
-   On a `user` task the coordinator shows the user a summary (`sr plan show T-1 --summary`: the
+   On a `user` task the Director shows the user a summary (`sr plan show T-1 --summary`: the
    revision, sha256, the plan review and every VALIDATION step), and the full text on request,
    then records the user's decision:
 
@@ -384,7 +424,7 @@ state change goes through `sr`.
    task `todo`; `sr task start T-1` restarts it to revise the plan.
 
    Approval is refused while a required plan review has not passed. To approve anyway, the
-   coordinator reruns it with `--skip-review` (only when the user says so): `sr plan approve T-1
+   Director reruns it with `--skip-review` (only when the user says so): `sr plan approve T-1
    --rev 1 --sha 3f2a9c0b71d4 --skip-review` records a `plan_review_skipped` event with the
    stage and the failed rounds. It is refused where there is nothing to skip (review off for
    the revision, or already passed) and, like every approval, from a worker.
@@ -395,7 +435,7 @@ state change goes through `sr`.
    **VALIDATION rules.** Both specs that write a plan carry a *Writing VALIDATION steps* block
    ([`templates/validation_rules.md`](templates/validation_rules.md)): objective commands only,
    able to pass on the base (or compared with it), nothing about pipeline shape, and live or
-   GUI evals only with explicit pass criteria. Where the user approves the plan, the coordinator
+   GUI evals only with explicit pass criteria. Where the user approves the plan, the Director
    checks its VALIDATION against these rules first.
 3. **Build.** The builder implements the approved plan, commits, and sends `worker_done`.
 4. **Review.** `sr task advance T-1` checks the worktree is clean, pins the base (below) and
@@ -426,7 +466,7 @@ state change goes through `sr`.
    must pass. A step that does not is adjudicated (below); a real failure goes back to the
    builder, and review runs again before the gate.
 6. **Ready.** A passed gate leads to the [design check](#design-checks), and a passed check makes
-   the task `ready`: the coordinator shows the check and asks about push and PR. A commit after
+   the task `ready`: the Director shows the check and asks about push and PR. A commit after
    the gate (seen by `sr task show` or `sr task advance`) sends the task back to review.
 
 **Pinned base.** Before it starts a reviewer, re-reviewer or validator, `sr task advance`
@@ -452,7 +492,7 @@ never rebase onto it, since a rebase rewrites reviewed commits and voids their r
 wrong: it expects something the plan's own facts contradict, or cannot be run as written
 (never for a step the code fails). Its evidence says which, and an optional `observed` holds
 what the step showed when run correctly. A verdict with a `step_invalid` step is stage
-`step_invalid` (`needs_attention`) and never goes to the builder. The coordinator shows the
+`step_invalid` (`needs_attention`) and never goes to the builder. The Director shows the
 user each step, its evidence and `observed`, and any real failures in the same verdict, then
 records the answer for that validator:
 
@@ -494,7 +534,7 @@ Every waiver is listed by `sr task show` (and `waivers` in `--json`), `sr task l
 `waived:2`, `sr task advance` at `ready` prints them, and `sr task done` records them in the
 `done` event. `[adjudicate] enabled = false` restores the flow above. See D-26.
 
-**Amending VALIDATION.** When a step is already known to be wrong, the coordinator fixes it
+**Amending VALIDATION.** When a step is already known to be wrong, the Director fixes it
 before the gate, without a rebuild, a re-review or a planner run:
 
 ```sh
@@ -526,7 +566,7 @@ A builder or reviewer that believes a step is itself wrong flags it with
 a step is flagged once per dispatch and revision, evidence at most 4 KiB). `sr task show`
 prints a `suspect` line per flag (worker text, untrusted), `sr task list` adds `suspect:2`, and
 `--json` carries `pipeline.suspect_steps` and `suspect_steps`. A flag changes no stage, but
-`sr task advance` refuses to start the gate until the coordinator amends the step (which closes
+`sr task advance` refuses to start the gate until the Director amends the step (which closes
 the flags) or runs `sr task advance T-1 --despite-suspect`, which records `suspect_overridden`.
 
 `sr task advance T-1` always does the one next step, or says what the task waits for;
@@ -665,7 +705,7 @@ call is a 60 s fetch of `origin/<trunk>` (a failed fetch fails the command, neve
 without an origin the local trunk is used).
 
 - It runs only for an open, unpushed stack with at least one layer member, from the
-  coordinator. On a design stack it takes the members that are ready and leaves the others for a
+  Director. On a design stack it takes the members that are ready and leaves the others for a
   later assembly. Otherwise every member must be ready and unchanged: a build or debug member at
   `awaiting_assembly` whose branch tip is its validated commit, a misc member whose latest
   attempt succeeded; each worktree clean and no worker running. A refusal names the member, its
@@ -803,7 +843,7 @@ sr stack push pr-groups --sha 3f2a9c0b71d4
 - **The approval is the sha.** `sr stack push` recomputes the plan and refuses unless `--sha` is
   at least 12 hex characters of its sha256, so the user has seen exactly this text; any
   re-assembly changes the plan and voids it. It is refused from a worker. Show the plan
-  verbatim and ask; "push it" from the user is the approval, and the coordinator still passes
+  verbatim and ask; "push it" from the user is the approval, and the Director still passes
   the sha of the plan it showed.
 - **Preconditions**, all checked before anything is written or sent: the stack task is `ready`
   (or `pushing`/`pushed`, for a rerun); the local layer refs are at the assembled shas; origin
@@ -890,8 +930,8 @@ sr stack ready <name> --undo              # turns open ready PRs back to draft
   again and flags the stack (`needs_attention`) until `sr stack ready <name> --undo`.
 - **Marked ready by hand.** `sr watch --once` reports an open PR of a pushed design stack that
   is ready though sr did not mark it, and changes nothing on GitHub (D-45). It exits 1, records a
-  `stack_ready_by_hand` event once per new set of PRs, sends the coordinator one Orca status and
-  flags the stack in `sr task list` and `sr stack show` with no GitHub call. The coordinator asks
+  `stack_ready_by_hand` event once per new set of PRs, sends the Director one Orca status and
+  flags the stack in `sr task list` and `sr stack show` with no GitHub call. The Director asks
   the user whether to turn the PRs back to draft (`sr stack ready <name> --undo`) or go ahead
   (`sr stack ready <name>`, with `--despite-design-check` only on their word when the check has
   not passed). `--undo`, `sr stack ready --sha` and the next push's turn-back clear the flag.
@@ -955,7 +995,7 @@ has none) and `trust`:
 - `remote`: deletes layer branches **on origin**, and only on request: `sr stack cleanup
   <name>` or `sr task cleanup T-n` of the stack task, never automatic done, `sr task done`,
   `sr task cleanup --all` or `--keep-remote`. Both are refused from a worker and are the
-  coordinator's, on the user's go-ahead. Per layer, bottom to top, just before, all of these
+  Director's, on the user's go-ahead. Per layer, bottom to top, just before, all of these
   must hold: its recorded PR is **merged** (not merely closed) in the GitHub stack, its pushed
   sha has landed on the trunk, no open PR in the repo has it as its base, origin has it at the
   sha sr pushed (a branch that is already gone counts as deleted), and it is under the stack's
@@ -1002,7 +1042,7 @@ default). Repos that share a basename get `-<repo id>` on all but the first. `sr
 prints that path, so a later task's brief can cite it. The file is a cache of the database:
 `sr doc show` and `sr doc list T-n` rewrite it when it is missing or edited.
 
-The coordinator relays a doc like a plan and records the user's decision for an exact
+The Director relays a doc like a plan and records the user's decision for an exact
 revision and sha:
 
 ```sh
@@ -1100,7 +1140,7 @@ If a task is done but `sr` cannot find its work on the trunk, `sr design show T-
 the check and the exact PR text with a sha256, and `--sha` marks the PRs ready only once the check
 has passed on the pushed assembly. `--despite-design-check "<your words>"` does it anyway for
 that assembly, records the words and leaves the design open. A PR marked ready by hand before the
-check passed is reported by `sr watch --once`, and the coordinator asks you whether to turn it
+check passed is reported by `sr watch --once`, and the Director asks you whether to turn it
 back to draft (`sr stack ready <name> --undo`) or go ahead without the check; sr never decides
 that for you ([A design's stack](#a-designs-stack)).
 
@@ -1126,8 +1166,8 @@ design `open`, as an unmet item does, including when you agreed to break it.
 
 ### The user's decisions in review
 
-Reviewers also check the work against what you said in the coordinator chat. Every command a
-coordinator chat runs on a task (`task add|start|advance|bind`, `plan approve|request-changes`,
+Reviewers also check the work against what you said in the Director chat. Every command a
+Director chat runs on a task (`task add|start|advance|bind`, `plan approve|request-changes`,
 `answer`, ...) records that chat's session id on the task. At the start of every review and
 re-review, `sr` reads your own messages from those chats' transcripts (never assistant text, tool
 results, pasted content or system reminders; the one exception is your answers to
@@ -1185,7 +1225,7 @@ its own.
 model = "claude-sonnet-5-5"
 effort = "high"
 
-[coordinator]                       # not used by sr; read by the coordinator skill
+[coordinator]                       # not used by sr; read by the Director skill
 subagent_model = "claude-sonnet-5-5"
 code_review_model = "claude-opus-5-5"
 
@@ -1203,7 +1243,7 @@ sr config set re-review.effort max # edits the file, keeping comments and other 
 sr config set pipeline.max_failed_rounds 3
 ```
 
-sr does not use the `[coordinator]` keys. The coordinator picks its own subagents' models
+sr does not use the `[coordinator]` keys. The Director picks its own subagents' models
 from `sr config show`: `coordinator.subagent_model` for ordinary subagents (research,
 exploration, critique passes) and `coordinator.code_review_model` for code-review subagents.
 
@@ -1280,7 +1320,7 @@ must `sr plan submit`, a doc writer `sr doc submit`, a reviewer `sr review submi
 validator `sr validate submit`; an open question or escalation through Orca also lets a worker
 stop. Otherwise the stop is blocked with a reason that names the missing command. The hook
 never blocks twice in a row, and fails open on any error and for any session it cannot tie to
-a dispatch, so the coordinator is never held. It does not depend on `lean.enabled`.
+a dispatch, so the Director is never held. It does not depend on `lean.enabled`.
 
 A second hook, a `SessionStart` hook with matcher `compact` (`sr worker-hook session-start`),
 re-injects the task state after a worker's context is compacted (D-31): the task, the worker's
@@ -1531,7 +1571,7 @@ sr task sweep                # list; changes nothing
 sr task sweep --apply        # mark merged and landed tasks done, then clean them up
 ```
 
-Coordinator only. For each open task of the workspace with a branch it looks up the task's PRs
+Director only. For each open task of the workspace with a branch it looks up the task's PRs
 with `gh` (no budget): those from its remote branch, and for each commit with a `commit-id:`
 trailer the `git spr` PR from `spr/<branch>/<commit-id>`. It prints one line per task:
 `merged` (the branch's PR, or every spr PR, merged), `landed` (the work is on the trunk,
@@ -1570,7 +1610,7 @@ closed (D-23), on a schedule, and by hand with `sr gc` (D-21).
 
 #### Automatic reclaim
 
-Every `sr` command run as the coordinator, once it has read Orca's state, deletes the build
+Every `sr` command run as the Director, once it has read Orca's state, deletes the build
 output of each task that is **parked or closed** and has no live worker:
 
 | Derived status | Reclaimed? |
@@ -1750,7 +1790,7 @@ rounds; D-21 and D-23 say why.
 
 ### Automatic done
 
-Every `sr` command run as the coordinator checks up to two of the workspace's open `review`
+Every `sr` command run as the Director checks up to two of the workspace's open `review`
 or `ready` tasks against the rule, once Orca's state has been read; `sr ui` never does. A
 task whose branch meets it is marked done with an `auto:` reason and cleaned up as above; the
 lines go to stderr. Each task is checked at most every 2 minutes (5 after a failed check),
@@ -1775,7 +1815,7 @@ the deadline gets SIGTERM first, and git removes its own locks. If it needed SIG
 warns about each `<ref>.lock` that appeared during the fetch; remove one only once no git
 process is using the repo.
 
-"Run as the coordinator" means none of these hold: `SR_TASK` is set; the current directory
+"Run as the Director" means none of these hold: `SR_TASK` is set; the current directory
 is inside a task worktree; Orca's terminal environment names a task, through
 `ORCA_WORKTREE_ID` (a task worktree, compared after resolving symlinks) or
 `ORCA_TERMINAL_HANDLE` (a worker's terminal, as Orca reported it). Orca exports both to
@@ -1790,7 +1830,7 @@ worker can) can forge "landed"; that is out of scope (D-12).
 ### Watches
 
 A watch is an sr record that waits for a condition on a task and then runs one fixed action,
-checked by a deterministic evaluator with no LLM (D-29). The coordinator creates it; a worker
+checked by a deterministic evaluator with no LLM (D-29). The Director creates it; a worker
 cannot create, re-arm, cancel or run one (refused like `sr plan approve`).
 
 | `--when` | Met when | Checked by | `--then` |
@@ -1852,7 +1892,7 @@ in `firing` for longer than the action limit plus a minute is `needs_attention` 
 On every transition to `fired` or `needs_attention`, and as the action of a `notify` watch, sr
 sends an Orca `status` message (payload `{"sr_watch":"W-n"}`) to the run of the source task (its
 `--local-bind` run, else the workspace's). A `done` watch fires in the command that records the
-task done, as the coordinator only; a failed action there prints a warning and the command still
+task done, as the Director only; a failed action there prints a warning and the command still
 succeeds. `sr task list` marks tasks with `watch:W-1(merge,pending)`, prints a line per watch
 needing you, and `--json` rows carry a `watches` array; `sr ui` has a Watches section and a chip
 on each card.
@@ -1920,6 +1960,8 @@ out in a worktree with changes is left alone and the reason is recorded (`sr rep
 no worktree has checked out moves with a compare-and-swap `git update-ref`; a clean checked-out
 one with `git merge --ff-only`. Useful for small repos; leave it off for large ones.
 
+## Projects, roles and handoffs
+
 ### Projects and roles
 
 A project is a named group of repos with one Director: the chat that coordinates them all on one
@@ -1958,7 +2000,7 @@ the answers the user gave the Chief of Staff that are not acted on (the Chief of
 its open items and returned handoffs), and renames the chat's
 terminal (`<Project> Director`, `<repo> Director`, `Chief of Staff`, `<Project> Lead: <label>`; a failed rename only warns).
 
-- A closed holder (no coordinator handle, or its terminal disconnected or stale) needs no flag.
+- A closed holder (no `coordinator_handle` on Orca's run, or its terminal disconnected or stale) needs no flag.
   A connected holder, or one Orca does not describe, refuses the claim unless `--take-over` is
   given. sr cannot check that the user asked: pass it only on their words.
 - Refused from a worker, outside an Orca chat, from a chat that holds another role's run, and
@@ -2029,7 +2071,7 @@ sr needs file T-12 --kind other --about-file q.txt --user-here no     # stack-re
 sr needs show N-4        # the question and choices; in the owning chat, what to run
 sr needs answer N-4      # Chief of Staff: reads the user's dialog answer from its transcript
 sr needs close N-4       # owner: an `other` item, once acted on
-sr overview [--json]     # every project and ungrouped repo: what needs the user, then the work
+sr overview [--json]     # every project and ungrouped repo (with its path): what needs the user, then the work
 ```
 
 Each stop that waits for the user is one item with one asker: the owning chat when `--user-here
@@ -2041,6 +2083,28 @@ changes`; `Mark ready <stack> <sha>`, `Not yet`, which holds the item). Then the
 woken and runs the usual command (`plan approve`, `doc approve`, `stack ready`, `interrupt
 answer I-n --needs N-n`, `answer Q-n --needs N-n`) without asking again. A changed revision or sha
 voids the item. The first answer, wherever given, closes it.
+
+`sr overview` lists every project and every repo in no project: what needs you first, with the chat
+that asks it and whether that chat is closed, then work in progress, then the closed chats. It also
+lists stops that no chat has filed, so a missed filing still shows. A repo in no project is printed
+as `repo <name> (<path>)`, and its JSON has a `path` field: that path is what `sr handoff add
+--workspace` takes.
+
+### Closed chats and forgotten runs
+
+A chat is closed when Orca shows no terminal for its run. Nothing polls for it: it shows in
+`sr overview`, or when something is sent to it.
+
+| Closed chat | What happens |
+|---|---|
+| A Director or feature chat, with a handoff or answer for it | `sr` keeps it and says at once that the chat is closed; the Chief of Staff tells you which chat to reopen. The next `sr role claim` prints it. |
+| Any chat that had asked you a question | the overview shows the question as waiting, names the chat and says it is closed; reopening the chat asks it again, or you answer in the owning chat |
+| The Chief of Staff, when something new needs you | the owning chat asks, as before |
+
+Orca also forgets runs: `orca orchestration run-show` answers `run_not_found` for a run `sr`
+still stores. A claim then replaces the run, as [Projects and roles](#projects-and-roles)
+describes. Moving an unanswered question to another chat, and starting a replacement chat, are not
+built: the question stays with the chat that asked it.
 
 ### Tasks in other workspaces
 
@@ -2062,7 +2126,7 @@ set, else the workspace or task worktree enclosing the current directory.
   workspace and the flag to use; `--json` carries `workspace`, `current_workspace` and
   `other_workspace`.
 
-### Status page
+## Status page
 
 ```sh
 sr ui                        # --port <n>; default 7575, --port 0 picks a random one
@@ -2093,7 +2157,7 @@ watch (D-29). All watch text is escaped.
 | `SR_ORCA_WAIT_MS` | how long `sr init` and `sr task start` wait for Orca to see a worktree, in ms (default 15000) |
 | `SR_GH` | the `gh` binary to run |
 | `SR_CLAUDE` | the `claude` binary that mines the user's decisions (default `claude` on `PATH`) |
-| `CLAUDE_CODE_SESSION_ID` | set by Claude Code in a chat; coordinator commands record it on the task so reviews can read that chat's decisions |
+| `CLAUDE_CODE_SESSION_ID` | set by Claude Code in a chat; Director commands record it on the task so reviews can read that chat's decisions |
 | `SR_CONFIG` | the config file with the model per role and the lean launch (default `$XDG_CONFIG_HOME/sr/config.toml`, else `~/.config/sr/config.toml`) |
 | `SR_USAGE_GRACE_MS` | how long after an attempt settles sr waits before reading its transcripts, in ms (default 60000) |
 | `SR_DETECT_MAX` | tasks automatic done detection checks per command (default 2; 0 turns it off) |

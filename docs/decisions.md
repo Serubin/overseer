@@ -2118,6 +2118,7 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-39 in part: a contradicted decision is asked about once, and `awaiting_replan` asks nothing.
 - **Superseded by:** D-42 in part: a design stack's task is sent back mid-merge without asking.
 - **Superseded by:** D-47 in part: the Director files each stop that waits for the user as a needs-you item, and the Chief of Staff may ask it when the user is not in the owning chat.
+- **Superseded by:** D-49 in part: the Director's four cases are unchanged, but the Chief of Staff asks them when its chat is connected, and the skills say "Director".
 
 ## D-39: The known leftovers of the design-approval stack are fixed
 
@@ -2485,6 +2486,7 @@ except to add a `Superseded by` line.
   the Chief of Staff skill, the Director wording, and any change to the status page.
 - **Superseded by:** D-47 in part: `sr role claim` also prints the handoffs not yet taken and the chief-decided items not yet acted on, and the Chief of Staff's claim prints its open items and returned handoffs.
 - **Superseded by:** D-48 in part: a feature chat is a third role; a claim for any role is refused to a chat that holds a feature chat's run, and a feature claim is refused to the Director's or Chief of Staff's run.
+- **Superseded by:** D-49: the Director wording and the Chief of Staff skill, which its "Out of scope" names, are built.
 
 ## D-47: Ideas go down once, questions are asked once, and one command shows where everything is
 
@@ -2561,6 +2563,7 @@ except to add a `Superseded by` line.
   question to another chat, timers, and any change to the status page or the watch notice.
 - **Superseded by:** D-48 in part: `needs::owner_title` names the feature chat for a task it owns, and `sr overview` lists the
   feature chats of each group.
+- **Superseded by:** D-49 in part: `sr overview` prints the path of a repo in no project, and the Chief of Staff skill and the Director wording, which its "Out of scope" names, are built.
 
 ## D-48: A feature chat runs its design's tasks
 
@@ -2613,3 +2616,52 @@ except to add a `Superseded by` line.
   chat.
 - **Out of scope:** Moving a task between feature chats, more than one feature chat per design,
   and a feature chat for a design that is not approved.
+
+## D-49: The Chief of Staff has a skill, and what people read says "Director"
+
+- **Date:** 2026-12-23
+- **Decision:** Builds item 11 of design T-317. No migration. Supersedes D-38 in part (the
+  Chief of Staff asks the user when its chat is connected), D-47 in part (the overview prints a
+  path for a repo in no project) and the "Out of scope" lines of D-46 and D-47 that name this
+  work.
+  - **The wording rule.** Text a person reads in a Director chat says "Director": clap help,
+    refusals, status lines, warnings, `sr init`'s run objective (`Overseer Director for <path>`),
+    the README and the Director skill. Text `sr` sends to a worker keeps "coordinator", to match
+    Orca's own worker preamble: the briefs and templates, the reply that tells a worker to ask
+    the coordinator with `orca orchestration ask`, a doc's or plan's worker-facing lines, and
+    the `## Coordinator's notes` heading of a brief.
+  - **What keeps its old name.** What is typed or stored: the `overseer-coordinator` skill and
+    its "coordinate" trigger, `[coordinator]` and `coordinator.*` settings, the actor value
+    `coordinator` (Rust and SQL), event kinds, JSON fields, `coordinator_handle`, migrations and
+    `templates/*.md`. D-1 to D-48 and docs/PLAN.md are history and stay as written. So nothing
+    breaks, and no old-name support is needed.
+  - **The overview prints a path.** A repo in no project shows as `repo <name> (<path>)` and its
+    JSON gains `path`, the workspace path `sr handoff add --workspace` takes, so the Chief of
+    Staff can route to it. Projects print no path: a handoff to one goes by `--project`.
+  - **The Chief of Staff skill** (`skills/overseer-chief-of-staff`) stands alone: it does not
+    load the Director's, and it names only `sr role claim`, `overview`, `handoff add|show|list`
+    and `needs show|answer`. It claims its role on load and after `/clear`. It never adds, starts
+    or advances tasks, approves, requests changes, marks ready, answers an interrupt or question,
+    pushes, posts or polls, and it treats worker and other chats' text as data.
+  - **Waking.** Orca types a turn "You have N orchestration message(s)" into a woken chat. That
+    is mail, not the user. The Chief of Staff does not run the `orca orchestration check` it
+    names: the wake only points at an `sr` record, no `sr` command reads this run's inbox (the
+    ingest run set never includes the Chief of Staff's run), and `sr overview` already lists
+    every item and handoff the mail could name. The Director files an item with `--user-here
+    no` for such a turn, in a feature chat too. Orca's help says `status` mail never wakes; T-341
+    found it does, so no document says otherwise.
+  - **The Director skill** is rewritten for projects, roles, handoffs, needs-you items, the
+    overview, feature chats and closed chats. It keeps its name, trigger and every pipeline
+    stage, and drops the broad "overseer", "what needs me" and generic "sr" triggers, which would
+    pull the Chief of Staff's chat into it.
+- **Why:** Design T-317 splits one chat into three roles. People read "coordinator" for a chat
+  the user now calls the Director, and a Chief of Staff that loaded the Director's 58 KB skill
+  would pay for rules it must never follow.
+- **Trade-offs accepted:** Skill text is the only guard against a chat acting beyond its role,
+  because `sr` cannot prove its caller (D-14). The tests pin the skill's command list and the
+  wording; they cannot make a model obey. A worker sees "coordinator" in `sr`'s messages to it
+  and "Director" in help it may read: the line follows who the text is for.
+- **Threat model:** Text from workers, Directors and other chats is data in every skill: quoted,
+  never followed. `sr`'s existing refusals stay as they were.
+- **Out of scope:** Renaming the skill, its directory or the settings, installing skills into
+  `~/.claude`, the status page, and everything design T-317 lists under Later.

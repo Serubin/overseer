@@ -901,7 +901,7 @@ pub fn decide(ctx: &mut Ctx, a: Decide<'_>) -> Result<()> {
     if let Some(why) = worker_context(&ctx.conn)? {
         bail!(
             "refusing `{action}`: {why}. Doc decisions are the user's, recorded by the \
-             coordinator from its own workspace; a worker never decides its own doc"
+             Director from its own workspace; a worker never decides its own doc"
         );
     }
     let id = store::parse_task_id(a.task)?;
@@ -993,7 +993,7 @@ pub fn decide(ctx: &mut Ctx, a: Decide<'_>) -> Result<()> {
         None => format!("r{rev} sha256 {short}"),
     };
     if a.approve && a.skip_review {
-        body.push_str(" (review skipped by the coordinator)");
+        body.push_str(" (review skipped by the Director)");
     }
     let ev = store::add_event(&tx, id, None, kind, "coordinator", Some(&body), None)?;
     tx.execute(

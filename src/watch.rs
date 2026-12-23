@@ -904,8 +904,7 @@ fn preview_lines(pin: &Pin) -> Vec<String> {
         } => {
             v.push(format!("when    {source} is {condition}"));
             v.push(
-                "then    send the coordinator an Orca status message (it acts on nothing)"
-                    .to_owned(),
+                "then    send the Director an Orca status message (it acts on nothing)".to_owned(),
             );
         }
     }
@@ -960,7 +959,7 @@ fn refuse_worker(ctx: &Ctx, what: &str) -> Result<()> {
     if let Some(why) = flow::worker_context(&ctx.conn)? {
         bail!(
             "refusing `{what}`: {why}. A watch is the user's approval of an action, set up by the \
-             coordinator from its own workspace; a worker never creates, re-arms, cancels or \
+             Director from its own workspace; a worker never creates, re-arms, cancels or \
              runs one"
         );
     }
@@ -1238,7 +1237,7 @@ pub fn cancel(ctx: &mut Ctx, id: &str, reason: Option<&str>) -> Result<()> {
         &tx,
         w.id,
         "canceled",
-        reason.unwrap_or("canceled by the coordinator"),
+        reason.unwrap_or("canceled by the Director"),
     )?;
     tx.commit()?;
     outln!("{} canceled", w.r());
@@ -1689,7 +1688,7 @@ fn tell_coordinator(ctx: &Ctx, w: &Watch, headline: &str, detail: &str) {
             &clean(&format!("{e:#}"), 600),
         );
         errln!(
-            "sr: warning: could not tell the coordinator about {}: {e:#}",
+            "sr: warning: could not tell the Director about {}: {e:#}",
             w.r()
         );
     }
@@ -2338,7 +2337,7 @@ fn report_hand_marked(ctx: &mut Ctx, ws: Option<i64>, lim: &Limits) -> usize {
         attention += 1;
         if fresh && let Err(e) = tell_run(ctx, st.carrier, &st.name, &text, lim) {
             errln!(
-                "sr: warning: could not tell the coordinator about stack {}: {e:#}",
+                "sr: warning: could not tell the Director about stack {}: {e:#}",
                 st.name
             );
             let _ = task_event(
