@@ -275,6 +275,7 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-28 in part: a task in a stack closes at the stack's push and its
   cleanup tests its pushed layer, not the trunk; a stack task's cleanup adds the `layers` and
   `remote` steps, and its worktree is judged by the stack's done-when rule.
+- **Superseded by:** D-50 in part: for a layer or member of a pushed stack, "landed" also holds when a higher layer of the same push that descends from it has landed.
 
 ## D-13: Per-repo "done when", automatic done, releasing reported workers
 
@@ -1480,6 +1481,7 @@ except to add a `Superseded by` line.
   member.
 - **Superseded by:** D-43 in part: a design stack's members stay open after its push and close
   with the stack task, when all their work is on the trunk and no PR of the stack is open.
+- **Superseded by:** D-50 in part: the stack close and `sr stack cleanup` judge a layer landed through the stack, not by its own tip alone.
 
 ## D-29: Watches: a condition, then one mechanical action, with the user's approval pinned
 
@@ -2317,6 +2319,7 @@ except to add a `Superseded by` line.
   by-hand or `before` stacks after a push.
 - **Superseded by:** D-44 in part: a later push of a design stack is no longer held by the whole-design check, and a new
   task's PR opens as a draft, not ready.
+- **Superseded by:** D-50 in part: a merged PR's work counts as on the trunk through the stack, not by its own tip alone.
 
 ## D-44: A design's PRs open as drafts, and `sr stack ready` marks them
 
@@ -2665,3 +2668,38 @@ except to add a `Superseded by` line.
   never followed. `sr`'s existing refusals stay as they were.
 - **Out of scope:** Renaming the skill, its directory or the settings, installing skills into
   `~/.claude`, the status page, and everything design T-317 lists under Later.
+
+## D-50: A pushed stack's layers land through the stack
+
+- **Date:** 2026-12-24
+- **Decision:** No migration. A layer of a pushed stack counts as landed when D-12's content
+  test passes for it, or for a higher layer of the same push that descends from it, against the
+  current trunk. "Descends" means the layer's sha is an ancestor of the higher layer's sha,
+  checked in D-12's scratch repo, so replace refs and grafts cannot sway it. The shas are the
+  ones sr recorded for each layer (`push::recorded_shas`), never anything GitHub says.
+  `cleanup::unlanded_stack` walks from the top down: a layer that is an ancestor of one already
+  passed is landed without its own run, and every other layer gets its own D-12 run. D-12's
+  `unlanded` itself is unchanged.
+  - **Where it applies.** `sync_merged` (D-43), the stack close and the offline landed note, the
+    remote step of `sr stack cleanup`, the stack gate's per-layer test under every done-when
+    (`Gate::layer_met`, so the `layers` cleanup step too), and a design stack member's gate,
+    which task cleanup uses. A member counts as landed when its own tip landed, or when its layer
+    holds that tip and the stack counts the layer landed.
+  - **What stays unlanded.** Content only in a merge commit, or reverted on the trunk. The D-12
+    test still runs on the highest layer, so reverting the top on the trunk leaves the top
+    unlanded, and a revert of a lower layer's change that no higher layer restores leaves every
+    layer unlanded.
+- **Why:** GitHub squash-merges a stack one layer at a time, each after re-parenting it onto the
+  trunk, so each squash commit's tree equals its layer's tree. A layer below the top is then
+  rewritten by the layers above it, and merging it into today's trunk conflicts against the
+  commit before the stack, though its work landed. `sr stack show design-t317` kept #38 to #40
+  open for this reason while #41 passed.
+- **Trade-offs accepted:** A lower layer counts as landed because its descendant did, so a
+  trunk that holds the top's tree but lost a lower layer's file in a later commit is judged by
+  the top alone. Plain tasks stacked with `sr task start --base sr/t-n` outside a pushed stack
+  have the same conflict and no recorded descendant, so they are not covered.
+- **Threat model:** Unchanged from D-12. The carry uses only sr's recorded shas and scratch
+  ancestry, so a GitHub answer cannot widen it; whoever can rewrite `.git/objects` can already
+  forge landed.
+- **Out of scope:** Changing the single-tip `unlanded` rule, and the design-landing checks that
+  judge a non-stack tip.

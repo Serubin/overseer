@@ -236,7 +236,7 @@ fn remote_inner(
             &pushed,
             l,
             pr,
-            &mut || match gate.landed(&l.sha) {
+            &mut || match gate.layer_landed(&pushed, l) {
                 Ok(Verdict::Met(_)) => Ok(Landed::Yes),
                 Ok(Verdict::Unmet(d)) => Ok(Landed::No(d)),
                 Ok(Verdict::Unknown(d)) => Err(d),
@@ -409,8 +409,9 @@ pub(crate) fn close_if_landed(ctx: &mut Ctx, repo: &Path, st: &Stack) -> Result<
         return Ok(Closing::NotApplicable);
     }
     let merged = stack::merged_tasks(&ctx.conn, st.id)?;
-    let by_branch = push::recorded_shas(&ctx.conn, st)?;
+    let ordered = push::recorded_stack_layers(&ctx.conn, st)?;
     let tracking = format!("refs/remotes/origin/{}", st.trunk);
+    let verdicts = stack_verdicts(repo, &tracking, &ordered)?;
     for m in members.iter().filter(|m| !merged.contains(m)) {
         let Some(layer) = assemble::layers_of(&ctx.conn, st.id, last.assembly)?
             .into_iter()
@@ -421,10 +422,12 @@ pub(crate) fn close_if_landed(ctx: &mut Ctx, repo: &Path, st: &Stack) -> Result<
         if crate::gate::passed_head(&ctx.conn, *m)?.as_deref() != Some(layer.source_tip.as_str()) {
             return wait(format!("T-{m} has work its pushed layer does not hold"));
         }
-        let sha = by_branch.get(&layer.branch).unwrap_or(&layer.sha);
-        match cleanup::unlanded(repo, &tracking, sha)? {
-            None => {}
-            Some(why) => return wait(format!("T-{m}'s work is not on the trunk: {why}")),
+        let verdict = match ordered.iter().position(|(b, _)| *b == layer.branch) {
+            Some(i) => verdicts[i].clone(),
+            None => cleanup::unlanded(repo, &tracking, &layer.sha)?,
+        };
+        if let Some(why) = verdict {
+            return wait(format!("T-{m}'s work is not on the trunk: {why}"));
         }
     }
     let ids: Vec<i64> = members
@@ -495,6 +498,16 @@ pub(crate) fn close_if_landed(ctx: &mut Ctx, repo: &Path, st: &Stack) -> Result<
     Ok(Closing::Closed)
 }
 
+/// `cleanup::unlanded_stack` over the `(branch, sha)` layers, bottom to top.
+fn stack_verdicts(
+    repo: &Path,
+    tracking: &str,
+    ordered: &[(String, String)],
+) -> Result<Vec<Option<String>>> {
+    let shas: Vec<String> = ordered.iter().map(|(_, s)| s.clone()).collect();
+    cleanup::unlanded_stack(repo, tracking, &shas)
+}
+
 /// For `sr task list`, offline: an open pushed design stack whose members' pushed work is all on
 /// the local trunk ref. It reads git only; GitHub's view is left to `sr stack show`.
 pub(crate) fn landed_note(conn: &Connection, carrier: i64, repo: &Path) -> Result<Option<String>> {
@@ -509,19 +522,23 @@ pub(crate) fn landed_note(conn: &Connection, carrier: i64, repo: &Path) -> Resul
         return Ok(None);
     }
     let merged = stack::merged_tasks(conn, st.id)?;
-    let shas = push::recorded_shas(conn, &st)?;
     let rows = push::push_rows(conn, st.id)?;
     let Some(last) = rows.iter().rev().find(|r| r.complete()) else {
         return Ok(None);
     };
     let layers = assemble::layers_of(conn, st.id, last.assembly)?;
+    let ordered = push::recorded_stack_layers(conn, &st)?;
     let tracking = format!("refs/heads/{}", st.trunk);
+    let verdicts = stack_verdicts(repo, &tracking, &ordered)?;
     for m in members.iter().filter(|m| !merged.contains(m)) {
         let Some(l) = layers.iter().find(|l| l.task == *m) else {
             return Ok(None);
         };
-        let sha = shas.get(&l.branch).unwrap_or(&l.sha);
-        if cleanup::unlanded(repo, &tracking, sha)?.is_some() {
+        let verdict = match ordered.iter().position(|(b, _)| *b == l.branch) {
+            Some(i) => verdicts[i].clone(),
+            None => cleanup::unlanded(repo, &tracking, &l.sha)?,
+        };
+        if verdict.is_some() {
             return Ok(None);
         }
     }

@@ -24733,6 +24733,17 @@ fn start_with(env: &Env, task: &str, extra: &[&str]) -> String {
 
 /// [`through_gate`] for a task that is already started, its builder `b`.
 fn through_gate_started(env: &Env, p: &mut Pipe, task: &str, b: &str) {
+    through_gate_started_with(env, p, task, b, &|p| p.commit(&format!("{task}.rs")));
+}
+
+/// [`through_gate_started`] where `commit` makes the builder's commit in the task's worktree.
+fn through_gate_started_with(
+    env: &Env,
+    p: &mut Pipe,
+    task: &str,
+    b: &str,
+    commit: &dyn Fn(&Pipe) -> String,
+) {
     p.wt = wt_named(env, task);
     let b = b.to_owned();
     p.live(&b, &format!("term_b{task}"));
@@ -24742,7 +24753,7 @@ fn through_gate_started(env: &Env, p: &mut Pipe, task: &str, b: &str) {
     p.ask(&b, "Plan ready");
     let sha = sha_of(&out);
     env.sr(&["plan", "approve", task, "--rev", "1", "--sha", &sha[..12]]);
-    p.commit(&format!("{task}.rs"));
+    commit(p);
     p.done(&b, "succeeded", true);
     let r = advance_task(env, p, task, &format!("term_r{task}"));
     ok(&p.submit("review", &r, CLEAN));
@@ -30780,6 +30791,109 @@ fn one_pr_design_stack_closes_when_merged() {
     assert!(
         gh_log(&env).contains("gh api --hostname github.example repos/acme/widgets/pulls/101"),
         "the PR is read through the pulls API"
+    );
+}
+
+const DESIGN_FOUR_MD: &str = "# Design: the thing\n\n**Goal:** ship the thing safely.\n\n## Key decisions\n- Use the thing.\n\n## What must not change\n- Pushes still need the user.\n\n## Done means\n1. First result with evidence.\n2. Second result with evidence.\n3. Third result with evidence.\n4. Fourth result with evidence.\n";
+
+/// A design stack of four layers (PRs #101 to #104), each member started after the one below
+/// and rewriting the line it wrote in `shared.txt`, then pushed.
+fn pushed_rewriting_design(env: &Env) -> Pipe<'_> {
+    install_gh_stack(env);
+    fs::copy(env.root.join("gh-stack"), env.root.join("gh")).unwrap();
+    env.design_checks();
+    env.init();
+    give_identity(env);
+    approved_design(env, DESIGN_FOUR_MD, &[]);
+    for c in ["1", "2", "3", "4"] {
+        build_on(env, "T-1", c);
+    }
+    give_gate(env);
+    let mut p = Pipe::new(env, "T-2");
+    let members = ["T-2", "T-4", "T-5", "T-6"];
+    for (i, task) in members.iter().enumerate() {
+        if i == 0 {
+            env.sr(&["task", "start", task]);
+        } else {
+            env.sr(&["task", "start", task, "--after", members[i - 1]]);
+        }
+        let b = last_dispatch(env);
+        let text = format!("v{}\n", i + 1);
+        through_gate_started_with(env, &mut p, task, &b, &|p| {
+            fs::write(p.wt.join("shared.txt"), &text).unwrap();
+            fs::write(p.wt.join(format!("{task}.rs")), format!("{task}.rs\n")).unwrap();
+            git(&p.wt, &["add", "shared.txt", &format!("{task}.rs")]);
+            git(
+                &p.wt,
+                &["commit", "-q", "-m", &format!("{task} rewrites shared.txt")],
+            );
+            git(&p.wt, &["rev-parse", "HEAD"])
+        });
+        checked_after_gate(env, &mut p, task, &[i as i64 + 1]);
+    }
+    run_design_gate(env, &mut p, "T-3", "1", PASS_ONE);
+    assert_eq!(stage_of(env, "T-3"), "ready");
+    ok(&design_push(env));
+    assert_eq!(stage_of(env, "T-3"), "pushed");
+    p
+}
+
+/// GitHub squash-merges PR `n`, whose layer commit is `sha`, into the trunk after re-parenting
+/// it onto the trunk: one commit with the layer's tree on the current trunk.
+fn github_squash_merges(env: &Env, n: i64, sha: &str) {
+    let tree = git(&env.repo, &["rev-parse", &format!("{sha}^{{tree}}")]);
+    let squash = git(
+        &env.repo,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            "main",
+            "-m",
+            &format!("squash (#{n})"),
+        ],
+    );
+    git(&env.repo, &["reset", "-q", "--hard", &squash]);
+    git(&env.repo, &["push", "-q", "origin", "main"]);
+    ghs_write(env, &format!("pr_{n}.state"), "MERGED");
+    ghs_write(env, &format!("pr_{n}.base"), "main");
+}
+
+/// The four-layer design stack with every PR squash-merged one by one.
+fn squash_merged_design(env: &Env) -> Pipe<'_> {
+    let p = pushed_rewriting_design(env);
+    let layers = layer_branches(env);
+    assert_eq!(layers.len(), 4, "{layers:?}");
+    for (i, (_, sha)) in layers.iter().enumerate() {
+        github_squash_merges(env, 101 + i as i64, sha);
+    }
+    p
+}
+
+#[test]
+fn squash_merged_design_stack_closes_with_its_tasks() {
+    let env = setup(true);
+    let _p = squash_merged_design(&env);
+    env.sr(&["watch", "--once"]);
+    for t in ["T-3", "T-2", "T-4", "T-5", "T-6"] {
+        assert_eq!(status_of(&env, t), "done", "{t}");
+    }
+    assert_eq!(merged_rows(&env).len(), 4, "{:?}", merged_rows(&env));
+}
+
+#[test]
+fn squash_merged_design_stack_cleanup_deletes_layer_branches() {
+    let env = setup(true);
+    let _p = squash_merged_design(&env);
+    assert_eq!(origin_layers(&env).len(), 4);
+    env.sr(&["watch", "--once"]);
+    assert_eq!(status_of(&env, "T-3"), "done");
+    let out = ok(&gh_sr(&env, &["stack", "cleanup", DS]));
+    assert!(!out.contains("not on origin/main"), "{out}");
+    assert!(
+        origin_layers(&env).is_empty(),
+        "{:?}\n{out}",
+        origin_layers(&env)
     );
 }
 

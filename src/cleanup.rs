@@ -1914,6 +1914,36 @@ pub fn unlanded(repo: &Path, base: &str, tip: &str) -> Result<Option<String>> {
     }))
 }
 
+/// `unlanded` for each of a pushed stack's layers, bottom to top, one verdict per layer.
+///
+/// An intermediate layer's content is often rewritten by the layers above it, so merging it
+/// into the trunk can conflict even though it landed. A layer therefore also counts as landed
+/// when it is an ancestor of a higher layer that passes `unlanded`; every other layer gets its
+/// own `unlanded` run (D-50).
+pub fn unlanded_stack(repo: &Path, base: &str, layers: &[String]) -> Result<Vec<Option<String>>> {
+    let mut verdicts: Vec<Option<String>> = vec![None; layers.len()];
+    let mut passed: Vec<String> = Vec::new();
+    let scratch = Scratch::new(repo)?;
+    for (i, sha) in layers.iter().enumerate().rev() {
+        let sha = raw_commit(repo, sha)?;
+        let mut carried = false;
+        for above in &passed {
+            if *above == sha || crate::assemble::is_ancestor_in(&scratch, &sha, above)? {
+                carried = true;
+                break;
+            }
+        }
+        if carried {
+            continue;
+        }
+        match unlanded(repo, base, &sha)? {
+            None => passed.push(sha),
+            Some(why) => verdicts[i] = Some(why),
+        }
+    }
+    Ok(verdicts)
+}
+
 /// The object id `rev` names, read without replace refs; grafts never change a ref's value.
 pub(crate) fn raw_commit(repo: &Path, rev: &str) -> Result<String> {
     git::run(
@@ -2734,6 +2764,181 @@ mod tests {
         let rev = |r: &str| git_in(repo, &["rev-parse", r]);
         let (main, low, up) = (rev("main"), rev("low"), rev("up"));
         (dir, main, low, up)
+    }
+
+    /// The design-t317 case: four stacked layers, each rewriting the line the one below wrote,
+    /// each squash-merged onto `main` in order as GitHub does after re-parenting it (a commit
+    /// whose tree is the layer's tree and whose parent is the previous squash).
+    struct Squashed {
+        dir: tempfile::TempDir,
+        base: String,
+        layers: Vec<String>,
+        squashes: Vec<String>,
+    }
+
+    impl Squashed {
+        fn new(layer_one_adds_file: bool) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path();
+            git_in(repo, &["init", "-q", "-b", "main"]);
+            std::fs::write(repo.join("f"), "base\n").unwrap();
+            git_in(repo, &["add", "f"]);
+            git_in(repo, &["commit", "-q", "-m", "base"]);
+            let base = git_in(repo, &["rev-parse", "main"]);
+            git_in(repo, &["checkout", "-q", "-b", "stack"]);
+            let mut layers = Vec::new();
+            for n in 1..=4 {
+                std::fs::write(repo.join("f"), format!("v{n}\n")).unwrap();
+                if n == 1 && layer_one_adds_file {
+                    std::fs::write(repo.join("a"), "only layer one\n").unwrap();
+                    git_in(repo, &["add", "a"]);
+                }
+                if n == 4 {
+                    std::fs::write(repo.join("t"), "top\n").unwrap();
+                    git_in(repo, &["add", "t"]);
+                }
+                git_in(repo, &["commit", "-q", "-am", &format!("layer {n}")]);
+                layers.push(git_in(repo, &["rev-parse", "HEAD"]));
+            }
+            git_in(repo, &["checkout", "-q", "main"]);
+            let mut squashes: Vec<String> = Vec::new();
+            for (n, layer) in layers.iter().enumerate() {
+                let tree = git_in(repo, &["rev-parse", &format!("{layer}^{{tree}}")]);
+                let parent = squashes.last().unwrap_or(&base).clone();
+                let msg = format!("squash {} (#{})", n + 1, 38 + n);
+                let sq = git_in(repo, &["commit-tree", &tree, "-p", &parent, "-m", &msg]);
+                squashes.push(sq);
+            }
+            git_in(repo, &["reset", "-q", "--hard", squashes.last().unwrap()]);
+            Squashed {
+                dir,
+                base,
+                layers,
+                squashes,
+            }
+        }
+
+        fn repo(&self) -> &Path {
+            self.dir.path()
+        }
+
+        /// A commit on `main` whose tree is `tree`'s, on top of the current `main`.
+        fn commit_tree_on_main(&self, tree_of: &str, msg: &str) -> String {
+            let repo = self.repo();
+            let tree = git_in(repo, &["rev-parse", &format!("{tree_of}^{{tree}}")]);
+            let c = git_in(repo, &["commit-tree", &tree, "-p", "main", "-m", msg]);
+            git_in(repo, &["reset", "-q", "--hard", &c]);
+            c
+        }
+
+        fn verdicts(&self) -> Vec<Option<String>> {
+            unlanded_stack(self.repo(), "refs/heads/main", &self.layers).unwrap()
+        }
+    }
+
+    fn landed_flags(v: &[Option<String>]) -> Vec<bool> {
+        v.iter().map(Option::is_none).collect()
+    }
+
+    #[test]
+    fn squashed_stack_rebuilds_design_t317() {
+        let st = Squashed::new(false);
+        let plain = unlanded(st.repo(), "refs/heads/main", &st.layers[0]).unwrap();
+        assert!(plain.is_some(), "the single-tip test misses layer 1");
+        assert_eq!(landed_flags(&st.verdicts()), [true; 4]);
+    }
+
+    #[test]
+    fn squashed_stack_with_reverted_top_is_not_all_landed() {
+        let st = Squashed::new(false);
+        st.commit_tree_on_main(&st.squashes[2], "revert squash 4");
+        assert_eq!(
+            landed_flags(&st.verdicts()),
+            [true, true, true, false],
+            "{:?}",
+            st.verdicts()
+        );
+    }
+
+    #[test]
+    fn squashed_stack_with_reverted_bottom_is_not_landed() {
+        let st = Squashed::new(true);
+        assert_eq!(landed_flags(&st.verdicts()), [true; 4]);
+        // Squash 1's change to `a` alone, reverted: the file goes, the rest stays.
+        let repo = st.repo();
+        git_in(repo, &["rm", "-q", "a"]);
+        git_in(repo, &["commit", "-q", "-m", "revert squash 1's file"]);
+        let v = st.verdicts();
+        assert_eq!(landed_flags(&v), [false; 4], "{v:?}");
+    }
+
+    #[test]
+    fn squashed_stack_fully_reverted_is_not_landed() {
+        let st = Squashed::new(false);
+        for sq in st.squashes.iter().rev().skip(1) {
+            st.commit_tree_on_main(sq, "revert");
+        }
+        st.commit_tree_on_main(&st.base, "revert squash 1");
+        let v = st.verdicts();
+        assert_eq!(landed_flags(&v), [false; 4], "{v:?}");
+    }
+
+    #[test]
+    fn squashed_stack_merge_commit_content_is_not_landed() {
+        let st = Squashed::new(false);
+        let repo = st.repo();
+        // A merge commit whose resolution drops the top's file `t`.
+        git_in(repo, &["rm", "-q", "t"]);
+        let tree = git_in(repo, &["write-tree"]);
+        let m = git_in(
+            repo,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                "main",
+                "-p",
+                &st.squashes[2],
+                "-m",
+                "merge",
+            ],
+        );
+        git_in(repo, &["reset", "-q", "--hard", &m]);
+        let v = st.verdicts();
+        assert_eq!(landed_flags(&v), [false; 4], "{v:?}");
+        let top = v[3].as_deref().unwrap();
+        assert!(top.contains("merge commit"), "{top}");
+    }
+
+    #[test]
+    fn squashed_stack_unrelated_branch_does_not_carry() {
+        let st = Squashed::new(false);
+        // The third squash is on the trunk, but is not a descendant of layers 1 or 2.
+        let shas = vec![
+            st.layers[0].clone(),
+            st.layers[1].clone(),
+            st.squashes[2].clone(),
+        ];
+        let v = unlanded_stack(st.repo(), "refs/heads/main", &shas).unwrap();
+        assert_eq!(landed_flags(&v), [false, false, true], "{v:?}");
+    }
+
+    #[test]
+    fn squashed_stack_lower_layer_not_carried_gets_its_own_verdict() {
+        let st = Squashed::new(false);
+        let repo = st.repo();
+        git_in(repo, &["checkout", "-q", "-b", "side", &st.base]);
+        std::fs::write(repo.join("side"), "x\n").unwrap();
+        git_in(repo, &["add", "side"]);
+        git_in(repo, &["commit", "-q", "-m", "side"]);
+        let side = git_in(repo, &["rev-parse", "HEAD"]);
+        git_in(repo, &["checkout", "-q", "main"]);
+        let top = st.layers[3].clone();
+        let v = unlanded_stack(repo, "refs/heads/main", &[side, top.clone()]).unwrap();
+        assert_eq!(landed_flags(&v), [false, true], "{v:?}");
+        // A lower layer that landed by itself passes on its own run, not by carry.
+        let v = unlanded_stack(repo, "refs/heads/main", &[st.squashes[0].clone(), top]).unwrap();
+        assert_eq!(landed_flags(&v), [true, true], "{v:?}");
     }
 
     #[test]
