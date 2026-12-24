@@ -743,14 +743,34 @@ enum DecisionsCmd {
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
     },
+    /// Director: keep a decision a review rated superseded, because it still stands. Only at
+    /// awaiting_decision_confirm, for a key that waits there; the kept decision then counts as a
+    /// failed review and the builder fixes it. Refused from a worker.
+    Keep {
+        task: String,
+        /// The decision's key, as `sr task show` lists it under the hold.
+        key: String,
+        /// Why it still stands. Your own words: never paste the user's.
+        #[arg(long)]
+        reason: String,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
+    },
     /// Director: add a decision the miner missed, in the user's own words. Refused from a
     /// worker.
     Add {
         task: String,
-        /// The user's words, verbatim (at most 1000 characters).
+        /// The user's words, verbatim (at most 1000 characters). With --from, an exact
+        /// substring of that entry's words: the part that survives a later decision.
         #[arg(long)]
         quote: String,
-        /// When the user said it, as a UTC timestamp such as 2026-12-08T20:21:00Z [default: now].
+        /// Take the words from this entry's key (in force, dropped, or reported superseded by
+        /// a review); the entry gets that entry's time unless --at is given.
+        #[arg(long, value_name = "KEY")]
+        from: Option<String>,
+        /// When the user said it, as a UTC timestamp such as 2026-12-08T20:21:00Z [default: now,
+        /// or the --from entry's time].
         #[arg(long, value_name = "TIMESTAMP")]
         at: Option<String>,
         /// Why the entry is added.
@@ -1993,9 +2013,22 @@ fn run(cli: Cli) -> Result<()> {
                 reason.as_deref(),
                 confirm_workspace.as_deref(),
             ),
+            DecisionsCmd::Keep {
+                task,
+                key,
+                reason,
+                confirm_workspace,
+            } => sr::decisions::keep_entry(
+                &mut ctx,
+                &task,
+                &key,
+                &reason,
+                confirm_workspace.as_deref(),
+            ),
             DecisionsCmd::Add {
                 task,
                 quote,
+                from,
                 at,
                 reason,
                 confirm_workspace,
@@ -2004,6 +2037,7 @@ fn run(cli: Cli) -> Result<()> {
                 &task,
                 &quote,
                 at.as_deref(),
+                from.as_deref(),
                 &reason,
                 confirm_workspace.as_deref(),
             ),

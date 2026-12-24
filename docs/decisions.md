@@ -1133,6 +1133,7 @@ except to add a `Superseded by` line.
   secrets inside a decision.
 - **Superseded by:** D-35 in part: a plan review of an `auto` task is given the decision log too.
 - **Superseded by:** D-47 in part: an `AskUserQuestion` answer in the Chief of Staff's own transcript also authorises a needs-you decision when it names the item and its pin, and was given after `sr` showed the item there.
+- **Superseded by:** D-55 in part: a contradiction is a `blocker` unless the reviewer shows a later decision that `sr` verifies, and the Director then drops or keeps the entry before the task is ready. A keep is a failed review.
 
 ## D-25: Cleanup removes ignored directories that already have a durable copy
 
@@ -2126,6 +2127,7 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-42 in part: a design stack's task is sent back mid-merge without asking.
 - **Superseded by:** D-47 in part: the Director files each stop that waits for the user as a needs-you item, and the Chief of Staff may ask it when the user is not in the owning chat.
 - **Superseded by:** D-49 in part: the Director's four cases are unchanged, but the Chief of Staff asks them when its chat is connected, and the skills say "Director".
+- **Superseded by:** D-55 in part: the Director confirms a superseded decision itself, with `sr decisions drop`, `add --from` or `keep`, and tells the user each edit in its next question about the task instead of asking first.
 
 ## D-39: The known leftovers of the design-approval stack are fixed
 
@@ -2175,6 +2177,7 @@ except to add a `Superseded by` line.
 - **Out of scope:** The sweep and `merged` watches still count a PR merged into another branch
   (D-27, D-29). A PR landing does not check for commits after the merged head. The plan's
   VALIDATION parser still toggles on any fence. Stored rows are not repaired.
+- **Superseded by:** D-55 in part: "only on the user's word" no longer covers a drop, a survivor `add --from` or a `keep` that answers a superseded row. The Director makes those and tells the user.
 
 ## D-40: The process probe also runs on macOS
 
@@ -2610,6 +2613,66 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-48 in part: `needs::owner_title` names the feature chat for a task it owns, and `sr overview` lists the
   feature chats of each group.
 - **Superseded by:** D-49 in part: `sr overview` prints the path of a repo in no project, and the Chief of Staff skill and the Director wording, which its "Out of scope" names, are built.
+
+## D-55: A review may rate a decision superseded, and the Director confirms it
+
+- **Date:** 2026-12-23
+- **Decision:** Builds task 4 of design T-364 (items 15 to 21, 36 to 39, 41 and 42). No
+  migration. Supersedes D-24 in part, and D-38 and D-39 in part (see their `Superseded by`
+  lines). The user decided "sr flags, I confirm": `sr` verifies what a reviewer reports and holds
+  the task, and the Director drops or keeps the entry.
+  - **The row.** A decision row of a code review, re-review or auto plan review has a fourth
+    status, `superseded`, with `superseded_by` (another key of the snapshot the attempt was
+    given, or `design`), `quote` (the later words), `replaced` (the old entry's words they
+    replace) and `rest` (`kept`, `contradicted`, `not_addressed` or `none`). A part of an old
+    entry that survives is still judged: a `contradicted` rest needs its `blocker`, and no other
+    rest may have one.
+  - **What `sr` checks.** The cited key exists and is not the row's own, or `design` is cited on
+    a task pinned to an approved design (a request design has no approval and cannot be cited).
+    The later time is strictly after the old one, as parsed instants, never strings. `quote` is
+    an exact substring of the later entry or the design, `replaced` of the old entry, each 20 to
+    500 characters after whitespace collapses, or all of a shorter source. Exactly one
+    `follow_up` finding with `area` `brief` names the key. A key the Director kept on the task
+    may not be called superseded again. A report that fails any of these is refused, as any
+    malformed report is. Reviewers and re-reviewers are given the pinned approved design
+    whenever the task has one, so a code round can cite it.
+  - **The hold.** A key is unconfirmed when the latest review that rated it rated it
+    `superseded` and no `sr decisions drop` or `keep` of it came after. While one is, a task
+    that would be `ready` or `awaiting_assembly`, a design-stack member included, is at
+    `awaiting_decision_confirm` (status `waiting`), and `sr task advance` starts nothing. A later
+    review that rates the key `kept` clears it.
+  - **Confirming.** `sr decisions drop T-n <key> --reason ...` when the later decision replaced
+    it, then `sr decisions add T-n --from <key> --quote ...` for words that survive: the quote
+    must be an exact substring of that entry's words, and the new entry keeps the old time, so
+    it never looks newer than the design that replaced the rest. `sr decisions keep T-n <key>
+    --reason ...` when the old decision still stands: a `decision_kept` event, accepted only at
+    the hold for an unconfirmed key, refused elsewhere with "wait for the hold". A key a later
+    mining no longer has can still be dropped at the hold, or the hold could never clear. Workers
+    are refused all three.
+  - **A keep is a failed review.** The review that reported the row had passed, so `sr` derives
+    one failed build round from the keeps of a hold (several keys kept in one hold are one
+    failure; a keep counts once no key is left to confirm). The limits come first: the hard cap
+    gives `stuck_round_limit` and the soft limit starts the round decider, whose failures block
+    lists the "kept decision". Below them the stage is `review_failed` and `sr task advance`
+    starts a builder whose findings carry each kept row as a `blocker`, with the user's words, the
+    quote the reviewer cited and its evidence, in the findings block. No stored verdict is
+    rewritten.
+  - **The Director's part.** It files the hold as a needs-you item, decides from the two quotes
+    and the design, confirms each key, tells the user each drop, add or keep with both keys and
+    its reason in its next question about the task, and notes it.
+- **Why:** T-353 found that a reviewer is told a decision a later one replaced is "still judged
+  as written", so serial design changes failed rounds on decisions the user had already
+  withdrawn (T-324, T-329). A worker reads untrusted code, so its row alone must not let work
+  through.
+- **Trade-offs accepted:** The Director can drop wrongly; the user sees each drop in its next
+  question, and every edit stays in `sr decisions show` and `sr task show`. A task waits at the
+  hold even when the reviewer is right, which costs one command. A keep costs a full build
+  round.
+- **Threat model:** Reviewer rows and every quote are untrusted worker text: checked by `sr`,
+  escaped when printed, nonced in specs, never an approval. User quotes stay out of task events
+  and the status page; the keep reason is the Director's own words.
+- **Out of scope:** Keeping a decision before the hold (a later task of T-364), and the other
+  tasks of design T-364.
 
 ## D-48: A feature chat runs its design's tasks
 

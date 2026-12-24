@@ -109,6 +109,14 @@ fn gate_items(
         .collect())
 }
 
+fn task_id_of(conn: &Connection, event: i64) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT task_id FROM task_event WHERE id = ?1",
+        params![event],
+        |r| r.get(0),
+    )?)
+}
+
 /// Every counted failure of `scope`, oldest first.
 pub(crate) fn failures(
     conn: &Connection,
@@ -133,6 +141,33 @@ pub(crate) fn failures(
                     rev,
                     gate: false,
                     items: finding_items(&ReviewReport::from_stored(&body)?),
+                    steps: Vec::new(),
+                }
+            }
+            Scope::Build if !facts.keeps_of(event).is_empty() => {
+                let task = task_id_of(conn, event)?;
+                let first = facts.keeps_of(event)[0].event_id;
+                let kept = crate::supersede::kept_events(conn, task)?
+                    .into_iter()
+                    .find(|k| k.event_id == first)
+                    .context("a kept decision has no event")?;
+                let rev = crate::supersede::rated(conn, task, &kept.key, kept.rating)?
+                    .context("a kept decision's rating is gone")?
+                    .rev;
+                Round {
+                    n,
+                    event,
+                    what: "kept decision",
+                    rev,
+                    gate: false,
+                    items: crate::supersede::kept_items(conn, task, facts, event)?
+                        .into_iter()
+                        .map(|k| Item {
+                            step: None,
+                            compare: k.compare,
+                            show: k.show,
+                        })
+                        .collect(),
                     steps: Vec::new(),
                 }
             }
