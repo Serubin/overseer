@@ -7,8 +7,76 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
 
+// ---- a run's own processes: git without the Xcode shim, and a watchdog for a killed run ------
+
+#[path = "support/watchdog.rs"]
+mod watchdog;
+use watchdog::start as start_watchdog;
+
+/// The directory of a git that is not the Xcode shim, or `None` when `git` already is one. The
+/// shim at `/usr/bin/git` runs `xcodebuild -license check` on its first call in each fresh
+/// `HOME`, which every test has.
+fn real_git_dir() -> Option<&'static Path> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        let path = std::env::var_os("PATH")?;
+        let first = std::env::split_paths(&path).find(|d| d.join("git").is_file())?;
+        if first != Path::new("/usr/bin") {
+            return None;
+        }
+        let out = Command::new("xcrun")
+            .args(["--find", "git"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let found = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+        let dir = found.parent()?.to_path_buf();
+        (dir != Path::new("/usr/bin") && dir.join("git").is_file()).then_some(dir)
+    })
+    .as_deref()
+}
+
+/// `path` with the real git's directory first, when there is one to prefer.
+fn path_with_real_git(path: std::ffi::OsString) -> std::ffi::OsString {
+    let Some(dir) = real_git_dir() else {
+        return path;
+    };
+    let dirs = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path));
+    std::env::join_paths(dirs).unwrap_or(path)
+}
+
+fn git_cmd() -> Command {
+    start_watchdog();
+    match real_git_dir() {
+        Some(dir) => Command::new(dir.join("git")),
+        None => Command::new("git"),
+    }
+}
+
+fn sr_cmd() -> Command {
+    start_watchdog();
+    Command::new(env!("CARGO_BIN_EXE_sr"))
+}
+
 const FAKE_ORCA: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_DIR/orca.log"
+hang() {
+  echo $$ > "$FAKE_DIR/$1.pid"
+  i=$(( $(cat "$FAKE_DIR/$1") * 10 ))
+  while [ "$i" -gt 0 ]; do
+    kill -0 "$PPID" 2>/dev/null || return 0
+    sleep 0.1; i=$((i - 1))
+  done
+  : > "$FAKE_DIR/$1.done"
+}
+if [ -f "$FAKE_DIR/orca_hang" ]; then hang orca_hang; fi
 repo="${FAKE_REPO:-repo1}"
 fail_left() {
   f="$FAKE_DIR/fail_$1"
@@ -34,7 +102,11 @@ case "$1 $2" in
   "repo set")
     echo '{"ok":true,"result":{}}' ;;
   "orchestration worker-release")
-    if [ -f "$FAKE_DIR/release_sleep" ]; then sleep "$(cat "$FAKE_DIR/release_sleep")"; fi
+    if [ -f "$FAKE_DIR/release_sleep" ]; then
+      trap 'date +%s > "$FAKE_DIR/release_killed"; exit 143' TERM
+      hang release_sleep
+      trap - TERM
+    fi
     if [ -f "$FAKE_DIR/release_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
     if [ -f "$FAKE_DIR/release_unknown" ]; then echo '{"ok":false,"error":{"code":"release_unknown","message":"The recorded terminal no longer resolves; whether its process is gone cannot be proven."}}'; exit 1; fi
     reason=""
@@ -50,8 +122,8 @@ case "$1 $2" in
     if [ "$cur" = outside ]; then echo '{"ok":false,"error":{"code":"no_active_sender_terminal","message":"Could not determine the calling terminal"}}'; exit 1; fi
     if [ "$cur" = null ]; then echo '{"ok":true,"result":{"runId":null}}'; else printf '{"ok":true,"result":{"runId":"%s"}}\n' "$cur"; fi ;;
   "orchestration run-show")
-    if [ -f "$FAKE_DIR/run_show_sleep" ]; then sleep "$(cat "$FAKE_DIR/run_show_sleep")"; fi
-    if [ -f "$FAKE_DIR/run_show_hang" ]; then exec sleep "$(cat "$FAKE_DIR/run_show_hang")"; fi
+    if [ -f "$FAKE_DIR/run_show_sleep" ]; then hang run_show_sleep; fi
+    if [ -f "$FAKE_DIR/run_show_hang" ]; then hang run_show_hang; fi
     if [ -f "$FAKE_DIR/run_show_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
     if [ -f "$FAKE_DIR/run_gone_$4" ]; then echo '{"ok":false,"error":{"code":"run_not_found","message":"Run was not found."}}'; exit 1; fi
     handle='"term_chat"'
@@ -134,19 +206,25 @@ esac
 "#;
 
 /// `gh pr list` prints `$FAKE_DIR/prs.json`; no file fails. `gh_sleep` makes it hang for that
-/// many seconds, or until its parent exits, after writing its pid to `gh.pid`.
+/// many seconds, or until its parent exits, writing its pid to `gh_sleep.pid` and, only when it
+/// waited the full time, creating `gh_sleep.done`.
 /// `gh auth status` is logged in to `github.example`, or the hosts in `gh_hosts.json`.
 const FAKE_GH: &str = r#"#!/bin/sh
 printf 'gh %s\n' "$*" >> "$FAKE_DIR/gh.log"
+hang() {
+  echo $$ > "$FAKE_DIR/$1.pid"
+  i=$(( $(cat "$FAKE_DIR/$1") * 10 ))
+  while [ "$i" -gt 0 ]; do
+    kill -0 "$PPID" 2>/dev/null || return 0
+    sleep 0.1; i=$((i - 1))
+  done
+  : > "$FAKE_DIR/$1.done"
+}
 if [ "$1 $2" = "auth status" ]; then
   if [ -f "$FAKE_DIR/gh_hosts.json" ]; then cat "$FAKE_DIR/gh_hosts.json"; else echo '{"hosts":{"github.example":[]}}'; fi
   exit 0
 fi
-if [ -f "$FAKE_DIR/gh_sleep" ]; then
-  echo $$ > "$FAKE_DIR/gh.pid"
-  i=$(( $(cat "$FAKE_DIR/gh_sleep") * 10 ))
-  while [ "$i" -gt 0 ] && kill -0 "$PPID" 2>/dev/null; do sleep 0.1; i=$((i - 1)); done
-fi
+if [ -f "$FAKE_DIR/gh_sleep" ]; then hang gh_sleep; fi
 if [ "$1 $2" = "pr view" ]; then
   if [ -f "$FAKE_DIR/gh_exit" ]; then echo "fake gh: cannot reach the host" >&2; exit "$(cat "$FAKE_DIR/gh_exit")"; fi
   if [ -f "$FAKE_DIR/pr_$3.json" ]; then cat "$FAKE_DIR/pr_$3.json"; exit 0; fi
@@ -180,18 +258,34 @@ exit 0
 "#;
 
 /// `ssh -G <host>` resolves `<host>` to `$FAKE_DIR/ssh_hostname` if set, else to itself;
-/// `ssh_sleep` makes it hang.
+/// `ssh_sleep` makes it hang like `gh_sleep`.
 const FAKE_SSH: &str = r#"#!/bin/sh
 [ "$1" = "-G" ] || { echo "fake ssh: unexpected: $*" >&2; exit 2; }
-if [ -f "$FAKE_DIR/ssh_sleep" ]; then sleep "$(cat "$FAKE_DIR/ssh_sleep")"; fi
+hang() {
+  echo $$ > "$FAKE_DIR/$1.pid"
+  i=$(( $(cat "$FAKE_DIR/$1") * 10 ))
+  while [ "$i" -gt 0 ]; do
+    kill -0 "$PPID" 2>/dev/null || return 0
+    sleep 0.1; i=$((i - 1))
+  done
+  : > "$FAKE_DIR/$1.done"
+}
+if [ -f "$FAKE_DIR/ssh_sleep" ]; then hang ssh_sleep; fi
 if [ -f "$FAKE_DIR/ssh_hostname" ]; then echo "hostname $(cat "$FAKE_DIR/ssh_hostname")"; else echo "hostname $2"; fi
 echo "port 22"
 "#;
 
 /// git's ssh transport: `git-ssh <bare repo> <host> <command>` serves `<bare repo>` whatever
-/// the URL names.
+/// the URL names. A `git_ssh_delay_once` file holding N makes the first call to find it wait N
+/// seconds before serving, after writing the time it started to `probe_started`.
 const FAKE_GIT_SSH: &str = r#"#!/bin/sh
 origin=$1
+printf '%s %s\n' "$(date +%s)" "$*" 2>/dev/null >> "$FAKE_DIR/git_ssh.log"
+if mv "$FAKE_DIR/git_ssh_delay_once" "$FAKE_DIR/git_ssh_delay_claimed" 2>/dev/null; then
+  date +%s > "$FAKE_DIR/probe_started"
+  i=$(( $(cat "$FAKE_DIR/git_ssh_delay_claimed") * 10 ))
+  while [ "$i" -gt 0 ] && kill -0 "$PPID" 2>/dev/null; do sleep 0.1; i=$((i - 1)); done
+fi
 eval "cmd=\${$#}"
 verb=${cmd%% *}
 exec git "${verb#git-}" "$origin"
@@ -228,7 +322,7 @@ struct Env {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = git_cmd()
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -274,6 +368,7 @@ fn git_ssh_command(root: &Path) -> String {
 }
 
 fn setup(with_remote: bool) -> Env {
+    start_watchdog();
     let tmp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
     let repo = root.join("repo");
@@ -407,7 +502,7 @@ impl Env {
     }
 
     fn cmd_plain(&self, dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sr"));
+        let mut cmd = sr_cmd();
         cmd.current_dir(dir)
             .args(args)
             .env("SR_DB", &self.db)
@@ -425,8 +520,10 @@ impl Env {
             .env("SR_DETECT_MAX", "0")
             // The default second can run out on a busy machine, leaving a task unchecked.
             .env("SR_HINT_BUDGET_MS", "600000")
+            // Likewise the default 4 s for a detection pass; a test of the budget sets its own.
+            .env("SR_DETECT_BUDGET_MS", "600000")
             .env("SR_CONFIG", self.root.join("config.toml"))
-            .env("PATH", path_without_sccache())
+            .env("PATH", path_with_real_git(path_without_sccache()))
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CLAUDE_CODE_SESSION_ID")
@@ -872,7 +969,11 @@ fn start_waits_for_orca_to_discover_the_worktree() {
     env.sr(&["task", "add", "Slow discovery"]);
     fs::write(env.root.join("fail_show"), "2").unwrap();
     fs::write(env.root.join("fail_set"), "1").unwrap();
-    env.sr(&["task", "start", "T-1"]);
+    ok(&env.sr_in(
+        &env.repo,
+        &["task", "start", "T-1"],
+        &[("SR_ORCA_WAIT_MS", "60000")],
+    ));
     let log = env.log();
     let wt = env.repo.join(".claude/worktrees/t-1");
     assert_eq!(
@@ -899,7 +1000,7 @@ fn undiscovered_worktree_fails_clearly_and_records_the_stage() {
     let out = env.sr_in(
         &env.repo,
         &["task", "start", "T-1"],
-        &[("SR_ORCA_WAIT_MS", "400")],
+        &[("SR_ORCA_WAIT_MS", "2000")],
     );
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
@@ -941,9 +1042,9 @@ fn start_fails_at_once_on_other_orca_errors() {
         let out = env.sr_in(
             &env.repo,
             &["task", "start", "T-1"],
-            &[("SR_ORCA_WAIT_MS", "10000")],
+            &[("SR_ORCA_WAIT_MS", "600000")],
         );
-        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{sub}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(300), "{sub}");
         assert!(!out.status.success());
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains("Orca runtime is not running"), "{err}");
@@ -1007,7 +1108,7 @@ fn init_resolves_the_exact_toplevel_and_waits_for_orca() {
     let out = env.sr_in(
         &wt.join("sub"),
         &["init", "--done-when", "merged", "--claude-config", cfg],
-        &[],
+        &[("SR_ORCA_WAIT_MS", "60000")],
     );
     assert!(
         out.status.success(),
@@ -1034,7 +1135,7 @@ fn init_fails_loudly_when_orca_never_registers_the_toplevel() {
     let out = env.sr_in(
         &wt,
         &["init", "--done-when", "merged", "--claude-config", cfg],
-        &[("SR_ORCA_WAIT_MS", "400")],
+        &[("SR_ORCA_WAIT_MS", "2000")],
     );
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
@@ -1061,9 +1162,9 @@ fn init_fails_at_once_on_other_orca_errors() {
     let out = env.sr_in(
         &wt,
         &["init", "--done-when", "merged", "--claude-config", cfg],
-        &[("SR_ORCA_WAIT_MS", "10000")],
+        &[("SR_ORCA_WAIT_MS", "600000")],
     );
-    assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    assert!(t.elapsed() < std::time::Duration::from_secs(300));
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("Orca runtime is not running"), "{err}");
@@ -1453,7 +1554,7 @@ fn step(env: &Env, name: &str) -> String {
 }
 
 fn branch_exists(env: &Env, b: &str) -> bool {
-    let out = Command::new("git")
+    let out = git_cmd()
         .arg("-C")
         .arg(&env.repo)
         .args([
@@ -1683,7 +1784,7 @@ fn landed_then_reverted_on_base_is_not_landed() {
     git(&env.repo, &["cherry-pick", "sr/t-1"]);
     git(&env.repo, &["revert", "--no-edit", "HEAD"]);
     assert!(
-        !Command::new("git")
+        !git_cmd()
             .arg("-C")
             .arg(&env.repo)
             .args(["merge-base", "--is-ancestor", "sr/t-1", "main"])
@@ -2425,7 +2526,7 @@ fn branch_being_rebased_in_another_worktree_is_kept() {
         &env.repo,
         &["worktree", "add", "-q", other.to_str().unwrap(), "sr/t-1"],
     );
-    let out = Command::new("git")
+    let out = git_cmd()
         .arg("-C")
         .arg(&other)
         .args([
@@ -2478,7 +2579,7 @@ fn branch_in_another_worktrees_update_refs_rebase_is_kept() {
     fs::write(other.join("top.txt"), "top\n").unwrap();
     git(&other, &["add", "top.txt"]);
     git(&other, &["commit", "-q", "-m", "top"]);
-    let out = Command::new("git")
+    let out = git_cmd()
         .arg("-C")
         .arg(&other)
         .args([
@@ -2699,6 +2800,32 @@ fn ui_help_names_the_default_port() {
 
 fn db(env: &Env) -> rusqlite::Connection {
     rusqlite::Connection::open(&env.db).unwrap()
+}
+
+/// Whether `pid` is running.
+fn pid_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the pid can be signalled.
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    alive || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// A fake that hangs on `<name>` (`gh_sleep`, `ssh_sleep`, ...) was stopped by sr: it never
+/// waited its full time, and its process is gone shortly after sr returned.
+fn assert_hung_fake_cut_off(env: &Env, name: &str) {
+    let pid: i32 = fs::read_to_string(env.root.join(format!("{name}.pid")))
+        .unwrap_or_else(|e| panic!("{name} never ran: {e}"))
+        .trim()
+        .parse()
+        .unwrap();
+    let t = std::time::Instant::now();
+    while pid_alive(pid) {
+        assert!(t.elapsed().as_secs() < 60, "{name} outlived sr");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        !env.root.join(format!("{name}.done")).exists(),
+        "{name} waited out its full time, so sr never cut it off"
+    );
 }
 
 impl Env {
@@ -3079,17 +3206,21 @@ fn auto_detect_gives_up_on_a_slow_gh_without_failing_the_command() {
     let wt = settled_task_as(&env, "pr");
     env.push_branch(&wt);
     env.set_prs(json!([]));
-    fs::write(env.root.join("gh_sleep"), "10").unwrap();
-    let slow = [("SR_DETECT_BUDGET_MS", "1500"), ("SR_DETECT_TTL_SECS", "0")];
+    fs::write(env.root.join("gh_sleep"), "300").unwrap();
+    let slow = [
+        ("SR_DETECT_BUDGET_MS", "30000"),
+        ("SR_DETECT_TTL_SECS", "0"),
+    ];
     for _ in 0..2 {
         let t = std::time::Instant::now();
         let out = env.sr_detect(&["task", "list"], &slow);
         ok(&out);
         assert!(
-            t.elapsed() < std::time::Duration::from_secs(5),
+            t.elapsed() < std::time::Duration::from_secs(120),
             "{:?}",
             t.elapsed()
         );
+        assert_hung_fake_cut_off(&env, "gh_sleep");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             stderr.contains("could not check whether it is done"),
@@ -3202,7 +3333,7 @@ fn ui_never_runs_detection() {
         .unwrap()
         .port()
         .to_string();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sr"));
+    let mut cmd = sr_cmd();
     cmd.current_dir(&env.repo)
         .args(["ui", "--port", &port])
         .env("SR_DB", &env.db)
@@ -3214,6 +3345,7 @@ fn ui_never_runs_detection() {
         .env("SR_SSH", env.root.join("ssh"))
         .env("GIT_SSH_COMMAND", git_ssh_command(&env.root))
         .env("SR_DETECT_MAX", "2")
+        .env("SR_DETECT_BUDGET_MS", "600000")
         .env_remove("SR_TASK")
         .env_remove("SR_WORKSPACE")
         .env_remove("ORCA_WORKTREE_ID")
@@ -3266,14 +3398,35 @@ fn auto_close_reuses_its_lookups_and_one_budget_covers_the_release() {
     db(&env)
         .execute("UPDATE repo SET done_when = 'pushed'", [])
         .unwrap();
-    fs::write(env.root.join("release_sleep"), "10").unwrap();
+    // The probe's first fetch takes `probe_delay` seconds of the budget, then the release hangs.
+    // With one budget the release is cut off `budget` after the probe started; a release that
+    // got a budget of its own would live `probe_delay` longer.
+    let (budget, probe_delay) = (30, 6);
+    fs::write(env.root.join("release_sleep"), "300").unwrap();
+    fs::write(env.root.join("git_ssh_delay_once"), probe_delay.to_string()).unwrap();
     let t = std::time::Instant::now();
-    let out = env.sr_detect(&["task", "list"], &[("SR_DETECT_BUDGET_MS", "1500")]);
+    let out = env.sr_detect(
+        &["task", "list"],
+        &[("SR_DETECT_BUDGET_MS", &(budget * 1000).to_string())],
+    );
     ok(&out);
     assert!(
-        t.elapsed() < std::time::Duration::from_secs(5),
+        t.elapsed() < std::time::Duration::from_secs(120),
         "{:?}",
         t.elapsed()
+    );
+    assert_hung_fake_cut_off(&env, "release_sleep");
+    let at = |f: &str| -> i64 {
+        fs::read_to_string(env.root.join(f))
+            .unwrap_or_else(|e| panic!("{f}: {e}"))
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    let lived = at("release_killed") - at("probe_started");
+    assert!(
+        lived < budget + probe_delay / 2,
+        "the release was cut off {lived} s after the probe started: it did not share the budget"
     );
     assert_eq!(env.task("T-1")["task"]["status"], "done");
     let term = step(&env, "terminals");
@@ -3374,22 +3527,28 @@ fn pr_lookup_prefers_the_host_ssh_resolves_to_and_names_an_ssh_timeout() {
             fs::write(env.root.join(f), body).unwrap();
         }
         env.set_prs(json!([]));
+        let t = std::time::Instant::now();
         ok(&env.sr_detect(&["task", "list"], vars));
-        env
+        (env, t.elapsed())
     };
     let both = r#"{"hosts":{"github.example":[],"ghe.example":[]}}"#;
-    let env = with_alias(
+    let (env, _) = with_alias(
         &[("ssh_hostname", "ghe.example"), ("gh_hosts.json", both)],
         &[],
     );
     let log = fs::read_to_string(env.root.join("gh.log")).unwrap();
     assert!(log.contains("--repo=ghe.example/acme/widgets "), "{log}");
 
-    let slow = [("SR_DETECT_BUDGET_MS", "1500"), ("SR_DETECT_TTL_SECS", "0")];
-    let env = with_alias(
-        &[("ssh_hostname", "ghe.example"), ("ssh_sleep", "10")],
+    let slow = [
+        ("SR_DETECT_BUDGET_MS", "30000"),
+        ("SR_DETECT_TTL_SECS", "0"),
+    ];
+    let (env, took) = with_alias(
+        &[("ssh_hostname", "ghe.example"), ("ssh_sleep", "300")],
         &slow,
     );
+    assert!(took.as_secs() < 120, "{took:?}");
+    assert_hung_fake_cut_off(&env, "ssh_sleep");
     let checks = events_of(&env, "T-1", "done_check");
     assert_eq!(checks.len(), 1, "{checks:?}");
     let c = &checks[0];
@@ -5161,7 +5320,7 @@ fn cleanup_killed_midway_records_its_steps_and_a_rerun_finishes() {
         json!([{"number": 7, "state": "OPEN", "url": "https://example.invalid/pr/7",
                         "isCrossRepository": false}]),
     );
-    fs::write(env.root.join("gh_sleep"), "30").unwrap();
+    fs::write(env.root.join("gh_sleep"), "300").unwrap();
     let mut child = env
         .cmd_in(&env.repo, &["task", "done", "T-1"], &[])
         .stdout(std::process::Stdio::null())
@@ -5178,9 +5337,9 @@ fn cleanup_killed_midway_records_its_steps_and_a_rerun_finishes() {
             .unwrap()
     };
     let t = std::time::Instant::now();
-    while kinds().is_empty() || !env.root.join("gh.pid").exists() {
+    while kinds().is_empty() || !env.root.join("gh_sleep.pid").exists() {
         assert!(
-            t.elapsed() < std::time::Duration::from_secs(20),
+            t.elapsed() < std::time::Duration::from_secs(300),
             "no cleanup step ran"
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -5192,7 +5351,9 @@ fn cleanup_killed_midway_records_its_steps_and_a_rerun_finishes() {
         ["cleanup_terminals"],
         "killed while the PR lookup hangs"
     );
-    let gh = fs::read_to_string(env.root.join("gh.pid")).unwrap();
+    let gh = fs::read_to_string(env.root.join("gh_sleep.pid")).unwrap();
+    // A clock of its own: the fake must end soon after sr, not run out its 300 s.
+    let t = std::time::Instant::now();
     let gh_alive = || {
         Command::new("kill")
             .args(["-0", gh.trim()])
@@ -5203,11 +5364,15 @@ fn cleanup_killed_midway_records_its_steps_and_a_rerun_finishes() {
     };
     while gh_alive() {
         assert!(
-            t.elapsed() < std::time::Duration::from_secs(25),
+            t.elapsed() < std::time::Duration::from_secs(120),
             "fake gh outlived sr"
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    assert!(
+        !env.root.join("gh_sleep.done").exists(),
+        "fake gh waited its full time"
+    );
     assert!(wt.is_dir());
 
     fs::remove_file(env.root.join("gh_sleep")).unwrap();
@@ -9276,11 +9441,11 @@ fn failed_task_with_output(env: &Env) -> PathBuf {
 
 /// Runs sr as a timer would: nothing from an Orca terminal, no Orca on `PATH`.
 fn plain_shell(env: &Env, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_sr"))
+    sr_cmd()
         .current_dir(&env.root)
         .args(args)
         .env_clear()
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", path_with_real_git("/usr/bin:/bin".into()))
         .env("HOME", env.root.join("home"))
         .env("SR_DB", &env.db)
         .env("SR_CONFIG", env.root.join("config.toml"))
@@ -11521,6 +11686,7 @@ struct Sleeper(std::process::Child);
 
 impl Sleeper {
     fn spawn(handle: Option<&str>, cwd: &Path) -> Sleeper {
+        start_watchdog();
         let mut c = Command::new("/bin/sleep");
         c.arg("60");
         #[cfg(target_os = "macos")]
@@ -11552,6 +11718,161 @@ impl Drop for Sleeper {
     fn drop(&mut self) {
         self.kill();
     }
+}
+
+/// The body of `killed_runner_leaves_nothing_running`'s test run; passes at once in a normal run.
+/// With `SR_TEST_ORPHAN_PROBE=<dir>` it starts an `sr` that hangs on a fake and a `sleep`, writes
+/// every pid under `<dir>`, and waits for the watchdog to end it.
+#[test]
+fn orphan_probe_helper() {
+    let Some(dir) = std::env::var_os("SR_TEST_ORPHAN_PROBE").map(PathBuf::from) else {
+        return;
+    };
+    let env = setup(false);
+    fs::write(env.root.join("orca_hang"), "300").unwrap();
+    let cfg = env.cfg_trusted.to_str().unwrap();
+    let mut sr = env
+        .cmd_plain(
+            &env.repo,
+            &["init", "--done-when", "merged", "--claude-config", cfg],
+            &[("SR_ORCA_WAIT_MS", "600000")],
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut sh = Command::new("sh")
+        .args(["-c", "sleep 300 & echo $! > \"$1\"; wait", "sh"])
+        .arg(dir.join("sleep.pid"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let fake = env.root.join("orca_hang.pid");
+    let t = std::time::Instant::now();
+    while !fake.exists() || !dir.join("sleep.pid").exists() {
+        assert!(
+            t.elapsed().as_secs() < 60,
+            "the fake and the sleep never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    fs::write(dir.join("fake.pid"), fs::read_to_string(&fake).unwrap()).unwrap();
+    fs::write(dir.join("sr.pid"), sr.id().to_string()).unwrap();
+    fs::write(dir.join("sh.pid"), sh.id().to_string()).unwrap();
+    fs::write(dir.join("helper.pid"), std::process::id().to_string()).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(120));
+    for child in [&mut sr, &mut sh] {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// A started process that is killed if the test fails, and always when it is dropped.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Pids a failed `killed_runner_leaves_nothing_running` case recorded and found still running.
+struct ReapOnFailure(Vec<i32>);
+
+impl Drop for ReapOnFailure {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            for pid in self.0.iter().copied().filter(|p| pid_alive(*p)) {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+    }
+}
+
+/// Runs the helper under a parent `sh`, with the bystander `sleep` beside it; then ends either
+/// the parent `sh`, or a shell above it. Everything the helper started must be gone soon, and
+/// the bystander must not be.
+fn killed_runner_case(kill_shell_above: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(tmp.path()).unwrap();
+    let mut bystander = KillOnDrop(
+        Command::new("sleep")
+            .arg("300")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let exe = std::env::current_exe().unwrap();
+    let helper = r#""$0" --exact orphan_probe_helper --nocapture; true"#;
+    let mut outer = Command::new("sh");
+    if kill_shell_above {
+        let script = format!("sh -c '{helper}' \"$0\" & wait");
+        outer.args(["-c", &script]);
+    } else {
+        outer.args(["-c", helper]);
+    }
+    let mut outer = KillOnDrop(
+        outer
+            .arg(&exe)
+            .env("SR_TEST_ORPHAN_PROBE", &dir)
+            .env_remove("SR_TEST_KEEP_ORPHANED")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(dir.join("helper.err")).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let pids = || -> Vec<i32> {
+        ["helper", "sr", "fake", "sleep", "sh"]
+            .iter()
+            .filter_map(|n| fs::read_to_string(dir.join(format!("{n}.pid"))).ok())
+            .filter_map(|p| p.trim().parse().ok())
+            .collect()
+    };
+    let t = std::time::Instant::now();
+    while pids().len() < 5 {
+        assert!(t.elapsed().as_secs() < 120, "the helper never started");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let recorded = pids();
+    let _reap = ReapOnFailure(recorded.clone());
+    outer.0.kill().unwrap();
+    outer.0.wait().unwrap();
+    let t = std::time::Instant::now();
+    while recorded.iter().any(|p| pid_alive(*p)) {
+        assert!(
+            t.elapsed().as_secs() < 60,
+            "left running: {:?}",
+            recorded
+                .iter()
+                .filter(|p| pid_alive(**p))
+                .collect::<Vec<_>>()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        bystander.0.try_wait().unwrap().is_none(),
+        "a process the run did not start was killed"
+    );
+    let said = fs::read_to_string(dir.join("helper.err")).unwrap();
+    assert!(said.contains("test run stopped"), "{said}");
+    assert_eq!(
+        said.contains("SR_TEST_KEEP_ORPHANED"),
+        kill_shell_above,
+        "{said}"
+    );
+}
+
+#[test]
+fn killed_runner_leaves_nothing_running() {
+    killed_runner_case(false);
+    killed_runner_case(true);
 }
 
 /// `reported_task` for a worker that reported `failed`.
@@ -13170,9 +13491,9 @@ fn adjudication_rerun_never_touches_task_worktree() {
         "--timeout",
         "1",
         "--",
-        "sleep 30 & wait",
+        "sleep 300 & wait",
     ]));
-    assert!(started.elapsed().as_secs() < 20, "the group was killed");
+    assert!(started.elapsed().as_secs() < 120, "the group was killed");
     assert!(out.contains("timed out after 1s"), "{out}");
     let (exit, timed_out): (Option<i64>, bool) = db(&env)
         .query_row(
@@ -13184,7 +13505,7 @@ fn adjudication_rerun_never_touches_task_worktree() {
     assert_eq!((exit, timed_out), (None, true));
     // A timed-out rerun is evidence for neither side.
     let base = ok(&p.in_wt(
-        &exec_args("ctx_fake4", "2", "base", &["sleep 30 & wait"])
+        &exec_args("ctx_fake4", "2", "base", &["sleep 300 & wait"])
             .into_iter()
             .flat_map(|a| {
                 if a == "--" {
@@ -13209,6 +13530,44 @@ fn adjudication_rerun_never_touches_task_worktree() {
     let unsure = r#"{"rulings":[{"step":2,"ruling":"unsure","why":"x"}]}"#;
     ok(&p.submit("adjudicate", "ctx_fake4", unsure));
     assert!(!scratch.exists(), "scratch removed at submit");
+}
+
+#[test]
+fn rerun_group_dies_with_sr() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    adjudicating(&env, &mut p, FAIL_SECOND);
+    let pid_file = env.root.join("rerun-sleep.pid");
+    let cmd = format!("sleep 300 & echo $! > '{}'; wait", pid_file.display());
+    let mut sr = env
+        .cmd_in(&p.wt, &exec_args("ctx_fake4", "2", "head", &[&cmd]), &[])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let t = std::time::Instant::now();
+    let sleeper = loop {
+        if let Some(pid) = fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+        {
+            break pid;
+        }
+        assert!(t.elapsed().as_secs() < 60, "the rerun never started");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(pid_alive(sleeper));
+    sr.kill().unwrap();
+    sr.wait().unwrap();
+    let t = std::time::Instant::now();
+    while pid_alive(sleeper) {
+        if t.elapsed().as_secs() >= 60 {
+            unsafe { libc::kill(sleeper, libc::SIGKILL) };
+            panic!("the rerun's command outlived the sr that started it");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 #[test]
@@ -14017,7 +14376,7 @@ fn origin_branch(env: &Env, name: &str) -> String {
 }
 
 fn ref_present(env: &Env, r: &str) -> bool {
-    Command::new("git")
+    git_cmd()
         .arg("-C")
         .arg(&env.repo)
         .args(["rev-parse", "--verify", "--quiet", r])
@@ -15998,7 +16357,7 @@ fn stack_assemble_builds_squashed_layers_on_the_trunk() {
     let wt = wt_of(&env, 4);
     assert_eq!(git(&wt, &["rev-parse", "HEAD"]), shas[2]);
     assert!(
-        !Command::new("git")
+        !git_cmd()
             .arg("-C")
             .arg(&wt)
             .args(["symbolic-ref", "-q", "HEAD"])
@@ -16977,7 +17336,7 @@ fn stack_gate_init_proposes_mise_check_without_running_mise() {
     let path = format!(
         "{}:{}",
         bin.display(),
-        path_without_sccache().to_string_lossy()
+        path_with_real_git(path_without_sccache()).to_string_lossy()
     );
     let init = |env: &Env| {
         ok(&env.sr_in(
@@ -20233,19 +20592,20 @@ fn watch_merge_failures_never_retry() {
 fn watch_calls_are_bounded() {
     let (env, _wt, _) = merge_fixture();
     add_watch(&env, &MERGE_ARGS);
-    fs::write(env.root.join("gh_sleep"), "30").unwrap();
+    fs::write(env.root.join("gh_sleep"), "300").unwrap();
     let t = std::time::Instant::now();
     let out = env.sr_in(
         &env.repo,
         &["watch", "--once"],
-        &[("SR_WATCH_CALL_MS", "500")],
+        &[("SR_WATCH_CALL_MS", "15000")],
     );
     assert!(!out.status.success());
     assert!(
-        t.elapsed() < std::time::Duration::from_secs(10),
+        t.elapsed() < std::time::Duration::from_secs(120),
         "{:?}",
         t.elapsed()
     );
+    assert_hung_fake_cut_off(&env, "gh_sleep");
     assert_eq!(wstate(&env, "W-1"), "needs_attention");
     assert!(
         wreason(&env, "W-1").contains("timed out"),
@@ -25547,7 +25907,7 @@ fn whole_design_check_survives_a_pruned_commit() {
     git(&env.repo, &["branch", "-q", "-D", "sr/t-2"]);
     git(&env.repo, &["reflog", "expire", "--expire=now", "--all"]);
     git(&env.repo, &["gc", "-q", "--prune=now"]);
-    let kept = Command::new("git")
+    let kept = git_cmd()
         .current_dir(&env.repo)
         .args(["cat-file", "-e", tip.trim()])
         .output()
@@ -26136,11 +26496,7 @@ fn long_flags(snippet: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 fn sr_help(path: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_sr"))
-        .args(path)
-        .arg("--help")
-        .output()
-        .unwrap();
+    let out = sr_cmd().args(path).arg("--help").output().unwrap();
     assert!(
         out.status.success(),
         "the skill names `sr {}`",
@@ -27360,7 +27716,7 @@ fn design_stack_assembly_takes_finished_tasks_while_others_run() {
 }
 
 fn git_try(dir: &Path, args: &[&str]) -> bool {
-    Command::new("git")
+    git_cmd()
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -32338,7 +32694,14 @@ fn role_claim_forgotten_run_keeps_a_worker_whose_process_is_found() {
     output_at(&wt, "target/debug/x", 64 * 1024);
     let mut sleeper = Sleeper::spawn(Some("term_role_probe"), &env.root);
     // Wait until the scan can see the process's environment.
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    let t = std::time::Instant::now();
+    while !matches!(
+        sr::procs::scan(None).probe(Some("term_role_probe"), None, None),
+        sr::procs::Probe::Found(_)
+    ) {
+        assert!(t.elapsed().as_secs() < 30, "the scan never saw the sleeper");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 
     let out = ok(&claim_cal(&env, "null", &["director"]));
     assert!(
@@ -33719,7 +34082,7 @@ fn needs_you_two_commands_send_one_wake_even_when_the_clock_jumps() {
             .unwrap()
     };
     let start = std::time::Instant::now();
-    while waiting() == 0 && start.elapsed().as_secs() < 10 {
+    while waiting() == 0 && start.elapsed().as_secs() < 60 {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert_eq!(waiting(), 1, "the slow attempt is in flight");
@@ -33742,7 +34105,7 @@ fn needs_you_two_commands_send_one_wake_even_when_the_clock_jumps() {
 #[test]
 fn needs_you_a_holder_slower_than_the_budget_is_killed_and_recorded_failed() {
     let (env, _other) = chief_env();
-    fs::write(env.root.join("run_show_hang"), "5").unwrap();
+    fs::write(env.root.join("run_show_hang"), "300").unwrap();
     let f = write_file(&env, "words.txt", "An idea while Orca hangs");
     caller(&env, CHIEF_RUN);
     let started = std::time::Instant::now();
@@ -33751,7 +34114,7 @@ fn needs_you_a_holder_slower_than_the_budget_is_killed_and_recorded_failed() {
             &env.repo,
             &["handoff", "add", "--project", "Mira", "--words-file", &f],
             &[
-                ("SR_WATCH_CALL_MS", "500"),
+                ("SR_WATCH_CALL_MS", "15000"),
                 ("CLAUDE_CODE_SESSION_ID", CHIEF_SESSION),
             ],
         )
@@ -33761,7 +34124,8 @@ fn needs_you_a_holder_slower_than_the_budget_is_killed_and_recorded_failed() {
         out.status.success(),
         "a failed wake does not fail the command"
     );
-    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    assert!(started.elapsed().as_secs() < 120, "{:?}", started.elapsed());
+    assert_hung_fake_cut_off(&env, "run_show_hang");
     let states = wake_states(&env, "handoff", "H-1");
     assert_eq!(states[0], "sending");
     assert!(states[1].starts_with("failed"), "{states:?}");
