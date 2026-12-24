@@ -452,10 +452,7 @@ pub fn verdict_submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> 
     let raw = read_input(file, pipeline::MAX_REPORT_BYTES, "report")?;
     let report = pipeline::parse_review(&raw)?;
     let log = crate::decisions::snapshot_for_attempt(&ctx.conn, aid)?;
-    let keys: Option<Vec<String>> = log
-        .as_ref()
-        .map(|l| l.entries.iter().map(|e| e.key.clone()).collect());
-    pipeline::check_decision_rows(&report, keys.as_deref())?;
+    crate::supersede::check_report(&ctx.conn, task_id, aid, &report)?;
     let pinned = auto
         .then(|| design::pinned(&ctx.conn, task_id))
         .transpose()?

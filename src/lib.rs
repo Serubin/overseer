@@ -50,6 +50,7 @@ pub mod stack_cleanup;
 pub mod stats;
 pub mod status;
 pub mod store;
+pub mod supersede;
 pub mod sweep;
 pub mod trust;
 pub mod ui;

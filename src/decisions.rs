@@ -539,6 +539,89 @@ fn find_span<'a>(text: &'a str, quote: &str) -> Option<&'a str> {
     Some(&text[map[first].1..map[last].2])
 }
 
+/// Whether `needle` is a span of `text` once whitespace runs are collapsed on both sides.
+pub(crate) fn contains_collapsed(text: &str, needle: &str) -> bool {
+    find_span(text, needle).is_some()
+}
+
+/// A UTC instant as `(seconds since the epoch, nanoseconds)`, from
+/// `YYYY-MM-DDTHH:MM:SS[.f{1,9}](Z|+HH:MM|-HH:MM)`. Mined times carry milliseconds and `--at`
+/// times may not, so times are compared as instants and never as strings.
+pub(crate) fn parse_utc(s: &str) -> Option<(i64, u32)> {
+    let b = s.as_bytes();
+    let num = |from: usize, len: usize| -> Option<i64> {
+        let part = b.get(from..from + len)?;
+        part.iter()
+            .all(u8::is_ascii_digit)
+            .then(|| part.iter().fold(0i64, |n, d| n * 10 + i64::from(d - b'0')))
+    };
+    let at = |i: usize, c: u8| b.get(i) == Some(&c);
+    if !(at(4, b'-') && at(7, b'-') && at(10, b'T') && at(13, b':') && at(16, b':')) {
+        return None;
+    }
+    let (y, mo, d) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (h, mi, sec) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    if !(1..=12).contains(&mo) || d < 1 || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if d > days[(mo - 1) as usize] {
+        return None;
+    }
+    let mut i = 19;
+    let mut nanos = 0u32;
+    if at(i, b'.') {
+        let digits = b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 || digits > 9 {
+            return None;
+        }
+        let frac = num(i + 1, digits)?;
+        nanos = (frac * 10i64.pow(9 - digits as u32)) as u32;
+        i += 1 + digits;
+    }
+    let offset = match b.get(i)? {
+        b'Z' if i + 1 == b.len() => 0,
+        sign @ (b'+' | b'-') if i + 6 == b.len() && at(i + 3, b':') => {
+            let (oh, om) = (num(i + 1, 2)?, num(i + 4, 2)?);
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            let secs = oh * 3600 + om * 60;
+            if *sign == b'+' { secs } else { -secs }
+        }
+        _ => return None,
+    };
+    // Days from the civil date, as in Howard Hinnant's algorithm.
+    let (yy, mm) = if mo <= 2 {
+        (y - 1, mo + 9)
+    } else {
+        (y, mo - 3)
+    };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * mm + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_epoch = era * 146_097 + doe - 719_468;
+    Some((
+        days_since_epoch * 86_400 + h * 3600 + mi * 60 + sec - offset,
+        nanos,
+    ))
+}
+
 /// Keeps the picks whose quote is a verbatim span of the entry it names. Timestamp, session
 /// and uuid come from the entry. Returns the decisions and how many picks were rejected.
 pub fn verify(entries: &[Entry], picks: &[Pick]) -> (Vec<Decision>, usize) {
@@ -1186,6 +1269,9 @@ pub struct ReviewLog {
     pub no_log: Option<String>,
     pub stale_since: Option<String>,
     pub truncated_before: Option<String>,
+    /// The approved design the task is pinned to, which a review may cite as the decision that
+    /// replaced an earlier one; `None` with no design, or a request design.
+    pub design: Option<String>,
 }
 
 /// A stored snapshot: the decisions a review attempt was given.
@@ -1296,6 +1382,7 @@ pub(crate) fn prepare_review_log(
         no_log,
         stale_since: f.stale_since,
         truncated_before: f.truncated_before,
+        design: crate::design::approved_pin(&ctx.conn, t.id)?.map(|(text, _)| text),
     })
 }
 
@@ -1508,7 +1595,17 @@ pub fn drop_entry(
     reason: &str,
     confirm: Option<&str>,
 ) -> Result<()> {
-    edit(ctx, task, "drop", key, None, None, Some(reason), confirm)
+    edit(
+        ctx,
+        task,
+        "drop",
+        key,
+        None,
+        None,
+        false,
+        Some(reason),
+        confirm,
+    )
 }
 
 pub fn restore_entry(
@@ -1518,7 +1615,9 @@ pub fn restore_entry(
     reason: Option<&str>,
     confirm: Option<&str>,
 ) -> Result<()> {
-    edit(ctx, task, "restore", key, None, None, reason, confirm)
+    edit(
+        ctx, task, "restore", key, None, None, false, reason, confirm,
+    )
 }
 
 pub fn add_entry(
@@ -1526,6 +1625,7 @@ pub fn add_entry(
     task: &str,
     quote: &str,
     at: Option<&str>,
+    from: Option<&str>,
     reason: &str,
     confirm: Option<&str>,
 ) -> Result<()> {
@@ -1541,7 +1641,115 @@ pub fn add_entry(
     {
         bail!("--at {at:?} is not a UTC timestamp like 2026-12-08T20:21:00Z");
     }
-    edit(ctx, task, "add", "", Some(quote), at, Some(reason), confirm)
+    edit(
+        ctx,
+        task,
+        "add",
+        from.unwrap_or(""),
+        Some(quote),
+        at,
+        from.is_some(),
+        Some(reason),
+        confirm,
+    )
+}
+
+/// The entry `sr decisions add --from` takes its words and time from: one in force, one dropped,
+/// else the one a review rated superseded was given, which a later mining may no longer have.
+fn source_entry(
+    conn: &Connection,
+    t: &TaskRow,
+    f: &InForce,
+    key: &str,
+) -> Result<(String, String)> {
+    if let Some(d) = f.entries.iter().chain(&f.dropped).find(|d| d.key == key) {
+        return Ok((d.quote.clone(), d.at.clone()));
+    }
+    let facts = crate::pipeline::load(conn, t.id)?;
+    let old = crate::supersede::latest_superseded(conn, t.id, &facts, key)?.and_then(|r| r.old);
+    match old {
+        Some(o) => Ok((o.quote, o.at)),
+        None => bail!(
+            "{key} is not an entry of {} (in force, dropped, or reported superseded by a review); \
+             `sr decisions show {} --all` lists them",
+            t.task_ref,
+            t.task_ref
+        ),
+    }
+}
+
+/// `sr decisions keep`: the Director keeps a decision a review rated superseded. At the hold
+/// only; a keep is a failed review (see `PipelineFacts::kept_failures`).
+pub fn keep_entry(
+    ctx: &mut Ctx,
+    task: &str,
+    key: &str,
+    reason: &str,
+    confirm: Option<&str>,
+) -> Result<()> {
+    let t = task_for(ctx, task)?;
+    coordinator_only(ctx, &t, "keep", confirm)?;
+    if reason.chars().count() > 500 {
+        bail!("--reason is over 500 characters");
+    }
+    if reason.trim().is_empty() {
+        bail!("--reason is empty; say why the decision still stands");
+    }
+    let actor = actor_label();
+    let tx = ctx
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let facts = crate::pipeline::load(&tx, t.id)?;
+    let stage = crate::pipeline::derive_stage(&facts);
+    let Some(rating) = facts
+        .unconfirmed()
+        .into_iter()
+        .find(|r| r.key == key)
+        .cloned()
+    else {
+        let waiting: Vec<String> = facts.unconfirmed().iter().map(|r| r.key.clone()).collect();
+        bail!(
+            "{key} is not waiting for the Director on {}; the keys that are: {}",
+            t.task_ref,
+            if waiting.is_empty() {
+                "none".to_owned()
+            } else {
+                waiting.join(", ")
+            }
+        );
+    };
+    if stage != Some(crate::pipeline::Stage::AwaitingDecisionConfirm) {
+        bail!(
+            "{key} cannot be kept yet: wait for the hold. {} is at stage {}; a rated-superseded \
+             decision is confirmed once the task would be ready, at awaiting_decision_confirm",
+            t.task_ref,
+            stage.map_or("-", crate::pipeline::Stage::as_str)
+        );
+    }
+    let body = serde_json::json!({
+        "key": key,
+        "rating": rating.event_id,
+        "actor": actor,
+        "reason": reason.trim(),
+    });
+    crate::store::add_event(
+        &tx,
+        t.id,
+        None,
+        "decision_kept",
+        "coordinator",
+        Some(&body.to_string()),
+        None,
+    )?;
+    tx.commit()?;
+    let after = crate::pipeline::derive_stage(&crate::pipeline::load(&ctx.conn, t.id)?);
+    outln!(
+        "{} decision {key}: kept, recorded by {actor}; {} is at stage {}",
+        t.task_ref,
+        t.task_ref,
+        after.map_or("-", crate::pipeline::Stage::as_str)
+    );
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1552,6 +1760,7 @@ fn edit(
     key: &str,
     quote: Option<&str>,
     at: Option<&str>,
+    from: bool,
     reason: Option<&str>,
     confirm: Option<&str>,
 ) -> Result<()> {
@@ -1575,13 +1784,31 @@ fn edit(
         [],
         |r| r.get(0),
     )?;
-    let key = match action {
+    let mut at = at.map(str::to_owned);
+    let new_key = match action {
         "add" => {
             let q = quote.context("internal: add without a quote")?;
+            if from {
+                let (source, source_at) = source_entry(&tx, &t, &f, key)?;
+                if !contains_collapsed(&source, q) {
+                    bail!(
+                        "--quote is not an exact substring of {key}'s words (whitespace runs \
+                         count as one space)"
+                    );
+                }
+                at.get_or_insert(source_at);
+            }
             format!("a-{}", hex12(&[&id.to_string(), q]))
         }
         "drop" => {
-            if !f.entries.iter().any(|d| d.key == key) {
+            // A key a later mining no longer has is dropped at the hold, or it could never clear.
+            let held = !f.entries.iter().any(|d| d.key == key) && {
+                let facts = crate::pipeline::load(&tx, t.id)?;
+                crate::pipeline::derive_stage(&facts)
+                    == Some(crate::pipeline::Stage::AwaitingDecisionConfirm)
+                    && facts.unconfirmed().iter().any(|r| r.key == key)
+            };
+            if !held && !f.entries.iter().any(|d| d.key == key) {
                 bail!(
                     "{key} is not in force for {}; `sr decisions show {}` lists them",
                     t.task_ref,
@@ -1601,6 +1828,7 @@ fn edit(
             key.to_owned()
         }
     };
+    let key = new_key;
     let now: String = tx.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |r| {
         r.get(0)
     })?;
@@ -1622,7 +1850,7 @@ fn edit(
             action,
             key,
             quote,
-            quote.map(|_| at.map_or(now, str::to_owned)),
+            quote.map(|_| at.unwrap_or(now)),
             reason,
             actor,
             ev
@@ -1642,6 +1870,41 @@ mod tests {
 
     const SESSION: &str = "11111111-2222-4333-8444-555555555555";
     const CHAT: &str = include_str!("../tests/fixtures/coordinator-chat.jsonl");
+
+    #[test]
+    fn parse_utc_compares_instants_not_strings() {
+        let plain = parse_utc("2026-12-01T10:00:00Z").unwrap();
+        let millis = parse_utc("2026-12-01T10:00:00.000Z").unwrap();
+        assert_eq!(plain, millis);
+        assert!(parse_utc("2026-12-01T10:00:00.001Z").unwrap() > plain);
+        assert_eq!(parse_utc("2026-12-01T12:00:00+02:00").unwrap(), plain);
+        assert_eq!(parse_utc("1970-01-01T00:00:00Z"), Some((0, 0)));
+        assert_eq!(parse_utc("2024-02-29T00:00:00Z").unwrap().0, 1_709_164_800);
+    }
+
+    #[test]
+    fn parse_utc_fails_closed() {
+        for bad in [
+            "",
+            "2026-12-01",
+            "2026-12-01 10:00:00Z",
+            "2026-13-01T10:00:00Z",
+            "2026-02-29T10:00:00Z",
+            "2026-12-01T24:00:00Z",
+            "2026-12-01T10:00:00",
+            "2026-12-01T10:00:00.Z",
+            "2026-12-01T10:00:00+0200",
+            "2026-12-01T10:00:00Zx",
+        ] {
+            assert_eq!(parse_utc(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn contains_collapsed_ignores_whitespace_runs() {
+        assert!(contains_collapsed("a  big\n  change", "big change"));
+        assert!(!contains_collapsed("a big change", "big  changes"));
+    }
 
     fn read(text: &str) -> Vec<Entry> {
         extract(std::io::Cursor::new(text.as_bytes()), SESSION)

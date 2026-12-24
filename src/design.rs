@@ -1508,6 +1508,27 @@ pub(crate) fn pinned(conn: &Connection, task: i64) -> Result<Option<Pinned>> {
     }))
 }
 
+/// The approved design a task is pinned to: its text and the time the user approved it. `None`
+/// for a request design, which has no approval to cite, and for a task with no design.
+pub(crate) fn approved_pin(conn: &Connection, task: i64) -> Result<Option<(String, String)>> {
+    let Some((_, d)) = link_of(conn, task)? else {
+        return Ok(None);
+    };
+    if d.origin != "doc" || !d.approved {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT doc.body, x.decided_at FROM design d
+             JOIN doc ON doc.id = d.doc_id
+             JOIN doc_decision x ON x.doc_id = d.doc_id AND x.decision = 'approved'
+             WHERE d.id = ?1 ORDER BY x.id DESC LIMIT 1",
+            params![d.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
 /// What a design doc task shows: the chain it is in.
 #[derive(Debug, Clone, Serialize)]
 pub struct DesignDocView {
