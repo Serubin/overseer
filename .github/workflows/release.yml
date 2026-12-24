@@ -50,7 +50,7 @@ jobs:
 
   check:
     if: github.ref == 'refs/heads/main' && github.repository == 'Serubin/overseer'
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
@@ -61,7 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal -c rustfmt,clippy
-          echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN" >> "$GITHUB_ENV"
+          rustup default "$RUST_TOOLCHAIN"
       - name: Format
         run: cargo fmt --check
       - name: Clippy
@@ -69,21 +69,42 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+  # Runs on the local Mac runner, in a fresh VM with no Rust. Never name that label in a PR-triggered workflow.
   build:
     needs: [version, check]
     if: github.ref == 'refs/heads/main' && github.repository == 'Serubin/overseer'
-    runs-on: macos-latest
+    runs-on: local-release
+    timeout-minutes: 90
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install toolchain
+      - name: Install Rust
+        env:
+          RUSTUP_INIT_VERSION: "1.29.4"
+          # From https://static.rust-lang.org/rustup/archive/1.29.4/aarch64-apple-darwin/rustup-init.sha256
+          RUSTUP_INIT_SHA256: "217d1f3386b158fa54c14e234bf59b060abfb955d511e2603e94ace0467796f8"
         run: |
           set -euo pipefail
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal -t x86_64-apple-darwin
+          [[ "$(uname -m)" == arm64 ]] \
+            || { echo "::error::the rustup-init pin is for aarch64-apple-darwin, not $(uname -m)"; exit 1; }
+          export RUSTUP_HOME="$RUNNER_TEMP/rustup" CARGO_HOME="$RUNNER_TEMP/cargo"
+          { echo "RUSTUP_HOME=$RUSTUP_HOME"; echo "CARGO_HOME=$CARGO_HOME"; } >> "$GITHUB_ENV"
+          init="$RUNNER_TEMP/rustup-init"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$init" \
+            "https://static.rust-lang.org/rustup/archive/$RUSTUP_INIT_VERSION/aarch64-apple-darwin/rustup-init"
+          echo "$RUSTUP_INIT_SHA256  $init" | shasum -a 256 -c - \
+            || { echo "::error::rustup-init does not match its pinned SHA-256"; exit 1; }
+          chmod +x "$init"
+          "$init" -y --no-modify-path --profile minimal \
+            --default-toolchain "$RUST_TOOLCHAIN" --target x86_64-apple-darwin
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
           echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN" >> "$GITHUB_ENV"
+          export RUSTUP_TOOLCHAIN="$RUST_TOOLCHAIN"
+          "$CARGO_HOME/bin/rustc" -vV
+          "$CARGO_HOME/bin/rustup" target list --installed
       - name: Build and package
         env:
           SR_VERSION: ${{ needs.version.outputs.version }}

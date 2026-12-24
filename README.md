@@ -94,12 +94,26 @@ rule is `pr`.
 ## Releases
 
 Merging to `main` ships; there is no manual step. [The release
-workflow](.github/workflows/release.yml) checks the commit (fmt, clippy, tests), builds both
-architectures, publishes a GitHub release and bumps `Formula/overseer.rb` in
+workflow](.github/workflows/release.yml) checks the commit (fmt, clippy, tests) on GitHub's
+Linux runner, builds both Mac architectures on a self-hosted runner labelled `local-release`,
+publishes a GitHub release and bumps `Formula/overseer.rb` in
 [Serubin/homebrew-tap](https://github.com/Serubin/homebrew-tap). It can also be run by hand on
 `main` (`gh workflow run release.yml --ref main`), which cuts a new release of the current
 commit.
 
+- **Where it runs:** the tests run on `ubuntu-latest`. The build waits for them, then runs on
+  `local-release`, a Mac that gets a fresh VM for each job. The image has no Rust, so the build
+  installs it itself. Only the release workflow, on `main`, may use that label; no
+  pull-request workflow may.
+- **Runner down or refusing:** releases need that runner to be up and its policy to allow this
+  repository. If the runner is down, the build job stays queued and holds the release slot, so
+  the newest merge waits behind it (see Order); after 24 hours GitHub fails the queued job (see
+  Recovery). If the runner is up but its policy refuses the job, the runner cancels the run.
+- **Rust install:** the build downloads a pinned `rustup-init` (see `RUSTUP_INIT_VERSION` in
+  the workflow) and checks it against a pinned SHA-256 before running it. To bump it, take the
+  hash from the `.sha256` file next to the binary on `static.rust-lang.org`
+  (`/rustup/archive/<version>/aarch64-apple-darwin/`), confirm it against a hash of your own
+  download, and change both values together.
 - **Version:** `YYYY.M.RUN`, for example `2026.12.57`: the UTC year and month the run was
   created and the workflow's run number. The release is named `v<version>`. A build outside the
   workflow, including `cargo install --path .` and `--HEAD`, reports `sr 0.0.0-dev`.
