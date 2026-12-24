@@ -105,9 +105,10 @@ commit.
   `local-release`, a Mac that gets a fresh VM for each job. The image has no Rust, so the build
   installs it itself. Only the release workflow, on `main`, may use that label; no
   pull-request workflow may.
-- **Runner down:** releases need that runner to be up and its policy to allow this repository.
-  Until then the build job stays queued and holds the release slot, so the newest merge waits
-  behind it (see Order). After 24 hours GitHub fails the queued job; see Recovery.
+- **Runner down or refusing:** releases need that runner to be up and its policy to allow this
+  repository. If the runner is down, the build job stays queued and holds the release slot, so
+  the newest merge waits behind it (see Order); after 24 hours GitHub fails the queued job (see
+  Recovery). If the runner is up but its policy refuses the job, the runner cancels the run.
 - **Rust install:** the build downloads a pinned `rustup-init` (see `RUSTUP_INIT_VERSION` in
   the workflow) and checks it against a pinned SHA-256 before running it. To bump it, take the
   hash from the `.sha256` file next to the binary on `static.rust-lang.org`
