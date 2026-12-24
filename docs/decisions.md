@@ -2746,7 +2746,8 @@ except to add a `Superseded by` line.
     its own, leaving the trunk's tree unchanged, still passes. Reverting only the top leaves the
     layers below it landed, by the third layer's own run
     (`squashed_stack_with_reverted_top_is_not_all_landed`). A revert of a lower layer's change
-    that every layer above also carries leaves every layer unlanded.
+    leaves that layer and every layer above it unlanded, while a layer below it is judged by
+    its own run.
 - **Trade-offs accepted:** Work reverted on the trunk after sr recorded a layer is not seen for
   that layer, which was already true through the merged-member skip, and now also for the lower
   layers it carries. Cleanup may then delete their branches and worktrees. The work is still in
