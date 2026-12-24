@@ -2703,3 +2703,65 @@ except to add a `Superseded by` line.
   forge landed.
 - **Out of scope:** Changing the single-tip `unlanded` rule, and the design-landing checks that
   judge a non-stack tip.
+
+## D-51: A layer sr recorded as merged carries the layers below it
+
+- **Date:** 2026-12-24
+- **Decision:** No migration. In D-50's stack walk, a layer of the latest complete push whose
+  task has a `stack_merged` row is an anchor: it counts as passed without a D-12 run against
+  today's trunk, and it carries every lower layer of the same push that is its ancestor, by
+  D-50's scratch-repo ancestry. Every other layer is judged as before. An anchor never carries a
+  layer above it. The anchor's sha is the one sr recorded for that layer
+  (`push::recorded_stack_layers`), never `stack_merged.head_sha`, which can come from GitHub.
+  `cleanup::unlanded_stack` takes the anchors beside the shas; D-12's single-tip `unlanded` is
+  unchanged.
+  - **Where it applies.** Every caller of `unlanded_stack`: `sync_merged`, the stack close and
+    the offline landed note, the stack gate's per-layer test (`PushedLayer::merged`, so the
+    member gate and the `layers` cleanup step agree with the close), and the stack gate's "the
+    top has landed" test, so a recorded top lets the stack task's own cleanup remove its
+    worktree.
+  - **Why it is sound for recording.** `sync_merged` inserts a row only after D-12, or D-50's
+    carry, passed for that recorded sha against the trunk it had just fetched. A later assembly
+    leaves a recorded task out, so a recorded layer present in the latest complete push is the
+    one `sync_merged` judged.
+  - **What stays unlanded.** Work reverted on the trunk, or only in a merge commit, before sr
+    recorded the layer: that layer's D-12 run fails when sr looks, so no row is written and
+    nothing anchors on it.
+- **Why:** D-12 judges a layer against today's trunk, not the trunk where it landed, so landed
+  is not monotonic: any later trunk commit that edits lines next to a landed hunk makes
+  `merge-tree` conflict and flips a landed tip back to unlanded for good. `stack_merged` already
+  treats a recorded task as landed for good (`close_if_landed` and `landed_note` skip recorded
+  members), but D-50's carry ignored it. `sr stack show design-t317` merged as #38 to #41 with
+  only the top recorded; #43 then edited `docs/decisions.md` next to lines the stack added, the
+  top stopped passing, nothing carried, and #38 to #40 stayed open.
+- **Corrections to D-50** (left as written; the log is append-only):
+  - Its trade-off sentence describes a trunk that "holds the top's tree but lost a lower layer's
+    file in a later commit" as judged by the top alone. That trunk is reported unlanded: it no
+    longer matches the top's tree, so merging the top would put the file back and the top fails;
+    the lower layer's own run fails the same way (`squashed_stack_with_reverted_bottom_is_not_landed`).
+    What D-50 accepted is that a higher layer can rewrite or drop a lower layer's change, and
+    the lower layer still counts as landed because the layer above it passed.
+  - "Leaves every layer unlanded" overclaims. The D-12 run is made for every layer the highest
+    passing layer does not carry, so a layer below the reverted change that merges cleanly on
+    its own, leaving the trunk's tree unchanged, still passes. Reverting only the top leaves the
+    layers below it landed, by the third layer's own run
+    (`squashed_stack_with_reverted_top_is_not_all_landed`). A revert of a lower layer's change
+    that every layer above also carries leaves every layer unlanded.
+- **Trade-offs accepted:** Work reverted on the trunk after sr recorded a layer is not seen for
+  that layer, which was already true through the merged-member skip, and now also for the lower
+  layers it carries. Cleanup may then delete their branches and worktrees. The work is still in
+  trunk history, in the squash commit sr verified.
+- **Known limit:** A stack with no recorded layer at or above the conflicting trunk commit
+  stays open and nothing is deleted. That covers a stack where no layer was recorded before a
+  nearby trunk edit, and GitHub merging one layer at a time with sr recording the lower layers,
+  then the top merging and a nearby edit landing before sr looks. Anchors never carry upward,
+  and a landing point read from history plus git's 3-way merge cannot tell a nearby edit from a
+  revert, so anchoring on history would count every later revert as landed. Workaround: run
+  `sr stack show <name>` right after each merge, so sr records the layer while the trunk still
+  matches.
+- **Threat model:** Unchanged from D-12 and D-50. Anchors come from sr's own append-only rows,
+  written only after a git check of sr's recorded shas; a GitHub answer alone never makes a row
+  or a verdict. Whoever can write `sr.db` or `.git/objects` could already forge landed.
+- **Out of scope:** The single-task D-12 rule has the same non-monotonic test, so a squash-merged
+  task whose lines a later commit touches keeps its worktree and branch. A fix would record the
+  trunk sha where a task passed and needs its own design. Not changed here.
