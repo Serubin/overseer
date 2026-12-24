@@ -680,6 +680,48 @@ pub(crate) fn failed_findings(
         }))
 }
 
+/// The `follow_up` findings of every plan review in the approved plan's review cycle, for the
+/// builder and first reviewer; `None` when there are none. The cycle is the chain root's, so a
+/// VALIDATION-only amendment keeps them.
+pub(crate) fn risks_text(
+    conn: &Connection,
+    t: &TaskRow,
+    facts: &PipelineFacts,
+) -> Result<Option<String>> {
+    let Some(approved) = facts.approved_plan() else {
+        return Ok(None);
+    };
+    let root = *facts.chain(approved).last().unwrap_or(&approved);
+    let rows = cycle_verdicts(conn, t.id, &facts.review_cycle_of(root.id))?;
+    let mut out = String::new();
+    for (i, v) in rows.iter().enumerate() {
+        let risks: Vec<_> = v
+            .report
+            .findings
+            .iter()
+            .filter(|f| f.severity == pipeline::Severity::FollowUp)
+            .collect();
+        if risks.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("Plan review round {}, plan r{}:\n", i + 1, v.rev));
+        for (n, f) in risks.iter().enumerate() {
+            out.push_str(&format!(
+                "{}. [follow_up] {} {} - {}\n",
+                n + 1,
+                flow::ser(&f.area),
+                f.location,
+                f.summary
+            ));
+            for l in f.detail.trim().lines() {
+                out.push_str(&format!("   {l}\n"));
+            }
+        }
+        out.push('\n');
+    }
+    Ok((!out.is_empty()).then(|| out.trim_end().to_owned()))
+}
+
 /// Why approving `p` without `--skip-review` or with it is refused, if it is.
 pub(crate) fn approval_refusal(
     conn: &Connection,

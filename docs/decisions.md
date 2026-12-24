@@ -559,6 +559,7 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-38 in part: follow-ups are recorded as notes while the task runs, and a stack member's are
   offered at the stack's push.
 - **Superseded by:** D-53 in part: the builder fixes a named rule at every place the approved plan applies it, and adds a test for each case the findings or the decider's advice name.
+- **Superseded by:** D-54 in part: the plan reviews' `follow_up` findings reach the builder and the first code reviewer as risks to test.
 
 ## D-17: Lean launch for every worker
 
@@ -1838,6 +1839,7 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-38 in part: plan review verdicts and remaining findings are relayed only where the user
   approves the plan.
 - **Superseded by:** D-53 in part: the planner is sent the blocking findings of the cycle's earlier failed reviews, and a checklist to run before it resubmits.
+- **Superseded by:** D-54 in part: the plan reviewer's `follow_up` findings are carried to the build, not dropped at approval.
 
 ## D-34: Designs: every build and debug task links to an approved design or to the user's request
 
@@ -2433,6 +2435,44 @@ except to add a `Superseded by` line.
   marked again between them.
 - **Out of scope:** Turning a PR back from the watcher, `git spr` support, and by-hand or
   `before` stacks beyond the `pr-ready` draft rule.
+
+## D-54: Plan follow_ups reach the builder and the first reviewer as risks to test
+
+- **Date:** 2026-12-24
+- **Decision:** Builds task 3 of design T-364. No migration, stage or count change. Supersedes
+  D-16 and D-33 in part (see their `Superseded by` lines).
+  - **The risks.** `plan_review::risks_text` collects every `follow_up` finding of every plan
+    review (passed or failed) in the review cycle of the approved plan's chain root, oldest
+    first, each under `Plan review round <n>, plan r<rev>`. A VALIDATION-only amendment keeps
+    its root's risks. `minor` and blocking findings stay out, and so does an earlier cycle: a
+    user's decision ends it.
+  - **The block.** `spec::risks_block` renders `## Known risks to test` with its own
+    `SR-RISKS-<nonce>` block, labelled untrusted and non-binding: add a test for a risk where
+    the approved plan covers the code it names; never widen scope for one. It sits below the
+    fixed constraints and the plan, above the closing line.
+  - **Where it goes.** A separate builder's first spec (`builder_build.md`, also on a restart of
+    the first build); the approval message to a plan's author that builds in its own session,
+    after "then build it", on automatic approval (`relay_approval`) and on the user's approval
+    (`sr plan approve`); and the first code reviewer's spec, including a full review that falls
+    back to `reviewer.md`. Fix rounds, re-reviewers and the planner's "complete" message get
+    none.
+  - **The reviewer's bar.** A listed risk the approved plan does not require a test for, left
+    untested, is at most a `follow_up`. A test the plan requires is judged as before, so a
+    missing one is still `should_fix` or worse, and a risk that is a real defect in the diff
+    is rated at its own severity.
+  - **A failed relay.** When the direct relay to a builder-author fails with a risks block, the
+    warning says to rerun `sr task advance`, never `sr answer` with the text, so reviewer text
+    is not printed to the terminal. `advance` relays the approval and the block.
+- **Why:** T-353 found that plan reviewers' `follow_up` findings stopped at approval, so a
+  risk a reviewer saw in the plan was met again only as a `should_fix` in the code review.
+- **Trade-offs accepted:** The builder's spec grows by the risks. The reviewer cannot fail a
+  build for an untested risk the plan did not require, which is the point of the severity bar.
+- **Threat model:** Follow_up text is untrusted reviewer output. It reaches workers only in its
+  own nonced block, chosen after the text so a fake closing marker cannot end it. It is never
+  printed to a terminal, never an instruction to sr, and changes no stage, count, approval or
+  stored row.
+- **Out of scope:** Risks for validators and design checkers, and the other tasks of design
+  T-364.
 
 ## D-46: Projects group repos under one Director, and chats claim roles
 

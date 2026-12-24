@@ -22,6 +22,7 @@ use crate::pipeline::{
     self, MAX_PLAN_BYTES, PipelineFacts, ReviewReport, Role, RoundRules, Stage, StepOutcome,
     ValidationReport,
 };
+use crate::plan_review;
 use crate::relay::{self, About, Delivery};
 use crate::rounds::{self, Allowed};
 use crate::stack;
@@ -1599,6 +1600,11 @@ pub fn plan_decide(
         return amendment_decided(ctx, &t, &p, kept);
     }
 
+    let risks = if approve && !planner {
+        approval_risks(&ctx.conn, &t, &pipeline::load(&ctx.conn, id)?)?
+    } else {
+        None
+    };
     let text = if approve && planner {
         format!(
             "Plan revision {rev} (sha256 {short}) approved by the user. Your planning task is \
@@ -1608,7 +1614,10 @@ pub fn plan_decide(
     } else if approve {
         format!(
             "Plan revision {rev} (sha256 {short}) approved by the user. Run \"sr plan status\" \
-             to confirm, then build it."
+             to confirm, then build it.{}",
+            risks
+                .as_deref()
+                .map_or_else(String::new, |r| format!("\n\n{r}"))
         )
     } else {
         format!(
@@ -1700,6 +1709,11 @@ pub fn plan_decide(
                      failed, so the builder was not started: {e:#}\nRelay it with: sr answer \
                      Q-{qid} {}\nthen start the build with: sr task advance {}",
                     shell_quote(&text),
+                    t.task_ref
+                ),
+                Some(_) if risks.is_some() => errln!(
+                    "sr: warning: the decision is recorded, but relaying it to the builder \
+                     failed: {e:#}\nRerun `sr task advance {}` to relay it.",
                     t.task_ref
                 ),
                 Some((qid, _)) => errln!(
@@ -2229,6 +2243,13 @@ pub(crate) fn advance(
     }
 }
 
+/// The rendered `Known risks to test` block for an author that builds its own plan.
+fn approval_risks(conn: &Connection, t: &TaskRow, facts: &PipelineFacts) -> Result<Option<String>> {
+    plan_review::risks_text(conn, t, facts)?
+        .map(|r| spec::risks_block(&r))
+        .transpose()
+}
+
 /// Tells the plan's author its plan is approved; `true` when it builds it in its own session.
 fn relay_approval(ctx: &mut Ctx, t: &TaskRow) -> Result<bool> {
     let plan = approved_plan(&ctx.conn, t.id)?;
@@ -2248,7 +2269,12 @@ fn relay_approval(ctx: &mut Ctx, t: &TaskRow) -> Result<bool> {
              --outcome succeeded now. sr starts a separate builder for the build."
         )
     } else {
-        format!("{head} Run \"sr plan status\" to confirm, then build it.")
+        let facts = pipeline::load(&ctx.conn, t.id)?;
+        let risks = approval_risks(&ctx.conn, t, &facts)?;
+        format!(
+            "{head} Run \"sr plan status\" to confirm, then build it.{}",
+            risks.map_or_else(String::new, |r| format!("\n\n{r}"))
+        )
     };
     let sent = relay::deliver(
         ctx,
@@ -2428,7 +2454,10 @@ pub(crate) fn start_builder(
     let rules = lean::rules(&cfg.lean)?;
     let info = t.info(&worktree, rules.as_deref());
     let spec_text = match follow_up {
-        None => spec::render_builder_build(&info, &plan.info())?,
+        None => {
+            let risks = plan_review::risks_text(&ctx.conn, t, facts)?;
+            spec::render_builder_build(&info, &plan.info(), risks.as_deref())?
+        }
         Some(FollowUp::SendBack {
             stack,
             position,
@@ -2837,7 +2866,19 @@ fn start_reviewer(
                 &log,
             )?
         }
-        None => spec::render_reviewer(&info, &plan.info(), round, &base, &head, &pin, &log)?,
+        None => {
+            let risks = plan_review::risks_text(&ctx.conn, t, facts)?;
+            spec::render_reviewer(
+                &info,
+                &plan.info(),
+                round,
+                &base,
+                &head,
+                &pin,
+                &log,
+                risks.as_deref(),
+            )?
+        }
     };
     let audience = if last_reviewed.is_some() {
         spec::Audience::Checker
