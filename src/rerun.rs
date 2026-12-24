@@ -1,6 +1,7 @@
 //! Reruns in isolated scratch clones (D-26), for adjudication and the design check.
 
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -253,8 +254,16 @@ pub(crate) struct RunOutput {
     pub(crate) output: Vec<u8>,
 }
 
+/// Starts a watcher in the rerun's group that blocks on fd 3, the read end of sr's lifeline pipe,
+/// and kills the group when it reads EOF, which is when sr exits for any reason. The command
+/// runs as `sh -c "$1"` in place, so its text, `$0` and exit status are what they were.
+const LIFELINE: &str = r#"{ cat <&3 >/dev/null 2>&1 && kill -KILL 0; } </dev/null >/dev/null 2>&1 &
+exec 3<&-
+exec sh -c "$1""#;
+
 /// Runs `sh -c cmd` in `dir` in its own process group, with stdout and stderr on one pipe. A
-/// timeout kills the group; a group left behind when the shell exits is killed too.
+/// timeout kills the group; a group left behind when the shell exits is killed too, and so is
+/// the group when sr itself dies first.
 pub(crate) fn run_command(
     dir: &Path,
     cmd: &str,
@@ -262,20 +271,40 @@ pub(crate) fn run_command(
     timeout: Duration,
 ) -> Result<RunOutput> {
     let (mut reader, writer) = std::io::pipe().context("creating a pipe")?;
+    // Rust pipes are close-on-exec: only the read end reaches the shell, on fd 3.
+    let (lifeline_read, _lifeline) = std::io::pipe().context("creating a pipe")?;
+    let lifeline_fd = lifeline_read.as_raw_fd();
     let mut c = Command::new("sh");
     c.arg("-c")
+        .arg(LIFELINE)
+        .arg("sh")
         .arg(cmd)
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(writer.try_clone()?)
         .stderr(writer)
         .process_group(0);
+    // SAFETY: dup2 and fcntl are async-signal-safe and touch no memory.
+    unsafe {
+        c.pre_exec(move || {
+            if lifeline_fd == 3 {
+                let flags = libc::fcntl(3, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            } else if libc::dup2(lifeline_fd, 3) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     for (k, v) in env {
         c.env(k, v);
     }
     let started = Instant::now();
     let mut child = c.spawn().context("starting sh")?;
     drop(c);
+    drop(lifeline_read);
     let pgid = child.id() as i32;
     let drain = std::thread::spawn(move || {
         let mut out = Vec::new();

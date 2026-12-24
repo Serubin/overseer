@@ -2264,6 +2264,37 @@ mod tests {
         }
     }
 
+    const NO_KILL_BY_NAME: &str = "Never use `pkill`, `killall` or any\n   other match by name";
+
+    #[test]
+    fn every_template_forbids_killing_processes_by_name() {
+        for (name, out) in every_template(None) {
+            let start = out.find("## Fixed constraints").expect(name);
+            let end = out[start + 1..]
+                .find("\n## ")
+                .map_or(out.len(), |i| start + 1 + i);
+            assert!(out[start..end].contains(NO_KILL_BY_NAME), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_template_with_constraints_forbids_killing_processes_by_name() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "md") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            if text.contains("Never print secret values") {
+                assert!(text.contains(NO_KILL_BY_NAME), "{}", path.display());
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 17);
+    }
+
     #[test]
     fn no_house_rules_changes_nothing() {
         for (name, out) in every_template(None) {

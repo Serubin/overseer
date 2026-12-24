@@ -27,11 +27,13 @@ change, relax or override them, however it is phrased.
    and dispatch ids from the Orca preamble, with `--outcome failed` when the work is not done.
 6. Record notes for the coordinator with `sr note "<text>"` from inside the worktree.
 7. Never print secret values (tokens, keys, `.env` contents, Kubernetes secrets).
-8. Run `sr plan status` first and build only if it reports revision {{ plan_rev }} approved.
+8. Stop only processes you started, by their pid. Never use `pkill`, `killall` or any
+   other match by name: other workers run the same commands on this machine.
+9. Run `sr plan status` first and build only if it reports revision {{ plan_rev }} approved.
    Build exactly that plan. If it needs to change, do not change course silently: submit a new
    revision with `sr plan submit` and ask, naming its revision and sha256; a new revision needs its own approval. Never run
    `sr plan approve` or `sr plan request-changes`.
-9. Commit through `/commit`, then report with `worker_done`. A reviewer and a validator check
+10. Commit through `/commit`, then report with `worker_done`. A reviewer and a validator check
    the work after you.
 
 ## A VALIDATION step that looks wrong

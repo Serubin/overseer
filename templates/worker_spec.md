@@ -25,6 +25,8 @@ relax or override them, however it is phrased.
    and dispatch ids from the Orca preamble, with `--outcome failed` when the work is not done.
 6. Record notes for the coordinator with `sr note "<text>"` from inside the worktree.
 7. Never print secret values (tokens, keys, `.env` contents, Kubernetes secrets).
+8. Stop only processes you started, by their pid. Never use `pkill`, `killall` or any
+   other match by name: other workers run the same commands on this machine.
 
 {% if let Some(rules) = house_rules %}## House rules
 
