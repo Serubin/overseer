@@ -116,6 +116,8 @@ pub struct Gate {
     layer_origin: OnceCell<Result<BTreeMap<String, String>, String>>,
     /// The GitHub stack's PRs: one Stacks API read per gate.
     stack_prs: OnceCell<Result<Vec<ApiPr>, StackApiError>>,
+    /// `unlanded_stack` over the stack's layers (D-50), judged once per gate.
+    layer_verdicts: OnceCell<Result<Vec<Option<String>>, String>>,
 }
 
 /// A pushed stack as the database records it, which a stack task's gate tests (D-28).
@@ -286,6 +288,8 @@ pub fn judge_prs(prs: &[ApiPr], s: &StackPushed) -> Result<(), String> {
 struct Stacked {
     layer: crate::assemble::LayerRow,
     pushed_sha: String,
+    /// Every pushed layer of the stack, bottom to top, at its recorded sha.
+    stack_layers: Vec<PushedLayer>,
 }
 
 /// The sha `refs/heads/<branch>` is at on origin (`git ls-remote`), or `None` when it is absent.
@@ -616,6 +620,7 @@ impl Gate {
             prs: RefCell::new(HashMap::new()),
             layer_origin: OnceCell::new(),
             stack_prs: OnceCell::new(),
+            layer_verdicts: OnceCell::new(),
         }
     }
 
@@ -653,11 +658,12 @@ impl Gate {
 
     /// The gate of a layer member of a pushed stack (T-149, section 6): its work is in `layer`
     /// (replaying assembly's merge from the recorded merge base) and `layer.branch` is on origin
-    /// at `pushed_sha`.
+    /// at `pushed_sha`. `stack_layers` is every pushed layer of the stack, bottom to top.
     pub fn stacked_member(
         repo: &Path,
         layer: crate::assemble::LayerRow,
         pushed_sha: &str,
+        stack_layers: Vec<PushedLayer>,
         landed_on: Option<&str>,
         deadline: Option<Instant>,
     ) -> Self {
@@ -675,6 +681,7 @@ impl Gate {
         g.stacked = Some(Stacked {
             layer,
             pushed_sha: pushed_sha.to_owned(),
+            stack_layers,
         });
         g
     }
@@ -751,11 +758,13 @@ impl Gate {
         }
         if let Some(s) = &self.stacked {
             let v = self.in_pushed_layer(tip, s)?;
-            if self.stacked_landed
-                && !matches!(v, Verdict::Met(_))
-                && let Ok(landed @ Verdict::Met(_)) = self.landed(tip)
-            {
-                return Ok(landed);
+            if self.stacked_landed && !matches!(v, Verdict::Met(_)) {
+                if let Ok(landed @ Verdict::Met(_)) = self.landed(tip) {
+                    return Ok(landed);
+                }
+                if let Ok(carried @ Verdict::Met(_)) = self.member_carried(tip, s) {
+                    return Ok(carried);
+                }
             }
             return Ok(v);
         }
@@ -792,6 +801,25 @@ impl Gate {
             (Ok(Verdict::Unmet(l)), Verdict::Unmet(p)) => Ok(Verdict::Unmet(format!("{p}; {l}"))),
             (_, primary) => Ok(primary),
         }
+    }
+
+    /// A member whose layer holds `tip` and counts as landed through the stack rule (D-50), as a
+    /// squash-merged intermediate layer does.
+    fn member_carried(&self, tip: &str, s: &Stacked) -> Result<Verdict> {
+        let tip = raw_commit(&self.repo, tip)?;
+        if !crate::assemble::layer_holds(&self.repo, &s.layer, &tip)? {
+            return Ok(Verdict::Unmet("the layer does not hold its tip".to_owned()));
+        }
+        let Some(l) = s
+            .stack_layers
+            .iter()
+            .find(|l| l.branch == s.layer.branch && l.sha == s.pushed_sha)
+        else {
+            return Ok(Verdict::Unmet(
+                "the layer is not in the pushed stack".to_owned(),
+            ));
+        };
+        self.layer_landed_in(&s.stack_layers, l)
     }
 
     /// Whether the layer holds `tip` and origin has the layer at the sha sr pushed.
@@ -908,7 +936,7 @@ impl Gate {
     pub fn layer_met(&self, s: &StackPushed, l: &PushedLayer) -> Result<Verdict> {
         let short = |sha: &str| sha[..sha.len().min(10)].to_owned();
         if self.done_when == DoneWhen::Merged {
-            return self.landed(&l.sha);
+            return self.layer_landed(s, l);
         }
         let at = match self.layer_origin(s) {
             Ok(m) => m.get(&l.branch).cloned(),
@@ -921,7 +949,7 @@ impl Gate {
                 short(&l.sha)
             )));
         }
-        Ok(match self.landed(&l.sha)? {
+        Ok(match self.layer_landed(s, l)? {
             Verdict::Met(d) => Verdict::Met(format!("{}: {d}", l.branch)),
             Verdict::Unknown(d) => Verdict::Unknown(d),
             Verdict::Unmet(_) => Verdict::Unmet(match at {
@@ -934,6 +962,36 @@ impl Gate {
                 None => format!("origin has no branch {}", l.branch),
             }),
         })
+    }
+
+    /// Whether the layer has landed on the trunk, directly or through a higher layer of the same
+    /// push that descends from it and has (D-50).
+    pub fn layer_landed(&self, s: &StackPushed, l: &PushedLayer) -> Result<Verdict> {
+        self.layer_landed_in(&s.layers, l)
+    }
+
+    fn layer_landed_in(&self, layers: &[PushedLayer], l: &PushedLayer) -> Result<Verdict> {
+        let base = match self.trunk_ref() {
+            Ok(b) => b,
+            Err(why) => return Ok(Verdict::Unknown(why.clone())),
+        };
+        let Some(i) = layers
+            .iter()
+            .position(|x| x.branch == l.branch && x.sha == l.sha)
+        else {
+            return self.landed(&l.sha);
+        };
+        let verdicts = self.layer_verdicts.get_or_init(|| {
+            let shas: Vec<String> = layers.iter().map(|x| x.sha.clone()).collect();
+            crate::cleanup::unlanded_stack(&self.repo, base, &shas).map_err(|e| format!("{e:#}"))
+        });
+        match verdicts {
+            Ok(v) => Ok(match &v[i] {
+                None => Verdict::Met(format!("its work is on {}", short_ref(base))),
+                Some(why) => Verdict::Unmet(why.clone()),
+            }),
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        }
     }
 
     /// The `pr` rule for a stack: one Stacks API read shows exactly the recorded PRs.
@@ -2241,6 +2299,127 @@ mod tests {
         let g = Gate::stack_task(&repo, DoneWhen::Pushed, "main", true, stack, None);
         let v = g.check(&top).unwrap();
         assert!(matches!(v, Verdict::Met(_)), "{v:?}");
+    }
+
+    /// The design-t317 case with origin's layer branches deleted: four stacked layers, each
+    /// squash-merged onto origin's `main` in order. `(repo, layers, pushed stack)`.
+    fn squash_merged_stack() -> (tempfile::TempDir, PathBuf, Vec<String>, StackPushed) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("f"), "base\n").unwrap();
+        git_in(&repo, &["add", "f"]);
+        git_in(&repo, &["commit", "-q", "-m", "base"]);
+        let origin = root.join("origin.git");
+        git_in(root, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        git_in(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        let base = git_in(&repo, &["rev-parse", "main"]);
+        git_in(&repo, &["checkout", "-q", "-b", "stack"]);
+        let mut layers = Vec::new();
+        for n in 1..=4 {
+            std::fs::write(repo.join("f"), format!("v{n}\n")).unwrap();
+            git_in(&repo, &["commit", "-q", "-am", &format!("layer {n}")]);
+            layers.push(git_in(&repo, &["rev-parse", "HEAD"]));
+        }
+        git_in(&repo, &["checkout", "-q", "main"]);
+        let mut parent = base;
+        for (n, layer) in layers.iter().enumerate() {
+            let tree = git_in(&repo, &["rev-parse", &format!("{layer}^{{tree}}")]);
+            parent = git_in(
+                &repo,
+                &[
+                    "commit-tree",
+                    &tree,
+                    "-p",
+                    &parent,
+                    "-m",
+                    &format!("squash {}", n + 1),
+                ],
+            );
+        }
+        git_in(&repo, &["reset", "-q", "--hard", &parent]);
+        git_in(&repo, &["push", "-q", "origin", "main"]);
+        let branches: Vec<(String, String)> = layers
+            .iter()
+            .enumerate()
+            .map(|(i, sha)| (format!("sr/stack/s1-s/{}-t-{}", i + 1, i + 1), sha.clone()))
+            .collect();
+        let refs: Vec<(&str, &str)> = branches
+            .iter()
+            .map(|(b, s)| (b.as_str(), s.as_str()))
+            .collect();
+        let stack = pushed_stack(&refs);
+        (dir, repo, layers, stack)
+    }
+
+    #[test]
+    fn squash_merged_layers_are_met_under_every_rule_with_origin_branches_gone() {
+        let (_d, repo, layers, stack) = squash_merged_stack();
+        let plain = Gate::new(&repo, DoneWhen::Merged, "main", true, "", vec![], None);
+        assert!(
+            matches!(plain.landed(&layers[0]).unwrap(), Verdict::Unmet(_)),
+            "the single-tip test misses layer 1"
+        );
+        for dw in [DoneWhen::Merged, DoneWhen::Pushed, DoneWhen::Pr] {
+            let g = Gate::stack_task(&repo, dw, "main", true, stack.clone(), None);
+            for l in &stack.layers {
+                let v = g.layer_met(&stack, l).unwrap();
+                assert!(matches!(v, Verdict::Met(_)), "{dw:?} {}: {v:?}", l.branch);
+            }
+            let v = g.layers_pushed(&stack).unwrap();
+            assert!(matches!(v, Verdict::Met(_)), "{dw:?}: {v:?}");
+        }
+    }
+
+    #[test]
+    fn a_stacked_member_is_met_through_the_carry_and_directly() {
+        let (_d, repo, layers, stack) = squash_merged_stack();
+        let tree_of = |c: &str| git_in(&repo, &["rev-parse", &format!("{c}^{{tree}}")]);
+        let member = |i: usize| {
+            let l = &stack.layers[i];
+            let row = crate::assemble::LayerRow {
+                assembly: 1,
+                position: l.position,
+                task: l.position,
+                branch: l.branch.clone(),
+                sha: l.sha.clone(),
+                tree: tree_of(&l.sha),
+                source_tip: l.sha.clone(),
+                merge_base: l.sha.clone(),
+            };
+            Gate::stacked_member(&repo, row, &l.sha, stack.layers.clone(), Some("main"), None)
+        };
+        // Layer 2's own tip conflicts with the trunk, but the stack carries it.
+        let v = member(1).check(&layers[1]).unwrap();
+        assert!(matches!(v, Verdict::Met(_)), "{v:?}");
+        // The top landed directly.
+        let v = member(3).check(&layers[3]).unwrap();
+        assert!(matches!(v, Verdict::Met(_)), "{v:?}");
+        // A tip the layer does not hold is not carried.
+        let v = member(1).check(&layers[2]).unwrap();
+        assert!(matches!(v, Verdict::Unmet(_)), "{v:?}");
+        // Without the stack's layers there is nothing to carry it.
+        let l = &stack.layers[1];
+        let row = crate::assemble::LayerRow {
+            assembly: 1,
+            position: 2,
+            task: 2,
+            branch: l.branch.clone(),
+            sha: l.sha.clone(),
+            tree: tree_of(&l.sha),
+            source_tip: l.sha.clone(),
+            merge_base: l.sha.clone(),
+        };
+        let alone = Gate::stacked_member(&repo, row, &l.sha, Vec::new(), Some("main"), None);
+        assert!(matches!(
+            alone.check(&layers[1]).unwrap(),
+            Verdict::Unmet(_)
+        ));
     }
 
     #[test]

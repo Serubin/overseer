@@ -799,8 +799,16 @@ pub(crate) fn member_gate(
         .cloned()
         .unwrap_or_else(|| layer.sha.clone());
     let landed_on = m.stack.is_design().then_some(m.stack.trunk.as_str());
+    let stack_layers = stack_pushed(conn, &m.stack)?
+        .map(|p| p.layers)
+        .unwrap_or_default();
     Ok(Some(Gate::stacked_member(
-        repo, layer, &pushed, landed_on, deadline,
+        repo,
+        layer,
+        &pushed,
+        stack_layers,
+        landed_on,
+        deadline,
     )))
 }
 
@@ -1081,6 +1089,26 @@ pub(crate) fn recorded_shas(conn: &Connection, st: &Stack) -> Result<BTreeMap<St
         .collect())
 }
 
+/// `(branch, sha)` of the layers of the stack's latest complete push, bottom to top, each at
+/// the sha the stack's complete pushes last recorded for it. Empty before a complete push.
+pub(crate) fn recorded_stack_layers(
+    conn: &Connection,
+    st: &Stack,
+) -> Result<Vec<(String, String)>> {
+    let rows = push_rows(conn, st.id)?;
+    let Some(last) = rows.iter().rev().find(|r| r.complete()) else {
+        return Ok(Vec::new());
+    };
+    let shas = recorded_shas(conn, st)?;
+    Ok(assemble::layers_of(conn, st.id, last.assembly)?
+        .into_iter()
+        .map(|l| {
+            let sha = shas.get(&l.branch).cloned().unwrap_or(l.sha);
+            (l.branch, sha)
+        })
+        .collect())
+}
+
 /// The PR of every task a complete push or `sr stack ready` opened one for; a later one wins.
 pub(crate) fn recorded_prs_by_task(conn: &Connection, st: &Stack) -> Result<BTreeMap<i64, i64>> {
     let rows = push_rows(conn, st.id)?;
@@ -1168,6 +1196,8 @@ pub(crate) fn sync_merged(conn: &Connection, repo: &Path, st: &Stack) -> Result<
     };
     let has_origin = flow::load_task(conn, st.carrier)?.remote.is_some();
     let mut trunk_fetched = false;
+    let ordered = recorded_stack_layers(conn, st)?;
+    let mut verdicts: Option<Vec<Option<String>>> = None;
     let mut to_record: Vec<(i64, i64, String, String)> = Vec::new();
     for (pr, (task, branch, sha)) in &task_of {
         if stack::merged_pr(conn, st.id, *task)?.is_some() {
@@ -1210,7 +1240,15 @@ pub(crate) fn sync_merged(conn: &Connection, repo: &Path, st: &Stack) -> Result<
             trunk_fetched = true;
         }
         let tracking = format!("refs/remotes/origin/{}", st.trunk);
-        match crate::cleanup::unlanded(repo, &tracking, sha)? {
+        if verdicts.is_none() {
+            let shas: Vec<String> = ordered.iter().map(|(_, s)| s.clone()).collect();
+            verdicts = Some(crate::cleanup::unlanded_stack(repo, &tracking, &shas)?);
+        }
+        let verdict = match (ordered.iter().position(|(b, _)| b == branch), &verdicts) {
+            (Some(i), Some(v)) => v[i].clone(),
+            _ => crate::cleanup::unlanded(repo, &tracking, sha)?,
+        };
+        match verdict {
             Some(why) => out.stops.push(format!(
                 "PR #{pr} ({branch}) is merged on GitHub, but its work ({}) is not on \
                  origin/{}: {why}",
