@@ -31253,6 +31253,144 @@ fn squash_merged_design_stack_cleanup_deletes_layer_branches() {
     );
 }
 
+/// A commit on the trunk, pushed, that rewrites the line every layer wrote in `shared.txt`, so
+/// `git merge-tree` of any layer into the trunk conflicts there.
+fn trunk_edits_shared_line(env: &Env) {
+    fs::write(env.repo.join("shared.txt"), "later\n").unwrap();
+    git(
+        &env.repo,
+        &["commit", "-q", "-am", "later edit of shared.txt"],
+    );
+    git(&env.repo, &["push", "-q", "origin", "main"]);
+}
+
+/// Whether merging `sha` into `origin/main` conflicts, as `sr` sees it.
+fn merge_tree_conflicts(env: &Env, sha: &str) -> bool {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&env.repo)
+        .args(["merge-tree", "--write-tree", "origin/main", sha])
+        .output()
+        .unwrap();
+    out.status.code() == Some(1)
+}
+
+#[test]
+fn squash_merged_design_stack_closes_after_a_conflicting_trunk_commit() {
+    let env = setup(true);
+    let _p = pushed_rewriting_design(&env);
+    let layers = layer_branches(&env);
+    assert_eq!(layers.len(), 4, "{layers:?}");
+    for (i, (_, sha)) in layers.iter().enumerate() {
+        github_squash_merges(&env, 101 + i as i64, sha);
+    }
+    // Only the top PR reads merged when sr first looks, so only the top is recorded.
+    for n in 101..=103 {
+        ghs_write(&env, &format!("pr_{n}.state"), "OPEN");
+    }
+    ok(&gh_sr(&env, &["stack", "show", DS]));
+    assert_eq!(merged_rows(&env), [(6, 104)]);
+    assert_ne!(status_of(&env, "T-3"), "done");
+    // The other PRs merge, and a later trunk commit conflicts with the top layer.
+    for n in 101..=103 {
+        ghs_write(&env, &format!("pr_{n}.state"), "MERGED");
+    }
+    trunk_edits_shared_line(&env);
+    assert!(merge_tree_conflicts(&env, &layers[3].1));
+    let stack_wt = wt_of(&env, 3);
+    assert!(stack_wt.exists());
+    ok(&gh_sr(&env, &["stack", "show", DS]));
+    for t in ["T-3", "T-2", "T-4", "T-5", "T-6"] {
+        assert_eq!(status_of(&env, t), "done", "{t}");
+    }
+    assert_eq!(merged_rows(&env).len(), 4, "{:?}", merged_rows(&env));
+    for n in [2, 4, 5, 6] {
+        assert!(!wt_of(&env, n).exists(), "T-{n}'s worktree");
+    }
+    let out = ok(&gh_sr(&env, &["stack", "cleanup", DS]));
+    assert!(!stack_wt.exists(), "the stack task's worktree\n{out}");
+    assert!(
+        origin_layers(&env).is_empty(),
+        "{:?}\n{out}",
+        origin_layers(&env)
+    );
+    for (b, _) in &layers {
+        assert!(!branch_exists(&env, b), "{b} is deleted");
+    }
+}
+
+#[test]
+fn design_stack_reverted_before_recording_stays_open() {
+    let env = setup(true);
+    let _p = pushed_rewriting_design(&env);
+    let layers = layer_branches(&env);
+    let mut squashes = Vec::new();
+    for (i, (_, sha)) in layers.iter().enumerate() {
+        github_squash_merges(&env, 101 + i as i64, sha);
+        squashes.push(git(&env.repo, &["rev-parse", "HEAD"]));
+    }
+    // The top is reverted on the trunk: its tree goes back to layer 3's.
+    let tree = git(
+        &env.repo,
+        &["rev-parse", &format!("{}^{{tree}}", squashes[2])],
+    );
+    let revert = git(
+        &env.repo,
+        &["commit-tree", &tree, "-p", "main", "-m", "revert top"],
+    );
+    git(&env.repo, &["reset", "-q", "--hard", &revert]);
+    git(&env.repo, &["push", "-q", "origin", "main"]);
+    ok(&gh_sr(&env, &["stack", "show", DS]));
+    let rows = merged_rows(&env);
+    assert_eq!(
+        rows,
+        [(2, 101), (4, 102), (5, 103)],
+        "no row for the top: {rows:?}"
+    );
+    assert_ne!(status_of(&env, "T-3"), "done");
+    assert_ne!(status_of(&env, "T-6"), "done");
+}
+
+#[test]
+fn design_stack_merge_commit_only_is_not_recorded() {
+    let env = setup(true);
+    let _p = pushed_rewriting_design(&env);
+    let layers = layer_branches(&env);
+    let mut squashes = Vec::new();
+    for (i, (_, sha)) in layers.iter().enumerate() {
+        github_squash_merges(&env, 101 + i as i64, sha);
+        squashes.push(git(&env.repo, &["rev-parse", "HEAD"]));
+    }
+    // A merge commit of the trunk and the third squash, resolved to drop the top's change.
+    let tree = git(
+        &env.repo,
+        &["rev-parse", &format!("{}^{{tree}}", squashes[2])],
+    );
+    let merge = git(
+        &env.repo,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            "main",
+            "-p",
+            &squashes[2],
+            "-m",
+            "merge",
+        ],
+    );
+    git(&env.repo, &["reset", "-q", "--hard", &merge]);
+    git(&env.repo, &["push", "-q", "origin", "main"]);
+    ok(&gh_sr(&env, &["stack", "show", DS]));
+    assert!(
+        merged_rows(&env).iter().all(|(t, _)| *t != 6),
+        "no row for the top: {:?}",
+        merged_rows(&env)
+    );
+    assert_ne!(status_of(&env, "T-3"), "done");
+    assert_ne!(status_of(&env, "T-6"), "done");
+}
+
 /// [`design_at_ready`] in a repo that refuses draft PRs, pushed as branches only, with the
 /// whole-design check met.
 fn branches_only_design(env: &Env) -> Pipe<'_> {

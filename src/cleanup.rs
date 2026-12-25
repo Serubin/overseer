@@ -1919,13 +1919,23 @@ pub fn unlanded(repo: &Path, base: &str, tip: &str) -> Result<Option<String>> {
 /// An intermediate layer's content is often rewritten by the layers above it, so merging it
 /// into the trunk can conflict even though it landed. A layer therefore also counts as landed
 /// when it is an ancestor of a higher layer that passes `unlanded`; every other layer gets its
-/// own `unlanded` run (D-50).
-pub fn unlanded_stack(repo: &Path, base: &str, layers: &[String]) -> Result<Vec<Option<String>>> {
+/// own `unlanded` run (D-50). An `anchors` layer, one sr already recorded as merged, counts as
+/// passed without a run against today's trunk and carries its ancestors the same way (D-51).
+pub fn unlanded_stack(
+    repo: &Path,
+    base: &str,
+    layers: &[String],
+    anchors: &[bool],
+) -> Result<Vec<Option<String>>> {
     let mut verdicts: Vec<Option<String>> = vec![None; layers.len()];
     let mut passed: Vec<String> = Vec::new();
     let scratch = Scratch::new(repo)?;
     for (i, sha) in layers.iter().enumerate().rev() {
         let sha = raw_commit(repo, sha)?;
+        if anchors.get(i).copied().unwrap_or(false) {
+            passed.push(sha);
+            continue;
+        }
         let mut carried = false;
         for above in &passed {
             if *above == sha || crate::assemble::is_ancestor_in(&scratch, &sha, above)? {
@@ -2832,7 +2842,11 @@ mod tests {
         }
 
         fn verdicts(&self) -> Vec<Option<String>> {
-            unlanded_stack(self.repo(), "refs/heads/main", &self.layers).unwrap()
+            self.verdicts_anchored(&[])
+        }
+
+        fn verdicts_anchored(&self, anchors: &[bool]) -> Vec<Option<String>> {
+            unlanded_stack(self.repo(), "refs/heads/main", &self.layers, anchors).unwrap()
         }
     }
 
@@ -2919,7 +2933,7 @@ mod tests {
             st.layers[1].clone(),
             st.squashes[2].clone(),
         ];
-        let v = unlanded_stack(st.repo(), "refs/heads/main", &shas).unwrap();
+        let v = unlanded_stack(st.repo(), "refs/heads/main", &shas, &[]).unwrap();
         assert_eq!(landed_flags(&v), [false, false, true], "{v:?}");
     }
 
@@ -2934,11 +2948,74 @@ mod tests {
         let side = git_in(repo, &["rev-parse", "HEAD"]);
         git_in(repo, &["checkout", "-q", "main"]);
         let top = st.layers[3].clone();
-        let v = unlanded_stack(repo, "refs/heads/main", &[side, top.clone()]).unwrap();
+        let v = unlanded_stack(repo, "refs/heads/main", &[side, top.clone()], &[]).unwrap();
         assert_eq!(landed_flags(&v), [false, true], "{v:?}");
         // A lower layer that landed by itself passes on its own run, not by carry.
-        let v = unlanded_stack(repo, "refs/heads/main", &[st.squashes[0].clone(), top]).unwrap();
+        let v =
+            unlanded_stack(repo, "refs/heads/main", &[st.squashes[0].clone(), top], &[]).unwrap();
         assert_eq!(landed_flags(&v), [true, true], "{v:?}");
+    }
+
+    /// A trunk commit that edits `f` past what the squashes left, so `merge-tree` of any layer
+    /// into `main` conflicts on `f`.
+    fn edit_f_on_main(st: &Squashed) {
+        let repo = st.repo();
+        std::fs::write(repo.join("f"), "v5\n").unwrap();
+        git_in(repo, &["commit", "-q", "-am", "later edit of f"]);
+    }
+
+    #[test]
+    fn squashed_stack_recorded_top_carries_after_a_conflicting_commit() {
+        let st = Squashed::new(false);
+        edit_f_on_main(&st);
+        let v = st.verdicts();
+        assert_eq!(landed_flags(&v), [false; 4], "no anchor: {v:?}");
+        let v = st.verdicts_anchored(&[false, false, false, true]);
+        assert_eq!(landed_flags(&v), [true; 4], "{v:?}");
+    }
+
+    #[test]
+    fn squashed_stack_recorded_layer_does_not_carry_upward() {
+        let st = Squashed::new(false);
+        st.commit_tree_on_main(&st.squashes[2], "revert squash 4");
+        // Layer 2 is recorded: it and layer 1 pass; layer 3 passes its own run, the top does not.
+        let v = st.verdicts_anchored(&[false, true, false, false]);
+        assert_eq!(landed_flags(&v), [true, true, true, false], "{v:?}");
+        // Without layer 3's own pass, a recorded layer 2 still leaves 3 and 4 judged as now.
+        edit_f_on_main(&st);
+        let v = st.verdicts_anchored(&[false, true, false, false]);
+        assert_eq!(landed_flags(&v), [true, true, false, false], "{v:?}");
+    }
+
+    #[test]
+    fn squashed_stack_anchor_carries_only_its_ancestors() {
+        let st = Squashed::new(false);
+        let repo = st.repo();
+        git_in(repo, &["checkout", "-q", "-b", "side", &st.base]);
+        std::fs::write(repo.join("side"), "x\n").unwrap();
+        git_in(repo, &["add", "side"]);
+        git_in(repo, &["commit", "-q", "-m", "side"]);
+        let side = git_in(repo, &["rev-parse", "HEAD"]);
+        git_in(repo, &["checkout", "-q", "main"]);
+        edit_f_on_main(&st);
+        let top = st.layers[3].clone();
+        let v = unlanded_stack(
+            repo,
+            "refs/heads/main",
+            &[side, st.layers[0].clone(), top],
+            &[false, false, true],
+        )
+        .unwrap();
+        assert_eq!(landed_flags(&v), [false, true, true], "{v:?}");
+    }
+
+    #[test]
+    fn squashed_stack_recorded_then_reverted_still_landed() {
+        let st = Squashed::new(false);
+        // The trade-off in D-51: a top sr recorded before the trunk reverted it still counts.
+        st.commit_tree_on_main(&st.squashes[2], "revert squash 4");
+        let v = st.verdicts_anchored(&[false, false, false, true]);
+        assert_eq!(landed_flags(&v), [true; 4], "{v:?}");
     }
 
     #[test]

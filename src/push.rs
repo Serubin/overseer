@@ -870,11 +870,13 @@ pub(crate) fn stack_pushed(
     }
     // A PR `sr stack ready` opened after the push is recorded apart from its row.
     let opened: BTreeMap<String, i64> = ready_opened(conn, stack.id)?.into_iter().collect();
+    let merged = stack::merged_tasks(conn, stack.id)?;
     let layers = complete
         .layers
         .iter()
         .zip(prs)
         .map(|(l, pr)| PushedLayer {
+            merged: merged.contains(&l.task),
             position: l.position,
             branch: l.branch.clone(),
             sha: row
@@ -1109,6 +1111,20 @@ pub(crate) fn recorded_stack_layers(
         .collect())
 }
 
+/// For each layer of `recorded_stack_layers`, whether its task has a `stack_merged` row: sr
+/// recorded it merged after a git check of its sha, so it anchors the layers below it (D-51).
+pub(crate) fn merged_layer_anchors(conn: &Connection, st: &Stack) -> Result<Vec<bool>> {
+    let rows = push_rows(conn, st.id)?;
+    let Some(last) = rows.iter().rev().find(|r| r.complete()) else {
+        return Ok(Vec::new());
+    };
+    let merged = stack::merged_tasks(conn, st.id)?;
+    Ok(assemble::layers_of(conn, st.id, last.assembly)?
+        .iter()
+        .map(|l| merged.contains(&l.task))
+        .collect())
+}
+
 /// The PR of every task a complete push or `sr stack ready` opened one for; a later one wins.
 pub(crate) fn recorded_prs_by_task(conn: &Connection, st: &Stack) -> Result<BTreeMap<i64, i64>> {
     let rows = push_rows(conn, st.id)?;
@@ -1197,6 +1213,7 @@ pub(crate) fn sync_merged(conn: &Connection, repo: &Path, st: &Stack) -> Result<
     let has_origin = flow::load_task(conn, st.carrier)?.remote.is_some();
     let mut trunk_fetched = false;
     let ordered = recorded_stack_layers(conn, st)?;
+    let anchors = merged_layer_anchors(conn, st)?;
     let mut verdicts: Option<Vec<Option<String>>> = None;
     let mut to_record: Vec<(i64, i64, String, String)> = Vec::new();
     for (pr, (task, branch, sha)) in &task_of {
@@ -1242,7 +1259,9 @@ pub(crate) fn sync_merged(conn: &Connection, repo: &Path, st: &Stack) -> Result<
         let tracking = format!("refs/remotes/origin/{}", st.trunk);
         if verdicts.is_none() {
             let shas: Vec<String> = ordered.iter().map(|(_, s)| s.clone()).collect();
-            verdicts = Some(crate::cleanup::unlanded_stack(repo, &tracking, &shas)?);
+            verdicts = Some(crate::cleanup::unlanded_stack(
+                repo, &tracking, &shas, &anchors,
+            )?);
         }
         let verdict = match (ordered.iter().position(|(b, _)| b == branch), &verdicts) {
             (Some(i), Some(v)) => v[i].clone(),
