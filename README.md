@@ -969,6 +969,12 @@ open a PR for a stack member outside the stack**, and never retarget one by hand
 not in the native stack is not retargeted when the PR below it merges, and is left pointing at a
 merged branch (sanic-review #66).
 
+**A one-step merge.** After the stack's merge button or `gh stack merge`, GitHub reports each
+PR above the lowest as merged into the layer branch right below it, though every PR's squash
+commit is on the trunk. sr accepts that base only for the layer directly below, in the latest
+push, and records the layer only once its work is on a freshly fetched `origin/<trunk>`. Any
+other base, or work missing from the trunk, keeps the stack open and says so.
+
 **Done.** The stack task is the done candidate, not its members (they closed at the push). Its
 tip is the top pushed layer, so a stack worktree that gained a commit is not done. Under the
 repo's `done_when` ([Close a task](#close-a-task)) it is done when:
