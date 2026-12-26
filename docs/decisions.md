@@ -2328,6 +2328,7 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-44 in part: a later push of a design stack is no longer held by the whole-design check, and a new
   task's PR opens as a draft, not ready.
 - **Superseded by:** D-50 in part: a merged PR's work counts as on the trunk through the stack, not by its own tip alone.
+- **Superseded by:** D-59 in part: a PR merged into the layer branch directly below it also goes to the landing check.
 
 ## D-44: A design's PRs open as drafts, and `sr stack ready` marks them
 
@@ -3109,3 +3110,33 @@ except to add a `Superseded by` line.
 - **Not changed:** `design::escape` still passes U+061C, U+2028, U+2029 and U+2060 to U+2064,
   plan bodies print as written, and interrupt answers are the user's own text. A later task
   can widen the escape.
+
+## D-59: A stack GitHub merged in one step closes
+
+- **Date:** 2026-12-26
+- **Decision:** Builds task T-397. No migration. Supersedes D-43 in part (see its `Superseded
+  by` line). In `push::sync_merged`, a PR that GitHub reports merged goes on to the landing
+  check when its base is the trunk, or exactly the layer branch directly below it in the latest
+  complete push of the same stack (`push::merged_base`). The landing check is unchanged: a
+  `stack_merged` row is written only after D-12, or D-50's and D-51's stack walk, passes for the
+  recorded sha against a freshly fetched `origin/<trunk>`. Any other base (an unrelated branch,
+  a layer branch that is not directly below, a layer of an older push, a name that matches only
+  by prefix or case, or the lowest layer on anything but the trunk) keeps the stop "merged into
+  X, not the trunk". A layer-below PR whose work is not on the trunk stops with a message that
+  names the layer below and says the work is not on `origin/<trunk>`.
+  - **Callers.** Every caller of `sync_merged` inherits this: `sr stack show`, `sr watch
+    --once`, the push, `sr task advance` on a pushed stack and `sr stack assemble`.
+  - **Other readers of a PR's base.** `check_bases`, `choose_pr` and `sr stack ready` read open
+    PRs. `done::merged_into` reads per-task PRs, never layer PRs. `stack_cleanup` never compares
+    a merged PR's base. None changes.
+- **Why:** `gh stack merge <n> --yes --squash` merged the seven PRs of design T-364 at once.
+  main got one squash commit per PR, but GitHub left every PR above the lowest based on the
+  layer branch below it, so each stopped on "not the trunk" and the stack stayed open for good.
+- **Threat model:** The base name is only a hint to look; it never counts as landed. A PR
+  merged into a layer branch whose work never reached the trunk records nothing and keeps the
+  stack open. Neither GitHub's merged flag nor `merge_commit_sha` is trusted beyond today's
+  use: a check at that commit would miss work reverted on the trunk after it.
+- **Not changed:** A conflicting trunk commit that lands before sr records the layers above the
+  highest recorded one keeps the stack open, as D-50 and D-51 already do for per-PR merges.
+  Non-design stacks, spr sets and PRs closed without merging are as before. sr still never
+  edits or retargets a PR.
