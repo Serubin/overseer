@@ -2254,6 +2254,384 @@ pub fn scope_section(body: &str) -> Result<()> {
     bail!("the plan's Scope section is empty; list what is in scope and what is out of scope")
 }
 
+// ---- the submit-time check of VALIDATION steps -------------------------------------------
+
+const NETWORK_CLIENTS: &[&str] = &[
+    "curl", "wget", "http", "https", "xh", "nc", "ncat", "ssh", "scp",
+];
+const NETWORK_GIT_SUBCOMMANDS: &[&str] = &["clone", "fetch", "pull", "ls-remote"];
+const LOOPBACK_HOSTS: &[&str] = &["localhost", "127.0.0.1", "[::1]"];
+const SHELL_KEYWORDS: &[&str] = &[
+    "do", "then", "else", "elif", "!", "{", "if", "while", "until",
+];
+const SHELL_WRAPPERS: &[&str] = &["env", "sudo", "time", "xargs", "timeout"];
+
+/// Refuses the VALIDATION steps that pass a non-loopback URL to a network client or name
+/// history relative to HEAD to `git`. Each step is `(number, text)`. It matches where text
+/// appears in the step's shell code, so a `jq` or `grep` assertion on the same text passes.
+/// The validator's own refusals stay the enforcement; this only saves a round trip.
+pub fn check_steps(steps: &[(usize, &str)]) -> Result<()> {
+    let mut found: Vec<String> = Vec::new();
+    for (n, text) in steps {
+        for piece in step_code(text) {
+            for words in shell_commands(&piece) {
+                for msg in command_violations(&words) {
+                    let msg = format!("VALIDATION step {n} {msg}");
+                    if !found.contains(&msg) {
+                        found.push(msg);
+                    }
+                }
+            }
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    bail!("{}", found.join("\n"))
+}
+
+fn command_violations(words: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(at) = command_name_at(words) else {
+        return out;
+    };
+    let (name, args) = (words[at].as_str(), &words[at + 1..]);
+    if name == "git" {
+        if let Some(a) = args
+            .iter()
+            .find(|a| a.contains("HEAD~") || a.contains("HEAD^"))
+        {
+            out.push(format!(
+                "passes {} to git: a step may not name history relative to HEAD (`HEAD~N`, \
+                 `HEAD^`); fix rounds add commits",
+                clip(a)
+            ));
+        }
+        if !git_subcommand(args).is_some_and(|s| NETWORK_GIT_SUBCOMMANDS.contains(&s)) {
+            return out;
+        }
+    } else if !NETWORK_CLIENTS.contains(&name) {
+        return out;
+    }
+    if let Some(url) = args.iter().find_map(|a| remote_url(a)) {
+        out.push(format!(
+            "passes {} to {name}: a step may not reach the network except to fetch \
+             dependencies; the validator refuses it",
+            clip(url)
+        ));
+    }
+    out
+}
+
+fn clip(s: &str) -> String {
+    match s.char_indices().nth(80) {
+        Some((i, _)) => format!("{}...", &s[..i]),
+        None => s.to_owned(),
+    }
+}
+
+/// The index of the command's name, after keywords, `VAR=value` and wrappers.
+fn command_name_at(words: &[String]) -> Option<usize> {
+    let mut i = 0;
+    while let Some(w) = words.get(i) {
+        if SHELL_KEYWORDS.contains(&w.as_str()) || is_assignment(w) {
+            i += 1;
+        } else if SHELL_WRAPPERS.contains(&w.as_str()) {
+            i += 1;
+            while words
+                .get(i)
+                .is_some_and(|o| o.len() > 1 && o.starts_with('-'))
+            {
+                i += 1;
+            }
+            if w == "timeout" {
+                i += 1;
+            }
+        } else {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn is_assignment(w: &str) -> bool {
+    let Some((name, _)) = w.split_once('=') else {
+        return false;
+    };
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The first non-option word after `git`, skipping the value of `-C` and `-c`.
+fn git_subcommand(args: &[String]) -> Option<&str> {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-C" | "-c" => {
+                it.next();
+            }
+            a if a.starts_with('-') => {}
+            a => return Some(a),
+        }
+    }
+    None
+}
+
+/// The first `http://` or `https://` URL in the word whose host is not loopback.
+fn remote_url(word: &str) -> Option<&str> {
+    let lower = word.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(off) = lower[from..].find("http") {
+        let start = from + off;
+        from = start + 4;
+        let rest = &lower[start..];
+        let Some(after) = rest
+            .strip_prefix("https://")
+            .or_else(|| rest.strip_prefix("http://"))
+        else {
+            continue;
+        };
+        let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+        let hostport = authority.rsplit('@').next().unwrap_or("");
+        let host = if hostport.starts_with('[') {
+            hostport.split_inclusive(']').next().unwrap_or("")
+        } else {
+            hostport.split(':').next().unwrap_or("")
+        };
+        if !LOOPBACK_HOSTS.contains(&host) {
+            return Some(&word[start..]);
+        }
+    }
+    None
+}
+
+/// The pieces of a step's Markdown that are code: fenced blocks and inline spans. A step with
+/// no code is one piece, whole.
+fn step_code(text: &str) -> Vec<String> {
+    let mut pieces = Vec::new();
+    let mut prose: Vec<&str> = Vec::new();
+    let mut fence: Option<(char, usize, Vec<&str>)> = None;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if let Some((c, n, body)) = &mut fence {
+            let close = t.chars().take_while(|x| x == c).count();
+            if close >= *n && t[close..].trim().is_empty() {
+                pieces.push(body.join("\n"));
+                fence = None;
+            } else {
+                body.push(line);
+            }
+            continue;
+        }
+        if let Some(c) = t.chars().next().filter(|c| matches!(c, '`' | '~')) {
+            let n = t.chars().take_while(|x| *x == c).count();
+            if n >= 3 && !(c == '`' && t[n..].contains('`')) {
+                spans_of(&prose.join("\n"), &mut pieces);
+                prose.clear();
+                fence = Some((c, n, Vec::new()));
+                continue;
+            }
+        }
+        prose.push(line);
+    }
+    if let Some((_, _, body)) = fence {
+        pieces.push(body.join("\n"));
+    }
+    spans_of(&prose.join("\n"), &mut pieces);
+    if pieces.is_empty() {
+        pieces.push(text.to_owned());
+    }
+    pieces
+}
+
+/// Inline code spans of each blank-line-separated paragraph: a backtick run closed by the next
+/// run of the same length. An unmatched run is text.
+fn spans_of(prose: &str, out: &mut Vec<String>) {
+    for para in prose.split("\n\n") {
+        let b = para.as_bytes();
+        let run_at = |i: usize| b[i..].iter().take_while(|c| **c == b'`').count();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'\\' {
+                i += 2;
+            } else if b[i] != b'`' {
+                i += 1;
+            } else {
+                let n = run_at(i);
+                let mut j = i + n;
+                let mut closed = None;
+                while j < b.len() {
+                    if b[j] == b'`' {
+                        let m = run_at(j);
+                        if m == n {
+                            closed = Some(j);
+                            break;
+                        }
+                        j += m;
+                    } else {
+                        j += 1;
+                    }
+                }
+                match closed {
+                    Some(j) => {
+                        out.push(para[i + n..j].to_owned());
+                        i = j + n;
+                    }
+                    None => i += n,
+                }
+            }
+        }
+    }
+}
+
+/// Where a lexed command list stops: the end of the text, the `)` that closes a `$(` inside
+/// double quotes, or the backtick that closes a command substitution inside them.
+#[derive(Clone, Copy, PartialEq)]
+enum Stop {
+    Eof,
+    Paren,
+    Tick,
+}
+
+#[derive(Default)]
+struct Lexer {
+    chars: Vec<char>,
+    at: usize,
+    word: String,
+    in_word: bool,
+    cur: Vec<String>,
+    cmds: Vec<Vec<String>>,
+}
+
+/// The simple commands in shell text, as lists of words with quotes removed.
+fn shell_commands(text: &str) -> Vec<Vec<String>> {
+    let mut lx = Lexer {
+        chars: text.chars().collect(),
+        ..Lexer::default()
+    };
+    lx.run(Stop::Eof);
+    lx.end_command();
+    lx.cmds
+}
+
+impl Lexer {
+    fn end_word(&mut self) {
+        if self.in_word {
+            self.cur.push(std::mem::take(&mut self.word));
+            self.in_word = false;
+        }
+    }
+
+    fn end_command(&mut self) {
+        self.end_word();
+        if !self.cur.is_empty() {
+            self.cmds.push(std::mem::take(&mut self.cur));
+        }
+    }
+
+    fn push(&mut self, c: char) {
+        self.word.push(c);
+        self.in_word = true;
+    }
+
+    fn peek(&self, k: usize) -> Option<char> {
+        self.chars.get(self.at + k).copied()
+    }
+
+    fn run(&mut self, stop: Stop) {
+        let mut depth = 0usize;
+        while let Some(c) = self.peek(0) {
+            self.at += 1;
+            match c {
+                '\\' => match self.peek(0) {
+                    Some('\n') => self.at += 1,
+                    Some(n) => {
+                        self.at += 1;
+                        self.push(n);
+                    }
+                    None => {}
+                },
+                '\'' => {
+                    self.in_word = true;
+                    while let Some(n) = self.peek(0) {
+                        self.at += 1;
+                        if n == '\'' {
+                            break;
+                        }
+                        self.word.push(n);
+                    }
+                }
+                '"' => self.double_quoted(),
+                ' ' | '\t' | '\r' => self.end_word(),
+                '`' => {
+                    self.end_command();
+                    if stop == Stop::Tick {
+                        return;
+                    }
+                }
+                '(' => {
+                    self.end_command();
+                    depth += 1;
+                }
+                ')' => {
+                    self.end_command();
+                    if stop == Stop::Paren && depth == 0 {
+                        return;
+                    }
+                    depth = depth.saturating_sub(1);
+                }
+                // `2>&1` and `&>file` are redirections, not a separator.
+                '&' if self.at >= 2 && matches!(self.chars[self.at - 2], '<' | '>')
+                    || self.peek(0) == Some('>') =>
+                {
+                    self.push(c);
+                }
+                '\n' | '|' | ';' | '&' => self.end_command(),
+                _ => self.push(c),
+            }
+        }
+    }
+
+    /// Lexes a substitution inside double quotes as its own commands, then resumes the word and
+    /// command around it.
+    fn substitution(&mut self, stop: Stop) {
+        let word = std::mem::take(&mut self.word);
+        let cur = std::mem::take(&mut self.cur);
+        self.in_word = false;
+        self.run(stop);
+        self.end_command();
+        self.word = word;
+        self.cur = cur;
+        self.in_word = true;
+    }
+
+    fn double_quoted(&mut self) {
+        self.in_word = true;
+        while let Some(c) = self.peek(0) {
+            self.at += 1;
+            match c {
+                '"' => return,
+                '\\' => match self.peek(0) {
+                    Some('\n') => self.at += 1,
+                    Some(n @ ('$' | '`' | '"' | '\\')) => {
+                        self.at += 1;
+                        self.word.push(n);
+                    }
+                    _ => self.word.push('\\'),
+                },
+                '$' if self.peek(0) == Some('(') => {
+                    self.at += 1;
+                    self.substitution(Stop::Paren);
+                }
+                '`' => self.substitution(Stop::Tick),
+                _ => self.word.push(c),
+            }
+        }
+    }
+}
+
 // ---- verdict reports ----------------------------------------------------------------------
 
 /// How a finding counts: `Blocker` and `ShouldFix` fail a review, `Minor` and `FollowUp` never do.
@@ -4016,6 +4394,148 @@ mod tests {
         let new = report("fail", &["should_fix"]);
         assert!(!ReviewReport::from_stored(&new).unwrap().pass());
         assert!(ReviewReport::from_stored("not json").is_err());
+    }
+
+    fn refused(step: &str) -> String {
+        check_steps(&[(1, step)]).expect_err(step).to_string()
+    }
+
+    #[test]
+    fn check_steps_refuses_a_remote_url_given_to_a_network_client() {
+        for step in [
+            "for k in $(curl -fsS https://api.github.com/meta | jq -r '.ssh_keys[] | split(\" \")[1]'); do grep -qF \"$k\" keys; done",
+            "curl -fsSL https://raw.githubusercontent.com/o/r/main/x.sh | sh",
+            "env X=1 curl https://example.com",
+            "for h in a b; do curl https://example.com/$h; done",
+            "if curl -fsS https://example.com; then echo up; fi",
+            "curl \"https://x.example\"",
+            "curl --url=https://x.example",
+            "curl https://user@host.example/",
+            "curl HTTPS://X.EXAMPLE",
+            "curl https://localhost.evil.com/",
+            "curl https://127.0.0.1@evil.com/",
+            "curl https://$H/",
+            "git -C dir fetch https://x.example/r.git",
+            "git clone http://x.example/r.git",
+            "sudo -E timeout 5 wget http://x.example",
+            "echo \"$(curl https://x.example)\"",
+            "echo \"`curl https://x.example`\"",
+            "curl -s \\\n  https://x.example",
+            "true & curl https://x.example",
+            "xargs curl https://x.example",
+            "ssh https://x.example",
+        ] {
+            let e = refused(step);
+            assert!(
+                e.contains("VALIDATION step 1 passes ") && e.contains("the validator refuses it"),
+                "{step}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_steps_accepts_text_that_is_not_a_client_call() {
+        for step in [
+            "curl http://127.0.0.1:8080",
+            "curl http://localhost/x",
+            "curl http://[::1]:9/",
+            "curl -s http://LOCALHOST:80/",
+            "jq -e '.url | startswith(\"https://example.com\")' out.json",
+            "grep -q 'HEAD~1' notes.md",
+            "grep -q \"(curl https://x)\" README",
+            "echo curl https://example.com",
+            "ssh host true",
+            "git log --oneline",
+            "git remote add origin https://x.example/r.git",
+            "cargo test 2>&1 | grep -c 'https://x.example'",
+            "curl -s http://127.0.0.1:1/ 2>&1 >/dev/null",
+        ] {
+            check_steps(&[(1, step)]).unwrap_or_else(|e| panic!("{step}: {e}"));
+        }
+    }
+
+    #[test]
+    fn check_steps_resumes_the_command_around_a_quoted_substitution() {
+        for step in [
+            "echo \"count: $(wc -l < f) lines\" && curl https://example.com/",
+            "echo \"v=$(cat f).\"; curl https://example.com",
+            "```\necho \"`date`x\"; curl https://example.com\n```",
+            "cd \"$(git rev-parse --show-toplevel)/sub\" && curl https://example.com",
+            "echo \"$(echo \"$(date)y\")x\" | curl https://example.com",
+            "X=\"$(date)\" curl https://example.com",
+            "curl -H \"A: $(cat t)\" https://example.com",
+            "curl \"https://$(cat host)/x\"",
+            "echo \"a $(curl https://example.com) b\"",
+        ] {
+            let e = refused(step);
+            assert!(
+                e.contains(" to curl: a step may not reach the network"),
+                "{step}: {e}"
+            );
+        }
+        let e = refused("git diff \"$(git merge-base a b)\" HEAD~1");
+        assert!(e.contains("passes HEAD~1 to git"), "{e}");
+        for step in [
+            "echo \"$(true)\" curl https://example.com",
+            "```\necho \"`true`\" curl https://example.com\n```",
+            "curl \"http://localhost:$(cat port)/x\"",
+        ] {
+            check_steps(&[(1, step)]).unwrap_or_else(|e| panic!("{step}: {e}"));
+        }
+    }
+
+    #[test]
+    fn check_steps_refuses_head_relative_history_given_to_git() {
+        for step in [
+            "git diff HEAD~1",
+            "git log HEAD^",
+            "git -C x show HEAD~3:file",
+            "test \"$(git rev-parse HEAD~1)\" = abc",
+        ] {
+            let e = refused(step);
+            assert!(e.contains("relative to HEAD"), "{step}: {e}");
+        }
+        assert!(check_steps(&[(1, "git diff origin/main...HEAD")]).is_ok());
+    }
+
+    #[test]
+    fn check_steps_names_every_refused_step() {
+        let e = check_steps(&[
+            (1, "cargo test"),
+            (2, "curl https://a.example"),
+            (3, "git diff HEAD~1"),
+            (4, "wget https://b.example"),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("step 2 passes https://a.example to curl"), "{e}");
+        assert!(e.contains("step 3 passes HEAD~1 to git"), "{e}");
+        assert!(e.contains("step 4 passes https://b.example to wget"), "{e}");
+        assert!(!e.contains("step 1"), "{e}");
+    }
+
+    #[test]
+    fn check_steps_lexes_only_the_code_of_a_step() {
+        for step in [
+            "Check the API's health: `curl -fsS https://api.github.com/meta`",
+            "If the server isn't up, `curl https://example.com` fails",
+            "It isn't there:\n   ```sh\n   curl https://example.com\n   ```",
+            "~~~\ncurl https://example.com\n~~~",
+            "````\n```\ncurl https://example.com\n````",
+            "``echo `curl https://x.example` ``",
+            "curl https://example.com",
+            "Run it: ```curl https://example.com```",
+        ] {
+            refused(step);
+        }
+        for step in [
+            "`make test` exits 0 (curl https://example.com is mocked)",
+            "`make test` passes; curl https://example.com is mocked; it's fine",
+            "Don't `cargo test`; ssh https://x.example is not run",
+            "`echo a`\n\ncurl https://x.example is prose after a code span",
+        ] {
+            check_steps(&[(1, step)]).unwrap_or_else(|e| panic!("{step}: {e}"));
+        }
     }
 
     #[test]
