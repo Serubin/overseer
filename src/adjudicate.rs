@@ -1138,6 +1138,8 @@ pub fn submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
     let mut amendment_plan_id = None;
     let mut amended_rev = None;
     if !fixes.is_empty() && !stack_gate && !replaced {
+        let texts: Vec<(usize, &str)> = fixes.iter().map(|(n, t)| (*n, t.as_str())).collect();
+        pipeline::check_steps(&texts)?;
         let (body, steps, _) = build_amendment(&gate.plan, &fixes).map_err(|e| {
             e.context(format!(
                 "the fix for step(s) {} cannot be applied as written; waive them or rule them `unsure`",
