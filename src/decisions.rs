@@ -1432,7 +1432,12 @@ pub fn print_view(v: &DecisionsView) {
         outln!("           truncated: only chat entries from {at} on were read");
     }
     for d in &f.entries {
-        outln!("  {}  {}  \"{}\"", d.key, d.at, one_line(&d.quote, 400));
+        outln!(
+            "  {}  {}  \"{}\"",
+            d.key,
+            d.at,
+            crate::design::escape(&one_line(&d.quote, 400))
+        );
     }
     if !f.entries.is_empty() {
         outln!("  (`sr decisions show|drop|add` correct the log)");

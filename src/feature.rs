@@ -854,7 +854,13 @@ pub(crate) fn print_open_work(ctx: &Ctx, tasks: &[i64], director: bool) -> Resul
             outln!("         interrupt {}", interrupt::names(&open));
         }
         for q in view::questions(&ctx.conn, Some(id), None, true, None)? {
-            outln!("  {} {} ({}) {}", q.id, q.task, q.kind, q.text);
+            outln!(
+                "  {} {} ({}) {}",
+                q.id,
+                q.task,
+                q.kind,
+                crate::design::escape_block(&q.text, "      ")
+            );
         }
     }
     if director {

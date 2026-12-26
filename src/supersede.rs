@@ -161,11 +161,25 @@ fn json(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_default()
 }
 
+/// The old entry's words as a review was given them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Old<'a> {
+    Found(&'a str),
+    Missing,
+}
+
 /// A superseded row as it prints, every worker word escaped.
-pub(crate) fn row_lines(row: &DecisionRow) -> Vec<String> {
+pub(crate) fn row_lines(row: &DecisionRow, old: Old<'_>) -> Vec<String> {
     let mut out = Vec::new();
     let by = row.superseded_by.as_deref().unwrap_or("?");
     out.push(format!("superseded by {}", escape(by)));
+    match old {
+        Old::Found(q) => out.push(format!("user: {}", escape(&json(q)))),
+        Old::Missing => out.push(format!(
+            "user: (entry {} not found in the review's decision snapshot)",
+            escape(&row.id)
+        )),
+    }
     if let Some(q) = &row.quote {
         out.push(format!("replacing: {}", escape(&json(q))));
     }
@@ -264,21 +278,64 @@ impl UnconfirmedView {
 
 /// The superseded rows of the latest review verdict of plan `plan_id`, for `sr plan show`.
 pub fn plan_review_rows(conn: &Connection, task_id: i64, plan_id: i64) -> Result<Vec<DecisionRow>> {
-    let body: Option<String> = conn
+    Ok(plan_review_rows_with_old(conn, task_id, plan_id)?
+        .into_iter()
+        .map(|(row, _)| row)
+        .collect())
+}
+
+/// Those rows, each with the old entry's quote from the reviewing attempt's own snapshot.
+pub fn plan_review_rows_with_old(
+    conn: &Connection,
+    task_id: i64,
+    plan_id: i64,
+) -> Result<Vec<(DecisionRow, Option<String>)>> {
+    let found: Option<(i64, String)> = conn
         .query_row(
-            "SELECT body FROM plan_verdict WHERE task_id = ?1 AND plan_id = ?2
+            "SELECT attempt_id, body FROM plan_verdict WHERE task_id = ?1 AND plan_id = ?2
              ORDER BY id DESC LIMIT 1",
             params![task_id, plan_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some(body) = body else {
+    let Some((attempt_id, body)) = found else {
         return Ok(Vec::new());
     };
-    Ok(ReviewReport::from_stored(&body)?
+    let rows: Vec<DecisionRow> = ReviewReport::from_stored(&body)?
         .decisions
         .into_iter()
         .filter(|d| d.status == DecisionStatus::Superseded)
+        .collect();
+    let snap = snapshot_for_attempt(conn, attempt_id)?;
+    Ok(rows
+        .into_iter()
+        .map(|d| {
+            let old = snap
+                .as_ref()
+                .and_then(|s| s.entries.iter().find(|e| e.key == d.id))
+                .map(|e| e.quote.clone());
+            (d, old)
+        })
+        .collect())
+}
+
+/// For each superseded key of a code review's report, the old entry's quote from the snapshot
+/// of the attempt `attempt_id`; a key the snapshot lacks has no entry.
+pub fn old_quotes(
+    conn: &Connection,
+    attempt_id: i64,
+    rows: &[DecisionRow],
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let Some(snap) = snapshot_for_attempt(conn, attempt_id)? else {
+        return Ok(Default::default());
+    };
+    Ok(rows
+        .iter()
+        .filter(|d| d.status == DecisionStatus::Superseded)
+        .filter_map(|d| {
+            let e = snap.entries.iter().find(|e| e.key == d.id)?;
+            Some((d.id.clone(), e.quote.clone()))
+        })
         .collect())
 }
 
@@ -362,4 +419,41 @@ pub(crate) fn kept_text_since(
         "The Director kept these decisions the last review rated superseded; the fix must honor \
          each:\n{out}\n"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::DecisionStatus;
+
+    fn row() -> DecisionRow {
+        DecisionRow {
+            id: "u-000000000001".to_owned(),
+            status: DecisionStatus::Superseded,
+            evidence: "e".to_owned(),
+            location: "plan".to_owned(),
+            superseded_by: Some("a-000000000002".to_owned()),
+            quote: Some("load once \u{1b}[2Jat startup".to_owned()),
+            replaced: Some("never poll".to_owned()),
+            rest: None,
+        }
+    }
+
+    #[test]
+    fn a_missing_old_entry_is_said_so() {
+        let lines = row_lines(&row(), Old::Missing);
+        assert_eq!(
+            lines[1],
+            "user: (entry u-000000000001 not found in the review's decision snapshot)"
+        );
+        assert!(lines[2].starts_with("replacing: "), "{lines:?}");
+    }
+
+    #[test]
+    fn both_quotes_print_escaped_and_labelled() {
+        let lines = row_lines(&row(), Old::Found("never \u{202e}poll"));
+        assert_eq!(lines[1], "user: \"never \\u{202e}poll\"");
+        assert!(lines[2].contains("\\u001b"), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.contains('\u{1b}')), "{lines:?}");
+    }
 }

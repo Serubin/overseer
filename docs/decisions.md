@@ -2864,6 +2864,7 @@ except to add a `Superseded by` line.
   advice, having no decision), advice on the gate-and-check and kept-decision follow-ups, plan
   follow-ups as risks to test, and the validation rules and submit check. Other tasks of
   design T-364 do these.
+- **Superseded by:** D-58 in part: the kept-decision fix round also carries the round decider's advice, in its findings block, after a `retry` on that failure.
 
 ## D-54: Plan follow_ups reach the builder and the first reviewer as risks to test
 
@@ -2902,6 +2903,7 @@ except to add a `Superseded by` line.
   stored row.
 - **Out of scope:** Risks for validators and design checkers, and the other tasks of design
   T-364.
+- **Superseded by:** D-58 in part: the risk text, which D-54 says is never printed to a terminal, can reach one through a worker's relayed answer; question, answer and event text is escaped where it prints.
 
 ## D-55: A review may rate a decision superseded, and the Director confirms it
 
@@ -2962,6 +2964,7 @@ except to add a `Superseded by` line.
   and the status page; the keep reason is the Director's own words.
 - **Out of scope:** Keeping a decision before the hold (a later task of T-364), and the other
   tasks of design T-364.
+- **Superseded by:** D-58 in part: `sr task show` and `sr plan show` print the old entry's own words beside the replacing quote, and escape the findings and decision quotes they print.
 
 ## D-56: Plan reviews continue past the cap while they converge
 
@@ -3072,3 +3075,37 @@ except to add a `Superseded by` line.
   validator judged it, a step the validator would refuse.
 - **Out of scope:** Stack gates, the whole-design check, `check` tasks and tasks without
   `result_check`.
+
+## D-58: Close the gaps the whole-design check of T-364 found
+
+- **Date:** 2026-12-25
+- **Decision:** Builds task T-395, on the top of design T-364's stack (items 10, 17, 34 and 35).
+  No migration, stage or count change. Supersedes D-53, D-54 and D-55 in part (see their
+  `Superseded by` lines).
+  - **Advice on a kept decision.** The `FollowUp::KeptDecision` fix round passes its findings
+    through `with_advice`, as the other build follow-ups do. After an agent's `retry` on exactly
+    the kept failure, the decider's reason follows the kept rows, verbatim, inside the same
+    `SR-FINDINGS-<nonce>` block. After a user's decision there is none.
+  - **Both quotes.** `sr task show` and `sr plan show` (with and without `--summary`) print a
+    superseded row's old entry as `user:` beside `replacing:`, read from the reviewing
+    attempt's own decision snapshot. An entry the snapshot lacks prints "not found in the
+    review's decision snapshot".
+  - **Escaped at the print.** `design::escape_block` escapes control, bidi and zero-width
+    characters, keeps line breaks and indents each continuation line. It is applied to a
+    question's text, options and answer and to every event body in `sr task show`, to
+    `sr questions`, to the "already answered" refusal of `sr answer`, to the questions that
+    `sr role claim` and a feature claim list, to the in-force decision quotes, and to the
+    finding lines (location and summary) and decision rows that `sr task show`, `sr plan show`
+    and the plan review history print. That last group is the Director's addition to the plan.
+    Stored rows, `--json` and every text relayed to a worker stay byte for byte.
+- **Why:** The whole-design check of T-364 judged items 10 and 17 unmet and found that the rule
+  "escaped when printed" did not hold for question answers, event bodies and findings, which is
+  how the decider's reason and plan follow_ups reach the Director's terminal.
+- **Decision log:** D-52 to D-57 each record one landed task of the design, and the
+  `Superseded by` lines the design lists exist on D-16, D-24, D-33, D-36, D-37, D-38 and D-39.
+- **Threat model:** A worker writes escape or bidi sequences to hide or fake what the Director
+  reads. They are shown as `\u{...}`, and a multi-line answer cannot pass for a line of its own.
+  A fake closing marker in the decider's reason stays inside its nonced block.
+- **Not changed:** `design::escape` still passes U+061C, U+2028, U+2029 and U+2060 to U+2064,
+  plan bodies print as written, and interrupt answers are the user's own text. A later task
+  can widen the escape.
