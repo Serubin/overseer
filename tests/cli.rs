@@ -32073,6 +32073,179 @@ fn design_stack_merge_commit_only_is_not_recorded() {
     assert_ne!(status_of(&env, "T-6"), "done");
 }
 
+/// GitHub merges the whole stack in one step: one squash commit per layer, in order, each
+/// with the layer's tree on the trunk, and every PR reads merged. Each PR keeps the base it was
+/// opened with, so the lowest reads `main` and every other one the layer branch below it.
+fn github_merges_stack_in_one_step(env: &Env, layers: &[(String, String)]) {
+    for (i, (_, sha)) in layers.iter().enumerate() {
+        let tree = git(&env.repo, &["rev-parse", &format!("{sha}^{{tree}}")]);
+        let squash = git(
+            &env.repo,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                "main",
+                "-m",
+                &format!("squash (#{})", 101 + i),
+            ],
+        );
+        git(&env.repo, &["reset", "-q", "--hard", &squash]);
+    }
+    git(&env.repo, &["push", "-q", "origin", "main"]);
+    for i in 0..layers.len() {
+        ghs_write(env, &format!("pr_{}.state", 101 + i), "MERGED");
+    }
+}
+
+/// A trunk commit that adds a new file, so it conflicts with no layer.
+fn trunk_adds_unrelated_file(env: &Env) {
+    fs::write(env.repo.join("unrelated.txt"), "unrelated\n").unwrap();
+    git(&env.repo, &["add", "unrelated.txt"]);
+    git(&env.repo, &["commit", "-q", "-m", "an unrelated file"]);
+    git(&env.repo, &["push", "-q", "origin", "main"]);
+}
+
+fn all_design_tasks_done(env: &Env) {
+    for t in ["T-3", "T-2", "T-4", "T-5", "T-6"] {
+        assert_eq!(status_of(env, t), "done", "{t}");
+    }
+}
+
+/// `sr stack show` output, stdout and stderr together.
+fn stack_show_text(env: &Env) -> String {
+    let out = gh_sr(env, &["stack", "show", DS]);
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+#[test]
+fn one_step_merged_design_stack_closes_with_its_tasks() {
+    let env = setup(true);
+    let _p = pushed_rewriting_design(&env);
+    let layers = layer_branches(&env);
+    assert_eq!(layers.len(), 4, "{layers:?}");
+    github_merges_stack_in_one_step(&env, &layers);
+    assert_eq!(ghs(&env, "pr_101.base"), "main");
+    for n in 1..=3 {
+        assert_eq!(ghs(&env, &format!("pr_{}.base", 101 + n)), layers[n - 1].0);
+    }
+    env.sr(&["watch", "--once"]);
+    all_design_tasks_done(&env);
+    assert_eq!(merged_rows(&env).len(), 4, "{:?}", merged_rows(&env));
+}
+
+#[test]
+fn one_step_merged_design_stack_closes_from_stack_show() {
+    let env = setup(true);
+    let _p = pushed_rewriting_design(&env);
+    let layers = layer_branches(&env);
+    github_merges_stack_in_one_step(&env, &layers);
+    // Only the lowest PR reads merged when sr first looks.
+    for n in 102..=104 {
+        ghs_write(&env, &format!("pr_{n}.state"), "OPEN");
+    }
+    ok(&gh_sr(&env, &["stack", "show", DS]));
+    assert_eq!(merged_rows(&env), [(2, 101)]);
+    assert_ne!(status_of(&env, "T-3"), "done");
+    // The rest merge in one step, and a later trunk commit conflicts with no layer.
+    for n in 102..=104 {
+        ghs_write(&env, &format!("pr_{n}.state"), "MERGED");
+    }
+    trunk_adds_unrelated_file(&env);
+    ok(&gh_sr(&env, &["stack", "show", DS]));
+    all_design_tasks_done(&env);
+    assert_eq!(merged_rows(&env).len(), 4, "{:?}", merged_rows(&env));
+}
+
+#[test]
+fn one_step_merged_design_stack_stays_open_after_a_conflicting_trunk_commit() {
+    let env = setup(true);
+    let _p = pushed_rewriting_design(&env);
+    let layers = layer_branches(&env);
+    github_merges_stack_in_one_step(&env, &layers);
+    for n in 102..=104 {
+        ghs_write(&env, &format!("pr_{n}.state"), "OPEN");
+    }
+    ok(&gh_sr(&env, &["stack", "show", DS]));
+    assert_eq!(merged_rows(&env), [(2, 101)]);
+    for n in 102..=104 {
+        ghs_write(&env, &format!("pr_{n}.state"), "MERGED");
+    }
+    trunk_edits_shared_line(&env);
+    let text = stack_show_text(&env);
+    assert!(text.contains("is not on origin/main"), "{text}");
+    assert_eq!(merged_rows(&env), [(2, 101)], "{text}");
+    assert_ne!(status_of(&env, "T-3"), "done");
+}
+
+#[test]
+fn one_step_merged_design_stack_closes_without_the_lowest_recorded() {
+    let env = setup(true);
+    let _p = pushed_rewriting_design(&env);
+    let layers = layer_branches(&env);
+    github_merges_stack_in_one_step(&env, &layers);
+    trunk_adds_unrelated_file(&env);
+    assert!(merged_rows(&env).is_empty());
+    ok(&gh_sr(&env, &["stack", "show", DS]));
+    all_design_tasks_done(&env);
+    assert_eq!(merged_rows(&env).len(), 4, "{:?}", merged_rows(&env));
+}
+
+#[test]
+fn design_stack_pr_merged_only_into_its_layer_below_stays_open() {
+    let env = setup(true);
+    let _p = pushed_rewriting_design(&env);
+    let layers = layer_branches(&env);
+    github_squash_merges(&env, 101, &layers[0].1);
+    // PR 102 merged into layer 1's branch, and that is the only place its work went.
+    ghs_write(&env, "pr_102.state", "MERGED");
+    assert_eq!(ghs(&env, "pr_102.base"), layers[0].0);
+    git(
+        &env.repo,
+        &[
+            "push",
+            "-q",
+            "--force",
+            "origin",
+            &format!("{}:refs/heads/{}", layers[1].1, layers[0].0),
+        ],
+    );
+    let text = stack_show_text(&env);
+    assert!(text.contains("the layer below it"), "{text}");
+    assert!(text.contains("is not on origin/main"), "{text}");
+    assert_eq!(merged_rows(&env), [(2, 101)], "{text}");
+    assert_ne!(status_of(&env, "T-3"), "done");
+    env.sr(&["watch", "--once"]);
+    assert_eq!(merged_rows(&env), [(2, 101)]);
+    assert_ne!(status_of(&env, "T-3"), "done");
+}
+
+#[test]
+fn design_stack_pr_merged_into_an_unrelated_branch_stays_open() {
+    for base in ["release", "layer1"] {
+        let env = setup(true);
+        let _p = pushed_rewriting_design(&env);
+        let layers = layer_branches(&env);
+        github_merges_stack_in_one_step(&env, &layers);
+        let base = if base == "layer1" { &layers[0].0 } else { base };
+        ghs_write(&env, "pr_103.base", base);
+        let text = stack_show_text(&env);
+        assert!(text.contains("not the trunk"), "{base}: {text}");
+        assert!(
+            merged_rows(&env).iter().all(|(t, _)| *t != 5),
+            "{base}: no row for T-5: {:?}",
+            merged_rows(&env)
+        );
+        assert_ne!(status_of(&env, "T-3"), "done", "{base}");
+        env.sr(&["watch", "--once"]);
+        assert_ne!(status_of(&env, "T-3"), "done", "{base}");
+    }
+}
+
 /// [`design_at_ready`] in a repo that refuses draft PRs, pushed as branches only, with the
 /// whole-design check met.
 fn branches_only_design(env: &Env) -> Pipe<'_> {
