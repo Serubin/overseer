@@ -634,6 +634,16 @@ pub(crate) fn recorded(conn: &Connection, task_id: i64) -> Result<Vec<Decided>> 
                 plain("round", d.at, d.actor, what)
             }),
     );
+    let converging = conn
+        .prepare(
+            "SELECT created_at, coalesce(body, '') FROM task_event
+             WHERE task_id = ?1 AND kind = 'plan_review_converging' ORDER BY id",
+        )?
+        .query_map(params![task_id], |r| {
+            Ok(plain("round", r.get(0)?, "sr".to_owned(), r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    out.extend(converging);
     out.extend(of_task(conn, task_id)?.into_iter().map(|i| Decided {
         kind: "interrupt",
         at: i.raised_at,
