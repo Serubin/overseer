@@ -36566,3 +36566,228 @@ fn feature_director_refused_on_watch_cancel_and_rearm() {
     ok(&lead(&env, &["watch", "cancel", "W-1"]));
     assert_eq!(wstate(&env, "W-1"), "canceled");
 }
+
+// ---- plan follow_ups as risks to test (D-54) ------------------------------------------------
+
+/// Fails with a blocker, and carries a follow_up and a minor that must not reach the builder.
+const RISK_FAIL: &str = r#"{"result":"fail","findings":[{"severity":"blocker","area":"plan","location":"Design","summary":"PLAN-BLOCKER wrong assumption"},{"severity":"follow_up","area":"code","location":"src/a.rs:9","summary":"RISK-ONE unbounded input","detail":"the parser has no length limit"},{"severity":"minor","area":"plan","location":"-","summary":"RISK-MINOR wording"}]}"#;
+const RISK_PASS: &str = r#"{"result":"pass","findings":[{"severity":"follow_up","area":"code","location":"src/b.rs:3","summary":"RISK-TWO slow path"}]}"#;
+
+/// A planner author's plan fails once, passes on r2, and the user approves r2: a separate
+/// builder starts. Returns its spec.
+fn risky_plan_to_builder(env: &Env, p: &mut Pipe) -> String {
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_p");
+    submit_plan(env, p, PLAN_MD);
+    p.ask("ctx_fake1", "Plan r1 ready");
+    review_round(env, p, "ctx_fake2", RISK_FAIL);
+    env.sr(&["task", "advance", "T-1"]);
+    let sha2 = submit_plan(env, p, PLAN_MD_R2);
+    p.ask("ctx_fake1", "Plan r2 ready");
+    review_round(env, p, "ctx_fake3", RISK_PASS);
+    let out = env.sr(&["plan", "approve", "T-1", "--rev", "2", "--sha", &sha2[..12]]);
+    assert!(out.contains("build of plan r2 started"), "{out}");
+    spec_of(env, starts(env).len())
+}
+
+#[test]
+fn plan_risks_reach_a_separate_builder() {
+    let env = review_env(REVIEW_SPLIT);
+    let mut p = Pipe::new(&env, "T-1");
+    let spec = risky_plan_to_builder(&env, &mut p);
+    assert!(spec.contains("Overseer builder for task T-1"), "{spec}");
+    let block = block_in(&spec, "SR-RISKS");
+    assert!(spec.contains("## Known risks to test"), "{spec}");
+    assert!(spec.contains("never widen scope for one"), "{spec}");
+    assert!(spec.find("## Fixed constraints").unwrap() < spec.find("<<<SR-RISKS-").unwrap());
+    assert!(
+        block.contains("Plan review round 1, plan r1")
+            && block.contains("RISK-ONE unbounded input"),
+        "{block}"
+    );
+    assert!(block.contains("the parser has no length limit"), "{block}");
+    assert!(
+        block.contains("Plan review round 2, plan r2") && block.contains("RISK-TWO slow path"),
+        "{block}"
+    );
+    assert!(
+        !spec.contains("RISK-MINOR") && !spec.contains("PLAN-BLOCKER"),
+        "{spec}"
+    );
+}
+
+#[test]
+fn plan_risks_reach_a_builder_author_on_user_approval() {
+    let env = review_env(REVIEW_COMBINED);
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_b");
+    submit_plan(&env, &p, PLAN_MD);
+    p.ask("ctx_fake1", "Plan r1 ready");
+    review_round(&env, &mut p, "ctx_fake2", RISK_FAIL);
+    env.sr(&["task", "advance", "T-1"]);
+    let sha2 = submit_plan(&env, &p, PLAN_MD_R2);
+    p.ask("ctx_fake1", "Plan r2 ready");
+    review_round(&env, &mut p, "ctx_fake3", RISK_PASS);
+    env.sr(&["plan", "approve", "T-1", "--rev", "2", "--sha", &sha2[..12]]);
+    assert_eq!(starts(&env).len(), 3, "no second builder");
+    let sent = replies(&env).pop().unwrap();
+    let block = block_in(&sent, "SR-RISKS");
+    assert!(
+        sent.find("then build it").unwrap() < sent.find("<<<SR-RISKS-").unwrap(),
+        "{sent}"
+    );
+    assert!(sent.contains("## Known risks to test"), "{sent}");
+    assert!(
+        block.contains("RISK-ONE unbounded input") && block.contains("RISK-TWO slow path"),
+        "{block}"
+    );
+    assert!(!sent.contains("RISK-MINOR"), "{sent}");
+}
+
+#[test]
+fn plan_risks_reach_a_builder_author_on_automatic_approval() {
+    let env = auto_env(REVIEW_COMBINED);
+    let mut p = Pipe::new(&env, "T-1");
+    auto_submitted(&env, &mut p);
+    let mut report = auto_report(&[]);
+    report["findings"] = json!([
+        {"severity": "follow_up", "area": "code", "location": "src/a.rs:9",
+         "summary": "RISK-AUTO unbounded input"},
+        {"severity": "minor", "area": "plan", "location": "-", "summary": "RISK-MINOR wording"}
+    ]);
+    review_round(&env, &mut p, "ctx_fake2", &report.to_string());
+    assert_eq!(p.stage(), "awaiting_build");
+    env.sr(&["task", "advance", "T-1"]);
+    let sent = replies(&env).pop().unwrap();
+    assert!(sent.contains("approved automatically"), "{sent}");
+    let block = block_in(&sent, "SR-RISKS");
+    assert!(
+        sent.find("then build it").unwrap() < sent.find("<<<SR-RISKS-").unwrap(),
+        "{sent}"
+    );
+    assert!(block.contains("RISK-AUTO unbounded input"), "{block}");
+    assert!(!sent.contains("RISK-MINOR"), "{sent}");
+}
+
+#[test]
+fn plan_risks_reach_the_first_reviewer_only() {
+    let env = review_env(REVIEW_SPLIT);
+    let mut p = Pipe::new(&env, "T-1");
+    risky_plan_to_builder(&env, &mut p);
+    let builder = last_dispatch(&env);
+    p.live(&builder, "term_b");
+    p.commit("one.rs");
+    p.done(&builder, "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    let reviewer = last_dispatch(&env);
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(spec.contains("Overseer reviewer for task T-1"), "{spec}");
+    let block = block_in(&spec, "SR-RISKS");
+    assert!(
+        block.contains("RISK-ONE unbounded input") && block.contains("RISK-TWO slow path"),
+        "{block}"
+    );
+    assert!(spec.contains("is at most a\n   `follow_up`"), "{spec}");
+    assert!(!spec.contains("RISK-MINOR"), "{spec}");
+
+    p.live(&reviewer, "term_r1");
+    ok(&p.submit("review", &reviewer, BLOCKING));
+    p.done(&reviewer, "succeeded", false);
+    env.sr(&["task", "advance", "T-1"]);
+    let fix = last_dispatch(&env);
+    let fix_spec = spec_of(&env, starts(&env).len());
+    assert!(!fix_spec.contains("SR-RISKS"), "{fix_spec}");
+    p.live(&fix, "term_b2");
+    p.commit("two.rs");
+    p.done(&fix, "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    let re = spec_of(&env, starts(&env).len());
+    assert!(
+        re.contains("re-review") || re.contains("Overseer reviewer"),
+        "{re}"
+    );
+    assert!(!re.contains("SR-RISKS") && !re.contains("RISK-ONE"), "{re}");
+}
+
+#[test]
+fn plan_risks_of_an_earlier_cycle_and_empty_ones_are_not_sent() {
+    let env = review_env(REVIEW_SPLIT);
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_p");
+    let sha1 = submit_plan(&env, &p, PLAN_MD);
+    p.ask("ctx_fake1", "Plan r1 ready");
+    review_round(&env, &mut p, "ctx_fake2", RISK_PASS);
+    // The user's change request ends r1's cycle, follow_up and all.
+    env.sr(&[
+        "plan",
+        "request-changes",
+        "T-1",
+        "--rev",
+        "1",
+        "--sha",
+        &sha1[..12],
+        "Cover the edge case",
+    ]);
+    let sha2 = submit_plan(&env, &p, PLAN_MD_R2);
+    p.ask("ctx_fake1", "Plan r2 ready");
+    review_round(&env, &mut p, "ctx_fake3", CLEAN);
+    env.sr(&["plan", "approve", "T-1", "--rev", "2", "--sha", &sha2[..12]]);
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(spec.contains("Overseer builder for task T-1"), "{spec}");
+    assert!(
+        !spec.contains("SR-RISKS") && !spec.contains("RISK-TWO") && !spec.contains("Known risks"),
+        "{spec}"
+    );
+}
+
+#[test]
+fn plan_risks_never_print_on_a_failed_relay_and_go_out_on_advance() {
+    let env = review_env(REVIEW_COMBINED);
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_b");
+    submit_plan(&env, &p, PLAN_MD);
+    p.ask("ctx_fake1", "Plan r1 ready");
+    review_round(&env, &mut p, "ctx_fake2", RISK_FAIL);
+    env.sr(&["task", "advance", "T-1"]);
+    let sha2 = submit_plan(&env, &p, PLAN_MD_R2);
+    p.ask("ctx_fake1", "Plan r2 ready");
+    review_round(&env, &mut p, "ctx_fake3", RISK_PASS);
+    let before = replies(&env).len();
+    fs::write(env.root.join("reply_err"), "").unwrap();
+    let out = env.sr_in(
+        &env.repo,
+        &["plan", "approve", "T-1", "--rev", "2", "--sha", &sha2[..12]],
+        &[],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("relaying it to the builder failed"), "{err}");
+    assert!(
+        err.contains("Rerun `sr task advance T-1` to relay it"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("RISK-") && !err.contains("sr answer") && !err.contains("SR-RISKS"),
+        "{err}"
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("RISK-"));
+    assert_eq!(
+        replies(&env).len(),
+        before + 1,
+        "the failed attempt is logged once"
+    );
+
+    fs::remove_file(env.root.join("reply_err")).unwrap();
+    env.sr(&["task", "advance", "T-1"]);
+    let sent = replies(&env).pop().unwrap();
+    let block = block_in(&sent, "SR-RISKS");
+    assert!(sent.contains("then build it"), "{sent}");
+    assert!(
+        block.contains("RISK-ONE unbounded input") && block.contains("RISK-TWO slow path"),
+        "{block}"
+    );
+    assert!(!sent.contains("RISK-MINOR"), "{sent}");
+}
