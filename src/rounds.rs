@@ -39,6 +39,8 @@ pub(crate) struct Item {
 pub(crate) struct Round {
     /// 1-based among the scope's counted failures.
     n: usize,
+    /// The verdict event of the failure.
+    event: i64,
     what: &'static str,
     rev: i64,
     gate: bool,
@@ -126,6 +128,7 @@ pub(crate) fn failures(
                 )?;
                 Round {
                     n,
+                    event,
                     what: "plan review",
                     rev,
                     gate: false,
@@ -142,6 +145,7 @@ pub(crate) fn failures(
                 )?;
                 Round {
                     n,
+                    event,
                     what: "design check",
                     rev,
                     gate: false,
@@ -178,6 +182,7 @@ pub(crate) fn failures(
                 };
                 Round {
                     n,
+                    event,
                     what: if gate { "validation" } else { "code review" },
                     rev,
                     gate,
@@ -192,12 +197,16 @@ pub(crate) fn failures(
 
 /// The failures as a worker reads them; with `ids`, the last two rounds name each item.
 fn rounds_text(rounds: &[Round], ids: bool) -> String {
+    render_rounds(rounds, ids, |r| {
+        format!("Failed round {}: {} of plan r{}", r.n, r.what, r.rev)
+    })
+}
+
+fn render_rounds(rounds: &[Round], ids: bool, header: impl Fn(&Round) -> String) -> String {
     let mut out = String::new();
     for (i, r) in rounds.iter().enumerate() {
-        out.push_str(&format!(
-            "Failed round {}: {} of plan r{}\n",
-            r.n, r.what, r.rev
-        ));
+        out.push_str(&header(r));
+        out.push('\n');
         let named = ids && i + 2 >= rounds.len();
         for (j, item) in r.items.iter().enumerate() {
             let id = if named {
@@ -210,6 +219,54 @@ fn rounds_text(rounds: &[Round], ids: bool) -> String {
         out.push('\n');
     }
     out.trim_end().to_owned()
+}
+
+/// The blocking findings of the plan reviews with verdict events in `events`, oldest first, each
+/// under `Earlier round <n>, plan r<rev>`; empty when none match.
+pub(crate) fn earlier_rounds_text(
+    conn: &Connection,
+    facts: &PipelineFacts,
+    events: &[i64],
+) -> Result<String> {
+    let rounds: Vec<Round> = failures(conn, facts, Scope::PlanReview)?
+        .into_iter()
+        .filter(|r| events.contains(&r.event))
+        .collect();
+    Ok(render_rounds(&rounds, false, |r| {
+        format!("Earlier round {}, plan r{}", r.n, r.rev)
+    }))
+}
+
+/// The round decider's reason, as the next worker reads it, when an agent's `retry` answers
+/// exactly the failure with verdict event `failure`.
+pub(crate) fn retry_advice(
+    conn: &Connection,
+    facts: &PipelineFacts,
+    scope: Scope,
+    failure: i64,
+) -> Result<Option<String>> {
+    let Some(d) = facts
+        .answer(scope, failure)
+        .filter(|d| !d.by_user && d.choice == RoundChoice::Retry)
+    else {
+        return Ok(None);
+    };
+    let Some(n) = facts.failures(scope).iter().position(|e| *e == failure) else {
+        return Ok(None);
+    };
+    let reason: String = conn.query_row(
+        "SELECT reason FROM round_decision WHERE event_id = ?1",
+        params![d.event_id],
+        |r| r.get(0),
+    )?;
+    let what = match scope {
+        Scope::PlanReview => "plan review",
+        Scope::Build => "code review or validation",
+    };
+    Ok(Some(format!(
+        "Round decider's advice (retry at failed {what} {} of {HARD_ROUND_CAP}):\n{reason}",
+        n + 1
+    )))
 }
 
 // ---- progress -----------------------------------------------------------------------------
@@ -1063,6 +1120,7 @@ mod tests {
             .to_vec();
         Round {
             n,
+            event: n as i64,
             what: "x",
             rev: 1,
             gate,
