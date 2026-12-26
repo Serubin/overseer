@@ -40,6 +40,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0029_projects.sql"),
     include_str!("migrations/0030_handoffs_needs.sql"),
     include_str!("migrations/0031_feature_chat.sql"),
+    include_str!("migrations/0032_plan_converging.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -1751,6 +1752,7 @@ mod tests {
                                               failure_event_id, event_id);
              ALTER TABLE task ADD COLUMN round_rules TEXT NOT NULL DEFAULT 'legacy';
              ALTER TABLE task ADD COLUMN result_check INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE task ADD COLUMN plan_converging INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE stack ADD COLUMN kind TEXT NOT NULL DEFAULT 'before';
              ALTER TABLE stack ADD COLUMN design_task_id INTEGER;
              CREATE TEMP TABLE design_check(id, task_id, attempt_id, result, event_id);",
@@ -1762,6 +1764,7 @@ mod tests {
              DROP TABLE temp.round_decision; DROP TABLE temp.design_check;
              ALTER TABLE task DROP COLUMN round_rules;
              ALTER TABLE task DROP COLUMN result_check;
+             ALTER TABLE task DROP COLUMN plan_converging;
              ALTER TABLE stack DROP COLUMN kind;
              ALTER TABLE stack DROP COLUMN design_task_id;",
         )
@@ -2515,5 +2518,95 @@ mod tests {
             "append-only",
         );
         refuses(&conn, "DELETE FROM stack_ready_pr", "append-only");
+    }
+
+    #[test]
+    fn migration_0032_adds_plan_converging_and_keeps_stages() {
+        let conn = open_memory_at(31).unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');
+             INSERT INTO task(workspace_id, title, kind, plan_approval, round_rules, worktree)
+               VALUES (1, 'stopped', 'build', 'user', 'agent', '/r/w1');
+             INSERT INTO attempt(task_id, orca_dispatch_id, role, config_role, outcome)
+               VALUES (1, 'ctx_author', 'builder', 'planner', 'succeeded');",
+        )
+        .unwrap();
+        // Four failed plan reviews, each on its own revision of one cycle.
+        for n in 1..=4 {
+            let ev = |kind: &str| {
+                crate::store::add_event(&conn, 1, None, kind, "t", None, None).unwrap()
+            };
+            let plan_ev = ev("plan_submitted");
+            conn.execute(
+                "INSERT INTO plan(task_id, revision, body, sha256, steps, event_id, review_required)
+                 VALUES (1, ?1, 'b', 's', '[]', ?2, 1)",
+                rusqlite::params![n, plan_ev],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO attempt(task_id, orca_dispatch_id, role, config_role, plan_id, outcome)
+                 VALUES (1, ?1, 'plan_reviewer', 'plan-reviewer', ?2, 'succeeded')",
+                rusqlite::params![format!("ctx_pr{n}"), n],
+            )
+            .unwrap();
+            let attempt = conn.last_insert_rowid();
+            let verdict_ev = ev("plan_review_verdict");
+            conn.execute(
+                "INSERT INTO plan_verdict(task_id, attempt_id, plan_id, result, body, event_id)
+                 VALUES (1, ?1, ?2, 'fail', '{}', ?3)",
+                rusqlite::params![attempt, n, verdict_ev],
+            )
+            .unwrap();
+        }
+        let stage = |conn: &Connection| stage_of(conn, 1);
+        // Today's code reads the older schema with the new column as a stand-in.
+        conn.execute_batch(
+            "ALTER TABLE task ADD COLUMN plan_converging INTEGER NOT NULL DEFAULT 0",
+        )
+        .unwrap();
+        let before = stage(&conn);
+        conn.execute_batch("ALTER TABLE task DROP COLUMN plan_converging")
+            .unwrap();
+        assert!(before.contains("StuckPlanReviewLimit"), "{before}");
+
+        apply(&conn, 32, MIGRATIONS[31]).unwrap();
+
+        assert_eq!(stage(&conn), before, "a stopped task stays stopped");
+        let flag: i64 = conn
+            .query_row("SELECT plan_converging FROM task WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(flag, 0, "an existing task keeps the cap");
+        refuses(
+            &conn,
+            "UPDATE task SET plan_converging = 1 WHERE id = 1",
+            "fixed at creation",
+        );
+        refuses(
+            &conn,
+            "INSERT INTO task(workspace_id, title, kind, plan_converging)
+             VALUES (1, 'd', 'doc', 1)",
+            "can converge",
+        );
+        refuses(
+            &conn,
+            "INSERT INTO task(workspace_id, title, kind, plan_converging)
+             VALUES (1, 'b', 'build', 1)",
+            "can converge",
+        );
+        refuses(
+            &conn,
+            "INSERT INTO task(workspace_id, title, kind, round_rules, plan_converging)
+             VALUES (1, 'b', 'build', 'agent', 2)",
+            "CHECK",
+        );
+        conn.execute(
+            "INSERT INTO task(workspace_id, title, kind, round_rules, plan_converging)
+             VALUES (1, 'b', 'build', 'agent', 1)",
+            [],
+        )
+        .unwrap();
     }
 }

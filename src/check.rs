@@ -3361,4 +3361,36 @@ mod tests {
         assert!(!quote_matches("let total = 1;", "total"));
         assert!(!quote_matches("x", ""));
     }
+
+    #[test]
+    fn records_list_plan_review_converging() {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');
+             INSERT INTO task(workspace_id, title, kind, plan_approval, round_rules, plan_converging)
+               VALUES (1, 't', 'build', 'auto', 'agent', 1);",
+        )
+        .unwrap();
+        let text = "failed plan review 5: 1 failing finding, down from 3; stops at 8";
+        store::add_event(
+            &conn,
+            1,
+            None,
+            "plan_review_converging",
+            "sr",
+            Some(text),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            records(&conn, &[1]).unwrap(),
+            [format!("T-1 round by sr: {text}")]
+        );
+        assert!(
+            recorded_text(&conn, &[1])
+                .unwrap()
+                .contains(&format!("round by sr: {text}"))
+        );
+    }
 }

@@ -601,7 +601,12 @@ the task `needs_attention` (`stuck_no_verdict`); after the user decides, `sr tas
   runs, a newer plan you approve waits at `deciding_round`.
 - **The hard cap** of 4 failed plan reviews, and separately 4 failed code reviews or validation
   runs, over the task's whole life. Nothing resets it; at 4, and at every failure after, only
-  you can allow one more round. Failures adjudicated as not real do not count. Doc and stack
+  you can allow one more round. The exception is the plan of a build or debug task created after
+  D-56: from the 4th failed review to the 7th it goes back to the planner on its own while the
+  blocker and should_fix count falls from one review to the next within a review cycle (the first
+  failure after an approval, a request for changes or a replan never does). Once one has stopped
+  for you, each later one needs you, and the 8th stops regardless. `sr` records each continuation
+  as a `plan_review_converging` event. Failures adjudicated as not real do not count. Doc and stack
   tasks stop for you at either limit.
   A gate still to be ruled on at the cap is ruled on even while a newer plan is undecided. No
   ruling can come once that plan is approved, HEAD has left the gate's commit, or three
@@ -609,7 +614,9 @@ the task `needs_attention` (`stuck_no_verdict`); after the user decides, `sr tas
 
 At a limit you choose with `sr task advance T-1 --allow-another-round` (one round) or, on a build
 or debug task, `--replan`; both are refused from a worker. `sr task show` prints `rounds  plan
-reviews 1 of 4, code reviews and validation 3 of 4` and every decision with who made it and why.
+reviews 1 of 4, code reviews and validation 3 of 4` (while a plan converges past 4 it reads
+`plan reviews 5 (converging: 3 then 1 failing findings, stops at 8)`) and every decision with who
+made it and why.
 Tasks already started when this shipped keep the earlier flow: no cap, and
 `--allow-another-round` at the configured limit resets its count.
 

@@ -2025,6 +2025,7 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-42 in part: a design stack's failed gates count from its last passed gate.
 - **Superseded by:** D-39 in part: what happens while a ruling is awaited at the cap or a decider is running.
 - **Superseded by:** D-53 in part: the round decider's `retry` reason goes to the next builder or planner, verbatim and as untrusted text.
+- **Superseded by:** D-56 in part: failed plan reviews of a new build or debug task may pass the 4th while their failing count falls, up to 8.
 
 ## D-37: A fresh agent checks each task, then the whole design, before it counts as done
 
@@ -2536,6 +2537,47 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-47 in part: `sr role claim` also prints the handoffs not yet taken and the chief-decided items not yet acted on, and the Chief of Staff's claim prints its open items and returned handoffs.
 - **Superseded by:** D-48 in part: a feature chat is a third role; a claim for any role is refused to a chat that holds a feature chat's run, and a feature claim is refused to the Director's or Chief of Staff's run.
 - **Superseded by:** D-49: the Director wording and the Chief of Staff skill, which its "Out of scope" names, are built.
+
+## D-56: Plan reviews continue past the cap while they converge
+
+- **Date:** 2026-12-23
+- **Decision:** Builds items 1 to 9 of design T-364. Supersedes D-36 in part: the hard cap of 4
+  failed plan reviews no longer stops a new build or debug task whose findings are falling. The
+  build count, and doc, stack and legacy-rule tasks, keep the cap of 4.
+  - **The measure.** A failed plan review's failing count is its number of `blocker` plus
+    `should_fix` findings, read from the stored verdict. A review is falling when its count is
+    strictly lower than the previous failed plan review's in the same run of reviews. A run
+    starts afresh at a new review cycle (D-33) and at a plan-review `replan` decision, by the
+    decider or the user: a replan writes no plan decision, so the cycle alone would join the new
+    revision to the old one. The first failure after a boundary never continues. A verdict that
+    does not parse has no count, so it never falls.
+  - **The rule.** Failures 1 to 3 behave as before. Failure *k* from 4 to 7 goes back to the
+    planner with no decider and no user only when it is falling, is not the first after a
+    boundary, and every failure from 4 to *k*−1 was continued the same way. So once a failure
+    past 4 has stopped for the user, no later one continues on its own: each needs
+    `--allow-another-round`. The 8th failed plan review (`pipeline::PLAN_REVIEW_LIMIT`) stops
+    even when falling, and so does every later one.
+  - **The record.** `sr` writes a `plan_review_converging` task event inside the verdict's write
+    transaction, from integers it computed, for example `failed plan review 5: 1 failing
+    finding, down from 3; stops at 8`. The event is listed in the decision history given to
+    deciders, in `sr task show`'s decided list and in a design check's records. The stop text
+    past failure 4 names the counts that stopped falling, or the limit, never "at the cap of 4".
+    `sr task show --json` adds `plan_limit` and `plan_converging`.
+  - **Data.** Migration 0032 adds `task.plan_converging`, set to 1 only for build and debug tasks
+    created after it with the round decider, and fixed by a trigger like `round_rules`. A task
+    already stopped at `stuck_plan_review_limit` stays stopped.
+- **Why:** T-353 measured 4 of 19 tasks stopping at the plan-review cap with one or two findings
+  left, while plan rounds cost 2 to 5 minutes. A build round costs 12 to 37, so only plans get
+  the extension.
+- **Trade-offs accepted:** A slowly improving plan can run up to 4 more reviews. A count is not
+  quality: one blocker after three should_fix findings counts as falling. A reviewer that
+  under-reports to keep the loop going is a model failure that exists today; the limit of 8 and
+  the strict fall bound it, and the plan is reviewed until a review passes.
+- **Threat model:** The plan reviewer controls its verdict and so its counts. Only `sr` writes
+  the event and no worker command can. The decision reads stored rows, never settings, and the
+  flag cannot be changed after creation.
+- **Out of scope:** The build count, a configurable limit, a decider for doc or stack tasks, and
+  resuming automatic continuation after the user has allowed a round.
 
 ## D-47: Ideas go down once, questions are asked once, and one command shows where everything is
 

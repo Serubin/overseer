@@ -1708,6 +1708,8 @@ pub fn view(conn: &Connection, data_dir: &Path, id: i64) -> Result<Option<DocVie
                 plan_reviews: 0,
                 code_and_validation: facts.failures().len(),
                 cap: HARD_ROUND_CAP,
+                plan_limit: HARD_ROUND_CAP,
+                plan_converging: None,
                 decisions: rounds::decisions(conn, id)?,
             })
         })
