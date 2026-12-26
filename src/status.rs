@@ -239,7 +239,8 @@ pub fn derive(f: &TaskFacts) -> Status {
             | Stage::AwaitingDesignCheck
             | Stage::DesignChecking
             | Stage::DesignCheckFailed
-            | Stage::DesignCheckIncomplete,
+            | Stage::DesignCheckIncomplete
+            | Stage::GateAndCheckFailed,
         ) => return Status::Review,
         _ => {}
     }
