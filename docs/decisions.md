@@ -2669,6 +2669,45 @@ except to add a `Superseded by` line.
 - **Out of scope:** Renaming the skill, its directory or the settings, installing skills into
   `~/.claude`, the status page, and everything design T-317 lists under Later.
 
+## D-52: Planners know the validator's rules, and `sr plan submit` checks two
+
+- **Date:** 2026-12-24
+- **Decision:** Builds items 30 and 31 of design T-364. No migration. It supersedes no earlier
+  entry: the validator's constraints, including its network refusal, are unchanged.
+  - **The rules text.** `templates/validation_rules.md` adds three rules beside the flaky-suite
+    and branch-history rules: no network except fetching dependencies, no history relative to
+    HEAD (`HEAD~N`, `HEAD^`), and a timing-dependent reproducer runs N times with N and the
+    pass count named. The planner, plan-in-builder, plan reviewer and plan re-reviewer specs
+    include the file, so all four carry them.
+  - **The submit check.** `pipeline::check_steps` refuses a VALIDATION step by where text
+    appears. It lexes only the step's code (fenced blocks and inline spans; a step with no code
+    is lexed whole), splits it into simple commands, skips shell keywords and wrappers to find
+    each command's name, and refuses:
+    - a URL with a host other than `localhost`, `127.0.0.1` or `[::1]` given to `curl`, `wget`,
+      `http`, `https`, `xh`, `nc`, `ncat`, `ssh`, `scp`, or `git clone|fetch|pull|ls-remote`;
+    - an argument containing `HEAD~` or `HEAD^` given to `git`.
+
+    The same text elsewhere, such as in a `jq` or `grep` assertion, is accepted. The error names
+    each step, the matched text and the rule, and nothing is stored.
+  - **Who is checked.** Worker-written VALIDATION: `sr plan submit`, and the new text of an
+    adjudicator's `fix` rulings. Not checked: `sr plan amend-validation` and stack gate plans,
+    which the Director writes and the user approves, and the user's own accept of an
+    adjudicator's fixes, which re-applies text already checked at submit.
+  - **Beyond the design's lists.** `if`, `while` and `until` are skipped like `do` and `then`,
+    and a lone `&` separates commands, so `if curl …; then` and `a & curl …` are refused. Both
+    only add refusals of a real client call.
+- **Why:** T-323 and T-324 each spent an adjudicator run on a step the validator refuses for
+  using the network, and T-353 found the planner and plan reviewer never saw that rule.
+- **Trade-offs accepted:** The check is a text match, a mistake-catcher. It misses a call inside
+  `bash -c '…'`, a script, or an option value after `xargs -n 1`. Such a call still reaches the
+  validator, which refuses it as before. In a step with no code, prose that names a client and a
+  URL can be refused; the error names the step, so the planner rewords it or puts the command in
+  a code span.
+- **Threat model:** VALIDATION text is untrusted worker text. The check never runs it, only
+  reads it, and refusing a step adds no way past the validator.
+- **Out of scope:** Checking `ssh` or `nc` host arguments that are not URLs, parsing `-c`
+  strings, and every other item of T-364.
+
 ## D-50: A pushed stack's layers land through the stack
 
 - **Date:** 2026-12-24

@@ -2089,6 +2089,9 @@ mod tests {
                 "objective pass condition",
                 "never fails on base, over N runs each",
                 "commit counts, commit order or branch history",
+                "may not reach the network except to fetch dependencies",
+                "(`HEAD~N`, `HEAD^`)",
+                "runs N times",
                 "retry count",
                 "not in VALIDATION",
             ] {
@@ -2097,6 +2100,20 @@ mod tests {
             block.to_owned()
         });
         assert_eq!(blocks[0], blocks[1]);
+    }
+
+    #[test]
+    fn plan_reviewer_specs_carry_the_same_validation_rules() {
+        let rules = |out: &str| {
+            let heading = out.find(RULES_HEADING).expect("no rules block");
+            let rest = &out[heading..];
+            rest[..rest.find("\n## ").unwrap()].to_owned()
+        };
+        let planner = rules(&render_planner(&task(), None).unwrap());
+        let first = render_plan_reviewer(&task(), &plan(), 1).unwrap();
+        let again = render_plan_re_reviewer(&task(), 2, "findings", 1, &plan(), "diff").unwrap();
+        assert_eq!(rules(&first), planner);
+        assert_eq!(rules(&again), planner);
     }
 
     #[test]

@@ -829,6 +829,12 @@ pub fn plan_submit(ctx: &mut Ctx, file: &Path) -> Result<()> {
     let body = read_input(file, MAX_PLAN_BYTES, "plan")?;
     let steps = pipeline::validation_steps(&body)?;
     pipeline::scope_section(&body)?;
+    let numbered: Vec<(usize, &str)> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (i + 1, s.as_str()))
+        .collect();
+    pipeline::check_steps(&numbered)?;
     let sha = sha256::hex(body.as_bytes());
     let review = config::pipeline_settings()?.plan_review;
     let builder: Option<i64> = {
