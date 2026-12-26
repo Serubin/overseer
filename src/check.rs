@@ -1916,6 +1916,8 @@ pub(crate) struct Recorded {
     pub design_id: i64,
     pub met: bool,
     pub head_sha: String,
+    /// The verdict event of the check.
+    pub event_id: i64,
     body: Stored,
 }
 
@@ -1933,10 +1935,10 @@ fn query_check(
     clause: &str,
     args: impl rusqlite::Params,
 ) -> Result<Option<Recorded>> {
-    let row: Option<(i64, i64, i64, String, String, String)> = conn
+    let row: Option<(i64, i64, i64, String, String, String, i64)> = conn
         .query_row(
             &format!(
-                "SELECT id, task_id, design_id, result, head_sha, body FROM design_check
+                "SELECT id, task_id, design_id, result, head_sha, body, event_id FROM design_check
                  WHERE {clause} ORDER BY id DESC LIMIT 1"
             ),
             args,
@@ -1948,20 +1950,24 @@ fn query_check(
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )
         .optional()?;
-    row.map(|(id, task_id, design_id, result, head_sha, body)| {
-        Ok(Recorded {
-            id,
-            task_id,
-            design_id,
-            met: result == "met",
-            head_sha,
-            body: serde_json::from_str(&body)?,
-        })
-    })
+    row.map(
+        |(id, task_id, design_id, result, head_sha, body, event_id)| {
+            Ok(Recorded {
+                id,
+                task_id,
+                design_id,
+                met: result == "met",
+                head_sha,
+                event_id,
+                body: serde_json::from_str(&body)?,
+            })
+        },
+    )
     .transpose()
 }
 
