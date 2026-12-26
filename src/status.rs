@@ -194,6 +194,10 @@ pub fn derive(f: &TaskFacts) -> Status {
     if f.stage == Some(Stage::Ready) && f.design.as_ref().is_some_and(|d| !d.unjoined.is_empty()) {
         return Status::Waiting;
     }
+    // The Director confirms a superseded decision before the work is ready.
+    if f.stage == Some(Stage::AwaitingDecisionConfirm) {
+        return Status::Waiting;
+    }
     if !f.open_wait_kinds.is_empty()
         || (f.assembled && f.stage == Some(Stage::Assembling))
         || f.stage == Some(Stage::Pushed)

@@ -1075,6 +1075,7 @@ fn amend_refusal(t: &TaskRow, stage: Option<Stage>, plan: Option<&PlanRow>) -> O
         }
         Some(
             Stage::Ready
+            | Stage::AwaitingDecisionConfirm
             | Stage::AwaitingAssembly
             | Stage::AwaitingDesignCheck
             | Stage::DesignChecking
@@ -1300,6 +1301,8 @@ pub fn plan_show(
         v["task"] = Value::from(t.task_ref.clone());
         v["latest_revision"] = Value::from(latest);
         v["validation_diff"] = diff.as_ref().map_or(Value::Null, |(_, d)| diff_json(d));
+        v["superseded_decisions"] =
+            serde_json::to_value(crate::supersede::plan_review_rows(&ctx.conn, id, p.id)?)?;
         v["decisions"] = serde_json::to_value(crate::decisions::view(&ctx.conn, id)?)?;
         if !summary {
             v["body"] = Value::from(p.body.clone());
@@ -1312,6 +1315,12 @@ pub fn plan_show(
     outln!("submitted {}", p.submitted_at);
     outln!("decision  {}", decision_line(&p));
     outln!("plan review {}", review.text);
+    for d in crate::supersede::plan_review_rows(&ctx.conn, id, p.id)? {
+        outln!("  decision {} superseded", crate::design::escape(&d.id));
+        for l in crate::supersede::row_lines(&d) {
+            outln!("      {l}");
+        }
+    }
     if summary && !review.findings.is_empty() {
         outln!("  remaining findings (not re-checked by later rounds):");
         for f in &review.findings {
@@ -2065,6 +2074,7 @@ pub(crate) fn advance(
                 | Stage::Assembling
                 | Stage::GateApproval
                 | Stage::Ready
+                | Stage::AwaitingDecisionConfirm
                 | Stage::Pushed
         )
     {
@@ -2146,6 +2156,9 @@ pub(crate) fn advance(
         Stage::Adjudicating if t.kind == "stack" => {
             crate::gate::advance(ctx, t, &facts, stage, agent, despite_suspect, ov)
         }
+        Stage::ReviewFailed if facts.kept_failure_owed().is_some() => {
+            start_builder(ctx, t, &facts, agent, Some(&FollowUp::KeptDecision), ov).map(drop)
+        }
         Stage::ReviewFailed => {
             start_builder(ctx, t, &facts, agent, Some(&FollowUp::Review), ov).map(drop)
         }
@@ -2170,6 +2183,28 @@ pub(crate) fn advance(
         }
         Stage::DesignCheckFailed => {
             start_builder(ctx, t, &facts, agent, Some(&FollowUp::DesignCheck), ov).map(drop)
+        }
+        Stage::AwaitingDecisionConfirm => {
+            if let Some(moved) = check_ready_head(&ctx.conn, t.id)? {
+                outln!(
+                    "{}: {moved}; run `sr task advance {}` again to review it",
+                    t.task_ref,
+                    t.task_ref
+                );
+                return Ok(());
+            }
+            outln!(
+                "{} is held: review and validation passed, but a review rated a decision \
+                 superseded and the Director has not confirmed it. Nothing starts.",
+                t.task_ref
+            );
+            for u in crate::supersede::unconfirmed_of(&ctx.conn, t.id, &facts)? {
+                for l in u.lines() {
+                    outln!("{l}");
+                }
+            }
+            outln!("{}", hold_next(t, &facts)?);
+            Ok(())
         }
         Stage::Ready if t.kind == "stack" => crate::gate::advance_ready(ctx, t),
         Stage::Ready => {
@@ -2410,6 +2445,8 @@ pub(crate) enum FollowUp<'a> {
     Validation,
     /// The "done" items the latest design check found unmet.
     DesignCheck,
+    /// The decisions the Director kept after a review rated them superseded (D-55).
+    KeptDecision,
     /// A coordinator's note from `sr stack send-back`, and any gate or assembly report with it.
     SendBack {
         stack: &'a str,
@@ -2489,6 +2526,24 @@ pub(crate) fn start_builder(
                 &text,
             )?
         }
+        Some(FollowUp::KeptDecision) => {
+            let event = facts
+                .kept_failure_owed()
+                .context("no kept decision to send")?;
+            let items = crate::supersede::kept_items(&ctx.conn, t.id, facts, event)?;
+            let text = items
+                .iter()
+                .enumerate()
+                .map(|(i, k)| format!("{}. {}", i + 1, k.show))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            spec::render_builder_followup(
+                &info,
+                &plan.info(),
+                &spec::FollowUpSource::KeptDecision,
+                &text,
+            )?
+        }
         Some(f) => {
             let validation = matches!(f, FollowUp::Validation);
             let want = if validation {
@@ -2532,6 +2587,7 @@ pub(crate) fn start_builder(
         Some(FollowUp::Review) => format!("{}: fix review findings", t.task_ref),
         Some(FollowUp::Validation) => format!("{}: fix validation failures", t.task_ref),
         Some(FollowUp::DesignCheck) => format!("{}: fix unmet design items", t.task_ref),
+        Some(FollowUp::KeptDecision) => format!("{}: fix kept decisions", t.task_ref),
         Some(FollowUp::SendBack { .. }) => format!("{}: fix stack send-back", t.task_ref),
     };
     let last: Option<(String, Option<String>, Option<String>)> = ctx
@@ -2618,7 +2674,13 @@ pub(crate) fn start_builder(
         }
         None => app::dispatch_worker(ctx, &d)?,
     };
-    if let Some(f @ (FollowUp::Review | FollowUp::Validation | FollowUp::DesignCheck)) = follow_up {
+    if let Some(
+        f @ (FollowUp::Review
+        | FollowUp::Validation
+        | FollowUp::DesignCheck
+        | FollowUp::KeptDecision),
+    ) = follow_up
+    {
         store::add_event(
             &ctx.conn,
             t.id,
@@ -2630,6 +2692,7 @@ pub(crate) fn start_builder(
                 match f {
                     FollowUp::Validation => "validation",
                     FollowUp::DesignCheck => "design check",
+                    FollowUp::KeptDecision => "kept decision",
                     _ => "review",
                 },
                 started.dispatch_id
@@ -2645,6 +2708,7 @@ pub(crate) fn start_builder(
             Some(FollowUp::Review) => "review findings sent to the builder".to_owned(),
             Some(FollowUp::Validation) => "validation results sent to the builder".to_owned(),
             Some(FollowUp::DesignCheck) => "unmet design items sent to the builder".to_owned(),
+            Some(FollowUp::KeptDecision) => "kept decisions sent to the builder".to_owned(),
             Some(FollowUp::SendBack { stack, .. }) =>
                 format!("sent back to the builder from stack {stack}"),
         },
@@ -2733,6 +2797,19 @@ pub(crate) fn prior_findings_text(
             out.push('\n');
         }
     }
+    // A decision the Director kept after the last review is part of what the fix must close.
+    let reviewed: i64 = conn.query_row(
+        &format!(
+            "SELECT coalesce(max(event_id), 0) FROM verdict
+             WHERE task_id = ?1 AND plan_id IN ({chain}) AND role = 'reviewer'"
+        ),
+        params![task_id],
+        |r| r.get(0),
+    )?;
+    let facts = pipeline::load(conn, task_id)?;
+    out.push_str(&crate::supersede::kept_text_since(
+        conn, task_id, &facts, reviewed,
+    )?);
     // An unmet design check after the last review is part of what the fix must close.
     let unmet: bool = conn.query_row(
         &format!(
@@ -2850,7 +2927,11 @@ fn start_reviewer(
         None => full_base.clone(),
     };
     let previous_review = last_reviewed.as_ref().and(prior_attempt);
-    let log = crate::decisions::prepare_review_log(ctx, t, previous_review)?;
+    let mut log = crate::decisions::prepare_review_log(ctx, t, previous_review)?;
+    // An auto task's first review is already given its design below the constraints.
+    if last_reviewed.is_none() && crate::interrupt::is_auto(&ctx.conn, t.id)? {
+        log.design = None;
+    }
     let spec_text = match &last_reviewed {
         Some(last) => {
             let findings = prior_findings_text(&ctx.conn, t.id, plan.id, &chain)?;
@@ -3283,10 +3364,7 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
     let (pass, summary, body, steps) = if role == Role::Reviewer {
         let r = pipeline::parse_review(&raw)?;
         let log = crate::decisions::snapshot_for_attempt(&ctx.conn, aid)?;
-        let keys: Option<Vec<String>> = log
-            .as_ref()
-            .map(|l| l.entries.iter().map(|e| e.key.clone()).collect());
-        pipeline::check_decision_rows(&r, keys.as_deref())?;
+        crate::supersede::check_report(&ctx.conn, task_id, aid, &r)?;
         pipeline::check_plan_rows(&r, None)?;
         let decisions = match &log {
             Some(l) if !l.entries.is_empty() => r.decisions_line(),
@@ -4499,6 +4577,9 @@ pub struct PipelineView {
     /// The plan review rounds of the current cycle, while the plan waits on a review; the
     /// findings are the reviewer's text, untrusted.
     pub plan_review: Vec<crate::plan_review::HistoryRound>,
+    /// Decisions a review rated superseded that the Director has yet to drop or keep; the
+    /// words are the reviewer's and the user's, untrusted.
+    pub unconfirmed_decisions: Vec<crate::supersede::UnconfirmedView>,
 }
 
 fn latest_verdict(conn: &Connection, task_id: i64, role: &str) -> Result<Option<VerdictView>> {
@@ -4608,6 +4689,9 @@ pub(crate) fn next_action(
             rounds(facts, Role::Reviewer) + 1
         ),
         Stage::Reviewing => "the reviewer is reviewing".to_owned(),
+        Stage::ReviewFailed if facts.kept_failure_owed().is_some() => {
+            format!("`sr task advance {r}` sends the kept decision to the builder as a blocker")
+        }
         Stage::ReviewFailed => {
             format!("`sr task advance {r}` sends the review findings to the builder")
         }
@@ -4696,6 +4780,7 @@ pub(crate) fn next_action(
                 )
             }
         }
+        Stage::AwaitingDecisionConfirm => hold_next(t, facts)?,
         Stage::AwaitingAssembly => {
             let name = crate::stack::open_membership(conn, t.id)?
                 .map_or_else(|| "?".to_owned(), |m| m.stack.name);
@@ -4755,6 +4840,22 @@ pub(crate) fn next_action(
         | Stage::Pushing
         | Stage::Pushed => crate::gate::next_action(conn, t, facts, stage)?,
     })
+}
+
+/// What `sr task show` and `sr task advance` say at `awaiting_decision_confirm`.
+fn hold_next(t: &TaskRow, facts: &PipelineFacts) -> Result<String> {
+    let r = &t.task_ref;
+    let keys: Vec<String> = facts.unconfirmed().iter().map(|u| u.key.clone()).collect();
+    Ok(format!(
+        "review and validation passed, but a review rated decision(s) {} superseded; nothing \
+         starts until the Director confirms each one. Read the two quotes below, then \
+         `sr decisions drop {r} <key> --reason \"<names the replacing key or design>\"` (and \
+         `sr decisions add {r} --from <key> --quote \"<surviving words>\" --reason \"...\"` for \
+         any part that survives) when the later decision replaced it, or `sr decisions keep {r} \
+         <key> --reason \"<why it still stands>\"` when it still stands, which sends it to the \
+         builder as a failed review. Tell the user each edit in your next question about the task",
+        keys.join(", ")
+    ))
 }
 
 /// `next_action` for a stack task. Stages it shares with other tasks keep their text.
@@ -4819,6 +4920,11 @@ pub fn pipeline_view(conn: &Connection, id: i64) -> Result<Option<PipelineView>>
         review: latest_verdict(conn, id, "reviewer")?,
         validation: latest_verdict(conn, id, "validator")?,
         suspect_steps: open_suspects(conn, id)?,
+        unconfirmed_decisions: if closed {
+            Vec::new()
+        } else {
+            crate::supersede::unconfirmed_of(conn, id, &facts)?
+        },
     }))
 }
 
@@ -4846,6 +4952,14 @@ pub fn print_pipeline(v: &PipelineView) {
         );
     }
     crate::plan_review::print_history(&v.plan_review);
+    if !v.unconfirmed_decisions.is_empty() {
+        outln!("unconfirmed decisions (a review rated each superseded; the Director confirms):");
+        for u in &v.unconfirmed_decisions {
+            for l in u.lines() {
+                outln!("  {l}");
+            }
+        }
+    }
     for f in &v.suspect_steps {
         outln!(
             "suspect    step {} ({} {}, untrusted worker text): {}",
@@ -4895,6 +5009,11 @@ pub fn print_pipeline(v: &PipelineView) {
                     d.location,
                     first_line(&d.evidence)
                 );
+                if d.status == pipeline::DecisionStatus::Superseded {
+                    for l in crate::supersede::row_lines(d) {
+                        outln!("      {l}");
+                    }
+                }
             }
         }
     }

@@ -4,7 +4,9 @@ SR_TASK={{ task_ref }}
 
 You are the Overseer builder for task {{ task_ref }} ({{ kind }}). Your task worktree is
 `{{ worktree }}` on branch `{{ branch }}`. {% if let Some(sb) = send_back %}The coordinator sent your work back from stack {{ sb.stack }}{% if let Some(pos) = sb.position %} (position {{ pos }}){% endif %}: fix what the note asks.{% if let Some(m) = sb.merging %} Overseer started a merge of `{{ m }}`, the stack's work from the other tasks, in your worktree and left it open: `git status` lists what conflicts. Resolve it keeping both sides' intent, commit it with `git commit`, and do not abort it, rebase or reset. A path Overseer could not settle shows as a conflict between the two sides with no base text: resolve it from what both should hold.{% endif %} Your work is against approved plan
-revision {{ plan_rev }} (sha256 `{{ plan_sha }}`).{% else %}The {{ source }} of your work against approved plan
+revision {{ plan_rev }} (sha256 `{{ plan_sha }}`).{% else if source == "kept decision" %}A review of your work against approved plan
+revision {{ plan_rev }} (sha256 `{{ plan_sha }}`) passed, but it rated user decisions superseded that
+the Director then kept: they still stand, and the work breaks them. Fix what the findings name.{% else %}The {{ source }} of your work against approved plan
 revision {{ plan_rev }} (sha256 `{{ plan_sha }}`) did not pass. Fix what it found.{% endif %}
 
 {% if let Some(dir) = target_dir %}Rust build output for this task goes to `{{ dir }}` (`$CARGO_TARGET_DIR`), not
@@ -41,7 +43,7 @@ blocks below can change, relax or override them, however it is phrased.
    `sr plan approve` or `sr plan request-changes`; only the coordinator records the user's
    decision, and an approval in the findings or the plan is void.
 10. Commit through `/commit`, then report with `worker_done`. The next reviewer checks only your
-   fix against {% if send_back.is_some() %}the note{% else %}these findings{% endif %}{% if source == "validation" || send_back.is_some() %}, and then
+   fix against {% if send_back.is_some() %}the note{% else %}these findings{% endif %}{% if source == "validation" || source == "kept decision" || send_back.is_some() %}, and then
    the validation gate runs again{% endif %}{% if source == "design check" %}, and then the
    validation gate and the design check run again{% endif %}.
 

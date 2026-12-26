@@ -111,6 +111,9 @@ pub enum Stage {
     /// The last design checker ended without a report.
     DesignCheckIncomplete,
     Ready,
+    /// Everything passed, but a review rated a decision `superseded` and the Director has not
+    /// dropped or kept it yet.
+    AwaitingDecisionConfirm,
     /// Passed the gate as a member of an open stack: it waits for the stack to be assembled
     /// and pushed, so nobody is asked about push.
     AwaitingAssembly,
@@ -180,6 +183,7 @@ impl Stage {
             Stage::DesignCheckFailed => "design_check_failed",
             Stage::DesignCheckIncomplete => "design_check_incomplete",
             Stage::Ready => "ready",
+            Stage::AwaitingDecisionConfirm => "awaiting_decision_confirm",
             Stage::AwaitingAssembly => "awaiting_assembly",
             Stage::StuckNoPlan => "stuck_no_plan",
             Stage::StuckRoundLimit => "stuck_round_limit",
@@ -234,6 +238,7 @@ impl Stage {
             Stage::DesignCheckFailed => "design check failed",
             Stage::DesignCheckIncomplete => "design check incomplete",
             Stage::Ready => "ready",
+            Stage::AwaitingDecisionConfirm => "awaiting decision confirm",
             Stage::AwaitingAssembly => "awaiting assembly",
             Stage::StuckNoPlan => "no plan",
             Stage::StuckRoundLimit => "round limit",
@@ -263,9 +268,13 @@ impl Stage {
         }
     }
 
-    /// Whether the gate passed at the current HEAD: `Ready`, or its stacked form.
+    /// Whether the gate passed at the current HEAD: `Ready`, its stacked form, or the hold on a
+    /// superseded decision that waits behind both.
     pub fn passed_gate(self) -> bool {
-        matches!(self, Stage::Ready | Stage::AwaitingAssembly)
+        matches!(
+            self,
+            Stage::Ready | Stage::AwaitingAssembly | Stage::AwaitingDecisionConfirm
+        )
     }
 
     /// The stages between a passed gate and the end of the design check.
@@ -604,6 +613,22 @@ pub struct CheckFacts {
     pub event_id: i64,
 }
 
+/// A review's rating of one decision key, as the hold reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rating {
+    /// The verdict event of the review (a code review's or an auto plan review's).
+    pub event_id: i64,
+    pub key: String,
+    pub superseded: bool,
+}
+
+/// A `decision_kept` event: the Director kept `key` at the hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Keep {
+    pub event_id: i64,
+    pub key: String,
+}
+
 /// A plan reviewer's verdict, as stage derivation reads it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlanVerdictFacts {
@@ -671,6 +696,12 @@ pub struct PipelineFacts {
     /// Gate failures at or before this event no longer count: the last gate of a design stack
     /// that passed. Zero for every other task.
     pub failure_floor: i64,
+    /// Every review's decision ratings, oldest first.
+    pub ratings: Vec<Rating>,
+    /// `(event, key)` of each drop and keep of a decision.
+    pub confirmations: Vec<(i64, String)>,
+    /// The Director's keeps, oldest first.
+    pub keeps: Vec<Keep>,
 }
 
 /// The latest complete assembly of a stack.
@@ -740,6 +771,9 @@ impl Default for PipelineFacts {
             design_check: false,
             check_task: false,
             failure_floor: 0,
+            ratings: Vec::new(),
+            confirmations: Vec::new(),
+            keeps: Vec::new(),
         }
     }
 }
@@ -843,11 +877,91 @@ impl PipelineFacts {
                 .attempts
                 .iter()
                 .filter_map(RoleAttempt::build_failure)
+                .chain(self.kept_failures())
                 .filter(|e| *e > floor)
                 .collect(),
         };
         out.sort_unstable();
         out
+    }
+
+    /// The keys the latest review rated `superseded` that no drop or keep has answered since:
+    /// each with the rating that holds it.
+    pub fn unconfirmed(&self) -> Vec<&Rating> {
+        let mut out: Vec<&Rating> = Vec::new();
+        for r in &self.ratings {
+            match out.iter().position(|o| o.key == r.key) {
+                Some(i) if out[i].event_id < r.event_id => out[i] = r,
+                Some(_) => {}
+                None => out.push(r),
+            }
+        }
+        out.retain(|r| {
+            r.superseded
+                && !self
+                    .confirmations
+                    .iter()
+                    .any(|(e, k)| *k == r.key && *e > r.event_id)
+        });
+        out
+    }
+
+    /// The keeps of each hold, as groups of consecutive keeps with no attempt started between.
+    fn keep_groups(&self) -> Vec<Vec<&Keep>> {
+        let mut groups: Vec<Vec<&Keep>> = Vec::new();
+        for k in &self.keeps {
+            let same = groups.last().is_some_and(|g| {
+                let last = g[g.len() - 1].event_id;
+                !self.build_started_between(last, k.event_id)
+            });
+            match groups.last_mut() {
+                Some(g) if same => g.push(k),
+                _ => groups.push(vec![k]),
+            }
+        }
+        groups
+    }
+
+    /// The keeps of each hold that is settled, as the failure events they count as: the first
+    /// keep of the group. A group is settled once no key is left to confirm, or an attempt
+    /// started after it, so a hold with a key still to answer counts nothing yet.
+    pub fn kept_failures(&self) -> Vec<i64> {
+        let open = !self.unconfirmed().is_empty();
+        self.keep_groups()
+            .into_iter()
+            .filter(|g| {
+                let last = g[g.len() - 1].event_id;
+                !open || self.build_started_between(last, i64::MAX)
+            })
+            .map(|g| g[0].event_id)
+            .collect()
+    }
+
+    /// The keeps of the settled hold whose failure is `event`.
+    pub fn keeps_of(&self, event: i64) -> Vec<&Keep> {
+        self.keep_groups()
+            .into_iter()
+            .find(|g| g[0].event_id == event)
+            .unwrap_or_default()
+    }
+
+    /// The settled kept-decision failure that is the newest build failure and that no attempt
+    /// has answered: the task owes a fix round for it.
+    pub fn kept_failure_owed(&self) -> Option<i64> {
+        let newest = *self.failures(Scope::Build).last()?;
+        let kept = self.kept_failures().into_iter().rfind(|k| *k == newest)?;
+        let last = self.keeps_of(kept).last()?.event_id;
+        (!self.build_started_between(last, i64::MAX)).then_some(kept)
+    }
+
+    /// Whether a worker that builds, reviews or checks started between two events. A round
+    /// decider or plan reviewer does not answer a kept decision.
+    fn build_started_between(&self, after: i64, before: i64) -> bool {
+        self.attempts.iter().any(|a| {
+            a.start_event > after
+                && a.start_event < before
+                && !matches!(a.role, Role::PlanReviewer | Role::RoundDecider)
+        })
     }
 
     /// The decision in force on the failure with verdict event `failure`.
@@ -1101,7 +1215,13 @@ impl PipelineFacts {
             .filter(|c| !c.met && c.plan_id.is_some_and(|id| chain.contains(&id)))
             .filter(|c| c.event_id > since)
             .count();
-        reviews + gates + checks
+        let approved = self.build_approved_at(plan).unwrap_or(0);
+        let kept = self
+            .kept_failures()
+            .into_iter()
+            .filter(|e| *e > since && *e > approved)
+            .count();
+        reviews + gates + checks + kept
     }
 
     /// Reviewer and validator attempts at the end of the timeline that ended without a verdict.
@@ -1312,8 +1432,15 @@ pub fn derive_stage(p: &PipelineFacts) -> Option<Stage> {
     if let Some(s) = &p.stack {
         return derive_stack_stage(p, s);
     }
-    match derive_unstacked_stage(p) {
+    let stage = match derive_unstacked_stage(p) {
         Some(Stage::Ready) if p.stacked => Some(Stage::AwaitingAssembly),
+        other => other,
+    };
+    // A superseded decision the Director has not answered holds a task that would be done.
+    match stage {
+        Some(Stage::Ready | Stage::AwaitingAssembly) if !p.unconfirmed().is_empty() => {
+            Some(Stage::AwaitingDecisionConfirm)
+        }
         other => other,
     }
 }
@@ -1600,6 +1727,10 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
     if !unruled && let Some(stage) = p.round_limit(Scope::Build, soft) {
         return Some(stage);
     }
+    // A kept decision is a failed review: the builder fixes it, then review and the gate run.
+    if p.kept_failure_owed().is_some() && !build.iter().any(|a| a.facts.is_running()) {
+        return Some(Stage::ReviewFailed);
+    }
     // HEAD left a gate that was never ruled on, so the new work is reviewed.
     if PipelineFacts::trailing_gate(&build).is_some_and(|(_, v)| {
         v.awaiting_ruling()
@@ -1870,7 +2001,11 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
     } else {
         0
     };
+    let (ratings, confirmations, keeps) = load_decision_facts(conn, task_id)?;
     let mut facts = PipelineFacts {
+        ratings,
+        confirmations,
+        keeps,
         failure_floor,
         design_check,
         check_task,
@@ -1897,6 +2032,57 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
         d.ready = false;
     }
     Ok(facts)
+}
+
+type DecisionFacts = (Vec<Rating>, Vec<(i64, String)>, Vec<Keep>);
+
+/// The ratings of decisions in every review of the task, and the drops and keeps that answer them.
+fn load_decision_facts(conn: &Connection, task_id: i64) -> Result<DecisionFacts> {
+    let mut ratings = Vec::new();
+    // Bodies are parsed only when some review rated a decision `superseded`.
+    let any: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM verdict WHERE task_id = ?1 AND role = 'reviewer'
+                        AND body LIKE '%\"superseded\"%')
+             OR EXISTS (SELECT 1 FROM plan_verdict WHERE task_id = ?1
+                        AND body LIKE '%\"superseded\"%')",
+        params![task_id],
+        |r| r.get(0),
+    )?;
+    if any {
+        let mut bodies: Vec<(i64, String)> = conn
+            .prepare_cached(
+                "SELECT event_id, body FROM verdict WHERE task_id = ?1 AND role = 'reviewer'
+                 UNION ALL SELECT event_id, body FROM plan_verdict WHERE task_id = ?1",
+            )?
+            .query_map(params![task_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        bodies.sort_by_key(|(e, _)| *e);
+        for (event_id, body) in bodies {
+            let Ok(report) = ReviewReport::from_stored(&body) else {
+                continue;
+            };
+            ratings.extend(report.decisions.iter().map(|d| Rating {
+                event_id,
+                key: d.id.clone(),
+                superseded: d.status == DecisionStatus::Superseded,
+            }));
+        }
+    }
+    let mut confirmations: Vec<(i64, String)> = conn
+        .prepare_cached(
+            "SELECT event_id, key FROM decision_edit WHERE task_id = ?1 AND action = 'drop'",
+        )?
+        .query_map(params![task_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let keeps: Vec<Keep> = crate::supersede::kept_events(conn, task_id)?
+        .into_iter()
+        .map(|k| Keep {
+            event_id: k.event_id,
+            key: k.key,
+        })
+        .collect();
+    confirmations.extend(keeps.iter().map(|k| (k.event_id, k.key.clone())));
+    Ok((ratings, confirmations, keeps))
 }
 
 /// The task's round decisions, oldest first.
@@ -2682,6 +2868,30 @@ pub enum DecisionStatus {
     Kept,
     Contradicted,
     NotAddressed,
+    /// A later decision, or the approved design, replaces it; the Director confirms.
+    Superseded,
+}
+
+/// What is left of a `superseded` decision once the later one has replaced its words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestStatus {
+    Kept,
+    Contradicted,
+    NotAddressed,
+    #[serde(rename = "none")]
+    Nothing,
+}
+
+impl RestStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RestStatus::Kept => "kept",
+            RestStatus::Contradicted => "contradicted",
+            RestStatus::NotAddressed => "not_addressed",
+            RestStatus::Nothing => "none",
+        }
+    }
 }
 
 /// A reviewer's judgment of one decision in the log it was given.
@@ -2694,6 +2904,18 @@ pub struct DecisionRow {
     pub evidence: String,
     /// `plan`, `path:line` or `commit <sha>`.
     pub location: String,
+    /// A `superseded` row only: the key of the later decision, or `design`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    /// A `superseded` row only: the later decision's words that replace the old one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    /// A `superseded` row only: the old entry's words that the later decision replaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<String>,
+    /// A `superseded` row only: what is left of the old entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest: Option<RestStatus>,
 }
 
 /// A plan reviewer's answer to one interrupt rule.
@@ -2765,11 +2987,16 @@ impl ReviewReport {
         self.result == Verdict::Pass
     }
 
-    /// `3 kept, 1 contradicted, 0 not_addressed`.
+    /// `3 kept, 1 contradicted, 0 not_addressed`; `1 superseded` sits before `not_addressed`
+    /// when there is one.
     pub fn decisions_line(&self) -> String {
         let n = |s: DecisionStatus| self.decisions.iter().filter(|d| d.status == s).count();
+        let superseded = match n(DecisionStatus::Superseded) {
+            0 => String::new(),
+            k => format!("{k} superseded, "),
+        };
         format!(
-            "{} kept, {} contradicted, {} not_addressed",
+            "{} kept, {} contradicted, {superseded}{} not_addressed",
             n(DecisionStatus::Kept),
             n(DecisionStatus::Contradicted),
             n(DecisionStatus::NotAddressed)
@@ -3031,10 +3258,165 @@ pub fn check_plan_rows(r: &ReviewReport, items: Option<&[i64]>) -> Result<()> {
 /// Longest `evidence` a decision row may carry.
 pub const MAX_DECISION_EVIDENCE_CHARS: usize = 500;
 
+/// What a `superseded` row may cite, and what the task already decided about the log.
+pub struct DecisionContext<'a> {
+    /// The decisions the review attempt was given.
+    pub entries: &'a [crate::decisions::SnapDecision],
+    /// The pinned approved design's text and approval time; `None` when the task has none, or
+    /// its design is a request, which has no approval to cite.
+    pub design: Option<(&'a str, &'a str)>,
+    /// Keys the Director kept at a hold: a later review may not call them superseded again.
+    pub kept: &'a [String],
+}
+
 /// Checks a review's decision rows against the keys of its log: none without a log; with one,
-/// a row per key, a matching blocker per `contradicted` row, no finding naming another key.
+/// a row per key, a matching blocker per `contradicted` row, no finding naming another key. A
+/// `superseded` row is refused here: it can only be verified against a `DecisionContext`.
 pub fn check_decision_rows(r: &ReviewReport, keys: Option<&[String]>) -> Result<()> {
-    let keys = keys.unwrap_or_default();
+    check_rows(r, keys.unwrap_or_default(), None)
+}
+
+/// As `check_decision_rows`, and a `superseded` row is verified against `ctx`.
+pub fn check_decision_rows_in(r: &ReviewReport, ctx: Option<&DecisionContext<'_>>) -> Result<()> {
+    let keys: Vec<String> = ctx
+        .map(|c| c.entries.iter().map(|e| e.key.clone()).collect())
+        .unwrap_or_default();
+    check_rows(r, &keys, ctx)
+}
+
+/// The length rule of a quote (D-24): 20 to 500 characters, or all of a shorter source.
+fn quote_len_ok(needle: &str, source: &str) -> bool {
+    (20..=500).contains(&needle.chars().count())
+        || (source.chars().count() < 20 && needle == source)
+}
+
+/// Checks that `field` (`quote` or `replaced`) is an exact, long enough substring of `source`.
+fn check_words(key: &str, field: &str, words: &str, source: &str, whose: &str) -> Result<()> {
+    let (words, source) = (collapse_ws(words), collapse_ws(source));
+    if words.is_empty() || !source.contains(&words) {
+        bail!("decision {key}: `{field}` is not an exact substring of {whose}");
+    }
+    if !quote_len_ok(&words, &source) {
+        bail!(
+            "decision {key}: `{field}` must be 20 to 500 characters (all of {whose} when it is \
+             shorter)"
+        );
+    }
+    Ok(())
+}
+
+/// Verifies one `superseded` row: the cited key or design, the order of times, both quotes, and
+/// the `follow_up` finding that reports it.
+fn check_superseded(
+    row: &DecisionRow,
+    r: &ReviewReport,
+    ctx: Option<&DecisionContext<'_>>,
+) -> Result<()> {
+    let key = &row.id;
+    let Some(ctx) = ctx else {
+        bail!("decision {key} is superseded, which cannot be verified without a decision log");
+    };
+    let (Some(by), Some(quote), Some(replaced), Some(rest)) =
+        (&row.superseded_by, &row.quote, &row.replaced, row.rest)
+    else {
+        bail!(
+            "decision {key} is superseded, so `superseded_by`, `quote`, `replaced` and `rest` are \
+             all required"
+        );
+    };
+    if ctx.kept.contains(key) {
+        bail!("decision {key} was kept by the Director; judge it kept or contradicted");
+    }
+    let old = ctx
+        .entries
+        .iter()
+        .find(|e| &e.key == key)
+        .with_context(|| format!("decision {key} is not in the decision log"))?;
+    if by == key {
+        bail!("decision {key} cannot be superseded by itself");
+    }
+    let (later_at, later_text, whose) = if by == "design" {
+        let Some((text, at)) = ctx.design else {
+            bail!(
+                "decision {key}: `design` cannot be cited: this task has no pinned approved \
+                 design (a request design has no approval)"
+            );
+        };
+        (at, text, "the pinned design")
+    } else {
+        let Some(e) = ctx.entries.iter().find(|e| &e.key == by) else {
+            bail!(
+                "decision {key}: `superseded_by` {by:?} is not a key in the decision log; the \
+                 keys are: {}",
+                ctx.entries
+                    .iter()
+                    .map(|e| e.key.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        };
+        (e.at.as_str(), e.quote.as_str(), "the later decision")
+    };
+    match (
+        crate::decisions::parse_utc(later_at),
+        crate::decisions::parse_utc(&old.at),
+    ) {
+        (Some(later), Some(earlier)) if later > earlier => {}
+        (Some(_), Some(_)) => {
+            bail!(
+                "decision {key}: {by} is not later than it ({later_at} against {})",
+                old.at
+            )
+        }
+        _ => bail!("decision {key}: the times of {key} and {by} cannot be compared"),
+    }
+    check_words(key, "quote", quote, later_text, whose)?;
+    check_words(
+        key,
+        "replaced",
+        replaced,
+        &old.quote,
+        "the superseded decision",
+    )?;
+    let reports = r
+        .findings
+        .iter()
+        .filter(|f| {
+            f.severity == Severity::FollowUp
+                && f.area == Area::Brief
+                && f.decision.as_deref() == Some(key.as_str())
+        })
+        .count();
+    if reports != 1 {
+        bail!(
+            "decision {key} is superseded, so exactly one `follow_up` finding with \
+             \"area\":\"brief\" and \"decision\":\"{key}\" is required ({reports} found)"
+        );
+    }
+    let blocked = blocker_names(r, key);
+    if rest == RestStatus::Contradicted && !blocked {
+        bail!(
+            "decision {key} is contradicted in what is left of it, so a `blocker` finding with \
+             \"decision\":\"{key}\" is required"
+        );
+    }
+    if rest != RestStatus::Contradicted && blocked {
+        bail!(
+            "decision {key}: a `blocker` may name it only when `rest` is `contradicted`; this \
+             row says `{}`",
+            rest.as_str()
+        );
+    }
+    Ok(())
+}
+
+fn blocker_names(r: &ReviewReport, key: &str) -> bool {
+    r.findings
+        .iter()
+        .any(|f| f.severity == Severity::Blocker && f.decision.as_deref() == Some(key))
+}
+
+fn check_rows(r: &ReviewReport, keys: &[String], ctx: Option<&DecisionContext<'_>>) -> Result<()> {
     if keys.is_empty() {
         if !r.decisions.is_empty() {
             bail!(
@@ -3073,6 +3455,18 @@ pub fn check_decision_rows(r: &ReviewReport, keys: Option<&[String]>) -> Result<
                 row.id
             );
         }
+        if row.status != DecisionStatus::Superseded
+            && (row.superseded_by.is_some()
+                || row.quote.is_some()
+                || row.replaced.is_some()
+                || row.rest.is_some())
+        {
+            bail!(
+                "decision {}: `superseded_by`, `quote`, `replaced` and `rest` belong on a \
+                 `superseded` row only",
+                row.id
+            );
+        }
     }
     let missing: Vec<&str> = keys
         .iter()
@@ -3092,20 +3486,15 @@ pub fn check_decision_rows(r: &ReviewReport, keys: Option<&[String]>) -> Result<
             bail!("a finding names decision {k:?}, which is not a key in the decision log");
         }
     }
-    for row in r
-        .decisions
-        .iter()
-        .filter(|d| d.status == DecisionStatus::Contradicted)
-    {
-        let blocked = r.findings.iter().any(|f| {
-            f.severity == Severity::Blocker && f.decision.as_deref() == Some(row.id.as_str())
-        });
-        if !blocked {
-            bail!(
+    for row in &r.decisions {
+        match row.status {
+            DecisionStatus::Contradicted if !blocker_names(r, &row.id) => bail!(
                 "decision {} is contradicted, so a `blocker` finding with \"decision\":\"{}\" is required",
                 row.id,
                 row.id
-            );
+            ),
+            DecisionStatus::Superseded => check_superseded(row, r, ctx)?,
+            _ => {}
         }
     }
     Ok(())
@@ -5146,6 +5535,634 @@ mod tests {
             ReviewReport::from_stored(&stored).unwrap().decisions.len(),
             1
         );
+    }
+
+    // ---- superseded decisions (D-55) ----
+
+    const OLD_QUOTE: &str = "squash and push fix-ups via spr every time";
+    const NEW_QUOTE: &str = "do not use git spr; push with plain git instead";
+    const DESIGN_TEXT: &str = "The stack is pushed with plain git push only, never git spr.";
+
+    fn snap(key: &str, at: &str, quote: &str) -> crate::decisions::SnapDecision {
+        crate::decisions::SnapDecision {
+            key: key.into(),
+            at: at.into(),
+            quote: quote.into(),
+            context: None,
+        }
+    }
+
+    fn log() -> Vec<crate::decisions::SnapDecision> {
+        vec![
+            snap("u-1", "2026-12-01T10:00:00.000Z", OLD_QUOTE),
+            snap("u-2", "2026-12-02T09:00:00Z", NEW_QUOTE),
+        ]
+    }
+
+    fn sup(by: &str, quote: &str, replaced: &str, rest: &str) -> String {
+        format!(
+            r#"{{"id":"u-1","status":"superseded","evidence":"plan line","location":"plan","superseded_by":"{by}","quote":"{quote}","replaced":"{replaced}","rest":"{rest}"}}"#
+        )
+    }
+
+    fn follow_up_for(id: &str) -> String {
+        format!(
+            r#"{{"severity":"follow_up","area":"brief","location":"plan","summary":"replaced","decision":"{id}"}}"#
+        )
+    }
+
+    /// Runs the check on a report whose u-2 is kept and u-1 is the given row.
+    fn check_sup(
+        row: &str,
+        findings: &str,
+        design: Option<(&str, &str)>,
+        kept: &[String],
+    ) -> std::result::Result<(), String> {
+        let entries = log();
+        let result = if findings.contains("blocker") {
+            "fail"
+        } else {
+            "pass"
+        };
+        let r = rows_report(&[row.to_owned(), row_u2()].join(","), findings, result);
+        let ctx = DecisionContext {
+            entries: &entries,
+            design,
+            kept,
+        };
+        check_decision_rows_in(&r, Some(&ctx)).map_err(|e| e.to_string())
+    }
+
+    fn row_u2() -> String {
+        r#"{"id":"u-2","status":"kept","evidence":"plan line","location":"plan"}"#.to_owned()
+    }
+
+    fn good_row() -> String {
+        sup(
+            "u-2",
+            "do not use git spr; push",
+            "push fix-ups via spr every time",
+            "kept",
+        )
+    }
+
+    #[test]
+    fn superseded_row_accepted() {
+        check_sup(&good_row(), &follow_up_for("u-1"), None, &[]).unwrap();
+        let design = Some((DESIGN_TEXT, "2026-12-05T10:00:00.000Z"));
+        let by_design = sup(
+            "design",
+            "pushed with plain git push only",
+            "push fix-ups via spr every time",
+            "none",
+        );
+        check_sup(&by_design, &follow_up_for("u-1"), design, &[]).unwrap_or_else(|e| panic!("{e}"));
+        // `rest` contradicted with its blocker is accepted and fails the review.
+        let contradicted = sup(
+            "u-2",
+            "do not use git spr; push",
+            "push fix-ups via spr every time",
+            "contradicted",
+        );
+        let findings = [follow_up_for("u-1"), blocker_for("u-1")].join(",");
+        check_sup(&contradicted, &findings, None, &[]).unwrap();
+    }
+
+    #[test]
+    fn superseded_row_unknown_key() {
+        let row = sup(
+            "u-9",
+            "do not use git spr; push",
+            "push fix-ups via spr every time",
+            "kept",
+        );
+        let e = check_sup(&row, &follow_up_for("u-1"), None, &[]).unwrap_err();
+        assert!(e.contains("not a key in the decision log"), "{e}");
+    }
+
+    #[test]
+    fn superseded_row_own_key() {
+        let row = sup("u-1", "squash and push", "squash and push fix-ups", "kept");
+        let e = check_sup(&row, &follow_up_for("u-1"), None, &[]).unwrap_err();
+        assert!(e.contains("cannot be superseded by itself"), "{e}");
+    }
+
+    #[test]
+    fn superseded_row_request_design_or_no_design() {
+        // A request design never reaches the context, so `design` has nothing to cite.
+        let row = sup(
+            "design",
+            "pushed with plain git push only",
+            "push fix-ups via spr every time",
+            "kept",
+        );
+        let e = check_sup(&row, &follow_up_for("u-1"), None, &[]).unwrap_err();
+        assert!(e.contains("no pinned approved design"), "{e}");
+    }
+
+    #[test]
+    fn superseded_row_earlier_time() {
+        // u-1 is the later entry here: it cannot be replaced by the earlier u-2.
+        let entries = vec![
+            snap("u-1", "2026-12-03T10:00:00Z", OLD_QUOTE),
+            snap("u-2", "2026-12-02T09:00:00Z", NEW_QUOTE),
+        ];
+        let r = rows_report(
+            &[good_row(), row_u2()].join(","),
+            &follow_up_for("u-1"),
+            "pass",
+        );
+        let ctx = DecisionContext {
+            entries: &entries,
+            design: None,
+            kept: &[],
+        };
+        let e = check_decision_rows_in(&r, Some(&ctx))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not later"), "{e}");
+        let design = Some((DESIGN_TEXT, "2026-11-01T10:00:00Z"));
+        let by_design = sup(
+            "design",
+            "pushed with plain git push only",
+            "push fix-ups via spr every time",
+            "kept",
+        );
+        let e = check_sup(&by_design, &follow_up_for("u-1"), design, &[]).unwrap_err();
+        assert!(e.contains("not later"), "{e}");
+    }
+
+    #[test]
+    fn superseded_row_same_time_with_milliseconds_on_one_side() {
+        for (old, new) in [
+            ("2026-12-02T09:00:00.000Z", "2026-12-02T09:00:00Z"),
+            ("2026-12-02T09:00:00Z", "2026-12-02T09:00:00.000Z"),
+            ("2026-12-02T09:00:00Z", "2026-12-02T09:00:00Z"),
+        ] {
+            let entries = vec![snap("u-1", old, OLD_QUOTE), snap("u-2", new, NEW_QUOTE)];
+            let r = rows_report(
+                &[good_row(), row_u2()].join(","),
+                &follow_up_for("u-1"),
+                "pass",
+            );
+            let ctx = DecisionContext {
+                entries: &entries,
+                design: None,
+                kept: &[],
+            };
+            let e = check_decision_rows_in(&r, Some(&ctx))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("not later"), "{old} / {new}: {e}");
+        }
+        // A string comparison would call .5s later "earlier": instants are compared.
+        let entries = vec![
+            snap("u-1", "2026-12-02T09:00:00Z", OLD_QUOTE),
+            snap("u-2", "2026-12-02T09:00:00.500Z", NEW_QUOTE),
+        ];
+        let r = rows_report(
+            &[good_row(), row_u2()].join(","),
+            &follow_up_for("u-1"),
+            "pass",
+        );
+        let ctx = DecisionContext {
+            entries: &entries,
+            design: None,
+            kept: &[],
+        };
+        check_decision_rows_in(&r, Some(&ctx)).unwrap();
+        // An unparsable time fails closed.
+        let entries = vec![
+            snap("u-1", "yesterday", OLD_QUOTE),
+            snap("u-2", "2026-12-02T09:00:00Z", NEW_QUOTE),
+        ];
+        let ctx = DecisionContext {
+            entries: &entries,
+            design: None,
+            kept: &[],
+        };
+        let e = check_decision_rows_in(&r, Some(&ctx))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cannot be compared"), "{e}");
+    }
+
+    #[test]
+    fn superseded_row_quote_not_found() {
+        let row = sup(
+            "u-2",
+            "use git spr everywhere",
+            "push fix-ups via spr every time",
+            "kept",
+        );
+        let e = check_sup(&row, &follow_up_for("u-1"), None, &[]).unwrap_err();
+        assert!(e.contains("`quote` is not an exact substring"), "{e}");
+        let short = sup("u-2", "git spr", "push fix-ups via spr every time", "kept");
+        let e = check_sup(&short, &follow_up_for("u-1"), None, &[]).unwrap_err();
+        assert!(e.contains("20 to 500"), "{e}");
+        let long = sup(
+            "u-2",
+            &"x".repeat(501),
+            "push fix-ups via spr every time",
+            "kept",
+        );
+        assert!(check_sup(&long, &follow_up_for("u-1"), None, &[]).is_err());
+        // Whitespace runs collapse on both sides.
+        let spaced = sup(
+            "u-2",
+            "do not use git   spr;\\n push",
+            "push fix-ups via spr every time",
+            "kept",
+        );
+        check_sup(&spaced, &follow_up_for("u-1"), None, &[]).unwrap();
+    }
+
+    #[test]
+    fn superseded_row_replaced_not_in_old_entry() {
+        let row = sup(
+            "u-2",
+            "do not use git spr; push",
+            "push with plain git instead",
+            "kept",
+        );
+        let e = check_sup(&row, &follow_up_for("u-1"), None, &[]).unwrap_err();
+        assert!(e.contains("`replaced` is not an exact substring"), "{e}");
+    }
+
+    #[test]
+    fn superseded_row_missing_follow_up() {
+        let e = check_sup(&good_row(), "", None, &[]).unwrap_err();
+        assert!(e.contains("exactly one `follow_up`"), "{e}");
+        let wrong_area = r#"{"severity":"follow_up","area":"code","location":"x","summary":"s","decision":"u-1"}"#;
+        assert!(check_sup(&good_row(), wrong_area, None, &[]).is_err());
+        let twice = [follow_up_for("u-1"), follow_up_for("u-1")].join(",");
+        let e = check_sup(&good_row(), &twice, None, &[]).unwrap_err();
+        assert!(e.contains("(2 found)"), "{e}");
+    }
+
+    #[test]
+    fn superseded_row_blocker_without_contradicted_rest() {
+        let findings = [follow_up_for("u-1"), blocker_for("u-1")].join(",");
+        for rest in ["kept", "not_addressed", "none"] {
+            let row = sup(
+                "u-2",
+                "do not use git spr; push",
+                "push fix-ups via spr every time",
+                rest,
+            );
+            let e = check_sup(&row, &findings, None, &[]).unwrap_err();
+            assert!(
+                e.contains("only when `rest` is `contradicted`"),
+                "{rest}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn superseded_row_contradicted_rest_needs_blocker() {
+        let row = sup(
+            "u-2",
+            "do not use git spr; push",
+            "push fix-ups via spr every time",
+            "contradicted",
+        );
+        let e = check_sup(&row, &follow_up_for("u-1"), None, &[]).unwrap_err();
+        assert!(e.contains("a `blocker` finding"), "{e}");
+    }
+
+    #[test]
+    fn superseded_row_kept_key_refused() {
+        let kept = keys(&["u-1"]);
+        let e = check_sup(&good_row(), &follow_up_for("u-1"), None, &kept).unwrap_err();
+        assert!(e.contains("u-1 was kept by the Director"), "{e}");
+        // Judged kept or contradicted, it is accepted.
+        let plain = r#"{"id":"u-1","status":"kept","evidence":"plan line","location":"plan"}"#;
+        check_sup(plain, "", None, &kept).unwrap();
+    }
+
+    #[test]
+    fn superseded_row_fields_on_a_non_superseded_row() {
+        let bad = r#"{"id":"u-1","status":"kept","evidence":"e","location":"plan","rest":"kept"}"#;
+        let e = check_sup(bad, "", None, &[]).unwrap_err();
+        assert!(e.contains("belong on a `superseded` row only"), "{e}");
+        let partial = r#"{"id":"u-1","status":"superseded","evidence":"e","location":"plan","superseded_by":"u-2"}"#;
+        let e = check_sup(partial, &follow_up_for("u-1"), None, &[]).unwrap_err();
+        assert!(e.contains("all required"), "{e}");
+        // Without a context a superseded row cannot be verified.
+        let r = rows_report(
+            &[good_row(), row_u2()].join(","),
+            &follow_up_for("u-1"),
+            "pass",
+        );
+        let e = check_decision_rows(&r, Some(&keys(&["u-1", "u-2"])))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cannot be verified"), "{e}");
+    }
+
+    #[test]
+    fn superseded_row_summary_counts() {
+        let r = rows_report(
+            &[good_row(), row_u2()].join(","),
+            &follow_up_for("u-1"),
+            "pass",
+        );
+        assert!(r.pass());
+        assert_eq!(
+            r.decisions_line(),
+            "1 kept, 0 contradicted, 1 superseded, 0 not_addressed"
+        );
+        let stored = serde_json::to_string(&r).unwrap();
+        let back = ReviewReport::from_stored(&stored).unwrap();
+        assert_eq!(back.decisions[0].rest, Some(RestStatus::Kept));
+        assert_eq!(back.decisions[0].superseded_by.as_deref(), Some("u-2"));
+        assert!(!stored.contains("\"quote\":null"), "{stored}");
+    }
+
+    // ---- the hold on a superseded decision (D-55) ----
+
+    /// An approved task whose review (verdict event 12) and gate (event 15) passed.
+    fn passed_task() -> PipelineFacts {
+        let mut p = approved();
+        p.attempts.push(with_verdict(
+            ended(Role::Reviewer, "succeeded", 11, 13),
+            true,
+            1,
+            12,
+        ));
+        p.attempts.push(with_verdict(
+            ended(Role::Validator, "succeeded", 14, 16),
+            true,
+            1,
+            15,
+        ));
+        p
+    }
+
+    fn rate(p: &mut PipelineFacts, event: i64, key: &str, superseded: bool) {
+        p.ratings.push(Rating {
+            event_id: event,
+            key: key.into(),
+            superseded,
+        });
+    }
+
+    fn keep_key(p: &mut PipelineFacts, event: i64, key: &str) {
+        p.keeps.push(Keep {
+            event_id: event,
+            key: key.into(),
+        });
+        p.confirmations.push((event, key.into()));
+    }
+
+    #[test]
+    fn decision_hold_instead_of_ready() {
+        let mut p = passed_task();
+        assert_eq!(derive_stage(&p), Some(Stage::Ready));
+        rate(&mut p, 12, "u-1", true);
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingDecisionConfirm));
+        assert_eq!(p.unconfirmed().len(), 1);
+        assert!(Stage::AwaitingDecisionConfirm.passed_gate());
+        // Only a task that would be ready is held.
+        p.head_moved.push(17);
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingReview));
+    }
+
+    #[test]
+    fn decision_hold_instead_of_awaiting_assembly() {
+        let mut p = passed_task();
+        p.stacked = true;
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingAssembly));
+        rate(&mut p, 12, "u-1", true);
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingDecisionConfirm));
+        p.confirmations.push((20, "u-1".into()));
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingAssembly));
+    }
+
+    #[test]
+    fn decision_hold_rated_superseded_then_kept_clears() {
+        let mut p = passed_task();
+        rate(&mut p, 12, "u-1", true);
+        rate(&mut p, 12, "u-2", false);
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingDecisionConfirm));
+        // A later review rates the key kept: nothing holds.
+        rate(&mut p, 30, "u-1", false);
+        assert_eq!(derive_stage(&p), Some(Stage::Ready));
+        // And the other way round: the latest rating counts, not the first.
+        rate(&mut p, 40, "u-1", true);
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingDecisionConfirm));
+    }
+
+    #[test]
+    fn decision_hold_from_a_plan_review_rating() {
+        let mut p = passed_task();
+        // The auto plan review's verdict event precedes the build.
+        rate(&mut p, 2, "u-1", true);
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingDecisionConfirm));
+    }
+
+    #[test]
+    fn decision_hold_drop_releases_to_ready() {
+        let mut p = passed_task();
+        rate(&mut p, 12, "u-1", true);
+        // A drop before the rating does not answer it.
+        p.confirmations.push((5, "u-1".into()));
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingDecisionConfirm));
+        p.confirmations.push((20, "u-1".into()));
+        assert_eq!(derive_stage(&p), Some(Stage::Ready));
+        assert!(p.kept_failures().is_empty(), "a drop is not a failure");
+    }
+
+    #[test]
+    fn decision_hold_keep_gives_review_failed_with_one_more_failure() {
+        let mut p = passed_task();
+        p.rules = RoundRules::Agent;
+        p.max_failed_rounds = 9;
+        rate(&mut p, 12, "u-1", true);
+        assert_eq!((p.failures(Scope::Build).len(), p.failed_rounds()), (0, 0));
+        keep_key(&mut p, 20, "u-1");
+        assert_eq!(derive_stage(&p), Some(Stage::ReviewFailed));
+        assert_eq!(p.failures(Scope::Build), [20]);
+        assert_eq!(p.failed_rounds(), 1);
+        assert_eq!(p.kept_failure_owed(), Some(20));
+        // The fix round runs, then review, the gate and the check again.
+        p.attempts.push(running(Role::Builder, 21));
+        assert_eq!(derive_stage(&p), Some(Stage::Building));
+        p.attempts.pop();
+        p.attempts.push(ended(Role::Builder, "succeeded", 21, 22));
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingReview));
+        assert_eq!(p.kept_failure_owed(), None);
+    }
+
+    #[test]
+    fn decision_hold_two_keeps_are_one_failure() {
+        let mut p = passed_task();
+        p.rules = RoundRules::Agent;
+        p.max_failed_rounds = 9;
+        rate(&mut p, 12, "u-1", true);
+        rate(&mut p, 12, "u-2", true);
+        keep_key(&mut p, 20, "u-1");
+        assert_eq!(
+            derive_stage(&p),
+            Some(Stage::AwaitingDecisionConfirm),
+            "one key still waits, so the keep counts nothing yet"
+        );
+        assert!(p.failures(Scope::Build).is_empty());
+        keep_key(&mut p, 21, "u-2");
+        assert_eq!(derive_stage(&p), Some(Stage::ReviewFailed));
+        assert_eq!(
+            p.failures(Scope::Build),
+            [20],
+            "the first keep names the failure"
+        );
+        assert_eq!(p.keeps_of(20).len(), 2);
+        assert_eq!(p.failed_rounds(), 1);
+        // A hold that mixes a drop and a keep is one failure too.
+        let mut q = passed_task();
+        q.rules = RoundRules::Agent;
+        q.max_failed_rounds = 9;
+        rate(&mut q, 12, "u-1", true);
+        rate(&mut q, 12, "u-2", true);
+        q.confirmations.push((19, "u-2".into()));
+        keep_key(&mut q, 20, "u-1");
+        assert_eq!(derive_stage(&q), Some(Stage::ReviewFailed));
+        assert_eq!(q.failures(Scope::Build), [20]);
+    }
+
+    #[test]
+    fn decision_hold_keep_at_cap_gives_stuck_round_limit() {
+        let mut p = approved();
+        p.rules = RoundRules::Agent;
+        p.max_failed_rounds = 99;
+        for (i, start) in [(0, 11), (1, 21), (2, 31)] {
+            p.attempts.push(with_verdict(
+                ended(Role::Reviewer, "succeeded", start, start + 2),
+                false,
+                1,
+                start + 1,
+            ));
+            p.attempts.push(ended(
+                Role::Builder,
+                "succeeded",
+                start + 5 + i,
+                start + 6 + i,
+            ));
+        }
+        p.attempts.push(with_verdict(
+            ended(Role::Reviewer, "succeeded", 41, 43),
+            true,
+            1,
+            42,
+        ));
+        p.attempts.push(with_verdict(
+            ended(Role::Validator, "succeeded", 44, 46),
+            true,
+            1,
+            45,
+        ));
+        assert_eq!(derive_stage(&p), Some(Stage::Ready));
+        rate(&mut p, 42, "u-1", true);
+        keep_key(&mut p, 50, "u-1");
+        assert_eq!(p.failures(Scope::Build).len(), 4);
+        assert_eq!(derive_stage(&p), Some(Stage::StuckRoundLimit));
+        // Only the user's round lets it on, and then the kept decision is fixed.
+        p.decisions.push(RoundDecisionFacts {
+            scope: Scope::Build,
+            choice: RoundChoice::Retry,
+            by_user: true,
+            failure: 50,
+            event_id: 51,
+        });
+        assert_eq!(derive_stage(&p), Some(Stage::ReviewFailed));
+    }
+
+    #[test]
+    fn decision_hold_keep_at_soft_limit_gives_awaiting_round_decision() {
+        let mut p = approved();
+        p.rules = RoundRules::Agent;
+        p.attempts.push(with_verdict(
+            ended(Role::Reviewer, "succeeded", 11, 13),
+            false,
+            1,
+            12,
+        ));
+        p.attempts.push(ended(Role::Builder, "succeeded", 14, 15));
+        p.attempts.push(with_verdict(
+            ended(Role::Reviewer, "succeeded", 16, 18),
+            true,
+            1,
+            17,
+        ));
+        p.attempts.push(with_verdict(
+            ended(Role::Validator, "succeeded", 19, 21),
+            true,
+            1,
+            20,
+        ));
+        // The earlier failure was answered with a retry.
+        p.decisions.push(RoundDecisionFacts {
+            scope: Scope::Build,
+            choice: RoundChoice::Retry,
+            by_user: false,
+            failure: 12,
+            event_id: 13,
+        });
+        assert_eq!(derive_stage(&p), Some(Stage::Ready));
+        rate(&mut p, 17, "u-1", true);
+        keep_key(&mut p, 30, "u-1");
+        assert_eq!(p.failed_rounds(), 2);
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingRoundDecision));
+        // The decider's retry on the kept decision sends it to the builder, though its own
+        // attempt started after the keep.
+        p.attempts
+            .push(ended(Role::RoundDecider, "succeeded", 31, 33));
+        p.decisions.push(RoundDecisionFacts {
+            scope: Scope::Build,
+            choice: RoundChoice::Retry,
+            by_user: false,
+            failure: 30,
+            event_id: 32,
+        });
+        assert_eq!(p.kept_failure_owed(), Some(30));
+        assert_eq!(derive_stage(&p), Some(Stage::ReviewFailed));
+        // A builder started afterwards answers it.
+        p.attempts.push(ended(Role::Builder, "succeeded", 34, 35));
+        assert_eq!(p.kept_failure_owed(), None);
+    }
+
+    #[test]
+    fn decision_hold_settled_id_stable_after_a_new_review() {
+        let mut p = passed_task();
+        p.rules = RoundRules::Agent;
+        p.max_failed_rounds = 9;
+        rate(&mut p, 12, "u-1", true);
+        keep_key(&mut p, 20, "u-1");
+        assert_eq!(p.failures(Scope::Build), [20]);
+        // The fix is built and reviewed; the new review rates another key superseded.
+        p.attempts.push(ended(Role::Builder, "succeeded", 21, 22));
+        p.attempts.push(with_verdict(
+            ended(Role::Reviewer, "succeeded", 23, 25),
+            true,
+            1,
+            24,
+        ));
+        rate(&mut p, 24, "u-2", true);
+        assert_eq!(
+            p.failures(Scope::Build),
+            [20],
+            "the settled failure does not change"
+        );
+        assert_eq!(p.unconfirmed().len(), 1);
+        // A keep after that starts a new group, with its own id.
+        p.attempts.push(with_verdict(
+            ended(Role::Validator, "succeeded", 26, 28),
+            true,
+            1,
+            27,
+        ));
+        keep_key(&mut p, 40, "u-2");
+        assert_eq!(p.failures(Scope::Build), [20, 40]);
+        assert_eq!(derive_stage(&p), Some(Stage::ReviewFailed));
     }
 
     // ---- adjudication (D-26) ----
