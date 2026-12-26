@@ -2395,6 +2395,14 @@ pub(crate) enum FollowUp<'a> {
     },
 }
 
+/// `findings` followed by the round decider's advice, when there is any.
+pub(crate) fn with_advice(findings: String, advice: Option<String>) -> String {
+    match advice {
+        Some(a) => format!("{}\n\n{a}", findings.trim_end()),
+        None => findings,
+    }
+}
+
 /// A started builder attempt.
 pub(crate) struct BuilderStart {
     pub attempt_id: i64,
@@ -2439,9 +2447,12 @@ pub(crate) fn start_builder(
             note,
         )?,
         Some(FollowUp::DesignCheck) => {
-            let text = crate::check::latest(&ctx.conn, t.id, "task")?
-                .context("no design check to send")?
-                .unmet_text(&ctx.conn)?;
+            let check = crate::check::latest(&ctx.conn, t.id, "task")?
+                .context("no design check to send")?;
+            let text = with_advice(
+                check.unmet_text(&ctx.conn)?,
+                rounds::retry_advice(&ctx.conn, facts, pipeline::Scope::Build, check.event_id)?,
+            );
             spec::render_builder_followup(
                 &info,
                 &plan.info(),
@@ -2463,6 +2474,13 @@ pub(crate) fn start_builder(
                 .find(|a| a.role == want && a.verdict.is_some())
                 .context("no verdict to send")?;
             let text = findings_text(&ctx.conn, last.id, false)?;
+            let advice = match &last.verdict {
+                Some(v) => {
+                    rounds::retry_advice(&ctx.conn, facts, pipeline::Scope::Build, v.event_id)?
+                }
+                None => None,
+            };
+            let text = with_advice(text, advice);
             let source = if validation {
                 spec::FollowUpSource::Validation
             } else {

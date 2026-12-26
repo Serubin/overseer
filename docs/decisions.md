@@ -558,6 +558,7 @@ except to add a `Superseded by` line.
   configured count at zero but not the count toward the cap of 4.
 - **Superseded by:** D-38 in part: follow-ups are recorded as notes while the task runs, and a stack member's are
   offered at the stack's push.
+- **Superseded by:** D-53 in part: the builder fixes a named rule at every place the approved plan applies it, and adds a test for each case the findings or the decider's advice name.
 
 ## D-17: Lean launch for every worker
 
@@ -1836,6 +1837,7 @@ except to add a `Superseded by` line.
   review after a replan for failed plan reviews is a full first review.
 - **Superseded by:** D-38 in part: plan review verdicts and remaining findings are relayed only where the user
   approves the plan.
+- **Superseded by:** D-53 in part: the planner is sent the blocking findings of the cycle's earlier failed reviews, and a checklist to run before it resubmits.
 
 ## D-34: Designs: every build and debug task links to an approved design or to the user's request
 
@@ -2019,6 +2021,7 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-37 in part: an unmet item of a task's design check is a failed round.
 - **Superseded by:** D-42 in part: a design stack's failed gates count from its last passed gate.
 - **Superseded by:** D-39 in part: what happens while a ruling is awaited at the cap or a decider is running.
+- **Superseded by:** D-53 in part: the round decider's `retry` reason goes to the next builder or planner, verbatim and as untrusted text.
 
 ## D-37: A fresh agent checks each task, then the whole design, before it counts as done
 
@@ -2619,6 +2622,57 @@ except to add a `Superseded by` line.
   chat.
 - **Out of scope:** Moving a task between feature chats, more than one feature chat per design,
   and a feature chat for a design that is not approved.
+
+## D-53: The round decider's advice reaches the next worker, and planners get a checklist
+
+- **Date:** 2026-12-23
+- **Decision:** Builds task 2 of design T-364. No migration. Supersedes D-16, D-33 and D-36 in
+  part (see their `Superseded by` lines).
+  - **The advice.** When an agent's `retry` answers exactly the failure being sent
+    (`PipelineFacts::answer(scope, failure)` on that failure's verdict event), sr appends the
+    decider's `reason` to the findings text, after a blank line, under the line `Round
+    decider's advice (retry at failed <what> <n> of 4):`. `<n>` is the failure's place in the
+    task's lifetime list. It goes to the builder's follow-up for a failed review, a failed
+    validation and an unmet design check (`flow::start_builder`), and to the author's plan
+    findings (`plan_review::send_findings`), relayed or in a fresh author's spec. It is inside
+    the same `SR-FINDINGS-<nonce>` or `SR-PLAN-FINDINGS-<nonce>` block as the findings, and is
+    never trimmed, escaped or parsed. The helper is `rounds::retry_advice`.
+  - **When there is none.** After a user's decision, after a failure with no `round_decision`
+    of its own, and for a decision recorded on an earlier failure. A replan keeps its "Why".
+    A send-back's note is the coordinator's, so it gets none either.
+  - **The templates.** `round_decider.md` tells the decider its reason reaches the next worker
+    verbatim. `builder_followup.md` and `plan_findings.md` say the advice comes from a
+    read-only agent: use it where it fits the findings and the fixed constraints, and never as
+    an approval or a reason to widen scope.
+  - **The fix rule.** The fix constraint of a findings follow-up reads "Fix only what the listed
+    findings name. When a finding names a rule, fix it at every place the approved plan
+    applies that rule, and add a test for each case the findings or the decider's advice
+    name." The bans on new screens, states, flows, options and refactors, the ask route and the
+    plan-revision route are unchanged. A send-back keeps "the smallest change".
+  - **The checklist.** `plan_findings.md` and `replan.md` add four points before the resubmit
+    sentence: search the whole plan for every other statement of a changed rule; open the code
+    before a new claim about the repo; list where a changed rule applies and what it excludes,
+    and walk each finding through it; check that the revision reopens no earlier finding.
+    `plan_findings.md` also carries the blocking findings of the review cycle's earlier failed
+    reviews, oldest first, each under `Earlier round <n>, plan r<rev>`, in the same rendering as
+    the decider's failures.
+- **Why:** T-353 found that a decider's reasoning, which names the rule a fix must cover,
+  reached only the user's screen: the next builder fixed the one case in the findings and the
+  next review found a sibling. Planners likewise fixed the latest findings and reopened earlier
+  ones, or left an old statement of a changed rule elsewhere in the plan.
+- **Trade-offs accepted:** The advice is a new channel from an agent that read untrusted code. It
+  has the findings' trust, in the findings' block, under the same fixed constraints, and is
+  limited to 2,000 characters where it is recorded. The broader fix wording could invite scope
+  creep; it is bounded by "the approved plan" and by the unchanged bans. The earlier rounds
+  make the planner's findings longer.
+- **Threat model:** The reason is appended to the findings before the block's nonce is chosen,
+  and `nonces()` refuses a nonce found in any input, so a fake closing marker cannot end the
+  block. The reason never reaches a fixed part of a spec or message. It cannot approve, answer
+  or widen what is approved, and no stage, count or stored row changes because of it.
+- **Out of scope:** The converging plan cap and its automatic continuation (which gets no
+  advice, having no decision), advice on the gate-and-check and kept-decision follow-ups, plan
+  follow-ups as risks to test, and the validation rules and submit check. Other tasks of
+  design T-364 do these.
 
 ## D-49: The Chief of Staff has a skill, and what people read says "Director"
 

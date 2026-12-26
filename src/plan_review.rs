@@ -12,11 +12,11 @@ use crate::app::{self, Ctx, Dispatch, Placement, RunAs, resolve_task};
 use crate::config::{self, ConfigRole, Overrides};
 use crate::flow::{self, PlanRow, TaskRow, load_task, plan_row, read_input, require_open};
 use crate::interrupt::{self, Rule};
-use crate::pipeline::{self, PipelineFacts, ReviewReport, Role, Severity, Stage};
+use crate::pipeline::{self, PipelineFacts, ReviewReport, Role, Scope, Severity, Stage};
 use crate::relay::{self, Delivery};
 pub(crate) use crate::spec::AuthorBlock;
 use crate::status::AttemptFacts;
-use crate::{design, lean, spec, store};
+use crate::{design, lean, rounds, spec, store};
 
 /// The id of the question the plan's author has open about the latest revision, if any.
 pub(crate) fn open_plan_question_id(conn: &Connection, task_id: i64) -> Result<Option<i64>> {
@@ -246,11 +246,22 @@ pub(crate) fn send_findings(
         .rev()
         .find(|v| v.plan_id == plan.id && !v.pass)
         .context("internal: no failed plan review to send")?;
-    let findings = flow::review_findings(
+    let mut findings = flow::review_findings(
         &failed.report,
         &format!("Plan review of r{}", plan.revision),
         false,
     );
+    let earlier: Vec<i64> = rows
+        .iter()
+        .filter(|v| !v.pass && v.event_id < failed.event_id)
+        .map(|v| v.event_id)
+        .collect();
+    let earlier = rounds::earlier_rounds_text(&ctx.conn, facts, &earlier)?;
+    if !earlier.is_empty() {
+        findings = format!("{}\n\n{earlier}", findings.trim_end());
+    }
+    let advice = rounds::retry_advice(&ctx.conn, facts, Scope::PlanReview, failed.event_id)?;
+    let findings = flow::with_advice(findings, advice);
     let info = spec::PlanFindingsInfo {
         rev: plan.revision,
         sha: &plan.sha256,
