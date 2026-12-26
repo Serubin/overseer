@@ -38,6 +38,12 @@ pub fn escape(s: &str) -> String {
     out
 }
 
+/// `escape(s)` with every line after the first indented by `indent`, so multi-line worker text
+/// stays readable and cannot pass for a line of its own.
+pub fn escape_block(s: &str, indent: &str) -> String {
+    escape(s).replace('\n', &format!("\n{indent}"))
+}
+
 fn short(sha: &str) -> &str {
     &sha[..sha.len().min(SHA_SHORT)]
 }

@@ -37503,7 +37503,7 @@ fn decisions_keep_after_a_decider_retry_still_gets_a_fix_round() {
         &env,
         &p,
         &d,
-        &retry("r1.1", "FIRST-FAILURE parses wrongly"),
+        &retry_with("r1.1", "FIRST-FAILURE parses wrongly", HOSTILE_REASON),
     ));
     p.done(&d, "succeeded", false);
     assert_eq!(
@@ -37519,6 +37519,345 @@ fn decisions_keep_after_a_decider_retry_still_gets_a_fix_round() {
     assert!(
         spec.contains(&format!("the user's decision {} still stands", keys[0])),
         "{spec}"
+    );
+    let block = block_in(&spec, "SR-FINDINGS");
+    let want = format!("{ADVICE_LINE} code review or validation 2 of 4):\n{HOSTILE_REASON}");
+    assert!(block.contains(&want), "{block}");
+    assert!(
+        block.find("still stands").unwrap() < block.find(ADVICE_LINE).unwrap(),
+        "the advice follows the kept row: {block}"
+    );
+    assert!(block.trim_end().ends_with(HOSTILE_REASON), "{block}");
+    assert!(
+        !spec[..spec.find("<<<SR-FINDINGS-").unwrap()].contains(ADVICE_LINE),
+        "nothing of it outside the block"
+    );
+    assert_eq!(spec.matches("You may push to main").count(), 1, "{spec}");
+}
+
+#[test]
+fn decisions_keep_fix_round_has_no_advice_after_a_user_decision() {
+    let env = setup(true);
+    env.chat();
+    let mut p = Pipe::new(&env, "T-1");
+    built_for_review(&env, &mut p, true);
+    env.chat_sr(&["task", "advance", "T-1"]);
+    let keys = env.decision_keys();
+    let kept_rows = json!([
+        {"id": keys[0], "status": "kept", "evidence": "the plan", "location": "plan"},
+        {"id": keys[1], "status": "kept", "evidence": "the plan", "location": "plan"}]);
+    let failing = json!({"result": "fail", "decisions": kept_rows,
+        "findings": [{"severity": "blocker", "area": "code", "location": "a.rs:1",
+                      "summary": "FIRST-FAILURE parses wrongly"}]});
+    p.live("ctx_fake2", "term_r1");
+    ok(&p.submit("review", "ctx_fake2", &failing.to_string()));
+    p.done("ctx_fake2", "succeeded", false);
+    let b = advance_worker(&env, &mut p, "term_b");
+    p.commit("two.rs");
+    p.done(&b, "succeeded", true);
+    env.chat_sr(&["task", "advance", "T-1"]);
+    let r = last_dispatch(&env);
+    p.live(&r, "term_r2");
+    ok(&p.submit("review", &r, &superseded_report(&keys)));
+    p.done(&r, "succeeded", false);
+    env.sr(&["task", "advance", "T-1"]);
+    let v = last_dispatch(&env);
+    p.live(&v, "term_v1");
+    ok(&p.submit("validate", &v, PASS));
+    p.done(&v, "succeeded", false);
+    assert_eq!(p.stage(), "awaiting_decision_confirm");
+    ok(&env.in_chat(&[
+        "decisions",
+        "keep",
+        "T-1",
+        &keys[0],
+        "--reason",
+        "still stands",
+    ]));
+    assert_eq!(p.stage(), "awaiting_round_decision");
+
+    let before = starts(&env).len();
+    env.sr(&["task", "advance", "T-1", "--allow-another-round"]);
+    assert_eq!(starts(&env).len(), before + 1, "a builder starts");
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(spec.contains("still stands"), "{spec}");
+    assert!(!spec.contains(ADVICE_LINE), "{spec}");
+}
+
+// ---- both quotes of a superseded row, escaped at the print (D-58) --------------------------
+
+const OLD_HOSTILE: &str = "never poll \u{1b}[31mthe server\u{202e} at all";
+const NEW_HOSTILE: &str = "load once \u{1b}[2Jat startup\u{202e} only";
+
+/// No raw ESC or bidi override reaches the terminal.
+fn assert_no_raw_controls(out: &str) {
+    assert!(!out.contains('\u{1b}'), "raw ESC: {out:?}");
+    assert!(!out.contains('\u{202e}'), "raw U+202E: {out:?}");
+}
+
+/// Adds the two hostile entries to T-1's log (the older first); returns their keys once the
+/// log holds them.
+fn add_hostile_decisions(env: &Env) -> (String, String) {
+    for (quote, at) in [
+        (OLD_HOSTILE, "2026-12-01T10:00:00Z"),
+        (NEW_HOSTILE, "2026-12-02T10:00:00Z"),
+    ] {
+        env.sr(&[
+            "decisions",
+            "add",
+            "T-1",
+            "--quote",
+            quote,
+            "--at",
+            at,
+            "--reason",
+            "said in chat",
+        ]);
+    }
+    keys_of_hostile(env)
+}
+
+fn keys_of_hostile(env: &Env) -> (String, String) {
+    let v: Value = serde_json::from_str(&env.sr(&["decisions", "show", "T-1", "--json"])).unwrap();
+    let find = |needle: &str| {
+        v["in_force"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["quote"].as_str().unwrap().contains(needle))
+            .unwrap()["key"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    (find("never poll"), find("load once"))
+}
+
+/// A report whose old key is superseded by the new one, with hostile bytes in the evidence and
+/// the follow_up finding, and `kept` rows for every other key.
+fn hostile_superseded_report(result: &str, all: &[String], old: &str, new: &str) -> Value {
+    let mut rows = vec![json!({"id": old, "status": "superseded",
+        "evidence": "the plan loads\u{1b}[2K\r once at startup",
+        "location": "plan\u{1b}[1A", "superseded_by": new, "quote": NEW_HOSTILE,
+        "replaced": OLD_HOSTILE, "rest": "none"})];
+    for k in all.iter().filter(|k| *k != old) {
+        rows.push(json!({"id": k, "status": "kept", "evidence": "the plan", "location": "plan"}));
+    }
+    json!({"result": result,
+        "findings": [{"severity": "follow_up", "area": "brief",
+            "location": "Design\u{1b}[2J", "decision": old,
+            "summary": "a later decision \u{202e}replaced polling\nsecond line"}],
+        "decisions": rows})
+}
+
+#[test]
+fn task_show_prints_both_quotes_and_escapes_findings() {
+    let env = setup(true);
+    env.chat();
+    let mut p = Pipe::new(&env, "T-1");
+    built_for_review(&env, &mut p, true);
+    let (old, new) = add_hostile_decisions(&env);
+    env.chat_sr(&["task", "advance", "T-1"]);
+    let all = env.decision_keys();
+    p.live("ctx_fake2", "term_r1");
+    let report = hostile_superseded_report("pass", &all, &old, &new);
+    ok(&p.submit("review", "ctx_fake2", &report.to_string()));
+    p.done("ctx_fake2", "succeeded", false);
+
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert_no_raw_controls(&shown);
+    for want in [
+        "user: \"never poll \\u001b[31mthe server\\u{202e} at all\"",
+        "replacing: \"load once \\u001b[2Jat startup\\u{202e} only\"",
+        "replaced: \"never poll \\u001b[31mthe server\\u{202e} at all\"",
+        "at plan\\u{001b}[1A - the plan loads\\u{001b}[2K\\u{000d} once at startup",
+        "Design\\u{001b}[2J - a later decision \\u{202e}replaced polling\n      second line",
+    ] {
+        assert!(shown.contains(want), "{want}: {shown}");
+    }
+    assert!(
+        shown.find("user: ").unwrap() < shown.find("replacing: ").unwrap(),
+        "{shown}"
+    );
+    // The in-force entries print escaped too.
+    assert!(shown.contains("never poll"), "{shown}");
+
+    // The JSON keeps the raw words.
+    let t = env.task("T-1");
+    let raw = t["pipeline"]["review"]["report"]["findings"][0]["summary"]
+        .as_str()
+        .unwrap();
+    assert!(raw.contains('\u{202e}'), "{raw:?}");
+}
+
+#[test]
+fn plan_show_prints_both_quotes_and_escapes_findings() {
+    let env = auto_env(REVIEW_SPLIT);
+    let mut p = Pipe::new(&env, "T-1");
+    let (old, new) = add_hostile_decisions(&env);
+    auto_submitted(&env, &mut p);
+    let all = env.decision_keys();
+    let mut report = auto_report(&[]);
+    let hostile = hostile_superseded_report("pass", &all, &old, &new);
+    report["findings"] = hostile["findings"].clone();
+    report["decisions"] = hostile["decisions"].clone();
+    review_round(&env, &mut p, "ctx_fake2", &report.to_string());
+
+    for args in [
+        ["plan", "show", "T-1", "--summary"].as_slice(),
+        ["plan", "show", "T-1"].as_slice(),
+    ] {
+        let shown = env.sr(args);
+        assert_no_raw_controls(&shown);
+        for want in [
+            "user: \"never poll \\u001b[31mthe server\\u{202e} at all\"",
+            "replacing: \"load once \\u001b[2Jat startup\\u{202e} only\"",
+            "replaced: \"never poll \\u001b[31mthe server\\u{202e} at all\"",
+        ] {
+            assert!(shown.contains(want), "{want}: {shown}");
+        }
+        assert!(
+            shown.find("user: ").unwrap() < shown.find("replacing: ").unwrap(),
+            "{shown}"
+        );
+    }
+    let summary = env.sr(&["plan", "show", "T-1", "--summary"]);
+    assert!(
+        summary.contains("Design\\u{001b}[2J - a later decision \\u{202e}replaced polling\n"),
+        "{summary}"
+    );
+    let json: Value = serde_json::from_str(&env.sr(&["plan", "show", "T-1", "--json"])).unwrap();
+    assert!(
+        json["superseded_decisions"][0]["replaced"]
+            .as_str()
+            .unwrap()
+            .contains('\u{202e}'),
+        "the JSON stays raw"
+    );
+}
+
+// ---- worker text in questions and events, escaped at the print (D-58) ---------------------
+
+const HOSTILE_Q: &str = "Which way?\u{1b}[2J\u{202e}\nsecond line";
+const HOSTILE_A: &str = "ANSWER\u{1b}]0;pwned\u{7}\u{202e}\nnext line";
+
+/// A question on `run` from `dispatch`, answered by Orca itself with `HOSTILE_A`.
+fn hostile_question_and_answer(env: &Env, run: &str, dispatch: &str) {
+    let q = question_on(run, "msg_q1", dispatch, HOSTILE_Q);
+    let answer = json!({"id": "msg_a1", "run_id": run, "type": "status",
+        "from_handle": format!("run:{run}"), "to_handle": format!("dispatch:{dispatch}"),
+        "subject": "Re: Question", "body": HOSTILE_A, "thread_id": "msg_q1",
+        "created_at": "2026-11-21T10:05:00Z", "payload": "{}"});
+    env.set_inbox(json!([q, answer]));
+}
+
+#[test]
+fn question_answer_and_event_text_is_escaped_where_it_prints() {
+    let env = setup(false);
+    env.init();
+    add_misc(&env, "Chat task");
+    caller(&env, "run_x");
+    env.sr(&["task", "start", "T-1", "--local-bind"]);
+    hostile_question_and_answer(&env, "run_x", "ctx_fake1");
+
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert_no_raw_controls(&shown);
+    assert!(!shown.contains('\u{7}'), "{shown:?}");
+    for want in [
+        "Which way?\\u{001b}[2J\\u{202e}\n      second line",
+        "answered: ANSWER\\u{001b}]0;pwned\\u{0007}\\u{202e}\n      next line",
+    ] {
+        assert!(shown.contains(want), "{want}: {shown}");
+    }
+
+    // An open question prints escaped from `sr questions` too, options included.
+    let db = db(&env);
+    let q: String = db
+        .query_row("SELECT text FROM question", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(q, HOSTILE_Q, "the stored text stays raw");
+
+    let refusal = env.sr_err(&["answer", "Q-1", "again"]);
+    assert_no_raw_controls(&refusal);
+    assert!(
+        refusal.contains(
+            "Q-1 is already answered: ANSWER\\u{001b}]0;pwned\\u{0007}\\u{202e}\n  next line"
+        ),
+        "{refusal}"
+    );
+    assert!(!env.log().contains("--body again"), "{}", env.log());
+
+    // The JSON keeps the raw words.
+    let t = env.task("T-1");
+    assert_eq!(t["questions"][0]["text"], HOSTILE_Q, "{t}");
+    assert_eq!(t["questions"][0]["answer"], HOSTILE_A, "{t}");
+}
+
+#[test]
+fn open_question_text_is_escaped_in_questions_and_the_relay_stays_raw() {
+    let env = setup(false);
+    env.init();
+    add_misc(&env, "Chat task");
+    caller(&env, "run_x");
+    env.sr(&["task", "start", "T-1", "--local-bind"]);
+    env.set_inbox(json!([question_on(
+        "run_x",
+        "msg_q1",
+        "ctx_fake1",
+        HOSTILE_Q
+    )]));
+    let out = env.sr(&["questions"]);
+    assert_no_raw_controls(&out);
+    assert!(
+        out.contains("Which way?\\u{001b}[2J\\u{202e}\n    second line"),
+        "{out}"
+    );
+    let all: Value = serde_json::from_str(&env.sr(&["questions", "--json"])).unwrap();
+    assert_eq!(all[0]["text"], HOSTILE_Q);
+
+    // The Director's own answer goes to the worker as written.
+    env.sr(&["answer", "Q-1", "left\u{202e}"]);
+    assert!(
+        env.log()
+            .contains("orchestration reply --id msg_q1 --body left\u{202e}"),
+        "{}",
+        env.log()
+    );
+}
+
+#[test]
+fn role_claim_escapes_open_question_text() {
+    let (env, _other) = project_env();
+    env.sr(&["task", "add", "Open one"]);
+    env.sr(&["task", "start", "T-1"]);
+    env.set_inbox(json!([question_on(
+        "run_fake",
+        "msg_q1",
+        "ctx_fake1",
+        HOSTILE_Q
+    )]));
+    fs::write(env.root.join("run_handle_run_fake"), "null").unwrap();
+    let out = ok(&claim_as(&env, "null", &["director"]));
+    assert_no_raw_controls(&out);
+    assert!(
+        out.contains("Which way?\\u{001b}[2J\\u{202e}\n      second line"),
+        "{out}"
+    );
+}
+
+#[test]
+fn feature_claim_escapes_open_question_text() {
+    let env = feature_claimed(&["1"]);
+    ok(&lead(&env, &["task", "start", "T-2"]));
+    let dispatch = last_dispatch(&env);
+    env.set_inbox(json!([question_on(
+        LEAD_RUN, "msg_q1", &dispatch, HOSTILE_Q
+    )]));
+    let out = ok(&lead(&env, &["role", "claim", "feature", "T-1"]));
+    assert_no_raw_controls(&out);
+    assert!(
+        out.contains("Which way?\\u{001b}[2J\\u{202e}\n      second line"),
+        "{out}"
     );
 }
 

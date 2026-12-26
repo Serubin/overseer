@@ -857,7 +857,13 @@ fn print_open_work(ctx: &Ctx, t: &Target) -> Result<()> {
         }
     }
     for q in view::questions(&ctx.conn, None, Some(&scope), true, None)? {
-        outln!("  {} {} ({}) {}", q.id, q.task, q.kind, q.text);
+        outln!(
+            "  {} {} ({}) {}",
+            q.id,
+            q.task,
+            q.kind,
+            crate::design::escape_block(&q.text, "      ")
+        );
     }
     for h in handoff::untaken_in(&ctx.conn, &t.scope)? {
         outln!(

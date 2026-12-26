@@ -1075,8 +1075,8 @@ pub(crate) fn print_history(rounds: &[HistoryRound]) {
                 "  [{}] {} {} - {}",
                 f.severity,
                 f.area,
-                f.location,
-                f.summary
+                crate::design::escape_block(&f.location, "      "),
+                crate::design::escape_block(&f.summary, "      ")
             );
         }
     }

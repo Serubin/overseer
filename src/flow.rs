@@ -1326,9 +1326,12 @@ pub fn plan_show(
     outln!("submitted {}", p.submitted_at);
     outln!("decision  {}", decision_line(&p));
     outln!("plan review {}", review.text);
-    for d in crate::supersede::plan_review_rows(&ctx.conn, id, p.id)? {
+    for (d, old) in crate::supersede::plan_review_rows_with_old(&ctx.conn, id, p.id)? {
         outln!("  decision {} superseded", crate::design::escape(&d.id));
-        for l in crate::supersede::row_lines(&d) {
+        let old = old
+            .as_deref()
+            .map_or(crate::supersede::Old::Missing, crate::supersede::Old::Found);
+        for l in crate::supersede::row_lines(&d, old) {
             outln!("      {l}");
         }
     }
@@ -1341,8 +1344,8 @@ pub fn plan_show(
                 f.rev,
                 f.severity,
                 f.area,
-                f.location,
-                f.summary
+                crate::design::escape_block(&f.location, "      "),
+                crate::design::escape_block(&f.summary, "      ")
             );
         }
     }
@@ -2598,6 +2601,10 @@ pub(crate) fn start_builder(
                 .map(|(i, k)| format!("{}. {}", i + 1, k.show))
                 .collect::<Vec<_>>()
                 .join("\n\n");
+            let text = with_advice(
+                text,
+                rounds::retry_advice(&ctx.conn, facts, pipeline::Scope::Build, event)?,
+            );
             spec::render_builder_followup(
                 &info,
                 &plan.info(),
@@ -4592,6 +4599,10 @@ pub struct VerdictView {
     /// Steps of a validation reported `step_invalid`.
     pub invalid_steps: Vec<usize>,
     pub decision: Option<VerdictDecisionView>,
+    /// The old entry's quote for each superseded key of a code review, from the reviewing
+    /// attempt's decision snapshot; not part of the JSON.
+    #[serde(skip)]
+    pub old_quotes: std::collections::BTreeMap<String, String>,
 }
 
 /// The pin recorded on an attempt (`attempt` columns from `first`: sha, ref, local, time,
@@ -4653,12 +4664,13 @@ pub struct PipelineView {
 }
 
 fn latest_verdict(conn: &Connection, task_id: i64, role: &str) -> Result<Option<VerdictView>> {
-    Ok(conn
+    let found = conn
         .query_row(
             "SELECT a.orca_dispatch_id, v.result, v.head_sha, v.submitted_at, v.body,
                     a.base_pin_sha, a.base_pin_ref, a.base_pin_local, a.base_pin_at,
                     a.base_pin_source,
-                    d.decision, d.note, d.actor, d.decided_at, p.revision, p.steps
+                    d.decision, d.note, d.actor, d.decided_at, p.revision, p.steps,
+                    v.attempt_id
              FROM verdict v JOIN attempt a ON a.id = v.attempt_id JOIN plan p ON p.id = v.plan_id
                   LEFT JOIN verdict_decision d ON d.verdict_id = v.id
              WHERE v.task_id = ?1 AND v.role = ?2 ORDER BY v.id DESC LIMIT 1",
@@ -4671,7 +4683,8 @@ fn latest_verdict(conn: &Connection, task_id: i64, role: &str) -> Result<Option<
                     .unwrap_or_default();
                 let decision: Option<String> = r.get(10)?;
                 let steps: String = r.get(15)?;
-                Ok(VerdictView {
+                let attempt_id: i64 = r.get(16)?;
+                let view = VerdictView {
                     dispatch_id: r.get(0)?,
                     result: r.get(1)?,
                     plan_revision: r.get(14)?,
@@ -4690,10 +4703,21 @@ fn latest_verdict(conn: &Connection, task_id: i64, role: &str) -> Result<Option<
                         }),
                         None => None,
                     },
-                })
+                    old_quotes: Default::default(),
+                };
+                Ok((view, attempt_id))
             },
         )
-        .optional()?)
+        .optional()?;
+    let Some((mut view, attempt_id)) = found else {
+        return Ok(None);
+    };
+    if role == "reviewer"
+        && let Ok(rep) = ReviewReport::from_stored_value(view.report.clone())
+    {
+        view.old_quotes = crate::supersede::old_quotes(conn, attempt_id, &rep.decisions)?;
+    }
+    Ok(Some(view))
 }
 
 pub(crate) fn next_action(
@@ -5071,20 +5095,26 @@ pub fn print_pipeline(v: &PipelineView) {
                     "  [{}] {} {} - {}",
                     ser(&f.severity),
                     ser(&f.area),
-                    f.location,
-                    f.summary
+                    crate::design::escape_block(&f.location, "      "),
+                    crate::design::escape_block(&f.summary, "      ")
                 );
             }
             for d in &rep.decisions {
                 outln!(
                     "  decision {} {} at {} - {}",
-                    d.id,
+                    crate::design::escape(&d.id),
                     ser(&d.status),
-                    d.location,
-                    first_line(&d.evidence)
+                    crate::design::escape(&d.location),
+                    crate::design::escape(first_line(&d.evidence))
                 );
                 if d.status == pipeline::DecisionStatus::Superseded {
-                    for l in crate::supersede::row_lines(d) {
+                    let old = r
+                        .old_quotes
+                        .get(&d.id)
+                        .map_or(crate::supersede::Old::Missing, |q| {
+                            crate::supersede::Old::Found(q)
+                        });
+                    for l in crate::supersede::row_lines(d, old) {
                         outln!("      {l}");
                     }
                 }

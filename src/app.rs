@@ -1453,11 +1453,16 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     if !questions.is_empty() {
         outln!("\nquestions:");
         for q in &questions {
-            let state = q
-                .answer
-                .as_deref()
-                .map_or("OPEN".to_owned(), |a| format!("answered: {a}"));
-            outln!("  {} ({}) {} -- {}", q.id, q.kind, q.text, state);
+            let state = q.answer.as_deref().map_or("OPEN".to_owned(), |a| {
+                format!("answered: {}", crate::design::escape_block(a, "      "))
+            });
+            outln!(
+                "  {} ({}) {} -- {}",
+                q.id,
+                q.kind,
+                crate::design::escape_block(&q.text, "      "),
+                state
+            );
         }
     }
     outln!("\nevents:");
@@ -1467,7 +1472,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             e.at,
             e.kind,
             e.actor,
-            e.body.as_deref().unwrap_or("")
+            crate::design::escape_block(e.body.as_deref().unwrap_or(""), "      ")
         );
     }
     Ok(())
@@ -3377,7 +3382,10 @@ pub fn answer(
         text,
     )?;
     if let Some(a) = existing {
-        bail!("Q-{qid} is already answered: {a}");
+        bail!(
+            "Q-{qid} is already answered: {}",
+            crate::design::escape_block(&a, "  ")
+        );
     }
     if msg_id.is_empty() {
         bail!("Q-{qid} has no Orca message to reply to");
@@ -3479,14 +3487,21 @@ pub fn questions(
     for q in qs {
         let opts = q
             .options
-            .map(|o| format!("  options: {o}"))
+            .map(|o| format!("  options: {}", crate::design::escape_block(&o, "    ")))
             .unwrap_or_default();
         let place = if all_workspaces || mine {
             format!(" [{}]", q.workspace)
         } else {
             String::new()
         };
-        outln!("{} {}{place} ({}) {}{}", q.id, q.task, q.kind, q.text, opts);
+        outln!(
+            "{} {}{place} ({}) {}{}",
+            q.id,
+            q.task,
+            q.kind,
+            crate::design::escape_block(&q.text, "    "),
+            opts
+        );
     }
     Ok(())
 }
