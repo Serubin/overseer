@@ -4,7 +4,7 @@
 use std::fmt;
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::status::AttemptFacts;
@@ -113,6 +113,9 @@ pub enum Stage {
     DesignCheckFailed,
     /// The last design checker ended without a report.
     DesignCheckIncomplete,
+    /// The gate did not settle ready and the design check beside it found an item not met: the
+    /// builder gets both as one failed round.
+    GateAndCheckFailed,
     Ready,
     /// Everything passed, but a review rated a decision `superseded` and the Director has not
     /// dropped or kept it yet.
@@ -185,6 +188,7 @@ impl Stage {
             Stage::DesignChecking => "design_checking",
             Stage::DesignCheckFailed => "design_check_failed",
             Stage::DesignCheckIncomplete => "design_check_incomplete",
+            Stage::GateAndCheckFailed => "gate_and_check_failed",
             Stage::Ready => "ready",
             Stage::AwaitingDecisionConfirm => "awaiting_decision_confirm",
             Stage::AwaitingAssembly => "awaiting_assembly",
@@ -240,6 +244,7 @@ impl Stage {
             Stage::DesignChecking => "design checking",
             Stage::DesignCheckFailed => "design check failed",
             Stage::DesignCheckIncomplete => "design check incomplete",
+            Stage::GateAndCheckFailed => "validation and design check failed",
             Stage::Ready => "ready",
             Stage::AwaitingDecisionConfirm => "awaiting decision confirm",
             Stage::AwaitingAssembly => "awaiting assembly",
@@ -349,6 +354,7 @@ impl Stage {
                 | Stage::AwaitingDesignCheck
                 | Stage::DesignCheckFailed
                 | Stage::DesignCheckIncomplete
+                | Stage::GateAndCheckFailed
         )
     }
 }
@@ -469,6 +475,8 @@ pub struct PlanFacts {
     pub review_required: bool,
     /// Whether a plan review approved it, not the user (D-35).
     pub auto: bool,
+    /// The VALIDATION steps, as written.
+    pub steps: Vec<String>,
 }
 
 /// The user's answer to a validation verdict that reported `step_invalid`.
@@ -539,6 +547,8 @@ pub struct VerdictFacts {
     pub failed_steps: Option<usize>,
     pub invalid_steps: usize,
     pub decision: Option<StepInvalidDecision>,
+    /// The event of the user's `decision`.
+    pub decision_event: Option<i64>,
     /// Validator verdicts written since adjudication (D-26) only: the refused steps. `None`
     /// verdicts are never adjudicated.
     pub refused_steps: Option<usize>,
@@ -606,14 +616,45 @@ impl VerdictFacts {
     fn keeps_real_failure(&self) -> bool {
         self.adjudication.as_ref().is_some_and(|a| a.real > 0) || self.user_real > 0
     }
+
+    /// The event at which the gate came to settle ready: its verdict, the adjudication, or the
+    /// user's acceptance, whichever is last. `None` while it does not settle ready.
+    pub fn settled_at(&self) -> Option<i64> {
+        self.settles_ready().then(|| {
+            let ruled = self.adjudication.as_ref().map(|a| a.event_id);
+            let accepted = (self.decision == Some(StepInvalidDecision::Accepted))
+                .then_some(self.decision_event)
+                .flatten();
+            [Some(self.event_id), ruled, accepted]
+                .into_iter()
+                .flatten()
+                .max()
+                .unwrap_or(self.event_id)
+        })
+    }
 }
 
 /// A design checker's report, as stage derivation reads it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CheckFacts {
     pub met: bool,
     pub plan_id: Option<i64>,
     pub event_id: i64,
+    /// The commands of the reruns that `met` rows cite as evidence.
+    pub reruns: Vec<String>,
+}
+
+/// A design check that counts as a failure: an unmet report that a gate settling ready judges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CountedCheck {
+    /// Where it sorts among the failures: its own event, or the event at which the judging gate
+    /// settled ready, if that came later. Fixed once it counts.
+    pub id: i64,
+    pub check_event: i64,
+    /// The verdict event of the gate that judges it.
+    pub gate_event: i64,
+    /// The revision the judging gate ran.
+    pub gate_plan: i64,
 }
 
 /// A review's rating of one decision key, as the hold reads it.
@@ -831,7 +872,8 @@ impl RoleAttempt {
             || self.check.is_some()
     }
 
-    /// The event of a counted failure of the build: a failed verdict, or an unmet check.
+    /// The event of a counted failure of the build: a failed verdict. An unmet check counts
+    /// through `PipelineFacts::counted_checks`.
     fn build_failure(&self) -> Option<i64> {
         match self.role {
             Role::Reviewer | Role::Validator => self
@@ -839,7 +881,6 @@ impl RoleAttempt {
                 .as_ref()
                 .filter(|v| v.counts_for_life())
                 .map(|v| v.event_id),
-            Role::DesignChecker => self.check.filter(|c| !c.met).map(|c| c.event_id),
             _ => None,
         }
     }
@@ -894,8 +935,8 @@ impl PipelineFacts {
         }
     }
 
-    /// Whether `a` is a validator attempt that ended on a revision of `plan`'s chain other than
-    /// `plan`: its verdict judged steps that are no longer in force.
+    /// Whether `a` ended on a revision of `plan`'s chain other than `plan`: its verdict judged
+    /// steps no longer in force. A design check with a report stands while `check_stands`.
     fn superseded_gate(&self, a: &RoleAttempt, plan: &PlanFacts) -> bool {
         matches!(
             a.role,
@@ -904,6 +945,134 @@ impl PipelineFacts {
             && a.plan_id
                 .is_some_and(|id| id != plan.id && self.chain(plan).iter().any(|p| p.id == id))
             && !a.keeps_real_failure()
+            && !(a.role == Role::DesignChecker && self.check_stands(a, plan))
+    }
+
+    /// The text of the steps of revision `plan` that a rerun of `command` would be taken for.
+    fn steps_naming(&self, plan: i64, command: &str) -> Vec<&str> {
+        let forms = rerun_forms(command);
+        self.plans
+            .iter()
+            .find(|p| p.id == plan)
+            .into_iter()
+            .flat_map(|p| p.steps.iter())
+            .filter(|s| step_commands(s).iter().any(|c| forms.contains(c)))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// Whether no `met` row of `check` cites a rerun that names a step of only one of the
+    /// revisions `from` and `to`.
+    fn amendment_spares(&self, check: &CheckFacts, from: i64, to: i64) -> bool {
+        from == to
+            || check.reruns.iter().all(|cmd| {
+                let (a, b) = (self.steps_naming(from, cmd), self.steps_naming(to, cmd));
+                a.len() == b.len() && a.iter().all(|s| b.contains(s))
+            })
+    }
+
+    /// Whether `c`'s report holds on `plan`, a later revision of its chain: nothing built or
+    /// moved since, and no step a `met` row reran changed.
+    fn check_stands(&self, c: &RoleAttempt, plan: &PlanFacts) -> bool {
+        let (Some(check), Some(from)) = (&c.check, c.plan_id) else {
+            return false;
+        };
+        !self.built_after(c.start_event)
+            && !self.moved_after(check.event_id)
+            && self.amendment_spares(check, from, plan.id)
+    }
+
+    /// Whether a builder or reviewer started after `event`.
+    fn built_after(&self, event: i64) -> bool {
+        self.attempts
+            .iter()
+            .any(|a| matches!(a.role, Role::Builder | Role::Reviewer) && a.start_event > event)
+    }
+
+    /// Whether gate attempt `g` judges design checker `c`: they ran on one commit after one
+    /// passing review, and `g` ran `c`'s revision or an amendment of it that spares its report.
+    fn judges(&self, g: &RoleAttempt, c: &RoleAttempt) -> bool {
+        let (Some(check), Some(cp), Some(gp)) = (&c.check, c.plan_id, g.plan_id) else {
+            return false;
+        };
+        let (lo, hi) = (
+            g.start_event.min(c.start_event),
+            g.start_event.max(c.start_event),
+        );
+        let amends_it = self
+            .plans
+            .iter()
+            .find(|p| p.id == gp)
+            .is_some_and(|p| self.chain(p).iter().any(|x| x.id == cp));
+        g.head_sha == c.head_sha
+            && amends_it
+            && !self.attempts.iter().any(|a| {
+                matches!(a.role, Role::Builder | Role::Reviewer)
+                    && a.start_event > lo
+                    && a.start_event < hi
+            })
+            && self.amendment_spares(check, cp, gp)
+    }
+
+    /// The unmet design checks that count as failures: each one a gate that settles ready
+    /// judges. Before one does, a check counts nothing, and with none ever, it never counts.
+    pub fn counted_checks(&self) -> Vec<CountedCheck> {
+        let mut out = Vec::new();
+        for c in self
+            .attempts
+            .iter()
+            .filter(|a| a.role == Role::DesignChecker)
+        {
+            let Some(check) = c.check.as_ref().filter(|k| !k.met) else {
+                continue;
+            };
+            let judged = self
+                .attempts
+                .iter()
+                .filter(|g| g.role == Role::Validator && self.judges(g, c))
+                .filter_map(|g| Some((g.verdict.as_ref()?.settled_at()?, g)))
+                .min_by_key(|(at, _)| *at);
+            if let Some((at, g)) = judged {
+                out.push(CountedCheck {
+                    id: check.event_id.max(at),
+                    check_event: check.event_id,
+                    gate_event: g.verdict.as_ref().map_or(0, |v| v.event_id),
+                    gate_plan: g.plan_id.unwrap_or(0),
+                });
+            }
+        }
+        out
+    }
+
+    /// The counted check whose failure id is `id`.
+    pub fn counted_check(&self, id: i64) -> Option<CountedCheck> {
+        self.counted_checks().into_iter().find(|c| c.id == id)
+    }
+
+    /// The unmet report of a design check that ran beside the gate whose verdict event is
+    /// `gate`, as the event of that report: it goes to the builder with the gate's failure.
+    pub fn check_beside(&self, gate: i64) -> Option<i64> {
+        let g = self.attempts.iter().find(|a| {
+            a.role == Role::Validator && a.verdict.as_ref().is_some_and(|v| v.event_id == gate)
+        })?;
+        let plan = self.approved_plan();
+        self.attempts
+            .iter()
+            .filter(|c| {
+                c.role == Role::DesignChecker && !plan.is_some_and(|p| self.superseded_gate(c, p))
+            })
+            .rfind(|c| {
+                c.head_sha == g.head_sha
+                    && c.check
+                        .as_ref()
+                        .is_some_and(|k| !k.met && !self.moved_after(k.event_id))
+                    && !self.attempts.iter().any(|a| {
+                        matches!(a.role, Role::Builder | Role::Reviewer)
+                            && a.start_event > g.start_event.min(c.start_event)
+                            && a.start_event < g.start_event.max(c.start_event)
+                    })
+            })
+            .and_then(|c| c.check.as_ref().map(|k| k.event_id))
     }
 
     /// The verdict events of every counted failure of `scope` over the task's life, oldest first.
@@ -921,11 +1090,13 @@ impl PipelineFacts {
                 .attempts
                 .iter()
                 .filter_map(RoleAttempt::build_failure)
+                .chain(self.counted_checks().into_iter().map(|c| c.id))
                 .chain(self.kept_failures())
                 .filter(|e| *e > floor)
                 .collect(),
         };
         out.sort_unstable();
+        out.dedup();
         out
     }
 
@@ -1322,13 +1493,15 @@ impl PipelineFacts {
             })
             .filter(|v| v.counts_as_failed_round() && v.event_id > since)
             .count();
-        let checks = self
-            .attempts
-            .iter()
-            .filter_map(|a| a.check)
-            .filter(|c| !c.met && c.plan_id.is_some_and(|id| chain.contains(&id)))
-            .filter(|c| c.event_id > since)
-            .count();
+        let mut checks: Vec<i64> = self
+            .counted_checks()
+            .into_iter()
+            .filter(|c| chain.contains(&c.gate_plan) && c.id > since)
+            .map(|c| c.id)
+            .collect();
+        checks.sort_unstable();
+        checks.dedup();
+        let checks = checks.len();
         let approved = self.build_approved_at(plan).unwrap_or(0);
         let kept = self
             .kept_failures()
@@ -1504,30 +1677,86 @@ impl PipelineFacts {
         Some((*gate, gate.verdict.as_ref()?))
     }
 
-    /// The stage a concluded gate verdict leads to.
-    fn gate_stage(&self, v: &VerdictFacts) -> Stage {
+    /// Whether the gate about to start needs a design checker beside it: the task has a result
+    /// check and no checker of this cycle runs or has reported.
+    pub fn needs_parallel_check(&self) -> bool {
+        let Some(plan) = self.approved_plan().filter(|_| self.design_check) else {
+            return false;
+        };
+        let build = self.build_attempts(plan);
+        Self::cycle(&build).is_some_and(|c| {
+            !c.iter().any(|a| {
+                a.role == Role::DesignChecker && (a.facts.is_running() || a.check.is_some())
+            })
+        })
+    }
+
+    /// Whether the newest gate verdict does not settle ready.
+    pub fn gate_failed(&self) -> bool {
+        self.attempts
+            .iter()
+            .rev()
+            .find(|a| a.role == Role::Validator && a.verdict.is_some())
+            .and_then(|a| a.verdict.as_ref())
+            .is_some_and(|v| !v.settles_ready())
+    }
+
+    /// The attempts after the newest builder or reviewer in `build`, when that is a passing
+    /// review: a gate and a design check on one HEAD after it are one cycle.
+    fn cycle<'a>(build: &[&'a RoleAttempt]) -> Option<Vec<&'a RoleAttempt>> {
+        let at = build
+            .iter()
+            .rposition(|a| matches!(a.role, Role::Builder | Role::Reviewer))?;
+        let passed =
+            build[at].role == Role::Reviewer && build[at].verdict.as_ref().is_some_and(|v| v.pass);
+        passed.then(|| build[at + 1..].to_vec())
+    }
+
+    /// The design checkers of the cycle that `gate` belongs to.
+    fn cycle_checkers<'a>(build: &[&'a RoleAttempt], gate: &RoleAttempt) -> Vec<&'a RoleAttempt> {
+        match Self::cycle(build) {
+            Some(c) => c,
+            None => build
+                .iter()
+                .filter(|a| a.start_event > gate.start_event)
+                .copied()
+                .collect(),
+        }
+        .into_iter()
+        .filter(|a| a.role == Role::DesignChecker)
+        .collect()
+    }
+
+    /// The stage a concluded gate verdict leads to, with the design checkers of its cycle.
+    fn gate_stage(&self, v: &VerdictFacts, checkers: &[&RoleAttempt]) -> Stage {
         if !v.settles_ready() {
-            Stage::ValidationFailed
-        } else if self.moved_after(v.event_id) {
+            let unmet = checkers.iter().any(|c| {
+                c.check
+                    .as_ref()
+                    .is_some_and(|k| !k.met && !self.moved_after(k.event_id))
+            });
+            return if unmet {
+                Stage::GateAndCheckFailed
+            } else {
+                Stage::ValidationFailed
+            };
+        }
+        if self.moved_after(v.event_id) {
             Stage::AwaitingReview
         } else {
-            self.checked_stage(v.event_id)
+            self.checked_stage(checkers)
         }
     }
 
-    /// Where a task whose gate passed at event `gate` stands on its design check.
-    fn checked_stage(&self, gate: i64) -> Stage {
+    /// Where a task whose gate passed stands on the design check of its cycle.
+    fn checked_stage(&self, checkers: &[&RoleAttempt]) -> Stage {
         if !self.design_check {
             return Stage::Ready;
         }
-        let last = self
-            .attempts
-            .iter()
-            .rfind(|a| a.role == Role::DesignChecker && a.start_event > gate);
-        match last {
+        match checkers.last() {
             None => Stage::AwaitingDesignCheck,
             Some(a) if a.facts.is_running() => Stage::DesignChecking,
-            Some(a) => match a.check {
+            Some(a) => match &a.check {
                 Some(c) if c.met => Stage::Ready,
                 Some(_) => Stage::DesignCheckFailed,
                 None => Stage::DesignCheckIncomplete,
@@ -1807,8 +2036,9 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
         return Some(Stage::PlanChanges);
     }
     // Ahead of the caps: a failed gate is ruled on, and the user answers a wrong step or an
-    // adjudication left to them, before anything else runs.
-    if let (Some((gate, v)), Some(last)) = (PipelineFacts::trailing_gate(&build), build.last()) {
+    // adjudication left to them. A check beside the gate does not come between it and its ruling.
+    let beyond_checks = build.iter().rev().find(|a| a.role != Role::DesignChecker);
+    if let (Some((gate, v)), Some(last)) = (PipelineFacts::trailing_gate(&build), beyond_checks) {
         let at_gate = last.id == gate.id;
         // A gate on a plan that was replaced does not hold the approved one.
         let in_force = p.chain(plan).iter().any(|x| x.id == v.plan_id);
@@ -1831,6 +2061,19 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
         {
             return Some(Stage::StepInvalid);
         }
+    }
+    // The gate has its verdict and the check beside it still runs: nothing is decided or counted
+    // against the cycle before both are in.
+    let worker_runs = |roles: &[Role]| {
+        build
+            .iter()
+            .any(|a| roles.contains(&a.role) && a.facts.is_running())
+    };
+    if PipelineFacts::trailing_gate(&build).is_some()
+        && worker_runs(&[Role::DesignChecker])
+        && !worker_runs(&[Role::Validator, Role::Adjudicator])
+    {
+        return Some(Stage::DesignChecking);
     }
     // The limits wait for a ruling still to come on the gate in force; at the cap, not past
     // the last adjudicator that may be started.
@@ -1857,8 +2100,21 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
     if p.trailing_no_verdict() >= MAX_NO_VERDICT {
         return Some(Stage::StuckNoVerdict);
     }
-    let running = build.iter().rev().find(|a| a.facts.is_running());
-    if let Some(r) = running {
+    // The gate and the ruling come first: they hold the check's report back from the cycle.
+    let running = build
+        .iter()
+        .rev()
+        .find(|a| matches!(a.role, Role::Validator | Role::Adjudicator) && a.facts.is_running())
+        .or_else(|| build.iter().rev().find(|a| a.facts.is_running()));
+    // The gate has no verdict and none runs: it ended without one, or its revision was amended
+    // and the amended gate has not started. A check that runs meanwhile does not hide that.
+    let gate_owed = beyond_checks.is_some_and(|g| {
+        (g.role == Role::Validator && !g.facts.is_running() && g.verdict.is_none())
+            || (g.role == Role::Reviewer && g.verdict.as_ref().is_some_and(|v| v.pass))
+    });
+    if let Some(r) = running
+        && !(r.role == Role::DesignChecker && gate_owed)
+    {
         return Some(match r.role {
             Role::Builder => Stage::Building,
             Role::Reviewer => Stage::Reviewing,
@@ -1876,38 +2132,38 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
     if last.role != Role::Builder && last.start_event < approved_at {
         return Some(Stage::AwaitingBuild);
     }
-    Some(match last.role {
+    // A design check after the gate says nothing more than the gate does: the stage reads the
+    // gate and the checks of its cycle.
+    let tail = beyond_checks.unwrap_or(last);
+    Some(match tail.role {
         Role::Builder => {
-            if !last.facts.is_succeeded() {
+            if !tail.facts.is_succeeded() {
                 return None;
             }
-            if last.end_event.is_none_or(|e| e < approved_at) {
+            if tail.end_event.is_none_or(|e| e < approved_at) {
                 Stage::AwaitingBuild
             } else {
                 Stage::AwaitingReview
             }
         }
-        Role::Reviewer => match &last.verdict {
+        Role::Reviewer => match &tail.verdict {
             Some(v) if v.pass && p.moved_after(v.event_id) => Stage::AwaitingReview,
             Some(v) if v.pass => Stage::AwaitingValidation,
             Some(_) => Stage::ReviewFailed,
             None => Stage::ReviewIncomplete,
         },
-        Role::Validator => match &last.verdict {
-            Some(v) => p.gate_stage(v),
+        Role::Validator => match &tail.verdict {
+            Some(v) => p.gate_stage(v, &PipelineFacts::cycle_checkers(&build, tail)),
             None => Stage::ValidationIncomplete,
         },
-        Role::Adjudicator if last.adjudication.is_some() => {
+        Role::Adjudicator if tail.adjudication.is_some() => {
             match PipelineFacts::trailing_gate(&build) {
-                Some((_, v)) => p.gate_stage(v),
+                Some((g, v)) => p.gate_stage(v, &PipelineFacts::cycle_checkers(&build, g)),
                 None => Stage::ValidationIncomplete,
             }
         }
         Role::Adjudicator => Stage::AdjudicationIncomplete,
-        Role::DesignChecker => match PipelineFacts::trailing_gate(&build) {
-            Some((_, v)) => p.gate_stage(v),
-            None => Stage::ValidationIncomplete,
-        },
+        Role::DesignChecker => Stage::ValidationIncomplete,
         Role::PlanReviewer | Role::RoundDecider => return None,
     })
 }
@@ -1915,7 +2171,7 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
 pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
     let mut stmt = conn.prepare_cached(
         "SELECT p.id, p.revision, p.event_id, d.decision, d.event_id, p.amends, p.review_required,
-                coalesce(d.actor, '')
+                coalesce(d.actor, ''), p.steps
          FROM plan p LEFT JOIN plan_decision d ON d.plan_id = p.id
          WHERE p.task_id = ?1 AND NOT (p.amends IS NOT NULL AND coalesce(d.decision, '') = 'changes_requested')
          ORDER BY p.revision",
@@ -1932,6 +2188,7 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 amends: r.get(5)?,
                 review_required: r.get::<_, i64>(6)? != 0,
                 auto: crate::interrupt::reviewer_of(&r.get::<_, String>(7)?).is_some(),
+                steps: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1962,7 +2219,7 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 pv.result, pv.plan_id, pv.event_id, c.result, c.event_id,
                 (SELECT body FROM task_event e
                  WHERE e.attempt_id = a.id AND e.kind = 'round_decider_scope'),
-                pv.body
+                pv.body, d.event_id, c.id
          FROM attempt a LEFT JOIN verdict v ON v.attempt_id = a.id
               LEFT JOIN design_check c ON c.attempt_id = a.id
               LEFT JOIN plan_verdict pv ON pv.attempt_id = a.id
@@ -2021,6 +2278,7 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                         .get::<_, Option<String>>(15)?
                         .as_deref()
                         .and_then(StepInvalidDecision::parse),
+                    decision_event: r.get(41)?,
                     refused_steps: r.get::<_, Option<i64>>(17)?.map(|n| n as usize),
                     adjudication: adjudication_at(r, 19)?,
                     user_real: r
@@ -2071,6 +2329,12 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                         met: res == "met",
                         plan_id: r.get(16)?,
                         event_id,
+                        reruns: match r.get::<_, Option<i64>>(42)? {
+                            Some(check) if res == "met" || res == "unmet" => {
+                                met_reruns(conn, check)?
+                            }
+                            _ => Vec::new(),
+                        },
                     }),
                     _ => None,
                 },
@@ -2176,6 +2440,38 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
         d.ready = false;
     }
     Ok(facts)
+}
+
+/// The commands of the reruns that the `met` rows of design check `check` cite.
+fn met_reruns(conn: &Connection, check: i64) -> rusqlite::Result<Vec<String>> {
+    let rows: Vec<String> = conn
+        .prepare_cached(
+            "SELECT evidence FROM design_check_item WHERE check_id = ?1 AND status = 'met'",
+        )?
+        .query_map(params![check], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for evidence in rows {
+        let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&evidence) else {
+            continue;
+        };
+        for e in items {
+            if e["kind"] == "rerun"
+                && let Some(id) = e["id"].as_i64()
+                && let Some(cmd) = conn
+                    .query_row(
+                        "SELECT command FROM check_rerun WHERE id = ?1",
+                        params![id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                && !out.contains(&cmd)
+            {
+                out.push(cmd);
+            }
+        }
+    }
+    Ok(out)
 }
 
 type DecisionFacts = (Vec<Rating>, Vec<(i64, String)>, Vec<Keep>);
@@ -3899,6 +4195,45 @@ pub fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// What a step may name as a command: the whole step, its code spans and its fenced lines.
+pub(crate) fn step_commands(step: &str) -> Vec<String> {
+    let mut out = vec![step.to_owned()];
+    let mut fence: Option<Vec<&str>> = None;
+    for line in step.lines() {
+        let line = line.trim();
+        if line.starts_with("```") {
+            match fence.take() {
+                Some(block) => out.push(block.join("\n")),
+                None => fence = Some(Vec::new()),
+            }
+        } else if let Some(block) = &mut fence {
+            let line = line.strip_prefix("$ ").unwrap_or(line);
+            block.push(line);
+            out.push(line.to_owned());
+        } else {
+            out.extend(line.split('`').skip(1).step_by(2).map(str::to_owned));
+        }
+    }
+    out.iter()
+        .map(|c| collapse_ws(c))
+        .filter(|c| !c.is_empty())
+        .collect()
+}
+
+/// The forms a stored rerun command is compared in: its text, and the script of an `sh -c
+/// '<script>'` that `rerun::command_text` quoted.
+pub(crate) fn rerun_forms(command: &str) -> Vec<String> {
+    let mut forms = vec![collapse_ws(command)];
+    let words: Vec<&str> = command.splitn(3, ' ').collect();
+    if let [shell, "-c", rest] = words[..]
+        && shell.ends_with("sh")
+        && let Some(quoted) = rest.strip_prefix('\'').and_then(|r| r.strip_suffix('\''))
+    {
+        forms.push(collapse_ws(&quoted.replace("'\\''", "'")));
+    }
+    forms
+}
+
 fn nonempty(s: &Option<String>) -> bool {
     s.as_deref().is_some_and(|s| !s.trim().is_empty())
 }
@@ -4339,6 +4674,7 @@ mod tests {
             amends: None,
             review_required: false,
             auto: false,
+            steps: Vec::new(),
         }
     }
 
@@ -5417,6 +5753,7 @@ mod tests {
             amends: Some(1),
             review_required: false,
             auto: false,
+            steps: Vec::new(),
         });
         p
     }
@@ -5543,6 +5880,7 @@ mod tests {
             amends: Some(2),
             review_required: false,
             auto: false,
+            steps: Vec::new(),
         });
         assert_eq!(p.chain_ids(p.plans.last().unwrap()), [3, 2, 1]);
         assert_eq!(p.failed_rounds(), p.max_failed_rounds);
@@ -6441,6 +6779,7 @@ mod tests {
                 amends: Some(1),
                 review_required: false,
                 auto: false,
+                steps: Vec::new(),
             });
             p
         };
@@ -6488,6 +6827,7 @@ mod tests {
             amends: Some(1),
             review_required: false,
             auto: false,
+            steps: Vec::new(),
         });
         assert_eq!(rounds(&p), 1);
         // Verdicts without an adjudication keep the D-19 counting.
@@ -7733,5 +8073,569 @@ mod tests {
         p.plan_converging = true;
         assert_eq!(derive_stage(&p), Some(Stage::StuckRoundLimit));
         assert!(p.capped(Scope::Build));
+    }
+
+    // ---- the design check beside the gate (D-57) ----
+
+    const HEAD: &str = "h";
+
+    fn pc_attempt(mut a: RoleAttempt, plan: i64) -> RoleAttempt {
+        a.plan_id = Some(plan);
+        a.head_sha = Some(HEAD.into());
+        a
+    }
+
+    /// A task at plan 1 (steps `cargo test` and `cargo fmt --check`) with `earlier` failed
+    /// reviews before a passing one at event 105. The cycle's events are 110 and up.
+    fn pc_reviewed(earlier: i64) -> PipelineFacts {
+        let mut p = PipelineFacts {
+            rules: RoundRules::Agent,
+            design_check: true,
+            max_failed_rounds: 2,
+            ..approved()
+        };
+        p.plans[0].steps = vec![
+            "Run `cargo test`.".to_owned(),
+            "Run `cargo fmt --check`.".to_owned(),
+        ];
+        for i in 0..earlier {
+            let at = 11 + i * 10;
+            p.attempts
+                .push(ended(Role::Builder, "succeeded", at, at + 1));
+            p.attempts.push(pc_attempt(
+                with_verdict(
+                    ended(Role::Reviewer, "succeeded", at + 2, at + 4),
+                    false,
+                    1,
+                    at + 5,
+                ),
+                1,
+            ));
+        }
+        p.attempts.push(ended(Role::Builder, "succeeded", 100, 101));
+        p.attempts.push(pc_attempt(
+            with_verdict(ended(Role::Reviewer, "succeeded", 102, 104), true, 1, 105),
+            1,
+        ));
+        p
+    }
+
+    fn pc_gate(start: i64, end: i64, ev: i64, pass: bool, plan: i64) -> RoleAttempt {
+        let mut a = pc_attempt(
+            with_verdict(
+                ended(Role::Validator, "succeeded", start, end),
+                pass,
+                plan,
+                ev,
+            ),
+            plan,
+        );
+        if let Some(v) = a.verdict.as_mut() {
+            v.failed_steps = Some(usize::from(!pass));
+        }
+        a
+    }
+
+    fn pc_check(start: i64, ev: i64, met: bool, plan: i64, reruns: &[&str]) -> RoleAttempt {
+        let mut a = pc_attempt(ended(Role::DesignChecker, "succeeded", start, ev), plan);
+        a.check = Some(CheckFacts {
+            met,
+            plan_id: Some(plan),
+            event_id: ev,
+            reruns: reruns.iter().map(|s| (*s).to_owned()).collect(),
+        });
+        a
+    }
+
+    fn pc_unreported(start: i64, end: i64, plan: i64) -> RoleAttempt {
+        pc_attempt(ended(Role::DesignChecker, "succeeded", start, end), plan)
+    }
+
+    /// Rules on the gate whose verdict is the newest of `p`: waive its steps, or call them real.
+    fn pc_ruled(p: &mut PipelineFacts, real: usize, fixed: usize, at: i64) {
+        let facts = AdjudicationFacts {
+            id: at,
+            real,
+            waived: usize::from(real == 0 && fixed == 0),
+            fixed,
+            signal_ok: true,
+            event_id: at,
+            ..Default::default()
+        };
+        let gate = p
+            .attempts
+            .iter_mut()
+            .rfind(|a| a.role == Role::Validator)
+            .unwrap();
+        let v = gate.verdict.as_mut().unwrap();
+        v.refused_steps = Some(1);
+        v.adjudicate_on = true;
+        v.adjudication = Some(facts.clone());
+        let plan = gate.plan_id.unwrap();
+        let mut adj = pc_attempt(ended(Role::Adjudicator, "succeeded", at - 4, at), plan);
+        adj.adjudication = Some(facts);
+        p.attempts.push(adj);
+    }
+
+    /// An amendment, plan 2, of the VALIDATION step `fmt`, approved at event 141.
+    fn pc_amend(p: &mut PipelineFacts, fmt: &str) {
+        let mut amended = plan(2, 140, Some((true, 141)));
+        amended.amends = Some(1);
+        amended.steps = vec!["Run `cargo test`.".to_owned(), fmt.to_owned()];
+        p.plans.push(amended);
+    }
+
+    fn pc_sort(p: &mut PipelineFacts) {
+        p.attempts.sort_by_key(|a| (a.start_event, a.id));
+    }
+
+    #[test]
+    fn parallel_check_starts_both_and_is_ready_only_when_both_pass() {
+        let mut p = pc_reviewed(0);
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingValidation));
+        assert!(p.needs_parallel_check());
+        p.attempts
+            .push(pc_attempt(running(Role::Validator, 110), 1));
+        p.attempts
+            .push(pc_attempt(running(Role::DesignChecker, 111), 1));
+        assert!(!p.needs_parallel_check());
+        assert_eq!(derive_stage(&p), Some(Stage::Validating));
+        let n = p.attempts.len();
+        p.attempts[n - 2] = pc_gate(110, 118, 120, true, 1);
+        assert_eq!(derive_stage(&p), Some(Stage::DesignChecking));
+        p.attempts[n - 1] = pc_check(111, 130, true, 1, &[]);
+        assert_eq!(derive_stage(&p), Some(Stage::Ready));
+        assert!(p.failures(Scope::Build).is_empty());
+
+        let mut q = pc_reviewed(0);
+        q.attempts
+            .push(pc_attempt(running(Role::Validator, 110), 1));
+        q.attempts.push(pc_check(111, 115, true, 1, &[]));
+        assert_eq!(derive_stage(&q), Some(Stage::Validating), "the check is in");
+        q.attempts[n - 2] = pc_gate(110, 118, 120, true, 1);
+        assert_eq!(derive_stage(&q), Some(Stage::Ready));
+    }
+
+    #[test]
+    fn parallel_check_starts_one_only_when_none_runs_or_has_reported() {
+        let mut p = pc_reviewed(0);
+        assert!(p.needs_parallel_check());
+        p.attempts.push(pc_unreported(111, 115, 1));
+        assert!(p.needs_parallel_check(), "an ended checker with no report");
+        p.attempts.push(pc_check(116, 118, false, 1, &[]));
+        assert!(!p.needs_parallel_check(), "a report stands");
+        p.design_check = false;
+        assert!(!p.needs_parallel_check(), "no result check");
+    }
+
+    #[test]
+    fn parallel_check_an_unmet_check_before_the_gate_counts_nothing_until_a_gate_judges_it() {
+        let mut p = pc_reviewed(1);
+        p.attempts
+            .push(pc_attempt(running(Role::Validator, 110), 1));
+        p.attempts.push(pc_check(111, 115, false, 1, &[]));
+        assert!(
+            p.failures(Scope::Build).len() == 1,
+            "only the earlier failure"
+        );
+        assert_eq!(p.failed_rounds(), 1);
+        assert_eq!(derive_stage(&p), Some(Stage::Validating));
+
+        // The gate fails and counts at once; the check still runs beside it in another case.
+        let mut q = pc_reviewed(1);
+        q.attempts.push(pc_gate(110, 118, 120, false, 1));
+        q.attempts
+            .push(pc_attempt(running(Role::DesignChecker, 111), 1));
+        assert_eq!(q.failures(Scope::Build), vec![16, 120]);
+        assert_eq!(q.failed_rounds(), 2);
+        assert_eq!(
+            derive_stage(&q),
+            Some(Stage::DesignChecking),
+            "no decider or cap stage while the check runs"
+        );
+        let n = q.attempts.len();
+        q.attempts[n - 1] = pc_check(111, 130, false, 1, &[]);
+        assert_eq!(
+            q.failures(Scope::Build),
+            vec![16, 120],
+            "the check adds nothing"
+        );
+        assert_eq!(derive_stage(&q), Some(Stage::AwaitingRoundDecision));
+        answered(&mut q, RoundChoice::Retry, false, 131);
+        assert_eq!(derive_stage(&q), Some(Stage::GateAndCheckFailed));
+    }
+
+    #[test]
+    fn parallel_check_a_ruling_after_an_unmet_check_keeps_today_s_gate_counts() {
+        let mut p = pc_reviewed(0);
+        p.attempts.push(pc_gate(110, 118, 120, false, 1));
+        p.attempts.push(pc_check(111, 115, false, 1, &[]));
+        pc_sort(&mut p);
+        {
+            let v = p.attempts.iter_mut().find(|a| a.role == Role::Validator);
+            let v = v.unwrap().verdict.as_mut().unwrap();
+            v.refused_steps = Some(1);
+            v.adjudicate_on = true;
+        }
+        assert_eq!(
+            p.failures(Scope::Build),
+            vec![120],
+            "a failed gate counts at once"
+        );
+        assert_eq!(
+            p.failed_rounds(),
+            0,
+            "but not in the soft count while a ruling is owed"
+        );
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingAdjudication));
+
+        let mut real = p.clone();
+        pc_ruled(&mut real, 1, 0, 125);
+        pc_sort(&mut real);
+        assert_eq!(real.failures(Scope::Build), vec![120]);
+        assert_eq!(real.failed_rounds(), 1);
+        assert_eq!(derive_stage(&real), Some(Stage::GateAndCheckFailed));
+
+        let mut waived = p.clone();
+        pc_ruled(&mut waived, 0, 0, 125);
+        pc_sort(&mut waived);
+        assert_eq!(
+            waived.failures(Scope::Build),
+            vec![125],
+            "the check counts once the ruling settles the gate, at that point"
+        );
+        assert_eq!(derive_stage(&waived), Some(Stage::DesignCheckFailed));
+    }
+
+    #[test]
+    fn parallel_check_both_failing_is_one_failure_and_one_stage() {
+        let mut p = pc_reviewed(0);
+        p.attempts.push(pc_gate(110, 118, 120, false, 1));
+        p.attempts.push(pc_check(111, 125, false, 1, &[]));
+        assert_eq!(p.failures(Scope::Build), vec![120]);
+        assert_eq!(p.failed_rounds(), 1);
+        assert_eq!(derive_stage(&p), Some(Stage::GateAndCheckFailed));
+        assert_eq!(p.check_beside(120), Some(125));
+
+        // Counts go from 1 to 2, not 3, when the round before had already failed once.
+        let mut q = pc_reviewed(1);
+        q.attempts.push(pc_gate(110, 118, 120, false, 1));
+        q.attempts.push(pc_check(111, 125, false, 1, &[]));
+        assert_eq!(q.failures(Scope::Build).len(), 2);
+        assert_eq!(q.failed_rounds(), 2);
+    }
+
+    #[test]
+    fn parallel_check_the_four_adjudication_cases() {
+        for (met, fix) in [(true, false), (false, false), (true, true), (false, true)] {
+            let mut p = pc_reviewed(0);
+            p.attempts.push(pc_gate(110, 118, 120, false, 1));
+            p.attempts.push(pc_check(111, 128, met, 1, &[]));
+            if fix {
+                pc_ruled(&mut p, 0, 1, 125);
+                pc_amend(&mut p, "Run `cargo fmt --check`.");
+                p.attempts.push(pc_gate(150, 156, 160, true, 2));
+            } else {
+                pc_ruled(&mut p, 0, 0, 125);
+            }
+            pc_sort(&mut p);
+            let (stage, failures) = if met {
+                (Stage::Ready, 0)
+            } else {
+                (Stage::DesignCheckFailed, 1)
+            };
+            assert_eq!(derive_stage(&p), Some(stage), "met {met}, fix {fix}");
+            assert_eq!(
+                p.failures(Scope::Build).len(),
+                failures,
+                "met {met}, fix {fix}"
+            );
+            assert_eq!(
+                p.attempts
+                    .iter()
+                    .filter(|a| a.role == Role::DesignChecker)
+                    .count(),
+                1,
+                "no second checker"
+            );
+            if !met {
+                // The id is where the check began to count, after the gate that judges it.
+                let at = if fix { 160 } else { 128 };
+                assert_eq!(p.failures(Scope::Build), vec![at]);
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_check_a_passed_gate_without_a_check_still_awaits_one() {
+        let mut p = pc_reviewed(0);
+        p.attempts.push(pc_gate(110, 118, 120, true, 1));
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingDesignCheck));
+        p.attempts.push(pc_unreported(121, 125, 1));
+        assert_eq!(derive_stage(&p), Some(Stage::DesignCheckIncomplete));
+    }
+
+    #[test]
+    fn parallel_check_an_amendment_supersedes_only_a_check_that_relied_on_the_step() {
+        for (rerun, stands) in [("cargo fmt --check", false), ("cargo test", true)] {
+            let mut p = pc_reviewed(0);
+            p.attempts.push(pc_gate(110, 118, 120, false, 1));
+            p.attempts.push(pc_check(111, 128, true, 1, &[rerun]));
+            pc_ruled(&mut p, 0, 1, 125);
+            pc_amend(&mut p, "Run `cargo fmt --all --check`.");
+            p.attempts.push(pc_gate(150, 156, 160, true, 2));
+            pc_sort(&mut p);
+            let want = if stands {
+                Stage::Ready
+            } else {
+                Stage::AwaitingDesignCheck
+            };
+            assert_eq!(derive_stage(&p), Some(want), "rerun {rerun}");
+        }
+        // Nothing but a gate on the amended revision judges an unmet report of the old one.
+        let mut q = pc_reviewed(0);
+        q.attempts.push(pc_gate(110, 118, 120, false, 1));
+        q.attempts
+            .push(pc_check(111, 128, false, 1, &["cargo test"]));
+        pc_ruled(&mut q, 0, 1, 125);
+        pc_amend(&mut q, "Run `cargo fmt --all --check`.");
+        pc_sort(&mut q);
+        assert!(q.failures(Scope::Build).is_empty(), "no gate on r2 yet");
+        q.attempts.push(pc_gate(150, 156, 160, true, 2));
+        assert_eq!(q.failures(Scope::Build), vec![160]);
+        assert_eq!(derive_stage(&q), Some(Stage::DesignCheckFailed));
+    }
+
+    #[test]
+    fn parallel_check_a_head_move_with_a_failed_gate_and_no_report_is_validation_failed() {
+        let mut p = pc_reviewed(0);
+        p.attempts.push(pc_gate(110, 118, 120, false, 1));
+        p.attempts.push(pc_unreported(111, 130, 1));
+        p.head_moved.push(135);
+        assert_eq!(derive_stage(&p), Some(Stage::ValidationFailed));
+        assert_eq!(p.failures(Scope::Build), vec![120], "the gate counts once");
+    }
+
+    #[test]
+    fn parallel_check_the_cap_waits_for_the_checker_then_stops() {
+        for met in [true, false] {
+            let mut p = pc_reviewed(3);
+            p.attempts.push(pc_gate(110, 118, 120, false, 1));
+            p.attempts
+                .push(pc_attempt(running(Role::DesignChecker, 111), 1));
+            assert_eq!(p.failures(Scope::Build).len(), 4);
+            assert_eq!(derive_stage(&p), Some(Stage::DesignChecking));
+            let n = p.attempts.len();
+            p.attempts[n - 1] = pc_check(111, 130, met, 1, &[]);
+            assert_eq!(derive_stage(&p), Some(Stage::StuckRoundLimit), "met {met}");
+        }
+    }
+
+    #[test]
+    fn parallel_check_an_amended_gate_that_has_not_started_is_awaited_while_the_check_runs() {
+        let mut p = pc_reviewed(0);
+        p.attempts
+            .push(pc_attempt(running(Role::DesignChecker, 111), 1));
+        p.attempts
+            .push(pc_attempt(ended(Role::Validator, "succeeded", 110, 115), 1));
+        pc_sort(&mut p);
+        assert_eq!(derive_stage(&p), Some(Stage::ValidationIncomplete));
+        pc_amend(&mut p, "Run `cargo fmt --all --check`.");
+        assert_eq!(
+            derive_stage(&p),
+            Some(Stage::AwaitingValidation),
+            "the amended gate is started by an advance, whatever the check does"
+        );
+        assert!(!p.needs_parallel_check(), "the check runs already");
+    }
+
+    #[test]
+    fn parallel_check_a_gate_that_ends_without_a_verdict_is_validation_incomplete() {
+        let mut p = pc_reviewed(0);
+        p.attempts
+            .push(pc_attempt(ended(Role::Validator, "failed", 110, 115), 1));
+        p.attempts
+            .push(pc_attempt(running(Role::DesignChecker, 111), 1));
+        assert_eq!(derive_stage(&p), Some(Stage::ValidationIncomplete));
+    }
+
+    /// A check that reports before a counted gate failure and counts only after an amendment's
+    /// gate passes is the newest failure, so the failure before it stays unanswered.
+    #[test]
+    fn parallel_check_a_late_counting_check_is_the_newest_failure() {
+        let build = |earlier: i64| {
+            let mut p = pc_reviewed(earlier);
+            p.attempts.push(pc_check(111, 115, false, 1, &[]));
+            p.attempts.push(pc_gate(110, 118, 120, false, 1));
+            pc_sort(&mut p);
+            p
+        };
+        // At the soft limit: one earlier failure, then the gate's.
+        let mut p = build(1);
+        assert_eq!(p.failures(Scope::Build), vec![16, 120]);
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingRoundDecision));
+        answered(&mut p, RoundChoice::Retry, false, 122);
+        assert_eq!(derive_stage(&p), Some(Stage::GateAndCheckFailed));
+        pc_amend(&mut p, "Run `cargo fmt --check`.");
+        p.attempts.push(pc_gate(150, 156, 160, true, 2));
+        assert_eq!(p.failures(Scope::Build), vec![16, 120, 160]);
+        assert!(
+            p.answer(Scope::Build, 160).is_none(),
+            "the retry answered the gate"
+        );
+        assert_eq!(
+            derive_stage(&p),
+            Some(Stage::AwaitingRoundDecision),
+            "the soft limit stops the check's failure"
+        );
+
+        // At the cap: three earlier failures, the gate's the 4th, with the user's retry on it.
+        let mut q = build(2);
+        assert_eq!(q.failures(Scope::Build).len(), 3);
+        answered(&mut q, RoundChoice::Retry, false, 122);
+        pc_amend(&mut q, "Run `cargo fmt --check`.");
+        q.attempts.push(pc_gate(150, 156, 160, true, 2));
+        assert_eq!(q.failures(Scope::Build).len(), 4);
+        assert_eq!(q.failures(Scope::Build).last(), Some(&160));
+        assert_eq!(derive_stage(&q), Some(Stage::StuckRoundLimit));
+        assert!(q.capped(Scope::Build));
+
+        // The user allows the 4th; the 5th failure stops again.
+        q.decisions.push(RoundDecisionFacts {
+            scope: Scope::Build,
+            choice: RoundChoice::Retry,
+            by_user: true,
+            failure: 160,
+            event_id: 165,
+        });
+        assert_eq!(derive_stage(&q), Some(Stage::DesignCheckFailed));
+        q.attempts.push(ended(Role::Builder, "succeeded", 170, 171));
+        q.attempts.push(pc_attempt(
+            with_verdict(ended(Role::Reviewer, "succeeded", 172, 174), false, 2, 175),
+            2,
+        ));
+        assert_eq!(q.failures(Scope::Build).len(), 5);
+        assert_eq!(derive_stage(&q), Some(Stage::StuckRoundLimit));
+    }
+
+    /// Every cycle the parallel order can produce counts and stops as today's serial order does.
+    #[test]
+    fn parallel_check_matches_serial_order() {
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut draw = move |n: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        let same_stage = |s: Option<Stage>| match s {
+            Some(Stage::GateAndCheckFailed) => Some(Stage::ValidationFailed),
+            // A checker of the superseded revision with no report is started again.
+            Some(Stage::DesignCheckIncomplete) => Some(Stage::AwaitingDesignCheck),
+            other => other,
+        };
+        for _ in 0..1000 {
+            let earlier = draw(4) as i64;
+            let gate_kind = draw(6);
+            let check_kind = draw(3);
+            let position = draw(3);
+            // The gate's events: 110 start, 120 verdict, a ruling at 125, an amended gate to 136.
+            let settles = |kind| matches!(kind, 0 | 2 | 4 | 5);
+            let retried = draw(2) == 1 && matches!(gate_kind, 1 | 3 | 5);
+            let gate_events = |p: &mut PipelineFacts| {
+                let mut g = pc_gate(110, 118, 120, gate_kind == 0, 1);
+                if gate_kind == 1 {
+                    g.verdict.as_mut().unwrap().failed_steps = Some(1);
+                }
+                p.attempts.push(g);
+                match gate_kind {
+                    2 => pc_ruled(p, 0, 0, 125),
+                    3 => pc_ruled(p, 1, 0, 125),
+                    4 => {
+                        pc_ruled(p, 0, 1, 125);
+                        pc_amend(p, "Run `cargo fmt --check`.");
+                        p.attempts.push(pc_gate(150, 156, 160, true, 2));
+                    }
+                    // A failed gate with a retry on it, then an amendment whose gate passes.
+                    5 => {
+                        pc_amend(p, "Run `cargo fmt --check`.");
+                        p.attempts.push(pc_gate(150, 156, 160, true, 2));
+                    }
+                    _ => {}
+                }
+            };
+            let report = |start: i64, at: i64| match check_kind {
+                0 => Some(pc_check(start, at, true, 1, &[])),
+                1 => Some(pc_check(start, at, false, 1, &[])),
+                _ => None,
+            };
+            let mut parallel = pc_reviewed(earlier);
+            gate_events(&mut parallel);
+            let at = [115, 122, 170][position as usize];
+            parallel
+                .attempts
+                .push(report(111, at).unwrap_or_else(|| pc_unreported(111, at, 1)));
+            pc_sort(&mut parallel);
+
+            let mut serial = pc_reviewed(earlier);
+            gate_events(&mut serial);
+            if settles(gate_kind) {
+                let start = if gate_kind >= 4 { 170 } else { 130 };
+                let mut c =
+                    report(start, start + 5).unwrap_or_else(|| pc_unreported(start, start + 5, 1));
+                if gate_kind >= 4 {
+                    c = report(start, start + 5)
+                        .map(|mut c| {
+                            c.plan_id = Some(2);
+                            c.check.as_mut().unwrap().plan_id = Some(2);
+                            c
+                        })
+                        .unwrap_or_else(|| pc_unreported(start, start + 5, 2));
+                }
+                serial.attempts.push(c);
+            }
+            pc_sort(&mut serial);
+            if retried {
+                for p in [&mut parallel, &mut serial] {
+                    p.decisions.push(RoundDecisionFacts {
+                        scope: Scope::Build,
+                        choice: RoundChoice::Retry,
+                        by_user: false,
+                        failure: 120,
+                        event_id: 122,
+                    });
+                }
+            }
+
+            let what = format!(
+                "{earlier} earlier, gate {gate_kind}, check {check_kind} at {at}, retried {retried}"
+            );
+            assert_eq!(
+                parallel.failures(Scope::Build).len(),
+                serial.failures(Scope::Build).len(),
+                "{what}"
+            );
+            assert_eq!(parallel.failed_rounds(), serial.failed_rounds(), "{what}");
+            assert_eq!(
+                parallel.capped(Scope::Build),
+                serial.capped(Scope::Build),
+                "{what}"
+            );
+            assert_eq!(
+                same_stage(derive_stage(&parallel)),
+                same_stage(derive_stage(&serial)),
+                "{what}"
+            );
+            // The newest failure is the same kind of event: a gate's, or the check's.
+            let newest = |p: &PipelineFacts| {
+                p.failures(Scope::Build).last().map(|f| {
+                    (
+                        p.counted_check(*f).is_some(),
+                        p.answer(Scope::Build, *f).is_some(),
+                    )
+                })
+            };
+            assert_eq!(newest(&parallel), newest(&serial), "{what}");
+        }
     }
 }

@@ -1114,6 +1114,8 @@ pub enum FollowUpSource<'a> {
     DesignCheck,
     /// Decisions the Director kept after a review rated them superseded.
     KeptDecision,
+    /// The failed gate's steps and the unmet "done" items of the check beside it.
+    GateAndCheck,
     /// A coordinator's note, and an optional report (assembly or gate output), for a member of
     /// stack `stack`. `findings` is the note.
     SendBack {
@@ -1143,6 +1145,11 @@ pub fn render_builder_followup(
         FollowUpSource::Validation => ("validation", "Validation findings", None),
         FollowUpSource::DesignCheck => ("design check", "Design check findings", None),
         FollowUpSource::KeptDecision => ("kept decision", "Kept decision findings", None),
+        FollowUpSource::GateAndCheck => (
+            "validation and design check",
+            "Validation and design check findings",
+            None,
+        ),
         FollowUpSource::SendBack {
             stack,
             position,
@@ -2936,5 +2943,22 @@ mod tests {
         let b = risks_block(RISKS).unwrap();
         assert!(a.starts_with("## Known risks to test"));
         assert_ne!(a, b, "a fresh nonce each time");
+    }
+
+    #[test]
+    fn parallel_check_template_tells_the_checker_the_gate_runs_alongside() {
+        let t = include_str!("../templates/design_checker.md");
+        assert!(!t.contains("passed review and its validation gate"));
+        assert!(t.contains("validation gate runs alongside you"));
+        let flat = t.split_whitespace().collect::<Vec<_>>().join(" ");
+        for want in [
+            "A VALIDATION step the validator refused, or has yet to report on, is never run, in that form or any other; `sr check exec` waits for the gate on such a step.",
+            "the gate is still running",
+            "run the same command again",
+            "ended without a verdict",
+        ] {
+            assert!(flat.contains(want), "{want}");
+        }
+        assert_eq!(crate::check::GATE_WAIT_SECS, 480);
     }
 }
