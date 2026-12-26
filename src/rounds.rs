@@ -171,7 +171,16 @@ pub(crate) fn failures(
                     steps: Vec::new(),
                 }
             }
-            Scope::Build if let Some(c) = crate::check::by_event(conn, event)? => {
+            Scope::Build if let Some(counted) = facts.counted_check(event) => {
+                let c = crate::check::by_event(conn, counted.check_event)?
+                    .context("a counted design check has no report")?;
+                // The gate that judges the check ran again, so a step it no longer fails is gone.
+                let steps = facts
+                    .plans
+                    .iter()
+                    .find(|p| p.id == counted.gate_plan)
+                    .map(|p| p.steps.clone())
+                    .unwrap_or_default();
                 let rev: i64 = conn.query_row(
                     "SELECT p.revision FROM attempt a JOIN plan p ON p.id = a.plan_id
                      JOIN design_check c ON c.attempt_id = a.id WHERE c.id = ?1",
@@ -183,7 +192,7 @@ pub(crate) fn failures(
                     event,
                     what: "design check",
                     rev,
-                    gate: false,
+                    gate: true,
                     items: c
                         .unmet_items(conn)?
                         .into_iter()
@@ -193,7 +202,7 @@ pub(crate) fn failures(
                             compare,
                         })
                         .collect(),
-                    steps: Vec::new(),
+                    steps,
                 }
             }
             Scope::Build => {
@@ -210,15 +219,38 @@ pub(crate) fn failures(
                 } else {
                     Vec::new()
                 };
-                let items = if gate {
+                let mut items = if gate {
                     gate_items(conn, attempt, &serde_json::from_str(&body)?, &steps)?
                 } else {
                     finding_items(&ReviewReport::from_stored(&body)?)
                 };
+                // The design check that ran beside the gate goes to the builder with it.
+                let beside = if gate {
+                    facts.check_beside(event)
+                } else {
+                    None
+                };
+                if let Some(check) = beside
+                    && let Some(c) = crate::check::by_event(conn, check)?
+                {
+                    items.extend(
+                        c.unmet_items(conn)?
+                            .into_iter()
+                            .map(|(show, compare)| Item {
+                                step: None,
+                                show,
+                                compare,
+                            }),
+                    );
+                }
                 Round {
                     n,
                     event,
-                    what: if gate { "validation" } else { "code review" },
+                    what: match (gate, beside) {
+                        (true, Some(_)) => "validation and design check",
+                        (true, None) => "validation",
+                        _ => "code review",
+                    },
                     rev,
                     gate,
                     items,

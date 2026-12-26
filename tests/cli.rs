@@ -1,5 +1,6 @@
 //! End-to-end `sr` runs against a fake `orca` script, temp git repos and temp Claude configs.
 
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -3716,6 +3717,8 @@ struct Pipe<'a> {
     msg: usize,
     /// The run its messages are on.
     run: String,
+    /// The design checker an advance started beside the gate, not yet taken by a test.
+    beside: HashMap<String, String>,
 }
 
 impl<'a> Pipe<'a> {
@@ -3728,6 +3731,7 @@ impl<'a> Pipe<'a> {
             workers: serde_json::Map::new(),
             msg: 0,
             run: "run_fake".into(),
+            beside: HashMap::new(),
         }
     }
 
@@ -7793,8 +7797,8 @@ fn at_awaiting_validation(env: &Env, p: &mut Pipe) -> String {
 /// As [`at_awaiting_validation`], then starts the validator (ctx_fake3).
 fn at_validator(env: &Env, p: &mut Pipe) -> String {
     let head = at_awaiting_validation(env, p);
-    env.sr(&["task", "advance", "T-1"]);
-    p.live("ctx_fake3", "term_v1");
+    let v = advance_one(env, p, "T-1", "term_v1");
+    assert_eq!(v, "ctx_fake3");
     head
 }
 
@@ -24217,11 +24221,23 @@ fn last_dispatch(env: &Env) -> String {
 
 /// `sr task advance` on T-1; the worker it starts is reported live on `terminal`.
 fn advance_worker(env: &Env, p: &mut Pipe, terminal: &str) -> String {
+    advance_one(env, p, "T-1", terminal)
+}
+
+/// `sr task advance task`, which starts one worker, or the validator and the design checker
+/// beside it (kept in `p.beside`); returns the first, reported live on `terminal`.
+fn advance_one(env: &Env, p: &mut Pipe, task: &str, terminal: &str) -> String {
     let before = starts(env).len();
-    env.sr(&["task", "advance", "T-1"]);
-    assert_eq!(starts(env).len(), before + 1, "no worker started");
-    let d = last_dispatch(env);
+    env.sr(&["task", "advance", task]);
+    let started = starts(env).len() - before;
+    assert!(started == 1 || started == 2, "no worker started");
+    let d = format!("ctx_fake{}", before + 1);
     p.live(&d, terminal);
+    if started == 2 {
+        let c = format!("ctx_fake{}", before + 2);
+        p.live(&c, &format!("{terminal}_c"));
+        p.beside.insert(task.to_owned(), c);
+    }
     d
 }
 
@@ -24420,7 +24436,7 @@ fn decider_advice_reaches_the_builder_after_a_design_check() {
     let v = advance_worker(&env, &mut p, "term_v");
     ok(&p.submit("validate", &v, PASS));
     p.done(&v, "succeeded", false);
-    let c = advance_worker(&env, &mut p, "term_c");
+    let c = take_checker(&env, &mut p, "T-1", "term_c");
     ok(&p.submit("check", &c, &report_of(&[unmet_row(1, "UNMET-ROW")])));
     p.done(&c, "succeeded", false);
     assert_eq!(p.stage(), "awaiting_round_decision");
@@ -25699,14 +25715,18 @@ fn wt_named(env: &Env, task: &str) -> PathBuf {
     env.repo.join(".claude/worktrees").join(task.to_lowercase())
 }
 
-/// `sr task advance task`, which must start one worker; returns its dispatch.
+/// The design checker that started beside the gate, else the one the next advance starts.
+fn take_checker(env: &Env, p: &mut Pipe, task: &str, terminal: &str) -> String {
+    match p.beside.remove(task) {
+        Some(c) => c,
+        None => advance_one(env, p, task, terminal),
+    }
+}
+
+/// `sr task advance task`, which must start one worker, or a gate with its design check;
+/// returns the first dispatch.
 fn advance_task(env: &Env, p: &mut Pipe, task: &str, terminal: &str) -> String {
-    let before = starts(env).len();
-    env.sr(&["task", "advance", task]);
-    assert_eq!(starts(env).len(), before + 1, "no worker started");
-    let d = last_dispatch(env);
-    p.live(&d, terminal);
-    d
+    advance_one(env, p, task, terminal)
 }
 
 /// Takes `task` from start to a passed gate; its builder commits `<task>.rs`.
@@ -25759,7 +25779,7 @@ fn through_gate_started_with(
 /// Runs the checker of a task that passed its gate, which reports `rows`.
 fn run_check(env: &Env, p: &mut Pipe, task: &str, rows: &[Value]) {
     p.wt = wt_named(env, task);
-    let c = advance_task(env, p, task, &format!("term_c{task}"));
+    let c = take_checker(env, p, task, &format!("term_c{task}"));
     ok(&p.submit("check", &c, &report_of(rows)));
     p.done(&c, "succeeded", false);
 }
@@ -25770,8 +25790,10 @@ fn at_task_check(env: &Env, p: &mut Pipe) -> String {
     at_validator(env, p);
     ok(&p.submit("validate", "ctx_fake3", PASS));
     p.done("ctx_fake3", "succeeded", false);
-    assert_eq!(p.stage(), "awaiting_design_check");
-    advance_worker(env, p, "term_c")
+    assert_eq!(p.stage(), "design_checking");
+    p.beside
+        .remove("T-1")
+        .expect("the checker started beside the gate")
 }
 
 /// A design doc T-1 and one build task per `covers`, all checked against it. The first task opens
@@ -26033,7 +26055,7 @@ fn task_check_refuses_evidence_that_does_not_hold() {
     let v = advance_worker(&env, &mut p, "term_v1");
     ok(&p.submit("validate", &v, PASS));
     p.done(&v, "succeeded", false);
-    let d = advance_worker(&env, &mut p, "term_c");
+    let d = take_checker(&env, &mut p, "T-1", "term_c");
     fs::write(p.wt.join("loose.rs"), "loose.rs\n").unwrap();
     ok(&exec_check(&p, &d, "1", &["false"]));
     let cited = |e: Value| {
@@ -26095,8 +26117,8 @@ fn task_check_unmet_item_goes_to_the_builder_as_a_failed_round() {
     let v = advance_worker(&env, &mut p, "term_v2");
     ok(&p.submit("validate", &v, PASS));
     p.done(&v, "succeeded", false);
-    assert_eq!(p.stage(), "awaiting_design_check");
-    advance_worker(&env, &mut p, "term_c2");
+    assert_eq!(p.stage(), "design_checking");
+    take_checker(&env, &mut p, "T-1", "term_c2");
     let spec = spec_of(&env, starts(&env).len());
     assert!(spec.contains("Item 1 was not met: UNMET-REASON"), "{spec}");
 }
@@ -26123,7 +26145,7 @@ fn task_check_counts_toward_the_hard_cap() {
         let v = advance_worker(&env, &mut p, &format!("term_v{round}x"));
         ok(&p.submit("validate", &v, PASS));
         p.done(&v, "succeeded", false);
-        d = advance_worker(&env, &mut p, &format!("term_c{round}x"));
+        d = take_checker(&env, &mut p, "T-1", &format!("term_c{round}x"));
     }
     assert_eq!(p.stage(), "stuck_round_limit");
 }
@@ -26150,7 +26172,7 @@ fn task_check_shared_item_refuses_a_closed_checked_or_mutual_task() {
     env.sr(&["task", "cancel", "T-6"]);
     let mut p = Pipe::new(&env, "T-2");
     through_gate(&env, &mut p, "T-2");
-    let c = advance_task(&env, &mut p, "T-2", "term_c2");
+    let c = take_checker(&env, &mut p, "T-2", "term_c2");
     let leaving = |to: &str| {
         let mut row = met_row(1, "T-2.rs");
         row["left_to"] = json!(to);
@@ -26169,7 +26191,7 @@ fn task_check_shared_item_refuses_a_closed_checked_or_mutual_task() {
     p.done(&c, "succeeded", false);
 
     through_gate(&env, &mut p, "T-4");
-    let c = advance_task(&env, &mut p, "T-4", "term_c3");
+    let c = take_checker(&env, &mut p, "T-4", "term_c3");
     let mut back = met_row(1, "T-4.rs");
     back["left_to"] = json!("T-2");
     let e = refused(&p.submit("check", &c, &report_of(&[back])));
@@ -26181,7 +26203,7 @@ fn task_check_shared_item_refuses_a_closed_checked_or_mutual_task() {
     p.done(&c, "succeeded", false);
 
     through_gate(&env, &mut p, "T-7");
-    let c = advance_task(&env, &mut p, "T-7", "term_c6");
+    let c = take_checker(&env, &mut p, "T-7", "term_c6");
     let mut late = met_row(1, "T-7.rs");
     late["left_to"] = json!("T-4");
     let e = refused(&p.submit("check", &c, &report_of(&[late])));
@@ -26206,7 +26228,7 @@ fn task_check_left_part_reaches_the_named_task() {
         spec.contains("T-2 left the rest to you: LEFT-REASON"),
         "{spec}"
     );
-    advance_task(&env, &mut p, "T-4", "term_c3");
+    take_checker(&env, &mut p, "T-4", "term_c3");
     let spec = spec_of(&env, starts(&env).len());
     assert!(
         spec.contains("T-2 left the rest to you: LEFT-REASON"),
@@ -26234,7 +26256,7 @@ fn task_check_interrupt_alone_is_not_evidence() {
     let v = advance_worker(&env, &mut p, "term_v1");
     ok(&p.submit("validate", &v, PASS));
     p.done(&v, "succeeded", false);
-    let d = advance_worker(&env, &mut p, "term_c");
+    let d = take_checker(&env, &mut p, "T-1", "term_c");
     let row = json!({"item": 1, "status": "met", "reason": "r",
         "evidence": [{"kind": "interrupt", "id": 1}]});
     let e = refused(&p.submit("check", &d, &report_of(&[row])));
@@ -26256,6 +26278,9 @@ fn task_check_refuses_to_rerun_a_refused_step() {
     let refused_first = r#"{"steps":[{"step":1,"result":"refused","evidence":"needs the network"},{"step":2,"result":"pass","evidence":"ok"}]}"#;
     ok(&p.submit("validate", "ctx_fake3", refused_first));
     p.done("ctx_fake3", "succeeded", false);
+    // The checker beside the gate ends without a report; the failed gate goes to the builder.
+    let first = p.beside.remove("T-1").unwrap();
+    p.done(&first, "succeeded", false);
     let b = advance_worker(&env, &mut p, "term_b");
     p.commit("two.rs");
     p.done(&b, "succeeded", true);
@@ -26265,7 +26290,7 @@ fn task_check_refuses_to_rerun_a_refused_step() {
     let v = advance_worker(&env, &mut p, "term_v2");
     ok(&p.submit("validate", &v, PASS));
     p.done(&v, "succeeded", false);
-    let d = advance_worker(&env, &mut p, "term_c");
+    let d = take_checker(&env, &mut p, "T-1", "term_c");
     for command in [&["cargo", "test"][..], &["sh", "-c", "cargo  test"][..]] {
         let e = refused(&exec_check(&p, &d, "1", command));
         assert!(e.contains("the validator refused a step"), "{e}");
@@ -26281,7 +26306,7 @@ fn task_check_without_a_report_is_restarted_then_stops() {
     for round in 1..=2 {
         p.done(&d, "succeeded", false);
         assert_eq!(p.stage(), "design_check_incomplete", "round {round}");
-        d = advance_worker(&env, &mut p, &format!("term_c{round}"));
+        d = take_checker(&env, &mut p, "T-1", &format!("term_c{round}"));
     }
     p.done(&d, "succeeded", false);
     assert_eq!(p.stage(), "stuck_no_verdict");
@@ -26313,12 +26338,16 @@ fn task_check_lists_deviations_assumptions_approvals_and_waivers() {
     let r = advance_worker(&env, &mut p, "term_r1");
     ok(&p.submit("review", &r, CLEAN));
     p.done(&r, "succeeded", false);
+    let before = starts(&env).len();
     env.sr(&["task", "advance", "T-1", "--despite-suspect"]);
-    let v = last_dispatch(&env);
+    let v = format!("ctx_fake{}", before + 1);
     p.live(&v, "term_v1");
+    p.live(&format!("ctx_fake{}", before + 2), "term_c");
+    p.beside
+        .insert("T-1".to_owned(), format!("ctx_fake{}", before + 2));
     ok(&p.submit("validate", &v, PASS));
     p.done(&v, "succeeded", false);
-    let d = advance_worker(&env, &mut p, "term_c");
+    let d = take_checker(&env, &mut p, "T-1", "term_c");
     let report = json!({"items": [met_row(1, "one.rs")],
         "deviations": [{"what": "DEVIATED", "by": "builder", "reason": null}],
         "choices": [{"what": "CHOSE", "by": "builder", "reason": "REASON-X"}]});
@@ -26765,7 +26794,7 @@ fn next_check(env: &Env, p: &mut Pipe, failed: &str, file: &str) -> String {
     let v = advance_worker(env, p, "term_v");
     ok(&p.submit("validate", &v, PASS));
     p.done(&v, "succeeded", false);
-    advance_worker(env, p, "term_c")
+    take_checker(env, p, "T-1", "term_c")
 }
 
 /// The deviations and choices `sr task show --json` lists as decided.
@@ -27054,7 +27083,7 @@ fn whole_design_check_resolves_a_members_deviation() {
     for (task, items, what) in [("T-2", &[1][..], "DEV-T2"), ("T-4", &[2, 3][..], "DEV-T3")] {
         through_gate(&env, &mut p, task);
         p.wt = wt_named(&env, task);
-        let c = advance_task(&env, &mut p, task, &format!("term_c{task}"));
+        let c = take_checker(&env, &mut p, task, &format!("term_c{task}"));
         let rows: Vec<Value> = items
             .iter()
             .map(|n| met_row(*n, &format!("{task}.rs")))
@@ -27325,7 +27354,7 @@ fn task_check_running_checker_is_told_of_a_part_left_to_it() {
     through_gate(&env, &mut p, "T-2");
     through_gate(&env, &mut p, "T-4");
     p.wt = wt_named(&env, "T-4");
-    let second = advance_task(&env, &mut p, "T-4", "term_c3");
+    let second = take_checker(&env, &mut p, "T-4", "term_c3");
 
     let mut row = met_row(1, "T-2.rs");
     row["left_to"] = json!("T-4");
@@ -27353,12 +27382,12 @@ fn task_check_no_part_is_left_to_a_task_that_reported_met() {
     through_gate(&env, &mut p, "T-2");
     through_gate(&env, &mut p, "T-4");
     p.wt = wt_named(&env, "T-4");
-    let second = advance_task(&env, &mut p, "T-4", "term_c3");
+    let second = take_checker(&env, &mut p, "T-4", "term_c3");
     // Its worker_done is not in yet, so its checker still reads as running.
     ok(&p.submit("check", &second, &report_of(&[met_row(1, "T-4.rs")])));
 
     p.wt = wt_named(&env, "T-2");
-    let first = advance_task(&env, &mut p, "T-2", "term_c2");
+    let first = take_checker(&env, &mut p, "T-2", "term_c2");
     let mut row = met_row(1, "T-2.rs");
     row["left_to"] = json!("T-4");
     let e = refused(&p.submit("check", &first, &report_of(&[row])));
@@ -37716,4 +37745,344 @@ fn plan_risks_never_print_on_a_failed_relay_and_go_out_on_advance() {
         "{block}"
     );
     assert!(!sent.contains("RISK-MINOR"), "{sent}");
+}
+
+// ---- the design check beside the gate (D-57) ----------------------------------------------
+
+const GATE_STEP_ONE_FAILS: &str = r#"{"steps":[{"step":1,"result":"fail","evidence":"GATE-BOOM step one"},{"step":2,"result":"pass","evidence":"ok"}]}"#;
+
+fn gate_with_step_one(result: &str) -> String {
+    let observed = if result == "step_invalid" {
+        r#","observed":"seen""#
+    } else {
+        ""
+    };
+    format!(
+        r#"{{"steps":[{{"step":1,"result":"{result}","evidence":"EVIDENCE-ONE"{observed}}},{{"step":2,"result":"pass","evidence":"ok"}}]}}"#
+    )
+}
+
+/// T-1 with the check on, its gate (ctx_fake3) and checker (ctx_fake4) started by one advance.
+fn at_gate_and_check(env: &Env, p: &mut Pipe) -> (String, String) {
+    env.design_checks();
+    at_validator(env, p);
+    let c = p.beside.remove("T-1").expect("a checker beside the gate");
+    ("ctx_fake3".to_owned(), c)
+}
+
+/// Runs `sr check exec` for `command` on a thread, waiting at most `wait` seconds for the gate,
+/// while `during` runs here; returns the exec's output.
+fn exec_while(
+    env: &Env,
+    wt: &Path,
+    dispatch: &str,
+    command: &[&str],
+    wait: &str,
+    during: impl FnOnce(),
+) -> Output {
+    let mut args = vec!["check", "exec", "--dispatch", dispatch, "--item", "1", "--"];
+    args.extend_from_slice(command);
+    std::thread::scope(|s| {
+        let waiting = s.spawn(|| env.sr_in(wt, &args, &[("SR_GATE_WAIT_SECS", wait)]));
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        during();
+        waiting.join().unwrap()
+    })
+}
+
+fn rerun_rows(env: &Env) -> i64 {
+    db(env)
+        .query_row("SELECT count(*) FROM check_rerun", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn parallel_check_one_advance_starts_the_gate_and_the_checker_on_one_commit() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let (v, c) = at_gate_and_check(&env, &mut p);
+    assert_eq!(attempt_config_role(&env, &v), "validator");
+    assert_eq!(attempt_config_role(&env, &c), "design-checker");
+    let heads: Vec<String> = [&v, &c]
+        .iter()
+        .map(|d| {
+            db(&env)
+                .query_row(
+                    "SELECT head_sha FROM attempt WHERE orca_dispatch_id = ?1",
+                    [d.as_str()],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(heads[0], heads[1]);
+    assert_eq!(p.stage(), "validating");
+    let spec = spec_of(&env, 4);
+    assert!(
+        spec.contains("validation gate runs alongside you"),
+        "{spec}"
+    );
+
+    ok(&p.submit("validate", &v, PASS));
+    p.done(&v, "succeeded", false);
+    assert_eq!(p.stage(), "design_checking");
+    ok(&p.submit("check", &c, &report_of(&[met_row(1, "one.rs")])));
+    p.done(&c, "succeeded", false);
+    assert_eq!(p.stage(), "ready");
+}
+
+#[test]
+fn parallel_check_both_failing_goes_to_the_builder_as_one_round() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let (v, c) = at_gate_and_check(&env, &mut p);
+    ok(&p.submit("validate", &v, GATE_STEP_ONE_FAILS));
+    p.done(&v, "succeeded", false);
+    assert_eq!(
+        p.stage(),
+        "design_checking",
+        "the gate counted; the check runs"
+    );
+    let e = refused(&amend(
+        &env,
+        "1. `cargo test` passes.\n2. The CLI prints its help.\n",
+    ));
+    assert!(e.contains("still running"), "{e}");
+    ok(&p.submit(
+        "check",
+        &c,
+        &report_of(&[unmet_row(1, "UNMET-BESIDE the item")]),
+    ));
+    p.done(&c, "succeeded", false);
+    assert_eq!(p.stage(), "gate_and_check_failed");
+    assert_eq!(env.task("T-1")["pipeline"]["failed_rounds"], 1);
+    advance_worker(&env, &mut p, "term_b");
+    let spec = spec_of(&env, starts(&env).len());
+    for want in ["validation and design check", "GATE-BOOM", "UNMET-BESIDE"] {
+        assert!(spec.contains(want), "{want}: {spec}");
+    }
+    assert_eq!(
+        env.task("T-1")["pipeline"]["failed_rounds"],
+        1,
+        "one round, not two"
+    );
+}
+
+#[test]
+fn parallel_check_a_gate_failure_alone_and_a_check_failure_alone_route_as_before() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let (v, c) = at_gate_and_check(&env, &mut p);
+    ok(&p.submit("validate", &v, GATE_STEP_ONE_FAILS));
+    p.done(&v, "succeeded", false);
+    ok(&p.submit("check", &c, &report_of(&[met_row(1, "one.rs")])));
+    p.done(&c, "succeeded", false);
+    assert_eq!(p.stage(), "validation_failed");
+    advance_worker(&env, &mut p, "term_b");
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(spec.contains("Validation findings"), "{spec}");
+    assert!(!spec.contains("design check"), "{spec}");
+
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let (v, c) = at_gate_and_check(&env, &mut p);
+    ok(&p.submit("validate", &v, PASS));
+    p.done(&v, "succeeded", false);
+    ok(&p.submit("check", &c, &report_of(&[unmet_row(1, "CHECK-ONLY gap")])));
+    p.done(&c, "succeeded", false);
+    assert_eq!(p.stage(), "design_check_failed");
+    advance_worker(&env, &mut p, "term_b");
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(spec.contains("Design check findings"), "{spec}");
+}
+
+#[test]
+fn parallel_check_a_checker_that_ended_without_a_report_is_replaced_once_the_gate_passed() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let (v, c) = at_gate_and_check(&env, &mut p);
+    p.done(&c, "succeeded", false);
+    ok(&p.submit("validate", &v, PASS));
+    p.done(&v, "succeeded", false);
+    assert_eq!(p.stage(), "design_check_incomplete");
+    let before = starts(&env).len();
+    env.sr(&["task", "advance", "T-1"]);
+    assert_eq!(
+        starts(&env).len(),
+        before + 1,
+        "a fresh checker, no second gate"
+    );
+    assert_eq!(
+        attempt_config_role(&env, &last_dispatch(&env)),
+        "design-checker"
+    );
+}
+
+#[test]
+fn parallel_check_exec_waits_for_the_gate_then_runs_a_step_it_ran() {
+    for result in ["pass", "fail", "step_invalid"] {
+        let env = setup(true);
+        let mut p = Pipe::new(&env, "T-1");
+        let (v, c) = at_gate_and_check(&env, &mut p);
+        let wt = p.wt.clone();
+        let out = exec_while(&env, &wt, &c, &["cargo", "test"], "30", || {
+            ok(&p.submit("validate", &v, &gate_with_step_one(result)));
+            p.done(&v, "succeeded", false);
+        });
+        let shown = ok(&out);
+        assert!(shown.contains("rerun 1: item 1"), "{result}: {shown}");
+        assert_eq!(rerun_rows(&env), 1);
+    }
+}
+
+#[test]
+fn parallel_check_exec_refuses_a_step_the_validator_refused() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let (v, c) = at_gate_and_check(&env, &mut p);
+    let wt = p.wt.clone();
+    let out = exec_while(&env, &wt, &c, &["cargo", "test"], "30", || {
+        ok(&p.submit("validate", &v, &gate_with_step_one("refused")));
+        p.done(&v, "succeeded", false);
+    });
+    let e = refused(&out);
+    assert!(e.contains("the validator refused a step"), "{e}");
+    assert_eq!(rerun_rows(&env), 0);
+}
+
+#[test]
+fn parallel_check_exec_times_out_with_the_gate_still_running_and_keeps_its_reruns() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let (_, c) = at_gate_and_check(&env, &mut p);
+    let out = env.sr_in(
+        &p.wt,
+        &[
+            "check",
+            "exec",
+            "--dispatch",
+            &c,
+            "--item",
+            "1",
+            "--",
+            "cargo",
+            "test",
+        ],
+        &[("SR_GATE_WAIT_SECS", "1")],
+    );
+    let e = refused(&out);
+    assert!(
+        e.contains("the gate is still running on this step; run the same command again"),
+        "{e}"
+    );
+    assert_eq!(rerun_rows(&env), 0, "no rerun was used");
+    // A command that names no plan step needs no wait.
+    ok(&exec_check(&p, &c, "1", &["true"]));
+}
+
+#[test]
+fn parallel_check_exec_refuses_at_once_when_the_gate_ended_without_a_verdict() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let (v, c) = at_gate_and_check(&env, &mut p);
+    p.done(&v, "succeeded", false);
+    let started = std::time::Instant::now();
+    let out = env.sr_in(
+        &p.wt,
+        &[
+            "check",
+            "exec",
+            "--dispatch",
+            &c,
+            "--item",
+            "1",
+            "--",
+            "cargo",
+            "test",
+        ],
+        &[("SR_GATE_WAIT_SECS", "30")],
+    );
+    let e = refused(&out);
+    assert!(e.contains("the gate ended without a verdict"), "{e}");
+    assert!(started.elapsed().as_secs() < 20, "it did not wait");
+    assert_eq!(p.stage(), "validation_incomplete");
+}
+
+#[test]
+fn parallel_check_exec_refuses_while_an_amendment_awaits_approval() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let (v, c) = at_gate_and_check(&env, &mut p);
+    p.done(&v, "succeeded", false);
+    amend_ok(
+        &env,
+        "1. `cargo test` passes.\n2. The CLI prints its help text.\n",
+    );
+    let e = refused(&env.sr_in(
+        &p.wt,
+        &[
+            "check",
+            "exec",
+            "--dispatch",
+            &c,
+            "--item",
+            "1",
+            "--",
+            "cargo",
+            "test",
+        ],
+        &[("SR_GATE_WAIT_SECS", "1")],
+    ));
+    assert!(e.contains("the gate ended without a verdict"), "{e}");
+    assert_eq!(rerun_rows(&env), 0);
+}
+
+#[test]
+fn parallel_check_exec_waits_in_the_window_after_an_amendment() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let (v, c) = at_gate_and_check(&env, &mut p);
+    // The gate ends without a verdict; its steps are amended while the check keeps running.
+    p.done(&v, "succeeded", false);
+    let sha = amend_ok(
+        &env,
+        "1. `cargo test` passes.\n2. The CLI prints its help text.\n",
+    );
+    approve_rev(&env, 2, &sha);
+    assert_eq!(p.stage(), "awaiting_validation", "the amended gate is owed");
+
+    let e = refused(&env.sr_in(
+        &p.wt,
+        &[
+            "check",
+            "exec",
+            "--dispatch",
+            &c,
+            "--item",
+            "1",
+            "--",
+            "cargo",
+            "test",
+        ],
+        &[("SR_GATE_WAIT_SECS", "1")],
+    ));
+    assert!(!e.contains("ended without a verdict"), "{e}");
+    assert!(
+        e.contains("has not started on this step yet; run the same command again"),
+        "{e}"
+    );
+    assert_eq!(rerun_rows(&env), 0);
+
+    // The advance starts only the gate: the checker runs already. The step waits for it.
+    let before = starts(&env).len();
+    let wt = p.wt.clone();
+    let out = exec_while(&env, &wt, &c, &["cargo", "test"], "30", || {
+        env.sr(&["task", "advance", "T-1"]);
+        assert_eq!(starts(&env).len(), before + 1);
+        let amended = format!("ctx_fake{}", before + 1);
+        p.live(&amended, "term_v2");
+        ok(&p.submit("validate", &amended, PASS));
+        p.done(&amended, "succeeded", false);
+    });
+    assert!(ok(&out).contains("rerun 1: item 1"));
 }

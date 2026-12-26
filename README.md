@@ -555,8 +555,8 @@ runs the gate on the new steps, and the round it used no longer counts toward
 `max_failed_rounds` (it still counts toward the hard cap). Review verdicts
 count across the whole amendment chain, so an amendment never resets the review round limit. It
 is accepted at `building`, `reviewing`, `awaiting_review`, `review_failed`,
-`review_incomplete`, `awaiting_validation`, `validation_incomplete`, `validation_failed` and
-`step_invalid`, and refused while the gate runs, at `ready`, before a build is approved, at a
+`review_incomplete`, `awaiting_validation`, `validation_incomplete`, `validation_failed`,
+`gate_and_check_failed` and `step_invalid`, and refused while the gate runs, at `ready`, before a build is approved, at a
 limit, and while another amendment waits. `sr plan show` marks an amendment `amends rN
 (VALIDATION only)` and lists removed (`-`), added or changed (`+`) and renumbered steps; `--json`
 adds `amends`, `declined` and `validation_diff`.
@@ -1126,8 +1126,14 @@ from before designs is `user`.
 A fresh, read-only `design-checker` worker judges the result against the design (D-37). Tasks
 already started when this shipped are not checked.
 
-**After each task.** A passed gate leaves the task at `awaiting_design_check`; `sr task advance`
-starts the checker, and `ready`, `awaiting_assembly` and automatic done wait for it. The checker
+**After each task.** At `awaiting_validation`, one `sr task advance` starts the gate and the
+checker on the same commit (D-57), and `ready`, `awaiting_assembly` and automatic done wait for
+both. A task whose gate passed before this, with no check at that commit, stays at
+`awaiting_design_check` and `sr task advance` starts the checker. A gate that fails counts as
+before; an unmet check counts only once a gate that settles ready judges it, and a failed gate
+beside an unmet check is `gate_and_check_failed`: one failed round, both sets of findings to the
+builder. While the gate has not reported on a plan step, `sr check exec` on that step waits for it
+(up to 480 seconds), and refuses the rerun if the validator refused the step. The checker
 reports one `met` or `not_met` row per covered item with `sr check submit`. A `met` row needs a
 rerun that exited 0 (`sr check exec --dispatch <id> --item N -- <command>`, at most 4 per item
 and 30 per attempt) or a quoted line of a tracked file. An unmet item goes back to the builder

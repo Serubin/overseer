@@ -536,9 +536,10 @@ mention it.
 | `awaiting_replan` | `sr task advance`: the decision is already made ([round limits](#round-limits)) |
 | `awaiting_build`, `awaiting_review`, `review_incomplete` | `sr task advance` |
 | `review_failed` | look for a [contradicted decision](#contradicted-decisions), then `sr task advance` |
-| `awaiting_validation`, `validation_incomplete`, `validation_failed` | `sr task advance`; see [suspect flags](#validation-gate) |
+| `awaiting_validation`, `validation_incomplete`, `validation_failed` | `sr task advance` starts the gate and, on a checked task, the design checker beside it; see [suspect flags](#validation-gate) |
 | `awaiting_adjudication`, `adjudication_incomplete` | `sr task advance` |
 | `awaiting_design_check`, `design_check_incomplete`, `design_check_failed` | `sr task advance` |
+| `gate_and_check_failed` | the gate failed and the design check beside it found items not met: `sr task advance` sends both to the builder as one failed round |
 | `awaiting_gate`, `gate_incomplete` | stack task: `sr task advance` |
 | `plan_changes` | `sr task advance` if it resends the changes; else, with no builder running, `sr task start`. Stack task: change the gate, `sr stack assemble` |
 | `doc_changes` | with no writer waiting, `sr task start` |
