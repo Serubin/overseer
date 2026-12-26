@@ -937,7 +937,7 @@ pub fn plan_amend_validation(
     let facts = pipeline::load(&tx, id)?;
     let stage = pipeline::derive_stage(&facts);
     let parent = plan_in_force(&tx, id)?;
-    if let Some(why) = amend_refusal(&t, stage, parent.as_ref()) {
+    if let Some(why) = amend_refusal(&t, stage, parent.as_ref(), facts.gate_failed()) {
         bail!("{why}");
     }
     let parent = parent.context("internal: no plan in force")?;
@@ -1044,7 +1044,12 @@ fn close_approval_waits(conn: &Connection, id: i64, why: &str) -> Result<()> {
 }
 
 /// Why `amend-validation` cannot run at `stage`, if it cannot.
-fn amend_refusal(t: &TaskRow, stage: Option<Stage>, plan: Option<&PlanRow>) -> Option<String> {
+fn amend_refusal(
+    t: &TaskRow,
+    stage: Option<Stage>,
+    plan: Option<&PlanRow>,
+    gate_failed: bool,
+) -> Option<String> {
     let r = &t.task_ref;
     let name = stage.map_or("-", Stage::as_str);
     let why = match stage {
@@ -1057,6 +1062,7 @@ fn amend_refusal(t: &TaskRow, stage: Option<Stage>, plan: Option<&PlanRow>) -> O
             | Stage::AwaitingValidation
             | Stage::ValidationIncomplete
             | Stage::ValidationFailed
+            | Stage::GateAndCheckFailed
             | Stage::AdjudicationIncomplete
             | Stage::StepInvalid,
         ) => return None,
@@ -1072,6 +1078,11 @@ fn amend_refusal(t: &TaskRow, stage: Option<Stage>, plan: Option<&PlanRow>) -> O
         }
         Some(Stage::Interrupted) => {
             format!("an interrupt waits for the user; answer it first (`sr task show {r}`)")
+        }
+        Some(Stage::DesignChecking) if gate_failed => {
+            "the design check beside the failed gate is still running; wait for it to finish, \
+             then amend at validation_failed or gate_and_check_failed"
+                .to_owned()
         }
         Some(
             Stage::Ready
@@ -2140,7 +2151,18 @@ pub(crate) fn advance(
                     None,
                 )?;
             }
-            start_validator(ctx, t, &facts, agent, ov)
+            start_validator(ctx, t, &facts, agent, ov)?;
+            // The design check judges the same commit while the gate runs (D-57).
+            if facts.needs_parallel_check()
+                && let Err(e) = crate::check::start_checker(ctx, t, agent, ov)
+            {
+                errln!(
+                    "sr: the design checker did not start beside the gate: {e:#}; `sr task \
+                     advance {}` starts it once the gate passes",
+                    t.task_ref
+                );
+            }
+            Ok(())
         }
         Stage::AwaitingAdjudication | Stage::AdjudicationIncomplete => {
             crate::adjudicate::start(ctx, t, &facts, agent, ov)
@@ -2164,6 +2186,9 @@ pub(crate) fn advance(
         }
         Stage::ValidationFailed => {
             start_builder(ctx, t, &facts, agent, Some(&FollowUp::Validation), ov).map(drop)
+        }
+        Stage::GateAndCheckFailed => {
+            start_builder(ctx, t, &facts, agent, Some(&FollowUp::GateAndCheck), ov).map(drop)
         }
         Stage::AwaitingDesignCheck | Stage::DesignCheckIncomplete => {
             if let Some(moved) = check_ready_head(&ctx.conn, t.id)? {
@@ -2447,6 +2472,8 @@ pub(crate) enum FollowUp<'a> {
     DesignCheck,
     /// The decisions the Director kept after a review rated them superseded (D-55).
     KeptDecision,
+    /// The latest failed validation and the unmet design items beside it (D-57).
+    GateAndCheck,
     /// A coordinator's note from `sr stack send-back`, and any gate or assembly report with it.
     SendBack {
         stack: &'a str,
@@ -2515,14 +2542,48 @@ pub(crate) fn start_builder(
         Some(FollowUp::DesignCheck) => {
             let check = crate::check::latest(&ctx.conn, t.id, "task")?
                 .context("no design check to send")?;
+            let failure = facts
+                .counted_checks()
+                .into_iter()
+                .find(|c| c.check_event == check.event_id)
+                .map_or(check.event_id, |c| c.id);
             let text = with_advice(
                 check.unmet_text(&ctx.conn)?,
-                rounds::retry_advice(&ctx.conn, facts, pipeline::Scope::Build, check.event_id)?,
+                rounds::retry_advice(&ctx.conn, facts, pipeline::Scope::Build, failure)?,
             );
             spec::render_builder_followup(
                 &info,
                 &plan.info(),
                 &spec::FollowUpSource::DesignCheck,
+                &text,
+            )?
+        }
+        Some(FollowUp::GateAndCheck) => {
+            let gate = facts
+                .attempts
+                .iter()
+                .rev()
+                .find(|a| a.role == Role::Validator && a.verdict.is_some())
+                .context("no gate verdict to send")?;
+            let event = gate.verdict.as_ref().map_or(0, |v| v.event_id);
+            let check = facts
+                .check_beside(event)
+                .context("no unmet design check beside the gate")?;
+            let check = crate::check::by_event(&ctx.conn, check)?
+                .context("the unmet design check is gone")?;
+            let text = format!(
+                "{}\n\n{}",
+                findings_text(&ctx.conn, gate.id, false)?.trim_end(),
+                check.unmet_text(&ctx.conn)?.trim_end()
+            );
+            let text = with_advice(
+                text,
+                rounds::retry_advice(&ctx.conn, facts, pipeline::Scope::Build, event)?,
+            );
+            spec::render_builder_followup(
+                &info,
+                &plan.info(),
+                &spec::FollowUpSource::GateAndCheck,
                 &text,
             )?
         }
@@ -2588,6 +2649,9 @@ pub(crate) fn start_builder(
         Some(FollowUp::Validation) => format!("{}: fix validation failures", t.task_ref),
         Some(FollowUp::DesignCheck) => format!("{}: fix unmet design items", t.task_ref),
         Some(FollowUp::KeptDecision) => format!("{}: fix kept decisions", t.task_ref),
+        Some(FollowUp::GateAndCheck) => {
+            format!("{}: fix validation and design check", t.task_ref)
+        }
         Some(FollowUp::SendBack { .. }) => format!("{}: fix stack send-back", t.task_ref),
     };
     let last: Option<(String, Option<String>, Option<String>)> = ctx
@@ -2678,7 +2742,8 @@ pub(crate) fn start_builder(
         f @ (FollowUp::Review
         | FollowUp::Validation
         | FollowUp::DesignCheck
-        | FollowUp::KeptDecision),
+        | FollowUp::KeptDecision
+        | FollowUp::GateAndCheck),
     ) = follow_up
     {
         store::add_event(
@@ -2693,6 +2758,7 @@ pub(crate) fn start_builder(
                     FollowUp::Validation => "validation",
                     FollowUp::DesignCheck => "design check",
                     FollowUp::KeptDecision => "kept decision",
+                    FollowUp::GateAndCheck => "validation and design check",
                     _ => "review",
                 },
                 started.dispatch_id
@@ -2709,6 +2775,8 @@ pub(crate) fn start_builder(
             Some(FollowUp::Validation) => "validation results sent to the builder".to_owned(),
             Some(FollowUp::DesignCheck) => "unmet design items sent to the builder".to_owned(),
             Some(FollowUp::KeptDecision) => "kept decisions sent to the builder".to_owned(),
+            Some(FollowUp::GateAndCheck) =>
+                "validation results and unmet design items sent to the builder".to_owned(),
             Some(FollowUp::SendBack { stack, .. }) =>
                 format!("sent back to the builder from stack {stack}"),
         },
@@ -3245,8 +3313,10 @@ pub(crate) fn check_ready_head(conn: &Connection, id: i64) -> Result<Option<Stri
 pub(crate) fn validated_head(conn: &Connection, id: i64) -> Result<Option<String>> {
     let facts = pipeline::load(conn, id)?;
     let stage = pipeline::derive_stage(&facts);
+    // A failed gate whose design check still runs beside it is not validated.
     if facts.stack.is_some()
         || facts.check_task
+        || facts.gate_failed()
         || !stage.is_some_and(|s| s.passed_gate() || s.is_design_check())
     {
         return Ok(None);
@@ -4764,6 +4834,10 @@ pub(crate) fn next_action(
             "the last design checker ended without a report; `sr task advance {r}` starts a \
              fresh one"
         ),
+        Stage::GateAndCheckFailed => format!(
+            "`sr task advance {r}` sends the failed steps and the unmet design items to the \
+             builder"
+        ),
         Stage::Ready => {
             let waived = crate::adjudicate::waived_steps(conn, t.id)?;
             if waived.is_empty() {
@@ -5612,6 +5686,7 @@ mod tests {
                 amends: None,
                 review_required: false,
                 auto: false,
+                steps: Vec::new(),
             }],
             attempts: vec![attempt(Role::Builder, None, 4)],
             ..Default::default()

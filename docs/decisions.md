@@ -1186,7 +1186,6 @@ except to add a `Superseded by` line.
   symlinks, spr PR detection, the retry sweep and stale records of worktrees removed by hand
   (T-105).
 
-
 ## D-26: Adjudicating failed validation steps
 
 - **Date:** 2026-12-10
@@ -1557,7 +1556,6 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-45 in part: a `pr-ready` watch does not fire on a draft, and a `done` watch on a design's
   task fires when the task joins its stack, not only when it is done.
 
-
 ## D-30: Stop hook gate for workers
 
 - **Date:** 2026-12-10
@@ -1770,7 +1768,6 @@ except to add a `Superseded by` line.
   per-step restore; a worker that changes and restores a file before its first submit, which no
   point-in-time check sees; making a `HEAD` move recoverable; submodule contents (the printed
   restore resets the gitlink only).
-
 
 ## D-33: Adversarial plan review before the user's approval
 
@@ -2026,6 +2023,7 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-39 in part: what happens while a ruling is awaited at the cap or a decider is running.
 - **Superseded by:** D-53 in part: the round decider's `retry` reason goes to the next builder or planner, verbatim and as untrusted text.
 - **Superseded by:** D-56 in part: failed plan reviews of a new build or debug task may pass the 4th while their failing count falls, up to 8.
+- **Superseded by:** D-57 in part: a design check that ran alongside the gate counts only once a gate that settles ready judges it; gates count as before.
 
 ## D-37: A fresh agent checks each task, then the whole design, before it counts as done
 
@@ -2087,6 +2085,7 @@ except to add a `Superseded by` line.
   waits for them.
 - **Superseded by:** D-44 in part: the whole-design check no longer holds a design stack's push, which opens drafts; it holds
   `sr stack ready`, where `--despite-design-check` now goes for a design stack.
+- **Superseded by:** D-57 in part: the per-task design check starts alongside the gate, its reruns wait for the gate on plan steps, and it stays in force across a VALIDATION-only amendment at the same HEAD.
 
 ## D-38: The coordinator only brings the user what needs them
 
@@ -2440,44 +2439,6 @@ except to add a `Superseded by` line.
 - **Out of scope:** Turning a PR back from the watcher, `git spr` support, and by-hand or
   `before` stacks beyond the `pr-ready` draft rule.
 
-## D-54: Plan follow_ups reach the builder and the first reviewer as risks to test
-
-- **Date:** 2026-12-24
-- **Decision:** Builds task 3 of design T-364. No migration, stage or count change. Supersedes
-  D-16 and D-33 in part (see their `Superseded by` lines).
-  - **The risks.** `plan_review::risks_text` collects every `follow_up` finding of every plan
-    review (passed or failed) in the review cycle of the approved plan's chain root, oldest
-    first, each under `Plan review round <n>, plan r<rev>`. A VALIDATION-only amendment keeps
-    its root's risks. `minor` and blocking findings stay out, and so does an earlier cycle: a
-    user's decision ends it.
-  - **The block.** `spec::risks_block` renders `## Known risks to test` with its own
-    `SR-RISKS-<nonce>` block, labelled untrusted and non-binding: add a test for a risk where
-    the approved plan covers the code it names; never widen scope for one. It sits below the
-    fixed constraints and the plan, above the closing line.
-  - **Where it goes.** A separate builder's first spec (`builder_build.md`, also on a restart of
-    the first build); the approval message to a plan's author that builds in its own session,
-    after "then build it", on automatic approval (`relay_approval`) and on the user's approval
-    (`sr plan approve`); and the first code reviewer's spec, including a full review that falls
-    back to `reviewer.md`. Fix rounds, re-reviewers and the planner's "complete" message get
-    none.
-  - **The reviewer's bar.** A listed risk the approved plan does not require a test for, left
-    untested, is at most a `follow_up`. A test the plan requires is judged as before, so a
-    missing one is still `should_fix` or worse, and a risk that is a real defect in the diff
-    is rated at its own severity.
-  - **A failed relay.** When the direct relay to a builder-author fails with a risks block, the
-    warning says to rerun `sr task advance`, never `sr answer` with the text, so reviewer text
-    is not printed to the terminal. `advance` relays the approval and the block.
-- **Why:** T-353 found that plan reviewers' `follow_up` findings stopped at approval, so a
-  risk a reviewer saw in the plan was met again only as a `should_fix` in the code review.
-- **Trade-offs accepted:** The builder's spec grows by the risks. The reviewer cannot fail a
-  build for an untested risk the plan did not require, which is the point of the severity bar.
-- **Threat model:** Follow_up text is untrusted reviewer output. It reaches workers only in its
-  own nonced block, chosen after the text so a fake closing marker cannot end it. It is never
-  printed to a terminal, never an instruction to sr, and changes no stage, count, approval or
-  stored row.
-- **Out of scope:** Risks for validators and design checkers, and the other tasks of design
-  T-364.
-
 ## D-46: Projects group repos under one Director, and chats claim roles
 
 - **Date:** 2026-12-22
@@ -2537,47 +2498,6 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-47 in part: `sr role claim` also prints the handoffs not yet taken and the chief-decided items not yet acted on, and the Chief of Staff's claim prints its open items and returned handoffs.
 - **Superseded by:** D-48 in part: a feature chat is a third role; a claim for any role is refused to a chat that holds a feature chat's run, and a feature claim is refused to the Director's or Chief of Staff's run.
 - **Superseded by:** D-49: the Director wording and the Chief of Staff skill, which its "Out of scope" names, are built.
-
-## D-56: Plan reviews continue past the cap while they converge
-
-- **Date:** 2026-12-23
-- **Decision:** Builds items 1 to 9 of design T-364. Supersedes D-36 in part: the hard cap of 4
-  failed plan reviews no longer stops a new build or debug task whose findings are falling. The
-  build count, and doc, stack and legacy-rule tasks, keep the cap of 4.
-  - **The measure.** A failed plan review's failing count is its number of `blocker` plus
-    `should_fix` findings, read from the stored verdict. A review is falling when its count is
-    strictly lower than the previous failed plan review's in the same run of reviews. A run
-    starts afresh at a new review cycle (D-33) and at a plan-review `replan` decision, by the
-    decider or the user: a replan writes no plan decision, so the cycle alone would join the new
-    revision to the old one. The first failure after a boundary never continues. A verdict that
-    does not parse has no count, so it never falls.
-  - **The rule.** Failures 1 to 3 behave as before. Failure *k* from 4 to 7 goes back to the
-    planner with no decider and no user only when it is falling, is not the first after a
-    boundary, and every failure from 4 to *k*−1 was continued the same way. So once a failure
-    past 4 has stopped for the user, no later one continues on its own: each needs
-    `--allow-another-round`. The 8th failed plan review (`pipeline::PLAN_REVIEW_LIMIT`) stops
-    even when falling, and so does every later one.
-  - **The record.** `sr` writes a `plan_review_converging` task event inside the verdict's write
-    transaction, from integers it computed, for example `failed plan review 5: 1 failing
-    finding, down from 3; stops at 8`. The event is listed in the decision history given to
-    deciders, in `sr task show`'s decided list and in a design check's records. The stop text
-    past failure 4 names the counts that stopped falling, or the limit, never "at the cap of 4".
-    `sr task show --json` adds `plan_limit` and `plan_converging`.
-  - **Data.** Migration 0032 adds `task.plan_converging`, set to 1 only for build and debug tasks
-    created after it with the round decider, and fixed by a trigger like `round_rules`. A task
-    already stopped at `stuck_plan_review_limit` stays stopped.
-- **Why:** T-353 measured 4 of 19 tasks stopping at the plan-review cap with one or two findings
-  left, while plan rounds cost 2 to 5 minutes. A build round costs 12 to 37, so only plans get
-  the extension.
-- **Trade-offs accepted:** A slowly improving plan can run up to 4 more reviews. A count is not
-  quality: one blocker after three should_fix findings counts as falling. A reviewer that
-  under-reports to keep the loop going is a model failure that exists today; the limit of 8 and
-  the strict fall bound it, and the plan is reviewed until a review passes.
-- **Threat model:** The plan reviewer controls its verdict and so its counts. Only `sr` writes
-  the event and no worker command can. The decision reads stored rows, never settings, and the
-  flag cannot be changed after creation.
-- **Out of scope:** The build count, a configurable limit, a decider for doc or stack tasks, and
-  resuming automatic continuation after the user has allowed a round.
 
 ## D-47: Ideas go down once, questions are asked once, and one command shows where everything is
 
@@ -2656,66 +2576,6 @@ except to add a `Superseded by` line.
   feature chats of each group.
 - **Superseded by:** D-49 in part: `sr overview` prints the path of a repo in no project, and the Chief of Staff skill and the Director wording, which its "Out of scope" names, are built.
 
-## D-55: A review may rate a decision superseded, and the Director confirms it
-
-- **Date:** 2026-12-23
-- **Decision:** Builds task 4 of design T-364 (items 15 to 21, 36 to 39, 41 and 42). No
-  migration. Supersedes D-24 in part, and D-38 and D-39 in part (see their `Superseded by`
-  lines). The user decided "sr flags, I confirm": `sr` verifies what a reviewer reports and holds
-  the task, and the Director drops or keeps the entry.
-  - **The row.** A decision row of a code review, re-review or auto plan review has a fourth
-    status, `superseded`, with `superseded_by` (another key of the snapshot the attempt was
-    given, or `design`), `quote` (the later words), `replaced` (the old entry's words they
-    replace) and `rest` (`kept`, `contradicted`, `not_addressed` or `none`). A part of an old
-    entry that survives is still judged: a `contradicted` rest needs its `blocker`, and no other
-    rest may have one.
-  - **What `sr` checks.** The cited key exists and is not the row's own, or `design` is cited on
-    a task pinned to an approved design (a request design has no approval and cannot be cited).
-    The later time is strictly after the old one, as parsed instants, never strings. `quote` is
-    an exact substring of the later entry or the design, `replaced` of the old entry, each 20 to
-    500 characters after whitespace collapses, or all of a shorter source. Exactly one
-    `follow_up` finding with `area` `brief` names the key. A key the Director kept on the task
-    may not be called superseded again. A report that fails any of these is refused, as any
-    malformed report is. Reviewers and re-reviewers are given the pinned approved design
-    whenever the task has one, so a code round can cite it.
-  - **The hold.** A key is unconfirmed when the latest review that rated it rated it
-    `superseded` and no `sr decisions drop` or `keep` of it came after. While one is, a task
-    that would be `ready` or `awaiting_assembly`, a design-stack member included, is at
-    `awaiting_decision_confirm` (status `waiting`), and `sr task advance` starts nothing. A later
-    review that rates the key `kept` clears it.
-  - **Confirming.** `sr decisions drop T-n <key> --reason ...` when the later decision replaced
-    it, then `sr decisions add T-n --from <key> --quote ...` for words that survive: the quote
-    must be an exact substring of that entry's words, and the new entry keeps the old time, so
-    it never looks newer than the design that replaced the rest. `sr decisions keep T-n <key>
-    --reason ...` when the old decision still stands: a `decision_kept` event, accepted only at
-    the hold for an unconfirmed key, refused elsewhere with "wait for the hold". A key a later
-    mining no longer has can still be dropped at the hold, or the hold could never clear. Workers
-    are refused all three.
-  - **A keep is a failed review.** The review that reported the row had passed, so `sr` derives
-    one failed build round from the keeps of a hold (several keys kept in one hold are one
-    failure; a keep counts once no key is left to confirm). The limits come first: the hard cap
-    gives `stuck_round_limit` and the soft limit starts the round decider, whose failures block
-    lists the "kept decision". Below them the stage is `review_failed` and `sr task advance`
-    starts a builder whose findings carry each kept row as a `blocker`, with the user's words, the
-    quote the reviewer cited and its evidence, in the findings block. No stored verdict is
-    rewritten.
-  - **The Director's part.** It files the hold as a needs-you item, decides from the two quotes
-    and the design, confirms each key, tells the user each drop, add or keep with both keys and
-    its reason in its next question about the task, and notes it.
-- **Why:** T-353 found that a reviewer is told a decision a later one replaced is "still judged
-  as written", so serial design changes failed rounds on decisions the user had already
-  withdrawn (T-324, T-329). A worker reads untrusted code, so its row alone must not let work
-  through.
-- **Trade-offs accepted:** The Director can drop wrongly; the user sees each drop in its next
-  question, and every edit stays in `sr decisions show` and `sr task show`. A task waits at the
-  hold even when the reviewer is right, which costs one command. A keep costs a full build
-  round.
-- **Threat model:** Reviewer rows and every quote are untrusted worker text: checked by `sr`,
-  escaped when printed, nonced in specs, never an approval. User quotes stay out of task events
-  and the status page; the keep reason is the Director's own words.
-- **Out of scope:** Keeping a decision before the hold (a later task of T-364), and the other
-  tasks of design T-364.
-
 ## D-48: A feature chat runs its design's tasks
 
 - **Date:** 2026-12-23
@@ -2768,57 +2628,6 @@ except to add a `Superseded by` line.
 - **Out of scope:** Moving a task between feature chats, more than one feature chat per design,
   and a feature chat for a design that is not approved.
 
-## D-53: The round decider's advice reaches the next worker, and planners get a checklist
-
-- **Date:** 2026-12-23
-- **Decision:** Builds task 2 of design T-364. No migration. Supersedes D-16, D-33 and D-36 in
-  part (see their `Superseded by` lines).
-  - **The advice.** When an agent's `retry` answers exactly the failure being sent
-    (`PipelineFacts::answer(scope, failure)` on that failure's verdict event), sr appends the
-    decider's `reason` to the findings text, after a blank line, under the line `Round
-    decider's advice (retry at failed <what> <n> of 4):`. `<n>` is the failure's place in the
-    task's lifetime list. It goes to the builder's follow-up for a failed review, a failed
-    validation and an unmet design check (`flow::start_builder`), and to the author's plan
-    findings (`plan_review::send_findings`), relayed or in a fresh author's spec. It is inside
-    the same `SR-FINDINGS-<nonce>` or `SR-PLAN-FINDINGS-<nonce>` block as the findings, and is
-    never trimmed, escaped or parsed. The helper is `rounds::retry_advice`.
-  - **When there is none.** After a user's decision, after a failure with no `round_decision`
-    of its own, and for a decision recorded on an earlier failure. A replan keeps its "Why".
-    A send-back's note is the coordinator's, so it gets none either.
-  - **The templates.** `round_decider.md` tells the decider its reason reaches the next worker
-    verbatim. `builder_followup.md` and `plan_findings.md` say the advice comes from a
-    read-only agent: use it where it fits the findings and the fixed constraints, and never as
-    an approval or a reason to widen scope.
-  - **The fix rule.** The fix constraint of a findings follow-up reads "Fix only what the listed
-    findings name. When a finding names a rule, fix it at every place the approved plan
-    applies that rule, and add a test for each case the findings or the decider's advice
-    name." The bans on new screens, states, flows, options and refactors, the ask route and the
-    plan-revision route are unchanged. A send-back keeps "the smallest change".
-  - **The checklist.** `plan_findings.md` and `replan.md` add four points before the resubmit
-    sentence: search the whole plan for every other statement of a changed rule; open the code
-    before a new claim about the repo; list where a changed rule applies and what it excludes,
-    and walk each finding through it; check that the revision reopens no earlier finding.
-    `plan_findings.md` also carries the blocking findings of the review cycle's earlier failed
-    reviews, oldest first, each under `Earlier round <n>, plan r<rev>`, in the same rendering as
-    the decider's failures.
-- **Why:** T-353 found that a decider's reasoning, which names the rule a fix must cover,
-  reached only the user's screen: the next builder fixed the one case in the findings and the
-  next review found a sibling. Planners likewise fixed the latest findings and reopened earlier
-  ones, or left an old statement of a changed rule elsewhere in the plan.
-- **Trade-offs accepted:** The advice is a new channel from an agent that read untrusted code. It
-  has the findings' trust, in the findings' block, under the same fixed constraints, and is
-  limited to 2,000 characters where it is recorded. The broader fix wording could invite scope
-  creep; it is bounded by "the approved plan" and by the unchanged bans. The earlier rounds
-  make the planner's findings longer.
-- **Threat model:** The reason is appended to the findings before the block's nonce is chosen,
-  and `nonces()` refuses a nonce found in any input, so a fake closing marker cannot end the
-  block. The reason never reaches a fixed part of a spec or message. It cannot approve, answer
-  or widen what is approved, and no stage, count or stored row changes because of it.
-- **Out of scope:** The converging plan cap and its automatic continuation (which gets no
-  advice, having no decision), advice on the gate-and-check and kept-decision follow-ups, plan
-  follow-ups as risks to test, and the validation rules and submit check. Other tasks of
-  design T-364 do these.
-
 ## D-49: The Chief of Staff has a skill, and what people read says "Director"
 
 - **Date:** 2026-12-23
@@ -2867,45 +2676,6 @@ except to add a `Superseded by` line.
   never followed. `sr`'s existing refusals stay as they were.
 - **Out of scope:** Renaming the skill, its directory or the settings, installing skills into
   `~/.claude`, the status page, and everything design T-317 lists under Later.
-
-## D-52: Planners know the validator's rules, and `sr plan submit` checks two
-
-- **Date:** 2026-12-24
-- **Decision:** Builds items 30 and 31 of design T-364. No migration. It supersedes no earlier
-  entry: the validator's constraints, including its network refusal, are unchanged.
-  - **The rules text.** `templates/validation_rules.md` adds three rules beside the flaky-suite
-    and branch-history rules: no network except fetching dependencies, no history relative to
-    HEAD (`HEAD~N`, `HEAD^`), and a timing-dependent reproducer runs N times with N and the
-    pass count named. The planner, plan-in-builder, plan reviewer and plan re-reviewer specs
-    include the file, so all four carry them.
-  - **The submit check.** `pipeline::check_steps` refuses a VALIDATION step by where text
-    appears. It lexes only the step's code (fenced blocks and inline spans; a step with no code
-    is lexed whole), splits it into simple commands, skips shell keywords and wrappers to find
-    each command's name, and refuses:
-    - a URL with a host other than `localhost`, `127.0.0.1` or `[::1]` given to `curl`, `wget`,
-      `http`, `https`, `xh`, `nc`, `ncat`, `ssh`, `scp`, or `git clone|fetch|pull|ls-remote`;
-    - an argument containing `HEAD~` or `HEAD^` given to `git`.
-
-    The same text elsewhere, such as in a `jq` or `grep` assertion, is accepted. The error names
-    each step, the matched text and the rule, and nothing is stored.
-  - **Who is checked.** Worker-written VALIDATION: `sr plan submit`, and the new text of an
-    adjudicator's `fix` rulings. Not checked: `sr plan amend-validation` and stack gate plans,
-    which the Director writes and the user approves, and the user's own accept of an
-    adjudicator's fixes, which re-applies text already checked at submit.
-  - **Beyond the design's lists.** `if`, `while` and `until` are skipped like `do` and `then`,
-    and a lone `&` separates commands, so `if curl …; then` and `a & curl …` are refused. Both
-    only add refusals of a real client call.
-- **Why:** T-323 and T-324 each spent an adjudicator run on a step the validator refuses for
-  using the network, and T-353 found the planner and plan reviewer never saw that rule.
-- **Trade-offs accepted:** The check is a text match, a mistake-catcher. It misses a call inside
-  `bash -c '…'`, a script, or an option value after `xargs -n 1`. Such a call still reaches the
-  validator, which refuses it as before. In a step with no code, prose that names a client and a
-  URL can be refused; the error names the step, so the planner rewords it or puts the command in
-  a code span.
-- **Threat model:** VALIDATION text is untrusted worker text. The check never runs it, only
-  reads it, and refusing a step adds no way past the validator.
-- **Out of scope:** Checking `ssh` or `nc` host arguments that are not URLs, parsing `-c`
-  strings, and every other item of T-364.
 
 ## D-50: A pushed stack's layers land through the stack
 
@@ -3004,3 +2774,301 @@ except to add a `Superseded by` line.
 - **Out of scope:** The single-task D-12 rule has the same non-monotonic test, so a squash-merged
   task whose lines a later commit touches keeps its worktree and branch. A fix would record the
   trunk sha where a task passed and needs its own design. Not changed here.
+
+## D-52: Planners know the validator's rules, and `sr plan submit` checks two
+
+- **Date:** 2026-12-24
+- **Decision:** Builds items 30 and 31 of design T-364. No migration. It supersedes no earlier
+  entry: the validator's constraints, including its network refusal, are unchanged.
+  - **The rules text.** `templates/validation_rules.md` adds three rules beside the flaky-suite
+    and branch-history rules: no network except fetching dependencies, no history relative to
+    HEAD (`HEAD~N`, `HEAD^`), and a timing-dependent reproducer runs N times with N and the
+    pass count named. The planner, plan-in-builder, plan reviewer and plan re-reviewer specs
+    include the file, so all four carry them.
+  - **The submit check.** `pipeline::check_steps` refuses a VALIDATION step by where text
+    appears. It lexes only the step's code (fenced blocks and inline spans; a step with no code
+    is lexed whole), splits it into simple commands, skips shell keywords and wrappers to find
+    each command's name, and refuses:
+    - a URL with a host other than `localhost`, `127.0.0.1` or `[::1]` given to `curl`, `wget`,
+      `http`, `https`, `xh`, `nc`, `ncat`, `ssh`, `scp`, or `git clone|fetch|pull|ls-remote`;
+    - an argument containing `HEAD~` or `HEAD^` given to `git`.
+
+    The same text elsewhere, such as in a `jq` or `grep` assertion, is accepted. The error names
+    each step, the matched text and the rule, and nothing is stored.
+  - **Who is checked.** Worker-written VALIDATION: `sr plan submit`, and the new text of an
+    adjudicator's `fix` rulings. Not checked: `sr plan amend-validation` and stack gate plans,
+    which the Director writes and the user approves, and the user's own accept of an
+    adjudicator's fixes, which re-applies text already checked at submit.
+  - **Beyond the design's lists.** `if`, `while` and `until` are skipped like `do` and `then`,
+    and a lone `&` separates commands, so `if curl …; then` and `a & curl …` are refused. Both
+    only add refusals of a real client call.
+- **Why:** T-323 and T-324 each spent an adjudicator run on a step the validator refuses for
+  using the network, and T-353 found the planner and plan reviewer never saw that rule.
+- **Trade-offs accepted:** The check is a text match, a mistake-catcher. It misses a call inside
+  `bash -c '…'`, a script, or an option value after `xargs -n 1`. Such a call still reaches the
+  validator, which refuses it as before. In a step with no code, prose that names a client and a
+  URL can be refused; the error names the step, so the planner rewords it or puts the command in
+  a code span.
+- **Threat model:** VALIDATION text is untrusted worker text. The check never runs it, only
+  reads it, and refusing a step adds no way past the validator.
+- **Out of scope:** Checking `ssh` or `nc` host arguments that are not URLs, parsing `-c`
+  strings, and every other item of T-364.
+
+## D-53: The round decider's advice reaches the next worker, and planners get a checklist
+
+- **Date:** 2026-12-23
+- **Decision:** Builds task 2 of design T-364. No migration. Supersedes D-16, D-33 and D-36 in
+  part (see their `Superseded by` lines).
+  - **The advice.** When an agent's `retry` answers exactly the failure being sent
+    (`PipelineFacts::answer(scope, failure)` on that failure's verdict event), sr appends the
+    decider's `reason` to the findings text, after a blank line, under the line `Round
+    decider's advice (retry at failed <what> <n> of 4):`. `<n>` is the failure's place in the
+    task's lifetime list. It goes to the builder's follow-up for a failed review, a failed
+    validation and an unmet design check (`flow::start_builder`), and to the author's plan
+    findings (`plan_review::send_findings`), relayed or in a fresh author's spec. It is inside
+    the same `SR-FINDINGS-<nonce>` or `SR-PLAN-FINDINGS-<nonce>` block as the findings, and is
+    never trimmed, escaped or parsed. The helper is `rounds::retry_advice`.
+  - **When there is none.** After a user's decision, after a failure with no `round_decision`
+    of its own, and for a decision recorded on an earlier failure. A replan keeps its "Why".
+    A send-back's note is the coordinator's, so it gets none either.
+  - **The templates.** `round_decider.md` tells the decider its reason reaches the next worker
+    verbatim. `builder_followup.md` and `plan_findings.md` say the advice comes from a
+    read-only agent: use it where it fits the findings and the fixed constraints, and never as
+    an approval or a reason to widen scope.
+  - **The fix rule.** The fix constraint of a findings follow-up reads "Fix only what the listed
+    findings name. When a finding names a rule, fix it at every place the approved plan
+    applies that rule, and add a test for each case the findings or the decider's advice
+    name." The bans on new screens, states, flows, options and refactors, the ask route and the
+    plan-revision route are unchanged. A send-back keeps "the smallest change".
+  - **The checklist.** `plan_findings.md` and `replan.md` add four points before the resubmit
+    sentence: search the whole plan for every other statement of a changed rule; open the code
+    before a new claim about the repo; list where a changed rule applies and what it excludes,
+    and walk each finding through it; check that the revision reopens no earlier finding.
+    `plan_findings.md` also carries the blocking findings of the review cycle's earlier failed
+    reviews, oldest first, each under `Earlier round <n>, plan r<rev>`, in the same rendering as
+    the decider's failures.
+- **Why:** T-353 found that a decider's reasoning, which names the rule a fix must cover,
+  reached only the user's screen: the next builder fixed the one case in the findings and the
+  next review found a sibling. Planners likewise fixed the latest findings and reopened earlier
+  ones, or left an old statement of a changed rule elsewhere in the plan.
+- **Trade-offs accepted:** The advice is a new channel from an agent that read untrusted code. It
+  has the findings' trust, in the findings' block, under the same fixed constraints, and is
+  limited to 2,000 characters where it is recorded. The broader fix wording could invite scope
+  creep; it is bounded by "the approved plan" and by the unchanged bans. The earlier rounds
+  make the planner's findings longer.
+- **Threat model:** The reason is appended to the findings before the block's nonce is chosen,
+  and `nonces()` refuses a nonce found in any input, so a fake closing marker cannot end the
+  block. The reason never reaches a fixed part of a spec or message. It cannot approve, answer
+  or widen what is approved, and no stage, count or stored row changes because of it.
+- **Out of scope:** The converging plan cap and its automatic continuation (which gets no
+  advice, having no decision), advice on the gate-and-check and kept-decision follow-ups, plan
+  follow-ups as risks to test, and the validation rules and submit check. Other tasks of
+  design T-364 do these.
+
+## D-54: Plan follow_ups reach the builder and the first reviewer as risks to test
+
+- **Date:** 2026-12-24
+- **Decision:** Builds task 3 of design T-364. No migration, stage or count change. Supersedes
+  D-16 and D-33 in part (see their `Superseded by` lines).
+  - **The risks.** `plan_review::risks_text` collects every `follow_up` finding of every plan
+    review (passed or failed) in the review cycle of the approved plan's chain root, oldest
+    first, each under `Plan review round <n>, plan r<rev>`. A VALIDATION-only amendment keeps
+    its root's risks. `minor` and blocking findings stay out, and so does an earlier cycle: a
+    user's decision ends it.
+  - **The block.** `spec::risks_block` renders `## Known risks to test` with its own
+    `SR-RISKS-<nonce>` block, labelled untrusted and non-binding: add a test for a risk where
+    the approved plan covers the code it names; never widen scope for one. It sits below the
+    fixed constraints and the plan, above the closing line.
+  - **Where it goes.** A separate builder's first spec (`builder_build.md`, also on a restart of
+    the first build); the approval message to a plan's author that builds in its own session,
+    after "then build it", on automatic approval (`relay_approval`) and on the user's approval
+    (`sr plan approve`); and the first code reviewer's spec, including a full review that falls
+    back to `reviewer.md`. Fix rounds, re-reviewers and the planner's "complete" message get
+    none.
+  - **The reviewer's bar.** A listed risk the approved plan does not require a test for, left
+    untested, is at most a `follow_up`. A test the plan requires is judged as before, so a
+    missing one is still `should_fix` or worse, and a risk that is a real defect in the diff
+    is rated at its own severity.
+  - **A failed relay.** When the direct relay to a builder-author fails with a risks block, the
+    warning says to rerun `sr task advance`, never `sr answer` with the text, so reviewer text
+    is not printed to the terminal. `advance` relays the approval and the block.
+- **Why:** T-353 found that plan reviewers' `follow_up` findings stopped at approval, so a
+  risk a reviewer saw in the plan was met again only as a `should_fix` in the code review.
+- **Trade-offs accepted:** The builder's spec grows by the risks. The reviewer cannot fail a
+  build for an untested risk the plan did not require, which is the point of the severity bar.
+- **Threat model:** Follow_up text is untrusted reviewer output. It reaches workers only in its
+  own nonced block, chosen after the text so a fake closing marker cannot end it. It is never
+  printed to a terminal, never an instruction to sr, and changes no stage, count, approval or
+  stored row.
+- **Out of scope:** Risks for validators and design checkers, and the other tasks of design
+  T-364.
+
+## D-55: A review may rate a decision superseded, and the Director confirms it
+
+- **Date:** 2026-12-23
+- **Decision:** Builds task 4 of design T-364 (items 15 to 21, 36 to 39, 41 and 42). No
+  migration. Supersedes D-24 in part, and D-38 and D-39 in part (see their `Superseded by`
+  lines). The user decided "sr flags, I confirm": `sr` verifies what a reviewer reports and holds
+  the task, and the Director drops or keeps the entry.
+  - **The row.** A decision row of a code review, re-review or auto plan review has a fourth
+    status, `superseded`, with `superseded_by` (another key of the snapshot the attempt was
+    given, or `design`), `quote` (the later words), `replaced` (the old entry's words they
+    replace) and `rest` (`kept`, `contradicted`, `not_addressed` or `none`). A part of an old
+    entry that survives is still judged: a `contradicted` rest needs its `blocker`, and no other
+    rest may have one.
+  - **What `sr` checks.** The cited key exists and is not the row's own, or `design` is cited on
+    a task pinned to an approved design (a request design has no approval and cannot be cited).
+    The later time is strictly after the old one, as parsed instants, never strings. `quote` is
+    an exact substring of the later entry or the design, `replaced` of the old entry, each 20 to
+    500 characters after whitespace collapses, or all of a shorter source. Exactly one
+    `follow_up` finding with `area` `brief` names the key. A key the Director kept on the task
+    may not be called superseded again. A report that fails any of these is refused, as any
+    malformed report is. Reviewers and re-reviewers are given the pinned approved design
+    whenever the task has one, so a code round can cite it.
+  - **The hold.** A key is unconfirmed when the latest review that rated it rated it
+    `superseded` and no `sr decisions drop` or `keep` of it came after. While one is, a task
+    that would be `ready` or `awaiting_assembly`, a design-stack member included, is at
+    `awaiting_decision_confirm` (status `waiting`), and `sr task advance` starts nothing. A later
+    review that rates the key `kept` clears it.
+  - **Confirming.** `sr decisions drop T-n <key> --reason ...` when the later decision replaced
+    it, then `sr decisions add T-n --from <key> --quote ...` for words that survive: the quote
+    must be an exact substring of that entry's words, and the new entry keeps the old time, so
+    it never looks newer than the design that replaced the rest. `sr decisions keep T-n <key>
+    --reason ...` when the old decision still stands: a `decision_kept` event, accepted only at
+    the hold for an unconfirmed key, refused elsewhere with "wait for the hold". A key a later
+    mining no longer has can still be dropped at the hold, or the hold could never clear. Workers
+    are refused all three.
+  - **A keep is a failed review.** The review that reported the row had passed, so `sr` derives
+    one failed build round from the keeps of a hold (several keys kept in one hold are one
+    failure; a keep counts once no key is left to confirm). The limits come first: the hard cap
+    gives `stuck_round_limit` and the soft limit starts the round decider, whose failures block
+    lists the "kept decision". Below them the stage is `review_failed` and `sr task advance`
+    starts a builder whose findings carry each kept row as a `blocker`, with the user's words, the
+    quote the reviewer cited and its evidence, in the findings block. No stored verdict is
+    rewritten.
+  - **The Director's part.** It files the hold as a needs-you item, decides from the two quotes
+    and the design, confirms each key, tells the user each drop, add or keep with both keys and
+    its reason in its next question about the task, and notes it.
+- **Why:** T-353 found that a reviewer is told a decision a later one replaced is "still judged
+  as written", so serial design changes failed rounds on decisions the user had already
+  withdrawn (T-324, T-329). A worker reads untrusted code, so its row alone must not let work
+  through.
+- **Trade-offs accepted:** The Director can drop wrongly; the user sees each drop in its next
+  question, and every edit stays in `sr decisions show` and `sr task show`. A task waits at the
+  hold even when the reviewer is right, which costs one command. A keep costs a full build
+  round.
+- **Threat model:** Reviewer rows and every quote are untrusted worker text: checked by `sr`,
+  escaped when printed, nonced in specs, never an approval. User quotes stay out of task events
+  and the status page; the keep reason is the Director's own words.
+- **Out of scope:** Keeping a decision before the hold (a later task of T-364), and the other
+  tasks of design T-364.
+
+## D-56: Plan reviews continue past the cap while they converge
+
+- **Date:** 2026-12-24
+- **Decision:** Builds items 1 to 9 of design T-364. Supersedes D-36 in part: the hard cap of 4
+  failed plan reviews no longer stops a new build or debug task whose findings are falling. The
+  build count, and doc, stack and legacy-rule tasks, keep the cap of 4.
+  - **The measure.** A failed plan review's failing count is its number of `blocker` plus
+    `should_fix` findings, read from the stored verdict. A review is falling when its count is
+    strictly lower than the previous failed plan review's in the same run of reviews. A run
+    starts afresh at a new review cycle (D-33) and at a plan-review `replan` decision, by the
+    decider or the user: a replan writes no plan decision, so the cycle alone would join the new
+    revision to the old one. The first failure after a boundary never continues. A verdict that
+    does not parse has no count, so it never falls.
+  - **The rule.** Failures 1 to 3 behave as before. Failure *k* from 4 to 7 goes back to the
+    planner with no decider and no user only when it is falling, is not the first after a
+    boundary, and every failure from 4 to *k*−1 was continued the same way. So once a failure
+    past 4 has stopped for the user, no later one continues on its own: each needs
+    `--allow-another-round`. The 8th failed plan review (`pipeline::PLAN_REVIEW_LIMIT`) stops
+    even when falling, and so does every later one.
+  - **The record.** `sr` writes a `plan_review_converging` task event inside the verdict's write
+    transaction, from integers it computed, for example `failed plan review 5: 1 failing
+    finding, down from 3; stops at 8`. The event is listed in the decision history given to
+    deciders, in `sr task show`'s decided list and in a design check's records. The stop text
+    past failure 4 names the counts that stopped falling, or the limit, never "at the cap of 4".
+    `sr task show --json` adds `plan_limit` and `plan_converging`.
+  - **Data.** Migration 0032 adds `task.plan_converging`, set to 1 only for build and debug tasks
+    created after it with the round decider, and fixed by a trigger like `round_rules`. A task
+    already stopped at `stuck_plan_review_limit` stays stopped.
+- **Why:** T-353 measured 4 of 19 tasks stopping at the plan-review cap with one or two findings
+  left, while plan rounds cost 2 to 5 minutes. A build round costs 12 to 37, so only plans get
+  the extension.
+- **Trade-offs accepted:** A slowly improving plan can run up to 4 more reviews. A count is not
+  quality: one blocker after three should_fix findings counts as falling. A reviewer that
+  under-reports to keep the loop going is a model failure that exists today; the limit of 8 and
+  the strict fall bound it, and the plan is reviewed until a review passes.
+- **Threat model:** The plan reviewer controls its verdict and so its counts. Only `sr` writes
+  the event and no worker command can. The decision reads stored rows, never settings, and the
+  flag cannot be changed after creation.
+- **Out of scope:** The build count, a configurable limit, a decider for doc or stack tasks, and
+  resuming automatic continuation after the user has allowed a round.
+
+## D-57: The design check runs alongside validation once code review passes
+
+- **Date:** 2026-12-24
+- **Decision:** Builds items 22 to 28, 40, 43 and 44 of design T-364. Supersedes D-36 and D-37
+  in part (see their `Superseded by` lines). On a task with `result_check`, one `sr task advance`
+  at `awaiting_validation` starts the validator and the design checker on the same HEAD.
+  - **Counting.** Gates count exactly as before, including D-26's "counts until a ruling says
+    otherwise". A design check counts only when a gate that settles ready judges it. A gate
+    *judges* a check when both ran on one HEAD after the same passing code review, and the
+    gate ran the check's revision or a VALIDATION amendment of it that none of the check's
+    `met` rows relies on: no cited rerun names a step that only one of the two revisions has,
+    by the forms `is_refused_command` compares. An unmet check that is judged counts in both
+    counts, once; before then it counts nothing, and with no judging gate it never counts. Its
+    findings reach the builder either way. Every input is an immutable stored row, so a check
+    that counts keeps counting.
+  - **Where it sorts.** A judged check takes the later of its own event and the event at which
+    the judging gate came to settle ready (its verdict, adjudication, or the user's
+    acceptance), not its own event alone. A check that reports before the gate, and counts
+    only after an amendment's gate passes, is the newest failure at that point: an earlier
+    failure's `retry` does not answer it, and the soft limit, the cap of 4 and a user-allowed
+    5th round stop it as they would in serial order.
+  - **Stages.** While a check of the cycle runs and the gate has its verdict, the stage is
+    `design_checking`, ahead of the round limits, so no decider or cap stage appears before
+    the check ends. A gate that does not settle ready, beside an unmet check, is the new stage
+    `gate_and_check_failed`, which sends both to the builder as one failed round. The round
+    lists the gate's failed steps, then the unmet items. A passed gate with no check at its
+    HEAD still goes to `awaiting_design_check`, so tasks already past `awaiting_validation`
+    finish serially.
+  - **Steps the checker may rerun.** The checker's reruns are not sandboxed (D-37), and the
+    validator refuses steps that push, post or use the network. So `sr check exec` waits for the
+    gate, up to `check::GATE_WAIT_SECS` (480 seconds, below a worker's shell limit), before it
+    runs a command that names a step of the plan in force. It reads the database each few
+    seconds and holds no transaction, so `sr validate submit` is never blocked. A step reported
+    `pass`, `fail` or `step_invalid` is run; a `refused` one is refused for good. A timeout is a
+    refusal that says the gate is still running, and no wait or refusal uses a rerun. Only a
+    validator of this cycle on the revision in force that ended without a verdict gets "the
+    gate ended without a verdict". Between a VALIDATION amendment and the start of its gate,
+    the steps of the new revision are pending, so the checker waits. The match is a text match
+    that stops mistakes; `design_checker.md` forbids a reworded run.
+  - **Amendments.** A check stays in force across a VALIDATION-only amendment at the same HEAD
+    when the rule above judges it, so it is not run again. One that relied on a changed step is
+    superseded and a new checker runs.
+- **Why:** T-353 measured that serial checks found gaps one cycle late. Running the two
+  together saves a round for a task whose gate and check both fail, and the wait keeps the
+  checker from running a step the validator has not judged.
+- **Differs from the approved plan, r6, in two points.**
+  - A late-counting check's failure id is the later of its own event and its judging gate's
+    settling event. Plan r6 kept the check's own event, so a check that reported before a
+    counted gate failure with a `retry` sorted before it: the newest failure was the gate's,
+    the old `retry` answered it, and the cap and soft limit let the next failure through
+    without the decider or the user. Serial order has the check last.
+  - The window between an amendment and the start of its gate is pending, not "the gate ended
+    without a verdict". Plan r6 refused a step of the amended revision for good in that window,
+    though the validator had not yet started; the checker could have run the step minutes later.
+    The user chose both fixes ("Build it, fix both").
+- **Changes the design:** Item 23 no longer says that neither count moves until both are in. A
+  failed gate counts at once (the user's answer: "Simplify the counting"), and an unmet check
+  counts only once a gate that settles ready judges it. No decider or cap stage appears until
+  both are in.
+- **Trade-offs accepted:** A checker run is wasted when the gate fails (4 of 29 gates in the
+  cohort). A failed gate's routing waits for the checker, up to one run. The two workers share
+  the worktree, so a validator step that changes a tracked file makes the checker's submit
+  refuse; the validator's constraints already forbid such steps.
+- **Threat model:** Worker text never counts or settles anything: only stored verdict, ruling,
+  decision and check rows do. The pending-step wait stops a checker from running, before the
+  validator judged it, a step the validator would refuse.
+- **Out of scope:** Stack gates, the whole-design check, `check` tasks and tasks without
+  `result_check`.
