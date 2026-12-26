@@ -24940,6 +24940,213 @@ fn round_hard_cap_for_plan_reviews_is_separate() {
     assert_eq!(rounds_of(&env, "T-1"), (5, 0));
 }
 
+// ---- plan reviews that converge continue past the cap (D-56) ----------------------------
+
+/// A plan review that fails on `n` blockers.
+fn plan_fail_with(n: usize) -> String {
+    let findings: Vec<Value> = (1..=n)
+        .map(|i| {
+            json!({"severity":"blocker","area":"plan","location":"Design",
+                   "summary":format!("PLAN-BLOCKER-{i} wrong assumption")})
+        })
+        .collect();
+    json!({"result":"fail","findings":findings}).to_string()
+}
+
+const PLAN_PASS: &str = r#"{"result":"pass","findings":[]}"#;
+
+fn converging_env() -> Env {
+    review_env(&format!("{REVIEW_SPLIT}[plan_review]\nmax_rounds = 20\n"))
+}
+
+/// As [`converging_env`], with the planner building its own plan once it is approved.
+fn converging_env_author_builds() -> Env {
+    review_env(&format!(
+        "{REVIEW_COMBINED}[plan_review]\nmax_rounds = 20\n"
+    ))
+}
+
+fn planner_up(env: &Env, p: &mut Pipe) {
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_p");
+}
+
+/// The planner submits revision `n` and a plan review reports `report` on it.
+fn plan_round(env: &Env, p: &mut Pipe, n: usize, report: &str) -> String {
+    let body = format!(
+        "# Plan\n\nTry {n}.\n\n## Scope\n\nIn: x. Out: y.\n\n## VALIDATION\n\n1. `true` exits 0.\n"
+    );
+    let sha = submit_plan(env, p, &body);
+    p.ask("ctx_fake1", &format!("Plan r{n} ready"));
+    review_round(env, p, &format!("ctx_fake{}", n + 1), report);
+    sha
+}
+
+/// Failed plan reviews with `counts` blockers each; the findings go back after every one that
+/// is not the last.
+fn plan_rounds(env: &Env, p: &mut Pipe, counts: &[usize]) {
+    for (i, n) in counts.iter().enumerate() {
+        plan_round(env, p, i + 1, &plan_fail_with(*n));
+        if i + 1 < counts.len() {
+            env.sr(&["task", "advance", "T-1"]);
+        }
+    }
+}
+
+fn converging_events(env: &Env) -> Vec<String> {
+    let conn = db(env);
+    let mut stmt = conn
+        .prepare("SELECT body FROM task_event WHERE kind = 'plan_review_converging' ORDER BY id")
+        .unwrap();
+    stmt.query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn plan_review_converging_sends_findings_back_past_the_cap() {
+    let env = converging_env();
+    let mut p = Pipe::new(&env, "T-1");
+    planner_up(&env, &mut p);
+    plan_rounds(&env, &mut p, &[7, 2, 3, 1]);
+    assert_eq!(p.stage(), "plan_review_failed");
+    assert_eq!(converging_events(&env).len(), 1);
+    let before = starts(&env).len();
+    let out = env.sr(&["task", "advance", "T-1"]);
+    assert!(out.contains("findings"), "{out}");
+    assert_eq!(p.stage(), "planning");
+    assert_eq!(starts(&env).len(), before, "no decider");
+    assert_eq!(
+        decisions_recorded(&env),
+        0,
+        "nothing decided by an agent or the user"
+    );
+
+    let t = env.task("T-1");
+    let rounds = &t["pipeline"]["rounds"];
+    assert_eq!(rounds["plan_limit"], 8);
+    assert_eq!(
+        rounds["plan_converging"],
+        json!({"previous": 3, "latest": 1})
+    );
+    assert_eq!(rounds["plan_reviews"], 4);
+    let shown = env.sr(&["task", "show", "T-1"]);
+    for want in [
+        "rounds     plan reviews 4 (converging: 3 then 1 failing findings, stops at 8), code \
+         reviews and validation 0 of 4",
+        "failed plan review 4: 1 failing finding, down from 3; stops at 8",
+    ] {
+        assert!(shown.contains(want), "{want}: {shown}");
+    }
+}
+
+#[test]
+fn plan_review_converging_stops_when_not_falling() {
+    let env = converging_env();
+    let mut p = Pipe::new(&env, "T-1");
+    planner_up(&env, &mut p);
+    plan_rounds(&env, &mut p, &[9, 3, 2, 2]);
+    assert_eq!(p.stage(), "stuck_plan_review_limit");
+    assert!(converging_events(&env).is_empty());
+    let n = starts(&env).len();
+    let e = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(
+        e.contains("2 failing findings, not fewer than 2 before"),
+        "{e}"
+    );
+    assert!(!e.contains("at the cap of 4"), "{e}");
+    assert_eq!(starts(&env).len(), n);
+    let t = env.task("T-1");
+    assert_eq!(t["pipeline"]["rounds"]["plan_limit"], 8);
+    assert!(t["pipeline"]["rounds"]["plan_converging"].is_null());
+}
+
+#[test]
+fn plan_review_converging_stops_at_the_limit_of_8() {
+    let env = converging_env();
+    let mut p = Pipe::new(&env, "T-1");
+    planner_up(&env, &mut p);
+    plan_rounds(&env, &mut p, &[9, 8, 7, 6, 5, 4, 3, 2]);
+    assert_eq!(p.stage(), "stuck_plan_review_limit");
+    assert_eq!(converging_events(&env).len(), 4, "failures 4 to 7");
+    let e = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(e.contains("at the limit of 8"), "{e}");
+    assert!(!e.contains("at the cap of 4"), "{e}");
+
+    env.sr(&["task", "advance", "T-1", "--allow-another-round"]);
+    assert_eq!(p.stage(), "planning");
+    plan_round(&env, &mut p, 9, &plan_fail_with(1));
+    assert_eq!(
+        p.stage(),
+        "stuck_plan_review_limit",
+        "a 9th needs the user again"
+    );
+    let e = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(e.contains("limit of 8"), "{e}");
+    assert_eq!(converging_events(&env).len(), 4);
+}
+
+#[test]
+fn plan_review_converging_does_not_resume_after_the_user_allows_a_round() {
+    let env = converging_env();
+    let mut p = Pipe::new(&env, "T-1");
+    planner_up(&env, &mut p);
+    plan_rounds(&env, &mut p, &[9, 5, 4, 3, 3]);
+    assert_eq!(p.stage(), "stuck_plan_review_limit");
+    env.sr(&["task", "advance", "T-1", "--allow-another-round"]);
+    plan_round(&env, &mut p, 6, &plan_fail_with(1));
+    assert_eq!(p.stage(), "stuck_plan_review_limit");
+    let e = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(e.contains("stopped for the user"), "{e}");
+    assert_eq!(converging_events(&env).len(), 1);
+}
+
+#[test]
+fn plan_review_converging_event_reaches_the_round_decider() {
+    let env = converging_env_author_builds();
+    let mut p = Pipe::new(&env, "T-1");
+    planner_up(&env, &mut p);
+    plan_rounds(&env, &mut p, &[7, 2, 3, 1]);
+    env.sr(&["task", "advance", "T-1"]);
+    let sha = plan_round(&env, &mut p, 5, PLAN_PASS);
+    approve_rev(&env, 5, &sha);
+    review_of(&env, &mut p, "ctx_fake1", &failing(&[FIND_A]));
+    another_round(&env, &mut p, &failing(&[FIND_B]));
+    assert_eq!(p.stage(), "awaiting_round_decision");
+    advance_worker(&env, &mut p, "term_d");
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(
+        spec.contains(
+            "continued (plan reviews, by sr, converging): failed plan review 4: 1 failing \
+             finding, down from 3; stops at 8"
+        ),
+        "{spec}"
+    );
+}
+
+#[test]
+fn build_failures_stop_at_the_cap_even_when_falling() {
+    let env = setup(true);
+    env.sr(&["config", "set", "pipeline.max_failed_rounds", NO_SOFT_LIMIT]);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved(&env, &mut p);
+    review_of(
+        &env,
+        &mut p,
+        "ctx_fake1",
+        &failing(&["a1", "a2", "a3", "a4"]),
+    );
+    another_round(&env, &mut p, &failing(&["b1", "b2", "b3"]));
+    another_round(&env, &mut p, &failing(&["c1", "c2"]));
+    assert_eq!(p.stage(), "review_failed");
+    another_round(&env, &mut p, &failing(&["d1"]));
+    assert_eq!(rounds_of(&env, "T-1"), (0, 4));
+    assert_eq!(p.stage(), "stuck_round_limit");
+    let e = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(e.contains("at the cap of 4"), "{e}");
+}
+
 #[test]
 fn round_hard_cap_counts_a_gate_amended_before_its_ruling() {
     let env = setup(true);

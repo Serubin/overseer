@@ -535,6 +535,31 @@ pub fn verdict_submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> 
             ev
         ],
     )?;
+    // From the 4th failure on, a falling count sends the findings back without the user (D-56).
+    let mut continued = false;
+    if !pass
+        && let pipeline::Continuation::Continues {
+            k,
+            previous,
+            latest: now,
+        } = pipeline::load(&tx, task_id)?.plan_continuation(ev)
+    {
+        let plural = |n: usize| if n == 1 { "finding" } else { "findings" };
+        store::add_event(
+            &tx,
+            task_id,
+            Some(aid),
+            "plan_review_converging",
+            "sr",
+            Some(&format!(
+                "failed plan review {k}: {now} failing {}, down from {previous}; stops at {}",
+                plural(now),
+                pipeline::PLAN_REVIEW_LIMIT
+            )),
+            None,
+        )?;
+        continued = true;
+    }
     // Read again under the write lock, so a design replaced meanwhile is seen.
     let replaced_by = match pinned {
         Some(_) => design::pinned(&tx, task_id)?.and_then(|d| d.replaced_by),
@@ -632,6 +657,9 @@ pub fn verdict_submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> 
     outln!("{} plan review verdict recorded: {summary}", t.task_ref);
     if approve {
         outln!("the plan is approved automatically");
+    }
+    if continued {
+        outln!("the failing findings are falling: they go back to the planner without the user");
     }
     if !raised.is_empty() {
         outln!("the task waits for the user: {}", raised.join(", "));

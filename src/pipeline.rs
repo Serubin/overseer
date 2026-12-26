@@ -14,6 +14,9 @@ pub const MAX_NO_VERDICT: usize = 3;
 /// Failed plan reviews, and separately failed code reviews and gates, a task may have over its
 /// life before only the user can allow more (D-36).
 pub const HARD_ROUND_CAP: usize = 4;
+
+/// The most failed plan reviews a converging task continues through on its own (D-56).
+pub const PLAN_REVIEW_LIMIT: usize = 2 * HARD_ROUND_CAP;
 pub const MAX_STEPS: usize = 50;
 pub const MAX_PLAN_BYTES: usize = 256 * 1024;
 pub const MAX_REPORT_BYTES: usize = 64 * 1024;
@@ -635,6 +638,8 @@ pub struct PlanVerdictFacts {
     pub pass: bool,
     pub plan_id: i64,
     pub event_id: i64,
+    /// Blocker plus should_fix findings of a failed review; `None` when its body does not parse.
+    pub failing: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -696,6 +701,10 @@ pub struct PipelineFacts {
     /// Gate failures at or before this event no longer count: the last gate of a design stack
     /// that passed. Zero for every other task.
     pub failure_floor: i64,
+    /// Failed plan reviews may continue past the cap while they converge (D-56).
+    pub plan_converging: bool,
+    /// The verdict events of failed plan reviews that sr continued without the user.
+    pub converging: Vec<i64>,
     /// Every review's decision ratings, oldest first.
     pub ratings: Vec<Rating>,
     /// `(event, key)` of each drop and keep of a decision.
@@ -771,11 +780,46 @@ impl Default for PipelineFacts {
             design_check: false,
             check_task: false,
             failure_floor: 0,
+            plan_converging: false,
+            converging: Vec::new(),
             ratings: Vec::new(),
             confirmations: Vec::new(),
             keeps: Vec::new(),
         }
     }
+}
+
+/// Why a failed plan review stops for the user instead of going back to the planner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanStop {
+    /// The task keeps the cap of 4.
+    NotExtended,
+    /// Fewer than 4 failures: the soft limit and the decider apply.
+    BelowCap,
+    /// The failure reached `PLAN_REVIEW_LIMIT`.
+    Limit,
+    /// The first failure since a new review cycle or a replan.
+    AfterBoundary,
+    /// An earlier failure from the 4th on stopped for the user.
+    AfterUserStop,
+    /// A verdict body that does not parse has no count.
+    Unreadable,
+    NotFalling {
+        previous: usize,
+        latest: usize,
+    },
+}
+
+/// Whether a failed plan review goes back to the planner on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Continuation {
+    Continues {
+        /// 1-based among the task's failed plan reviews.
+        k: usize,
+        previous: usize,
+        latest: usize,
+    },
+    Stops(PlanStop),
 }
 
 impl RoleAttempt {
@@ -885,6 +929,68 @@ impl PipelineFacts {
         out
     }
 
+    /// The failed plan reviews over the task's life, oldest first.
+    fn plan_failures(&self) -> Vec<&PlanVerdictFacts> {
+        let mut out: Vec<&PlanVerdictFacts> = self
+            .attempts
+            .iter()
+            .filter_map(|a| a.plan_verdict.as_ref())
+            .filter(|v| !v.pass)
+            .collect();
+        out.sort_by_key(|v| v.event_id);
+        out
+    }
+
+    /// Whether the failed plan review with verdict event `failure` goes back to the planner
+    /// without the user: from the 4th failure on, only while the failing count falls within one
+    /// run of reviews, and never past `PLAN_REVIEW_LIMIT`.
+    pub fn plan_continuation(&self, failure: i64) -> Continuation {
+        use Continuation::{Continues, Stops};
+        let failures = self.plan_failures();
+        let Some(at) = failures.iter().position(|v| v.event_id == failure) else {
+            return Stops(PlanStop::NotExtended);
+        };
+        let k = at + 1;
+        if self.rules != RoundRules::Agent || !self.plan_converging {
+            return Stops(PlanStop::NotExtended);
+        }
+        if k < HARD_ROUND_CAP {
+            return Stops(PlanStop::BelowCap);
+        }
+        if k >= PLAN_REVIEW_LIMIT {
+            return Stops(PlanStop::Limit);
+        }
+        let (latest, before) = (failures[at], failures[at - 1]);
+        let same_cycle = self
+            .review_cycle_of(latest.plan_id)
+            .iter()
+            .any(|p| p.id == before.plan_id);
+        let replanned = self.decisions.iter().any(|d| {
+            d.scope == Scope::PlanReview
+                && d.choice == RoundChoice::Replan
+                && d.event_id > before.event_id
+                && d.event_id < latest.event_id
+        });
+        if !same_cycle || replanned {
+            return Stops(PlanStop::AfterBoundary);
+        }
+        if failures[HARD_ROUND_CAP - 1..at]
+            .iter()
+            .any(|v| !self.converging.contains(&v.event_id))
+        {
+            return Stops(PlanStop::AfterUserStop);
+        }
+        match (before.failing, latest.failing) {
+            (Some(previous), Some(latest)) if latest < previous => Continues {
+                k,
+                previous,
+                latest,
+            },
+            (Some(previous), Some(latest)) => Stops(PlanStop::NotFalling { previous, latest }),
+            _ => Stops(PlanStop::Unreadable),
+        }
+    }
+
     /// The keys the latest review rated `superseded` that no drop or keep has answered since:
     /// each with the rating that holds it.
     pub fn unconfirmed(&self) -> Vec<&Rating> {
@@ -992,9 +1098,16 @@ impl PipelineFacts {
         let failures = self.failures(scope);
         failures.len() >= HARD_ROUND_CAP
             && failures.last().is_some_and(|f| {
-                self.answer(scope, *f)
-                    .is_none_or(|d| d.choice == RoundChoice::AskUser)
+                !self.continued(scope, *f)
+                    && self
+                        .answer(scope, *f)
+                        .is_none_or(|d| d.choice == RoundChoice::AskUser)
             })
+    }
+
+    /// Whether sr sent the failed plan review `failure` back to the planner on its own.
+    fn continued(&self, scope: Scope, failure: i64) -> bool {
+        scope == Scope::PlanReview && self.converging.contains(&failure)
     }
 
     /// The replan of `scope` that no new plan has answered yet.
@@ -1028,6 +1141,7 @@ impl PipelineFacts {
                         .pending_replan(scope)
                         .map(|d| self.replan_stage(d.event_id)),
                     Some(RoundChoice::AskUser) => Some(scope.stuck()),
+                    None if self.continued(scope, newest) => None,
                     None if failures.len() >= HARD_ROUND_CAP => Some(scope.stuck()),
                     None => soft.then(|| self.decider_stage(scope, newest)),
                 }
@@ -1822,10 +1936,17 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let settings = crate::config::pipeline_settings()?;
-    let (is_stack, rules, design_check, check_task): (bool, String, bool, bool) = conn.query_row(
-        "SELECT kind = 'stack', round_rules, result_check, kind = 'check' FROM task WHERE id = ?1",
+    let (is_stack, rules, design_check, check_task, plan_converging): (
+        bool,
+        String,
+        bool,
+        bool,
+        bool,
+    ) = conn.query_row(
+        "SELECT kind = 'stack', round_rules, result_check, kind = 'check', plan_converging
+         FROM task WHERE id = ?1",
         params![task_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
     let mut stmt = conn.prepare_cached(
         "SELECT a.id, a.role, a.outcome, a.orca_state, a.liveness, a.attention,
@@ -1840,7 +1961,8 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 k.event_id, a.head_sha,
                 pv.result, pv.plan_id, pv.event_id, c.result, c.event_id,
                 (SELECT body FROM task_event e
-                 WHERE e.attempt_id = a.id AND e.kind = 'round_decider_scope')
+                 WHERE e.attempt_id = a.id AND e.kind = 'round_decider_scope'),
+                pv.body
          FROM attempt a LEFT JOIN verdict v ON v.attempt_id = a.id
               LEFT JOIN design_check c ON c.attempt_id = a.id
               LEFT JOIN plan_verdict pv ON pv.attempt_id = a.id
@@ -1927,6 +2049,17 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                         pass: res == "pass",
                         plan_id,
                         event_id,
+                        failing: match r.get::<_, Option<String>>(40)? {
+                            Some(body) if res != "pass" => {
+                                ReviewReport::from_stored(&body).ok().map(|rep| {
+                                    rep.findings
+                                        .iter()
+                                        .filter(|f| f.severity.is_blocking())
+                                        .count()
+                                })
+                            }
+                            _ => None,
+                        },
                     }),
                     _ => None,
                 },
@@ -2001,8 +2134,19 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
     } else {
         0
     };
+    // sr writes the event against the plan reviewer's attempt, which names the verdict.
+    let converging = conn
+        .prepare_cached(
+            "SELECT pv.event_id FROM task_event e
+             JOIN plan_verdict pv ON pv.attempt_id = e.attempt_id
+             WHERE e.task_id = ?1 AND e.kind = 'plan_review_converging' ORDER BY pv.event_id",
+        )?
+        .query_map(params![task_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
     let (ratings, confirmations, keeps) = load_decision_facts(conn, task_id)?;
     let mut facts = PipelineFacts {
+        plan_converging,
+        converging,
         ratings,
         confirmations,
         keeps,
@@ -4255,6 +4399,7 @@ mod tests {
             pass,
             plan_id,
             event_id: ev,
+            failing: None,
         });
         a
     }
@@ -7395,5 +7540,198 @@ mod tests {
             .collect();
         assert!(stages.len() > 40, "{stages:?}");
         assert_eq!(listed, stages);
+    }
+
+    /// A converging task whose plan reviews fail one after another, each on its own revision of
+    /// one review cycle.
+    fn converging_task() -> PipelineFacts {
+        PipelineFacts {
+            rules: RoundRules::Agent,
+            plan_converging: true,
+            plan_review_max_rounds: 2,
+            attempts: vec![running(Role::Builder, 1)],
+            ..Default::default()
+        }
+    }
+
+    /// Adds the next revision and its failed review with `failing` findings (`None`: an
+    /// unreadable body), writing sr's continuation the way `verdict_submit` does. Returns the
+    /// failure's verdict event and sr's answer.
+    fn plan_fails(p: &mut PipelineFacts, failing: Option<usize>) -> (i64, Continuation) {
+        let n = p.plans.len() as i64 + 1;
+        p.plans.push(reviewed_plan(n, 100 * n, None));
+        let ev = 100 * n + 11;
+        let mut a = reviewing_plan(n, ended(Role::PlanReviewer, "succeeded", 100 * n + 10, ev));
+        a = plan_verdict(a, false, ev);
+        a.plan_verdict.as_mut().unwrap().failing = failing;
+        p.attempts.push(a);
+        let c = p.plan_continuation(ev);
+        if matches!(c, Continuation::Continues { .. }) {
+            p.converging.push(ev);
+        }
+        (ev, c)
+    }
+
+    fn plan_fails_with(counts: &[usize]) -> (PipelineFacts, Vec<Continuation>) {
+        let mut p = converging_task();
+        let out = counts
+            .iter()
+            .map(|n| plan_fails(&mut p, Some(*n)).1)
+            .collect();
+        (p, out)
+    }
+
+    fn plan_answered(p: &mut PipelineFacts, choice: RoundChoice, by_user: bool, failure: i64) {
+        p.decisions.push(RoundDecisionFacts {
+            scope: Scope::PlanReview,
+            choice,
+            by_user,
+            failure,
+            event_id: failure + 1,
+        });
+    }
+
+    #[test]
+    fn plan_reviews_converge_past_the_cap_while_falling() {
+        let (p, out) = plan_fails_with(&[7, 2, 3, 1]);
+        assert!(
+            out[..3]
+                .iter()
+                .all(|c| matches!(c, Continuation::Stops(PlanStop::BelowCap)))
+        );
+        assert_eq!(
+            out[3],
+            Continuation::Continues {
+                k: 4,
+                previous: 3,
+                latest: 1
+            }
+        );
+        assert!(!p.capped(Scope::PlanReview));
+        assert_eq!(derive_stage(&p), Some(Stage::PlanReviewFailed));
+        let mut unwritten = p.clone();
+        unwritten.converging.clear();
+        assert_eq!(derive_stage(&unwritten), Some(Stage::StuckPlanReviewLimit));
+        assert!(unwritten.capped(Scope::PlanReview));
+    }
+
+    #[test]
+    fn plan_reviews_stop_when_the_failing_count_does_not_fall() {
+        let (p, out) = plan_fails_with(&[9, 3, 2, 2]);
+        assert_eq!(
+            out[3],
+            Continuation::Stops(PlanStop::NotFalling {
+                previous: 2,
+                latest: 2
+            })
+        );
+        assert_eq!(derive_stage(&p), Some(Stage::StuckPlanReviewLimit));
+        let (_, out) = plan_fails_with(&[9, 3, 2, 3]);
+        assert!(matches!(
+            out[3],
+            Continuation::Stops(PlanStop::NotFalling { .. })
+        ));
+    }
+
+    #[test]
+    fn plan_reviews_stop_at_the_first_failure_after_a_boundary() {
+        // A replan, by the decider or the user, after the 3rd failure: the new revision stays in
+        // the old review cycle, and its falling count is still no run.
+        for by_user in [false, true] {
+            let (mut p, _) = plan_fails_with(&[9, 5, 4]);
+            let third = *p.failures(Scope::PlanReview).last().unwrap();
+            plan_answered(&mut p, RoundChoice::Replan, by_user, third);
+            let (_, c) = plan_fails(&mut p, Some(1));
+            assert_eq!(c, Continuation::Stops(PlanStop::AfterBoundary), "{by_user}");
+            let newest = p.plans.last().unwrap().id;
+            assert!(
+                p.review_cycle_of(newest).iter().any(|x| x.id == 3),
+                "a replan leaves the revision in the old cycle"
+            );
+            assert_eq!(derive_stage(&p), Some(Stage::StuckPlanReviewLimit));
+        }
+
+        // A user's approval ends the cycle, and the next revision starts a new one.
+        let (mut p, _) = plan_fails_with(&[9, 5, 4]);
+        p.plans[2].decision = Some((true, 313));
+        let (_, c) = plan_fails(&mut p, Some(1));
+        assert_eq!(c, Continuation::Stops(PlanStop::AfterBoundary));
+        assert_eq!(derive_stage(&p), Some(Stage::StuckPlanReviewLimit));
+    }
+
+    #[test]
+    fn plan_reviews_do_not_resume_converging_after_a_stop() {
+        let (mut p, out) = plan_fails_with(&[9, 5, 4, 3, 3]);
+        assert!(matches!(out[3], Continuation::Continues { .. }));
+        assert!(matches!(
+            out[4],
+            Continuation::Stops(PlanStop::NotFalling { .. })
+        ));
+        assert_eq!(derive_stage(&p), Some(Stage::StuckPlanReviewLimit));
+        let fifth = *p.failures(Scope::PlanReview).last().unwrap();
+        plan_answered(&mut p, RoundChoice::Retry, true, fifth);
+        assert_eq!(derive_stage(&p), Some(Stage::PlanReviewFailed));
+        let (_, c) = plan_fails(&mut p, Some(1));
+        assert_eq!(c, Continuation::Stops(PlanStop::AfterUserStop));
+        assert_eq!(derive_stage(&p), Some(Stage::StuckPlanReviewLimit));
+    }
+
+    #[test]
+    fn plan_reviews_stop_at_the_absolute_limit() {
+        let (mut p, out) = plan_fails_with(&[9, 8, 7, 6, 5, 4, 3, 2]);
+        for c in &out[3..7] {
+            assert!(matches!(c, Continuation::Continues { .. }), "{c:?}");
+        }
+        assert_eq!(out[7], Continuation::Stops(PlanStop::Limit));
+        assert_eq!(derive_stage(&p), Some(Stage::StuckPlanReviewLimit));
+        let eighth = *p.failures(Scope::PlanReview).last().unwrap();
+        plan_answered(&mut p, RoundChoice::Retry, true, eighth);
+        assert_eq!(derive_stage(&p), Some(Stage::PlanReviewFailed));
+        let (_, c) = plan_fails(&mut p, Some(1));
+        assert_eq!(c, Continuation::Stops(PlanStop::Limit));
+        assert_eq!(derive_stage(&p), Some(Stage::StuckPlanReviewLimit));
+    }
+
+    #[test]
+    fn plan_reviews_of_older_tasks_keep_the_cap() {
+        let mut p = converging_task();
+        p.plan_converging = false;
+        let out: Vec<Continuation> = [9, 5, 4, 3]
+            .iter()
+            .map(|n| plan_fails(&mut p, Some(*n)).1)
+            .collect();
+        assert_eq!(out[3], Continuation::Stops(PlanStop::NotExtended));
+        assert_eq!(derive_stage(&p), Some(Stage::StuckPlanReviewLimit));
+        for rules in [RoundRules::Cap, RoundRules::Legacy] {
+            let mut q = p.clone();
+            q.plan_converging = true;
+            q.rules = rules;
+            assert_eq!(
+                q.plan_continuation(*q.failures(Scope::PlanReview).last().unwrap()),
+                Continuation::Stops(PlanStop::NotExtended)
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_plan_verdict_never_falls() {
+        for (before, latest) in [(Some(3), None), (None, Some(1))] {
+            let mut p = converging_task();
+            for n in [9, 5] {
+                plan_fails(&mut p, Some(n));
+            }
+            plan_fails(&mut p, before);
+            let (_, c) = plan_fails(&mut p, latest);
+            assert_eq!(c, Continuation::Stops(PlanStop::Unreadable), "{before:?}");
+            assert_eq!(derive_stage(&p), Some(Stage::StuckPlanReviewLimit));
+        }
+    }
+
+    #[test]
+    fn the_build_count_ignores_falling_finding_counts() {
+        let mut p = failed_reviews(4);
+        p.plan_converging = true;
+        assert_eq!(derive_stage(&p), Some(Stage::StuckRoundLimit));
+        assert!(p.capped(Scope::Build));
     }
 }

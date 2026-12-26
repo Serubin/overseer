@@ -1034,10 +1034,11 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
         matches!(kind, "build" | "debug") && (plan.link.is_some() || plan.request.is_some());
     tx.execute(
         "INSERT INTO task(workspace_id, title, kind, brief, review, plan_approval, design_doc,
-                          revises_task_id, round_rules, result_check)
+                          revises_task_id, round_rules, result_check, plan_converging)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                  CASE WHEN ?3 IN ('build', 'debug') THEN 'agent'
-                      WHEN ?3 = 'doc' THEN 'cap' ELSE 'legacy' END, ?9)",
+                      WHEN ?3 = 'doc' THEN 'cap' ELSE 'legacy' END, ?9,
+                 CASE WHEN ?3 IN ('build', 'debug') THEN 1 ELSE 0 END)",
         params![
             ws,
             title.trim(),
