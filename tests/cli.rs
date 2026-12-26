@@ -27263,6 +27263,26 @@ fn round_ruling_wait_ends_when_head_leaves_the_gate_commit() {
 }
 
 #[test]
+fn skill_covers_the_decision_hold() {
+    let skill = include_str!("../skills/overseer-coordinator/SKILL.md");
+    assert!(
+        skill
+            .lines()
+            .any(|l| l.starts_with('|') && l.contains("`awaiting_decision_confirm`")),
+        "no stage-table row for the hold"
+    );
+    for want in [
+        "decisions keep",
+        "decisions drop",
+        "decisions add",
+        "--from",
+        "sr needs close",
+    ] {
+        assert!(skill.contains(want), "{want}");
+    }
+}
+
+#[test]
 fn skill_asks_once_about_a_contradicted_decision() {
     let skill = include_str!("../skills/overseer-coordinator/SKILL.md");
     let replan = skill
@@ -36565,6 +36585,705 @@ fn feature_director_refused_on_watch_cancel_and_rearm() {
     assert_eq!(wstate(&env, "W-1"), "pending");
     ok(&lead(&env, &["watch", "cancel", "W-1"]));
     assert_eq!(wstate(&env, "W-1"), "canceled");
+}
+
+// ---- superseded decisions and the hold (D-55) ---------------------------------------------
+
+/// A passing review whose row for `keys[0]` (the older decision) says `keys[1]` replaced it.
+fn superseded_report(keys: &[String]) -> String {
+    json!({"result": "pass",
+        "findings": [{"severity": "follow_up", "area": "brief", "location": "plan",
+            "summary": "a later decision replaced no polling", "decision": keys[0]}],
+        "decisions": [
+            {"id": keys[0], "status": "superseded", "evidence": "the plan loads at startup",
+             "location": "plan", "superseded_by": keys[1], "quote": "Load at startup (no polling)",
+             "replaced": "no polling", "rest": "none"},
+            {"id": keys[1], "status": "kept", "evidence": "the plan loads at startup",
+             "location": "plan"}]})
+    .to_string()
+}
+
+/// T-1 built and reviewed; the review rated the older decision superseded. Returns the keys,
+/// oldest decision first. The gate has not run.
+fn reviewed_with_a_superseded_row(env: &Env, p: &mut Pipe) -> Vec<String> {
+    built_for_review(env, p, true);
+    env.chat_sr(&["task", "advance", "T-1"]);
+    let keys = env.decision_keys();
+    assert_eq!(keys.len(), 2);
+    p.live("ctx_fake2", "term_r1");
+    let out = ok(&p.submit("review", "ctx_fake2", &superseded_report(&keys)));
+    assert!(
+        out.contains("decisions: 1 kept, 0 contradicted, 1 superseded, 0 not_addressed"),
+        "{out}"
+    );
+    p.done("ctx_fake2", "succeeded", false);
+    assert_eq!(p.stage(), "awaiting_validation");
+    keys
+}
+
+/// As above, with the gate passed: the task is held.
+fn at_the_hold(env: &Env, p: &mut Pipe) -> Vec<String> {
+    let keys = reviewed_with_a_superseded_row(env, p);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake3", "term_v1");
+    ok(&p.submit("validate", "ctx_fake3", PASS));
+    p.done("ctx_fake3", "succeeded", false);
+    assert_eq!(p.stage(), "awaiting_decision_confirm");
+    keys
+}
+
+#[test]
+fn decision_hold_cli_holds_the_task_and_advance_starts_nothing() {
+    let env = setup(true);
+    env.chat();
+    let mut p = Pipe::new(&env, "T-1");
+    let keys = at_the_hold(&env, &mut p);
+
+    let t = env.task("T-1");
+    assert_eq!(t["task"]["status"], "waiting");
+    let u = &t["pipeline"]["unconfirmed_decisions"][0];
+    assert_eq!(u["key"], keys[0].as_str());
+    assert_eq!(u["superseded_by"], keys[1].as_str());
+    assert_eq!(u["user_quote"], "no polling");
+    assert_eq!(u["rest"], "none");
+    let shown = env.sr(&["task", "show", "T-1"]);
+    for want in [
+        "stage awaiting_decision_confirm",
+        "unconfirmed decisions",
+        &format!("{} rated superseded by {}", keys[0], keys[1]),
+        "replacing: \"Load at startup (no polling)\"",
+        "replaced: \"no polling\"",
+        "rest: none",
+        &format!("decision {} superseded at plan", keys[0]),
+        &format!("superseded by {}", keys[1]),
+    ] {
+        assert!(shown.contains(want), "{want}: {shown}");
+    }
+
+    let before = starts(&env).len();
+    let out = env.sr(&["task", "advance", "T-1"]);
+    assert_eq!(starts(&env).len(), before, "the hold starts nothing: {out}");
+    for want in [
+        "is held",
+        &keys[0],
+        "sr decisions drop",
+        "sr decisions keep",
+    ] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+    // A worker's words never reach the terminal raw.
+    assert!(!out.contains('\u{1b}'));
+
+    ok(&env.in_chat(&[
+        "decisions",
+        "drop",
+        "T-1",
+        &keys[0],
+        "--reason",
+        &format!("replaced by {}", keys[1]),
+    ]));
+    assert_eq!(p.stage(), "ready");
+    assert_eq!(env.task("T-1")["task"]["status"], "ready");
+    assert!(
+        env.task("T-1")["pipeline"]["unconfirmed_decisions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(rounds_of(&env, "T-1"), (0, 0), "a drop is no failure");
+}
+
+#[test]
+fn decision_hold_cli_a_stack_member_is_held_not_awaiting_assembly() {
+    let env = setup(true);
+    env.chat();
+    env.init_as("pushed");
+    env.chat_sr(&[
+        "task",
+        "add",
+        "Load advisories",
+        "--kind",
+        "build",
+        "--brief",
+        "Load the advisories.",
+    ]);
+    env.sr(&["stack", "add", "s", "T-1"]);
+    env.sr(&["task", "start", "T-1"]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_b");
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, PLAN_MD).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    let sha = out.split("sha256 ").nth(1).unwrap()[..64].to_owned();
+    p.ask("ctx_fake1", "Plan r1 ready");
+    env.chat_sr(&["plan", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]]);
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    env.chat_sr(&["task", "advance", "T-1"]);
+    let keys = env.decision_keys();
+    p.live("ctx_fake2", "term_r1");
+    ok(&p.submit("review", "ctx_fake2", &superseded_report(&keys)));
+    p.done("ctx_fake2", "succeeded", false);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake3", "term_v1");
+    ok(&p.submit("validate", "ctx_fake3", PASS));
+    p.done("ctx_fake3", "succeeded", false);
+    assert_eq!(p.stage(), "awaiting_decision_confirm");
+    ok(&env.in_chat(&["decisions", "drop", "T-1", &keys[0], "--reason", "replaced"]));
+    assert_eq!(p.stage(), "awaiting_assembly");
+}
+
+#[test]
+fn decision_hold_cli_an_auto_plan_review_row_holds_and_plan_show_prints_it() {
+    let env = auto_env(REVIEW_SPLIT);
+    let mut p = Pipe::new(&env, "T-1");
+    for (quote, at) in [
+        ("never poll the server at all", "2026-12-01T10:00:00Z"),
+        (
+            "load the advisories once at startup",
+            "2026-12-02T10:00:00Z",
+        ),
+    ] {
+        env.sr(&[
+            "decisions",
+            "add",
+            "T-1",
+            "--quote",
+            quote,
+            "--at",
+            at,
+            "--reason",
+            "said in chat",
+        ]);
+    }
+    let keys = env.decision_keys();
+    auto_submitted(&env, &mut p);
+    let mut report = auto_report(&[]);
+    report["findings"] = json!([{"severity": "follow_up", "area": "brief", "location": "Design",
+        "summary": "the later decision replaced polling", "decision": keys[0]}]);
+    report["decisions"] = json!([
+        {"id": keys[0], "status": "superseded", "evidence": "the plan loads once",
+         "location": "plan", "superseded_by": keys[1],
+         "quote": "load the advisories once at startup", "replaced": "never poll the server at all",
+         "rest": "none"},
+        {"id": keys[1], "status": "kept", "evidence": "the plan loads once", "location": "plan"}]);
+    review_round(&env, &mut p, "ctx_fake2", &report.to_string());
+    assert_eq!(p.stage(), "awaiting_build", "the pass approved the plan");
+
+    let u = &env.task("T-1")["pipeline"]["unconfirmed_decisions"][0];
+    assert_eq!(u["key"], keys[0].as_str());
+    assert_eq!(u["rated_by"], "plan review");
+    let shown = env.sr(&["plan", "show", "T-1", "--summary"]);
+    for want in [
+        &format!("decision {} superseded", keys[0]),
+        &format!("superseded by {}", keys[1]),
+        "replaced: \"never poll the server at all\"",
+        "rest: none",
+    ] {
+        assert!(shown.contains(want), "{want}: {shown}");
+    }
+    // Before the hold, a keep waits.
+    let e = refused(&env.in_chat(&["decisions", "keep", "T-1", &keys[0], "--reason", "still"]));
+    assert!(e.contains("wait for the hold"), "{e}");
+    assert!(events_of(&env, "T-1", "decision_kept").is_empty());
+}
+
+#[test]
+fn decisions_keep_records_at_the_hold_and_the_builder_fixes_it() {
+    let env = setup(true);
+    env.chat();
+    let mut p = Pipe::new(&env, "T-1");
+    let keys = at_the_hold(&env, &mut p);
+
+    let out = ok(&env.in_chat(&[
+        "decisions",
+        "keep",
+        "T-1",
+        &keys[0],
+        "--reason",
+        "the design never changed polling",
+    ]));
+    assert!(
+        out.contains("kept") && out.contains("review_failed"),
+        "{out}"
+    );
+    let events = events_of(&env, "T-1", "decision_kept");
+    assert_eq!(events.len(), 1);
+    assert!(events[0].contains(&keys[0]) && events[0].contains("never changed polling"));
+    assert!(
+        !events[0].contains("no polling"),
+        "the user's words stay out of events"
+    );
+    assert_eq!(p.stage(), "review_failed");
+    assert_eq!(rounds_of(&env, "T-1"), (0, 1), "a keep is one failed round");
+    assert_eq!(env.task("T-1")["pipeline"]["failed_rounds"], 1);
+
+    let before = starts(&env).len();
+    env.sr(&["task", "advance", "T-1"]);
+    assert_eq!(starts(&env).len(), before + 1, "a builder starts");
+    let spec = spec_of(&env, starts(&env).len());
+    for want in [
+        "fix kept decision findings",
+        "<<<SR-FINDINGS-",
+        &format!(
+            "[blocker] brief plan - the user's decision {} still stands",
+            keys[0]
+        ),
+        "the user's words: \"no polling\"",
+        "the reviewer's replacing quote: \"Load at startup (no polling)\"",
+        "the reviewer's evidence: \"the plan loads at startup\"",
+    ] {
+        assert!(spec.contains(want), "{want}: {spec}");
+    }
+    assert_eq!(events_of(&env, "T-1", "findings_sent").len(), 1);
+    assert_eq!(p.stage(), "building");
+}
+
+#[test]
+fn decisions_keep_is_refused_before_the_hold_and_for_other_keys() {
+    let env = setup(true);
+    env.chat();
+    let mut p = Pipe::new(&env, "T-1");
+    let keys = reviewed_with_a_superseded_row(&env, &mut p);
+    // The key is unconfirmed already, but the task is not at the hold.
+    let e = refused(&env.in_chat(&["decisions", "keep", "T-1", &keys[0], "--reason", "still"]));
+    assert!(e.contains("wait for the hold"), "{e}");
+    assert!(events_of(&env, "T-1", "decision_kept").is_empty());
+    assert_eq!(p.stage(), "awaiting_validation");
+
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake3", "term_v1");
+    ok(&p.submit("validate", "ctx_fake3", PASS));
+    p.done("ctx_fake3", "succeeded", false);
+    assert_eq!(p.stage(), "awaiting_decision_confirm");
+    // A key the review judged kept, an unknown key, and an empty reason.
+    for key in [keys[1].as_str(), "u-nope"] {
+        let e = refused(&env.in_chat(&["decisions", "keep", "T-1", key, "--reason", "still"]));
+        assert!(e.contains("is not waiting for the Director"), "{key}: {e}");
+    }
+    let e = refused(&env.in_chat(&["decisions", "keep", "T-1", &keys[0], "--reason", " "]));
+    assert!(e.contains("--reason is empty"), "{e}");
+    assert!(events_of(&env, "T-1", "decision_kept").is_empty());
+    assert_eq!(p.stage(), "awaiting_decision_confirm");
+}
+
+#[test]
+fn decisions_keep_is_refused_from_a_worker() {
+    let env = setup(true);
+    env.chat();
+    let mut p = Pipe::new(&env, "T-1");
+    let keys = at_the_hold(&env, &mut p);
+    let claude = env.root.join("claude");
+    let worker_env = [
+        ("SR_TASK", "T-1"),
+        ("CLAUDE_CODE_SESSION_ID", CHAT_SESSION),
+        ("SR_CLAUDE", claude.to_str().unwrap()),
+    ];
+    for args in [
+        vec!["decisions", "keep", "T-1", &keys[0], "--reason", "x"],
+        vec!["decisions", "drop", "T-1", &keys[0], "--reason", "x"],
+        vec![
+            "decisions",
+            "add",
+            "T-1",
+            "--from",
+            &keys[0],
+            "--quote",
+            "no polling",
+            "--reason",
+            "x",
+        ],
+    ] {
+        let e = refused(&env.sr_in(&env.repo, &args, &worker_env));
+        assert!(e.contains("not a worker"), "{args:?}: {e}");
+    }
+    assert_eq!(p.stage(), "awaiting_decision_confirm");
+    assert!(events_of(&env, "T-1", "decision_kept").is_empty());
+}
+
+#[test]
+fn decisions_keep_at_the_soft_limit_goes_to_the_round_decider() {
+    let env = setup(true);
+    env.chat();
+    let mut p = Pipe::new(&env, "T-1");
+    built_for_review(&env, &mut p, true);
+    env.chat_sr(&["task", "advance", "T-1"]);
+    let keys = env.decision_keys();
+    let kept_rows = json!([
+        {"id": keys[0], "status": "kept", "evidence": "the plan", "location": "plan"},
+        {"id": keys[1], "status": "kept", "evidence": "the plan", "location": "plan"}]);
+    let failing = json!({"result": "fail", "decisions": kept_rows,
+        "findings": [{"severity": "blocker", "area": "code", "location": "a.rs:1",
+                      "summary": "FIRST-FAILURE parses wrongly"}]});
+    p.live("ctx_fake2", "term_r1");
+    ok(&p.submit("review", "ctx_fake2", &failing.to_string()));
+    p.done("ctx_fake2", "succeeded", false);
+    let b = advance_worker(&env, &mut p, "term_b");
+    p.commit("two.rs");
+    p.done(&b, "succeeded", true);
+    env.chat_sr(&["task", "advance", "T-1"]);
+    let r = last_dispatch(&env);
+    p.live(&r, "term_r2");
+    ok(&p.submit("review", &r, &superseded_report(&keys)));
+    p.done(&r, "succeeded", false);
+    env.sr(&["task", "advance", "T-1"]);
+    let v = last_dispatch(&env);
+    p.live(&v, "term_v1");
+    ok(&p.submit("validate", &v, PASS));
+    p.done(&v, "succeeded", false);
+    assert_eq!(p.stage(), "awaiting_decision_confirm");
+    assert_eq!(rounds_of(&env, "T-1"), (0, 1));
+
+    ok(&env.in_chat(&[
+        "decisions",
+        "keep",
+        "T-1",
+        &keys[0],
+        "--reason",
+        "still stands",
+    ]));
+    assert_eq!(rounds_of(&env, "T-1"), (0, 2));
+    assert_eq!(p.stage(), "awaiting_round_decision");
+    let d = advance_worker(&env, &mut p, "term_d");
+    assert_eq!(attempt_config_role(&env, &d), "round-decider");
+    let spec = spec_of(&env, starts(&env).len());
+    for want in [
+        "<<<SR-FAILURES-",
+        "code review of plan r1",
+        "FIRST-FAILURE parses wrongly",
+        "Failed round 2: kept decision of plan r1",
+        &format!("the user's decision {} still stands", keys[0]),
+    ] {
+        assert!(spec.contains(want), "{want}: {spec}");
+    }
+}
+
+#[test]
+fn decisions_add_from_refuses_words_that_are_not_in_the_entry() {
+    let env = setup(true);
+    env.chat();
+    let mut p = Pipe::new(&env, "T-1");
+    let keys = at_the_hold(&env, &mut p);
+    ok(&env.in_chat(&["decisions", "drop", "T-1", &keys[0], "--reason", "replaced"]));
+    let e = refused(&env.in_chat(&[
+        "decisions",
+        "add",
+        "T-1",
+        "--from",
+        &keys[0],
+        "--quote",
+        "polling every ten minutes",
+        "--reason",
+        "the rest survives",
+    ]));
+    assert!(e.contains("not an exact substring"), "{e}");
+    let e = refused(&env.in_chat(&[
+        "decisions",
+        "add",
+        "T-1",
+        "--from",
+        "u-nope",
+        "--quote",
+        "no polling",
+        "--reason",
+        "x",
+    ]));
+    assert!(e.contains("is not an entry of T-1"), "{e}");
+    assert_eq!(
+        db_count(
+            &env,
+            "SELECT count(*) FROM decision_edit WHERE action = 'add'"
+        ),
+        0
+    );
+}
+
+/// The entry `decisions add --from` added with `quote`, as `(quote, at)`.
+fn added_entry(env: &Env, quote: &str) -> (String, String) {
+    let shown: Value =
+        serde_json::from_str(&env.sr(&["decisions", "show", "T-1", "--json"])).unwrap();
+    let d = shown["in_force"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["key"].as_str().unwrap().starts_with("a-") && d["quote"] == quote)
+        .unwrap_or_else(|| panic!("no added entry {quote}: {shown}"))
+        .clone();
+    (
+        d["quote"].as_str().unwrap().to_owned(),
+        d["at"].as_str().unwrap().to_owned(),
+    )
+}
+
+#[test]
+fn decisions_add_from_takes_the_original_time() {
+    let env = setup(true);
+    env.chat();
+    let mut p = Pipe::new(&env, "T-1");
+    let keys = at_the_hold(&env, &mut p);
+    let all: Value =
+        serde_json::from_str(&env.sr(&["decisions", "show", "T-1", "--json"])).unwrap();
+    let original = all["in_force"]["entries"][0]["at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(&env.in_chat(&["decisions", "drop", "T-1", &keys[0], "--reason", "replaced"]));
+    ok(&env.in_chat(&[
+        "decisions",
+        "add",
+        "T-1",
+        "--from",
+        &keys[0],
+        "--quote",
+        "no polling",
+        "--reason",
+        "the survivor",
+    ]));
+    assert_eq!(added_entry(&env, "no polling").1, original);
+}
+
+#[test]
+fn decisions_add_from_lets_at_win() {
+    let env = setup(true);
+    env.chat();
+    let mut p = Pipe::new(&env, "T-1");
+    let keys = at_the_hold(&env, &mut p);
+    ok(&env.in_chat(&["decisions", "drop", "T-1", &keys[0], "--reason", "replaced"]));
+    ok(&env.in_chat(&[
+        "decisions",
+        "add",
+        "T-1",
+        "--from",
+        &keys[0],
+        "--quote",
+        "polling",
+        "--at",
+        "2026-12-03T00:00:00Z",
+        "--reason",
+        "with its own time",
+    ]));
+    assert_eq!(added_entry(&env, "polling").1, "2026-12-03T00:00:00Z");
+}
+
+#[test]
+fn decisions_add_from_reads_a_key_a_later_mining_dropped_from_the_review_snapshot() {
+    let env = setup(true);
+    let transcript = env.chat();
+    let mut p = Pipe::new(&env, "T-1");
+    let keys = at_the_hold(&env, &mut p);
+    // A new chat line changes the miner's input, and the canned answer now picks only entry 6.
+    let mut text = fs::read_to_string(&transcript).unwrap();
+    text.push_str(&format!(
+        "{}\n",
+        json!({"type":"user","uuid":"u-9","timestamp":"2026-12-05T10:00:00.000Z",
+               "sessionId":CHAT_SESSION,"origin":{"kind":"human"},
+               "message":{"role":"user","content":"One more thing about the cache."}})
+    ));
+    fs::write(&transcript, text).unwrap();
+    fs::write(
+        env.root.join("claude_out.json"),
+        r#"[{"type":"result","is_error":false,"structured_output":{"decisions":[{"entry":6,"quote":"Load at startup (no polling)"}]},"usage":{"input_tokens":1,"output_tokens":1}}]"#,
+    )
+    .unwrap();
+    env.chat_sr(&["decisions", "mine", "T-1"]);
+    assert!(
+        !env.decision_keys().contains(&keys[0]),
+        "the old decision is no longer in force"
+    );
+    // Still held, and the key can be dropped there, then its words re-added.
+    assert_eq!(p.stage(), "awaiting_decision_confirm");
+    ok(&env.in_chat(&["decisions", "drop", "T-1", &keys[0], "--reason", "replaced"]));
+    assert_eq!(p.stage(), "ready");
+    ok(&env.in_chat(&[
+        "decisions",
+        "add",
+        "T-1",
+        "--from",
+        &keys[0],
+        "--quote",
+        "no polling",
+        "--reason",
+        "the survivor",
+    ]));
+    assert_eq!(
+        added_entry(&env, "no polling").1,
+        "2026-12-01T10:00:00.000Z"
+    );
+}
+
+/// A review of T-2 pinned to a design, with `design` cited for the first chat decision.
+fn design_citing_report(keys: &[String]) -> String {
+    json!({"result": "pass",
+        "findings": [{"severity": "follow_up", "area": "brief", "location": "plan",
+            "summary": "the design replaced no polling", "decision": keys[0]}],
+        "decisions": [
+            {"id": keys[0], "status": "superseded", "evidence": "the plan follows the design",
+             "location": "plan", "superseded_by": "design", "quote": "ship the thing safely.",
+             "replaced": "no polling", "rest": "none"},
+            {"id": keys[1], "status": "kept", "evidence": "the plan loads at startup",
+             "location": "plan"}]})
+    .to_string()
+}
+
+/// T-2 (a build on design T-1, or on a request design when `request`) built and ready for its
+/// first review; the chat's decisions are mined. Returns T-2's decision keys.
+fn design_pinned_for_review(env: &Env, request: bool) -> (Pipe<'_>, Vec<String>) {
+    env.chat();
+    env.init();
+    if request {
+        let file = env.root.join("request.md");
+        fs::write(&file, "Ship the thing safely.\n").unwrap();
+        env.chat_sr(&[
+            "task",
+            "add",
+            "Parser",
+            "--kind",
+            "build",
+            "--request-file",
+            file.to_str().unwrap(),
+            "--goal",
+            "Ship the thing safely",
+            "--done",
+            "It ships",
+        ]);
+    } else {
+        approved_design(env, DESIGN_MD, &[]);
+        env.chat_sr(&[
+            "task",
+            "add",
+            "Build some of it",
+            "--kind",
+            "build",
+            "--design",
+            "T-1",
+            "--covers",
+            "1",
+            "--brief",
+            "Build what the items say.",
+        ]);
+    }
+    let id = if request { "T-1" } else { "T-2" };
+    env.sr(&["task", "start", id]);
+    let n = starts(env).len();
+    let mut p = Pipe::new(env, id);
+    p.live(&format!("ctx_fake{n}"), "term_b");
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, PLAN_MD).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    let sha = out.split("sha256 ").nth(1).unwrap()[..64].to_owned();
+    p.ask(&format!("ctx_fake{n}"), "Plan r1 ready");
+    env.chat_sr(&["plan", "approve", id, "--rev", "1", "--sha", &sha[..12]]);
+    p.commit("one.rs");
+    p.done(&format!("ctx_fake{n}"), "succeeded", true);
+    env.chat_sr(&["task", "advance", id]);
+    let shown: Value = serde_json::from_str(&env.sr(&["decisions", "show", id, "--json"])).unwrap();
+    let keys = shown["in_force"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["key"].as_str().unwrap().to_owned())
+        .collect();
+    (p, keys)
+}
+
+#[test]
+fn decision_hold_cli_an_approved_design_can_be_cited() {
+    let env = setup(true);
+    let (mut p, keys) = design_pinned_for_review(&env, false);
+    let reviewer = last_dispatch(&env);
+    let spec = spec_of(&env, starts(&env).len());
+    // The design task is `auto`, whose first review gets the design from `with_interrupts`.
+    assert!(
+        spec.contains("<<<SR-DESIGN-") && spec.contains("**Goal:** ship the thing safely."),
+        "{spec}"
+    );
+    p.live(&reviewer, "term_r1");
+    let out = ok(&p.submit("review", &reviewer, &design_citing_report(&keys)));
+    assert!(out.contains("1 superseded"), "{out}");
+    let shown = env.sr(&["task", "show", "T-2"]);
+    assert!(
+        shown.contains(&format!("{} superseded at plan", keys[0]))
+            && shown.contains("superseded by design"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn decision_hold_cli_a_request_design_cannot_be_cited() {
+    let env = setup(true);
+    let (mut p, keys) = design_pinned_for_review(&env, true);
+    let reviewer = last_dispatch(&env);
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(!spec.contains("The pinned approved design"), "{spec}");
+    p.live(&reviewer, "term_r1");
+    let e = refused(&p.submit("review", &reviewer, &design_citing_report(&keys)));
+    assert!(e.contains("`design` cannot be cited"), "{e}");
+    assert_eq!(count_rows(&env, "verdict"), 0);
+}
+
+#[test]
+fn decisions_keep_after_a_decider_retry_still_gets_a_fix_round() {
+    let env = setup(true);
+    env.chat();
+    let mut p = Pipe::new(&env, "T-1");
+    built_for_review(&env, &mut p, true);
+    env.chat_sr(&["task", "advance", "T-1"]);
+    let keys = env.decision_keys();
+    let kept_rows = json!([
+        {"id": keys[0], "status": "kept", "evidence": "the plan", "location": "plan"},
+        {"id": keys[1], "status": "kept", "evidence": "the plan", "location": "plan"}]);
+    let failing = json!({"result": "fail", "decisions": kept_rows,
+        "findings": [{"severity": "blocker", "area": "code", "location": "a.rs:1",
+                      "summary": "FIRST-FAILURE parses wrongly"}]});
+    p.live("ctx_fake2", "term_r1");
+    ok(&p.submit("review", "ctx_fake2", &failing.to_string()));
+    p.done("ctx_fake2", "succeeded", false);
+    let b = advance_worker(&env, &mut p, "term_b");
+    p.commit("two.rs");
+    p.done(&b, "succeeded", true);
+    env.chat_sr(&["task", "advance", "T-1"]);
+    let r = last_dispatch(&env);
+    p.live(&r, "term_r2");
+    ok(&p.submit("review", &r, &superseded_report(&keys)));
+    p.done(&r, "succeeded", false);
+    env.sr(&["task", "advance", "T-1"]);
+    let v = last_dispatch(&env);
+    p.live(&v, "term_v1");
+    ok(&p.submit("validate", &v, PASS));
+    p.done(&v, "succeeded", false);
+    assert_eq!(p.stage(), "awaiting_decision_confirm");
+    ok(&env.in_chat(&[
+        "decisions",
+        "keep",
+        "T-1",
+        &keys[0],
+        "--reason",
+        "still stands",
+    ]));
+    assert_eq!(p.stage(), "awaiting_round_decision");
+
+    let d = advance_worker(&env, &mut p, "term_d");
+    ok(&decide(
+        &env,
+        &p,
+        &d,
+        &retry("r1.1", "FIRST-FAILURE parses wrongly"),
+    ));
+    p.done(&d, "succeeded", false);
+    assert_eq!(
+        p.stage(),
+        "review_failed",
+        "the decider's own attempt is no fix"
+    );
+
+    let before = starts(&env).len();
+    env.sr(&["task", "advance", "T-1"]);
+    assert_eq!(starts(&env).len(), before + 1, "a builder starts");
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(
+        spec.contains(&format!("the user's decision {} still stands", keys[0])),
+        "{spec}"
+    );
 }
 
 // ---- plan follow_ups as risks to test (D-54) ------------------------------------------------

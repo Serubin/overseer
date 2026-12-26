@@ -1183,7 +1183,16 @@ sr decisions mine T-1                            # mine now, to check the log be
 sr decisions drop T-1 u-3f2a9c0b71d4 --reason "that was about another task"
 sr decisions restore T-1 u-3f2a9c0b71d4
 sr decisions add T-1 --quote "no polling, load at startup" --at 2026-12-08T20:21:00Z --reason "missed"
+sr decisions add T-1 --from u-3f2a9c0b71d4 --quote "squash and push fix-ups" --reason "the rest of u-3f2a9c0b71d4, dropped"
+sr decisions keep T-1 u-3f2a9c0b71d4 --reason "the design did not change this"   # at awaiting_decision_confirm only
 ```
+
+A reviewer may also rate a decision `superseded`: a later decision, or the task's approved
+design, replaced it. `sr` checks the cited key, that the replacing decision is later, and both
+quotes, and the review passes on that row (a partly replaced decision's remaining words are
+still judged). The task then waits at `awaiting_decision_confirm`: the Director drops the entry
+(`add --from` re-adds any surviving words) or keeps it. A keep counts as a failed review, and
+the builder gets it as a `blocker`. See D-55 in [docs/decisions.md](docs/decisions.md).
 
 The write commands are refused from a worker and record who made each change. `sr task show` and
 `sr plan show --summary` list the decisions in force and, for the latest review, one row per
