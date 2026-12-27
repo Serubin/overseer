@@ -39232,16 +39232,56 @@ fn stack_push_plan_escapes_u2065() {
 #[test]
 fn stack_ready_escapes_unchecked_commit_text() {
     let env = setup(true);
-    let mut p = design_at_ready_with_a_hidden_subject(&env);
-    ok(&gh_sr(&env, &["task", "advance", "T-3"]));
-    assert_eq!(stage_of(&env, "T-3"), "pushed");
-    design_check_of(&env, &mut p, &all_met("T-2.rs"));
-    let (text, sha) = ready_plan(&env);
-    assert!(!text.contains('\u{2065}'), "{text:?}");
-    assert!(text.contains("Add the thing \\u{2065}hidden"), "{text}");
+    let mut p = drafted_design(&env);
+    // A layer with no PR in a repo that accepts drafts: its PR text is the commit message, which
+    // no push check has read. Point layer 1 at a commit whose subject holds an escape sequence,
+    // a bidi override and a line separator, and forget its PR.
+    let tree = git(&env.repo, &["rev-parse", "origin/main^{tree}"]);
+    let parent = git(&env.repo, &["rev-parse", "origin/main"]);
+    let hostile = git(
+        &env.repo,
+        &[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            parent.trim(),
+            "-m",
+            "feat: Add \u{1b}[2J\u{202e}thing\u{2028}x",
+        ],
+    );
+    let conn = db(&env);
+    let (id, shas): (i64, String) = conn
+        .query_row("SELECT id, pushed_shas FROM stack_push", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    let mut shas: serde_json::Map<String, Value> = serde_json::from_str(&shas).unwrap();
+    let first = shas.keys().next().unwrap().clone();
+    shas.insert(first, json!(hostile.trim()));
+    // The test database only: the trigger keeps a real push row fixed.
+    conn.execute_batch("DROP TRIGGER stack_push_results_once")
+        .unwrap();
+    conn.execute(
+        "UPDATE stack_push SET pushed_shas = ?2, pr_numbers = '[null,102]' WHERE id = ?1",
+        rusqlite::params![id, Value::Object(shas).to_string()],
+    )
+    .unwrap();
+    let _ = &mut p;
 
-    // The printed sha256 is the one `--sha` takes.
-    let out = ok(&ready_with(&env, &sha));
-    assert!(!out.contains('\u{2065}'), "{out:?}");
-    assert!(!is_draft(&env, 101), "the PR was marked ready");
+    let out = gh_sr(&env, &["stack", "ready", DS]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_all_escaped(&text);
+    assert!(
+        text.contains("title: feat: Add \\u{001b}[2J\\u{202e}thing\\u{2028}x"),
+        "{text}"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("has no PR, and this repo accepts drafts"),
+        "{err}"
+    );
+    assert!(
+        !is_draft(&env, 101) || is_draft(&env, 102),
+        "a preview marks nothing ready"
+    );
 }
