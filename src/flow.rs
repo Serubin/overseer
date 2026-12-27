@@ -1016,7 +1016,10 @@ pub fn plan_amend_validation(
         parent.revision
     );
     outln!("{} validation steps", steps.len());
-    outln!("\n{}", diff_text(&diff, parent.revision));
+    outln!(
+        "\n{}",
+        crate::design::escape(&diff_text(&diff, parent.revision))
+    );
     outln!(
         "\nShow the user this VALIDATION diff (`sr plan show {} --summary`), then \
          `sr plan approve {} --rev {rev} --sha {short}` or `sr plan request-changes {} --rev {rev} \
@@ -1260,7 +1263,7 @@ pub fn plan_status(ctx: &mut Ctx, task: Option<&str>) -> Result<()> {
                      gate runs are the new ones once the user approves"
                 );
             }
-            outln!("{}", decision_line(&p));
+            outln!("{}", crate::design::escape(&decision_line(&p)));
             let facts = pipeline::load(&ctx.conn, id)?;
             outln!(
                 "plan review: {}",
@@ -1270,18 +1273,20 @@ pub fn plan_status(ctx: &mut Ctx, task: Option<&str>) -> Result<()> {
                 outln!(
                     "amendment r{} was declined: {}; r{} stays in force",
                     latest.revision,
-                    latest
-                        .decision
-                        .as_ref()
-                        .and_then(|d| d.note.as_deref())
-                        .unwrap_or(""),
+                    crate::design::escape(
+                        latest
+                            .decision
+                            .as_ref()
+                            .and_then(|d| d.note.as_deref())
+                            .unwrap_or("")
+                    ),
                     p.revision
                 );
             }
         }
     }
     if let Some(text) = revise_context(&ctx.conn, id)? {
-        outln!("\n{text}");
+        outln!("\n{}", crate::design::escape(&text));
     }
     Ok(())
 }
@@ -1324,7 +1329,7 @@ pub fn plan_show(
     outln!("{} plan r{} (latest r{latest})", t.task_ref, p.revision);
     outln!("sha256    {}", p.sha256);
     outln!("submitted {}", p.submitted_at);
-    outln!("decision  {}", decision_line(&p));
+    outln!("decision  {}", crate::design::escape(&decision_line(&p)));
     outln!("plan review {}", review.text);
     for (d, old) in crate::supersede::plan_review_rows_with_old(&ctx.conn, id, p.id)? {
         outln!("  decision {} superseded", crate::design::escape(&d.id));
@@ -1354,10 +1359,11 @@ pub fn plan_show(
         if p.declined {
             outln!("declined; r{from} stays in force");
         }
-        outln!("\n{}", diff_text(d, *from));
+        outln!("\n{}", crate::design::escape(&diff_text(d, *from)));
     }
     outln!("\nVALIDATION steps ({}):", p.steps.len());
     for (i, s) in p.steps.iter().enumerate() {
+        let s = crate::design::escape(s);
         let mut lines = s.lines();
         outln!("{:>3}. {}", i + 1, lines.next().unwrap_or(""));
         for l in lines {
@@ -1368,7 +1374,11 @@ pub fn plan_show(
         crate::decisions::print_view(&d);
     }
     if !summary {
-        outln!("\n----- plan r{} -----\n{}", p.revision, p.body.trim_end());
+        outln!(
+            "\n----- plan r{} -----\n{}",
+            p.revision,
+            crate::design::escape(p.body.trim_end())
+        );
     }
     Ok(())
 }
@@ -2248,7 +2258,7 @@ pub(crate) fn advance(
                         t.task_ref
                     );
                     for l in crate::adjudicate::ready_lines(&ctx.conn, t.id) {
-                        outln!("{l}");
+                        outln!("{}", crate::design::escape(&l));
                     }
                     for l in crate::check::report_lines(&ctx.conn, t.id)? {
                         outln!("{l}");
@@ -2282,7 +2292,7 @@ pub(crate) fn advance(
                         );
                     }
                     for l in crate::adjudicate::ready_lines(&ctx.conn, t.id) {
-                        outln!("{l}");
+                        outln!("{}", crate::design::escape(&l));
                     }
                     for l in crate::check::report_lines(&ctx.conn, t.id)? {
                         outln!("{l}");
@@ -4441,10 +4451,13 @@ pub fn validate_decide(ctx: &mut Ctx, d: ValidateDecide<'_>) -> Result<()> {
             for (step, text) in &proposed {
                 outln!(
                     "proposed step {step} (adjudicator text, untrusted; not applied):\n  {}",
-                    text.lines()
-                        .map(crate::assemble::escape)
-                        .collect::<Vec<_>>()
-                        .join("\n  ")
+                    crate::design::escape(
+                        &text
+                            .lines()
+                            .map(crate::assemble::escape)
+                            .collect::<Vec<_>>()
+                            .join("\n  ")
+                    )
                 );
             }
             if !proposed.is_empty() {
@@ -5046,7 +5059,7 @@ pub fn print_pipeline(v: &PipelineView) {
             "plan       r{} sha256 {} - {}{amends}",
             p.revision,
             p.sha256,
-            decision_line(p)
+            crate::design::escape(&decision_line(p))
         );
     }
     crate::plan_review::print_history(&v.plan_review);
@@ -5064,7 +5077,7 @@ pub fn print_pipeline(v: &PipelineView) {
             f.step,
             f.role,
             f.dispatch_id,
-            first_line(&f.evidence)
+            crate::design::escape(first_line(&f.evidence))
         );
     }
     if let Some(a) = &v.adjudication {
@@ -5074,7 +5087,7 @@ pub fn print_pipeline(v: &PipelineView) {
             outln!(
                 "waived     step {} ({}) in A-{}",
                 r.step,
-                r.reason.as_deref().unwrap_or(&r.status),
+                crate::design::escape(r.reason.as_deref().unwrap_or(&r.status)),
                 r.adjudication
             );
         }
@@ -5140,7 +5153,10 @@ pub fn print_pipeline(v: &PipelineView) {
             let state = match &r.decision {
                 None => "awaiting the user".to_owned(),
                 Some(d) if d.decision == "accepted" => "accepted".to_owned(),
-                Some(d) => format!("revision requested: {}", d.note.as_deref().unwrap_or("")),
+                Some(d) => format!(
+                    "revision requested: {}",
+                    crate::design::escape(d.note.as_deref().unwrap_or(""))
+                ),
             };
             outln!("           step_invalid: {} ({state})", list.join(", "));
         }
@@ -5152,12 +5168,15 @@ pub fn print_pipeline(v: &PipelineView) {
                     "  {:>3} {:<4} {}",
                     s.step,
                     ser(&s.result),
-                    text.lines().next().unwrap_or("")
+                    crate::design::escape(text.lines().next().unwrap_or(""))
                 );
                 if s.result == StepOutcome::StepInvalid {
-                    outln!("        evidence: {}", first_line(&s.evidence));
+                    outln!(
+                        "        evidence: {}",
+                        crate::design::escape(first_line(&s.evidence))
+                    );
                     if let Some(o) = &s.observed {
-                        outln!("        observed: {}", first_line(o));
+                        outln!("        observed: {}", crate::design::escape(first_line(o)));
                     }
                 }
             }

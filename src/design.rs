@@ -20,20 +20,74 @@ const SHA_SHORT: usize = 12;
 const APPROVED: &str = "approved by the user";
 const NOT_APPROVED: &str = "from the user's request, not approved by the user";
 
-/// `s` with control and bidi-override characters escaped, so design text printed to a terminal
-/// cannot move the cursor or reorder what the user reads. Newlines and tabs stay.
+fn is_variation_selector(c: char) -> bool {
+    matches!(
+        c,
+        '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'
+    )
+}
+
+fn is_han(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'
+            | '\u{20000}'..='\u{323af}'
+    )
+}
+
+/// Whether the variation selector `c` follows a base that can take it, so it carries no hidden
+/// byte: FE0E and FE0F after anything but a selector, the Han and Mongolian ranges after their
+/// own script.
+fn selector_has_a_base(prev: Option<char>, c: char) -> bool {
+    let Some(p) = prev.filter(|p| !is_variation_selector(*p)) else {
+        return false;
+    };
+    match c {
+        '\u{fe0e}' | '\u{fe0f}' => true,
+        '\u{180b}'..='\u{180d}' | '\u{180f}' => matches!(p, '\u{1820}'..='\u{18af}'),
+        _ => is_han(p),
+    }
+}
+
+/// Whether `c`, after `prev`, is printed as `\u{...}`: controls other than newline and tab, and
+/// the invisible characters that can hide, fake or reorder text. See D-60 for the list.
+pub fn is_escaped(prev: Option<char>, c: char) -> bool {
+    if c.is_control() {
+        return c != '\n' && c != '\t';
+    }
+    if is_variation_selector(c) {
+        return !selector_has_a_base(prev, c);
+    }
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e00ff}'
+            | '\u{e01f0}'..='\u{e0fff}'
+    )
+}
+
+/// `s` with control, bidi and other invisible characters escaped, so text printed to a terminal
+/// cannot move the cursor, hide a payload or reorder what the user reads. Newlines and tabs stay.
 pub fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
+    let mut prev = None;
     for c in s.chars() {
-        let hidden = matches!(
-            c,
-            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
-        );
-        if (c.is_control() && c != '\n' && c != '\t') || hidden {
+        if is_escaped(prev, c) {
             let _ = write!(out, "\\u{{{:04x}}}", c as u32);
         } else {
             out.push(c);
         }
+        prev = Some(c);
     }
     out
 }
@@ -2114,6 +2168,138 @@ mod tests {
             "a\\u{001b}[2Jb\\u{000d}\nc\td\\u{202e}"
         );
         assert_eq!(escape("plain ünï"), "plain ünï");
+    }
+
+    fn escaped_after(prev: Option<char>, c: char) -> bool {
+        is_escaped(prev, c)
+    }
+
+    #[test]
+    fn escape_covers_every_hiding_and_reordering_character() {
+        let ranges: &[(u32, u32)] = &[
+            (0x00ad, 0x00ad),
+            (0x034f, 0x034f),
+            (0x061c, 0x061c),
+            (0x180e, 0x180e),
+            (0x200b, 0x200f),
+            (0x2028, 0x202e),
+            (0x2060, 0x206f),
+            (0xfeff, 0xfeff),
+            (0xfff0, 0xfffb),
+            (0x1bca0, 0x1bca3),
+            (0x1d173, 0x1d17a),
+            (0xe0000, 0xe00ff),
+            (0xe01f0, 0xe0fff),
+        ];
+        for &(lo, hi) in ranges {
+            for u in [lo, hi, (lo + hi) / 2] {
+                let c = char::from_u32(u).unwrap();
+                assert!(escaped_after(Some('a'), c), "{u:04x} stays raw");
+                assert_eq!(escape(&format!("a{c}b")), format!("a\\u{{{u:04x}}}b"));
+            }
+        }
+        for u in [0x00, 0x07, 0x1b, 0x7f, 0x80, 0x9b, 0x9f, 0x0d] {
+            assert!(escaped_after(None, char::from_u32(u).unwrap()), "{u:02x}");
+        }
+        // The edges just outside each range, and the left-out examples, stay raw.
+        for c in [
+            '\n',
+            '\t',
+            ' ',
+            '\u{00a0}',
+            '\u{00ae}',
+            '\u{034e}',
+            '\u{0350}',
+            '\u{061b}',
+            '\u{061d}',
+            '\u{0600}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{2000}',
+            '\u{200a}',
+            '\u{2027}',
+            '\u{202f}',
+            '\u{205f}',
+            '\u{2070}',
+            '\u{3000}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{ffef}',
+            '\u{fffc}',
+            '\u{1bc9f}',
+            '\u{1bca4}',
+            '\u{1d172}',
+            '\u{1d17b}',
+            '\u{e1000}',
+        ] {
+            assert!(!escaped_after(Some('a'), c), "{:04x} is escaped", c as u32);
+        }
+        // Variation selectors need a base that can take them.
+        let han = '\u{4e00}';
+        assert!(!escaped_after(Some('a'), '\u{fe0f}'));
+        assert!(!escaped_after(Some('a'), '\u{fe0e}'));
+        assert!(escaped_after(None, '\u{fe0f}'));
+        assert!(escaped_after(Some('\u{fe0f}'), '\u{fe0f}'));
+        assert!(!escaped_after(Some(han), '\u{fe00}'));
+        assert!(!escaped_after(Some('\u{20000}'), '\u{e0100}'));
+        assert!(escaped_after(Some('a'), '\u{fe00}'));
+        assert!(escaped_after(Some('a'), '\u{e0100}'));
+        assert!(escaped_after(Some(han), '\u{e01f0}'));
+        assert!(escaped_after(Some('\u{fe00}'), '\u{fe00}'));
+        assert!(!escaped_after(Some('\u{1820}'), '\u{180b}'));
+        assert!(escaped_after(Some('a'), '\u{180b}'));
+        assert!(escaped_after(Some(han), '\u{180f}'));
+        // A run, and the interleaved encoding, both escape.
+        assert_eq!(
+            escape("a\u{e0100}\u{e0101}\u{e0102}"),
+            "a\\u{e0100}\\u{e0101}\\u{e0102}"
+        );
+        assert_eq!(
+            escape("a\u{e0100}b\u{e0101}c\u{e0102}"),
+            "a\\u{e0100}b\\u{e0101}c\\u{e0102}"
+        );
+        assert_eq!(
+            escape("\u{4e00}\u{fe00}\u{fe00}\u{fe01}"),
+            "\u{4e00}\u{fe00}\\u{fe00}\\u{fe01}"
+        );
+        // A tag sequence and a line separator are escaped.
+        assert_eq!(escape("x\u{2028}y"), "x\\u{2028}y");
+        assert_eq!(
+            escape("\u{1f3f4}\u{e0067}\u{e007f}"),
+            "\u{1f3f4}\\u{e0067}\\u{e007f}"
+        );
+    }
+
+    #[test]
+    fn multilingual_text_and_emoji_print_as_today() {
+        for s in [
+            "中文 \u{8fa8}\u{e0100} 日本語 \u{845b}\u{fe00}",
+            "こんにちは、世界 ひらがな カタカナ",
+            "مرحبا بالعالم",
+            "שלום עולם",
+            "नमस्ते दुनिया",
+            "สวัสดีชาวโลก",
+            "Привет, мир",
+            "ᠮᠣᠩᠭᠣᠯ \u{1822}\u{180b}",
+            "e\u{0301} n\u{0303} a\u{0308}",
+            "\u{2764}\u{fe0f} \u{2764}\u{fe0e}",
+            "\u{1f44d}\u{1f3fd}",
+            "1\u{fe0f}\u{20e3}",
+            "\u{1f1ef}\u{1f1f5}",
+            "\u{a0}\u{2003}\u{3000}",
+            "line one\nline two\ttabbed **md** `code`",
+        ] {
+            assert_eq!(escape(s), s);
+            assert_eq!(escape_block(s, "  "), s.replace('\n', "\n  "));
+        }
+        // ZWJ and ZWNJ are escaped today and stay escaped.
+        assert_eq!(
+            escape("\u{1f468}\u{200d}\u{1f469}"),
+            "\u{1f468}\\u{200d}\u{1f469}"
+        );
+        assert_eq!(escape("می\u{200c}خواهم"), "می\\u{200c}خواهم");
     }
 
     #[test]

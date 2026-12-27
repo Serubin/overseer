@@ -1527,7 +1527,11 @@ pub fn show(ctx: &mut Ctx, task: &str, all: bool, json: bool) -> Result<()> {
     };
     outln!("{} decisions: {head}", t.task_ref);
     if let Some(m) = &f.mining {
-        outln!("latest     {} at {}", m.describe(), m.at);
+        outln!(
+            "latest     {} at {}",
+            crate::design::escape(&m.describe()),
+            m.at
+        );
     }
     if let Some(at) = &f.stale_since {
         outln!("stale      from the mining at {at}; the latest attempt had no result");
@@ -1543,9 +1547,12 @@ pub fn show(ctx: &mut Ctx, task: &str, all: bool, json: bool) -> Result<()> {
         };
         outln!("\n{}  {}  {from}  {}", d.key, d.at, d.kind.as_str());
         if let Some(c) = &d.context {
-            outln!("  asked: {}", one_line(c, MAX_CONTEXT_CHARS));
+            outln!(
+                "  asked: {}",
+                crate::design::escape(&one_line(c, MAX_CONTEXT_CHARS))
+            );
         }
-        for l in d.quote.lines() {
+        for l in crate::design::escape(&d.quote).lines() {
             outln!("  | {l}");
         }
     };
@@ -1564,9 +1571,10 @@ pub fn show(ctx: &mut Ctx, task: &str, all: bool, json: bool) -> Result<()> {
                     e.action,
                     e.key,
                     e.actor,
-                    e.reason
-                        .as_deref()
-                        .map_or(String::new(), |r| format!(": {}", one_line(r, 200)))
+                    e.reason.as_deref().map_or(String::new(), |r| format!(
+                        ": {}",
+                        crate::design::escape(&one_line(r, 200))
+                    ))
                 );
             }
         }
@@ -1577,7 +1585,12 @@ pub fn show(ctx: &mut Ctx, task: &str, all: bool, json: bool) -> Result<()> {
                 (Some(model), None) => format!("  {model}"),
                 _ => String::new(),
             };
-            outln!("  #{} {}  {}{model}", m.id, m.at, m.describe());
+            outln!(
+                "  #{} {}  {}{model}",
+                m.id,
+                m.at,
+                crate::design::escape(&m.describe())
+            );
         }
     }
     Ok(())
@@ -1588,7 +1601,7 @@ pub fn mine_now(ctx: &mut Ctx, task: &str, confirm: Option<&str>, json: bool) ->
     coordinator_only(ctx, &t, "mine", confirm)?;
     let m = mine(ctx, &t)?;
     if !json {
-        outln!("{} {}", t.task_ref, m.describe());
+        outln!("{} {}", t.task_ref, crate::design::escape(&m.describe()));
     }
     show(ctx, task, false, json)
 }

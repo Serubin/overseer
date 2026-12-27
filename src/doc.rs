@@ -750,7 +750,7 @@ pub fn list(
             rev,
             sha,
             text("decision"),
-            text("title")
+            crate::design::escape(&text("title"))
         );
         if let Some(p) = r["path"].as_str() {
             outln!("       {p}");
@@ -777,7 +777,7 @@ fn list_revisions(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
         outln!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
-    outln!("{} {}", t.task_ref, t.title);
+    outln!("{} {}", t.task_ref, crate::design::escape(&t.title));
     if docs.is_empty() {
         outln!("no revisions yet");
         return Ok(());
@@ -829,7 +829,10 @@ pub fn show(
     outln!("{} doc r{} (latest r{latest})", t.task_ref, d.revision);
     outln!("sha256    {}", d.sha256);
     outln!("submitted {}", d.submitted_at);
-    outln!("decision  {}", decision_text(d.decision.as_ref()));
+    outln!(
+        "decision  {}",
+        crate::design::escape(&decision_text(d.decision.as_ref()))
+    );
     if t.review {
         outln!(
             "review    {}",
@@ -842,7 +845,11 @@ pub fn show(
         outln!("path      {} (holds the latest, r{latest})", path.display());
     }
     if !summary {
-        outln!("\n----- doc r{} -----\n{}", d.revision, d.body.trim_end());
+        outln!(
+            "\n----- doc r{} -----\n{}",
+            d.revision,
+            crate::design::escape(d.body.trim_end())
+        );
     }
     Ok(())
 }
@@ -874,7 +881,7 @@ pub fn diff(ctx: &mut Ctx, task: Option<&str>, from: i64, to: Option<i64>) -> Re
             b.revision
         );
     } else {
-        outln!("{}", d.trim_end());
+        outln!("{}", crate::design::escape(d.trim_end()));
     }
     Ok(())
 }
@@ -1752,7 +1759,7 @@ pub fn print_view(v: &DocView) {
             "latest     r{} sha256 {} - {}",
             d.revision,
             d.sha256,
-            decision_text(d.decision.as_ref())
+            crate::design::escape(&decision_text(d.decision.as_ref()))
         );
     }
     if let Some(p) = &v.path {

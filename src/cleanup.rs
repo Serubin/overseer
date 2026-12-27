@@ -205,7 +205,7 @@ impl Step<'_> {
         } else if self.to_stderr {
             errln!("{line}");
         } else {
-            outln!("{line}");
+            outln!("{}", crate::design::escape(&line));
         }
     }
 }

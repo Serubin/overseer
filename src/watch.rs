@@ -1136,7 +1136,7 @@ pub fn list(ctx: &mut Ctx, workspace: Option<&str>, all: bool, json: bool) -> Re
             .reason
             .as_deref()
             .or(w.last_detail.as_deref().filter(|_| w.state == "pending"))
-            .map(|r| clean(r, 160))
+            .map(|r| crate::design::escape(&clean(r, 160)))
             .unwrap_or_default();
         outln!("{:<6} {:<16} {:<34} {why}", w.r(), w.state, w.describe());
     }
@@ -1182,7 +1182,7 @@ pub fn show(ctx: &mut Ctx, id: &str, json: bool) -> Result<()> {
     }
     outln!("{}  {}  {}", w.r(), w.describe(), w.state);
     if let Some(r) = &w.reason {
-        outln!("reason  {}", clean(r, 600));
+        outln!("reason  {}", crate::design::escape(&clean(r, 600)));
     }
     for a in &approvals {
         outln!(
@@ -1201,7 +1201,7 @@ pub fn show(ctx: &mut Ctx, id: &str, json: bool) -> Result<()> {
             "{}  {:<16} {}",
             e["at"].as_str().unwrap_or(""),
             e["kind"].as_str().unwrap_or(""),
-            e["body"].as_str().unwrap_or("")
+            crate::design::escape(e["body"].as_str().unwrap_or(""))
         );
     }
     Ok(())

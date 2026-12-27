@@ -199,7 +199,7 @@ case "$1 $2" in
     done
     printf '{"ok":true,"result":{"stage":"creating"}}\n{\n  "ok": true,\n  "result": {"dispatch": {"dispatchId": "ctx_fake%s", "taskId": "task_fake%s"}}\n}\n{"ok":true,"result":{"next":"end your turn"}}\n' $n $n ;;
   "orchestration send")
-    if [ -f "$FAKE_DIR/send_fail" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
+    if [ -f "$FAKE_DIR/send_fail" ]; then msg=$(cat "$FAKE_DIR/send_fail"); [ -n "$msg" ] || msg="Orca runtime is not running"; printf '{"ok":false,"error":{"code":"runtime_unavailable","message":"%s"}}\n' "$msg"; exit 1; fi
     echo '{"ok":true,"result":{}}' ;;
   *)
     echo "fake orca: unexpected command: $*" >&2; exit 2 ;;
@@ -38597,4 +38597,691 @@ fn parallel_check_exec_waits_in_the_window_after_an_amendment() {
         p.done(&amended, "succeeded", false);
     });
     assert!(ok(&out).contains("rerun 1: item 1"));
+}
+
+// ---- the rest of the worker text sr prints, escaped at the print (D-60) -------------------
+
+const HOSTILE: &str = "A\u{1b}[2J\u{202e}B\u{2028}C\u{e0067}D";
+const HOSTILE_ESCAPED: &str = "A\\u{001b}[2J\\u{202e}B\\u{2028}C\\u{e0067}D";
+
+/// No raw escape sequence, bidi override, line separator or tag character reaches the terminal.
+fn assert_all_escaped(out: &str) {
+    for c in ['\u{1b}', '\u{7}', '\u{202e}', '\u{2028}', '\u{e0067}'] {
+        assert!(!out.contains(c), "raw U+{:04X}: {out:?}", c as u32);
+    }
+}
+
+fn sha256_hex(text: &str) -> String {
+    let mut child = Command::new("shasum")
+        .args(["-a", "256"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), text.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&out.stdout)[..64].to_owned()
+}
+
+fn hostile_plan() -> String {
+    format!(
+        "# Plan\n\nBody {HOSTILE} stays.\nA tab\there, **bold** and `code`.\n\n\
+         ## Scope\n\nIn: the thing. Out: everything else.\n\n## VALIDATION\n\n1. `cargo test` passes {HOSTILE}.\n   Continued line.\n\
+         2. The CLI prints help.\n"
+    )
+}
+
+/// Starts T-1 with `hostile_plan` as r1; returns its full sha256.
+fn hostile_plan_submitted(env: &Env, p: &mut Pipe) -> String {
+    env.init_as("merged");
+    env.sr(&[
+        "task",
+        "add",
+        "Build it",
+        "--kind",
+        "build",
+        "--brief",
+        "Build the thing.",
+    ]);
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_b");
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, hostile_plan()).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    out.split("sha256 ").nth(1).unwrap()[..64].to_owned()
+}
+
+#[test]
+fn plan_show_escapes_steps_and_body() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    hostile_plan_submitted(&env, &mut p);
+
+    let full = env.sr(&["plan", "show", "T-1"]);
+    assert_all_escaped(&full);
+    assert!(
+        full.contains(&format!(
+            "Body {HOSTILE_ESCAPED} stays.\nA tab\there, **bold** and `code`."
+        )),
+        "{full}"
+    );
+    assert!(
+        full.contains(&format!(
+            "  1. `cargo test` passes {HOSTILE_ESCAPED}.\n        Continued line."
+        )),
+        "{full}"
+    );
+
+    let summary = env.sr(&["plan", "show", "T-1", "--summary"]);
+    assert_all_escaped(&summary);
+    assert!(
+        summary.contains(&format!("passes {HOSTILE_ESCAPED}.")),
+        "{summary}"
+    );
+    assert!(!summary.contains("Body "), "{summary}");
+
+    // The JSON stays raw, and its body still hashes to the printed sha256.
+    let v: Value = serde_json::from_str(&env.sr(&["plan", "show", "T-1", "--json"])).unwrap();
+    let body = v["body"].as_str().unwrap();
+    assert!(body.contains(HOSTILE), "{body:?}");
+    assert!(v["steps"][0].as_str().unwrap().contains(HOSTILE));
+    assert_eq!(sha256_hex(body), v["sha256"].as_str().unwrap());
+    assert!(full.contains(v["sha256"].as_str().unwrap()), "{full}");
+    let stored: String = db(&env)
+        .query_row("SELECT body FROM plan WHERE revision = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, body);
+}
+
+#[test]
+fn plan_amend_validation_escapes_the_diff() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reach(&env, &mut p, "building");
+    let section = format!("\n1. `cargo test` passes.\n2. The CLI prints {HOSTILE}.\n");
+    let out = ok(&amend(&env, &section));
+    assert_all_escaped(&out);
+    assert!(
+        out.contains(&format!("+   2. The CLI prints {HOSTILE_ESCAPED}.")),
+        "{out}"
+    );
+    assert!(out.contains("-   2. The CLI prints help."), "{out}");
+
+    let shown = env.sr(&["plan", "show", "T-1", "--rev", "2"]);
+    assert_all_escaped(&shown);
+    assert!(
+        shown.contains(&format!("+   2. The CLI prints {HOSTILE_ESCAPED}.")),
+        "{shown}"
+    );
+
+    // The stored steps and the JSON stay raw.
+    let v: Value =
+        serde_json::from_str(&env.sr(&["plan", "show", "T-1", "--rev", "2", "--json"])).unwrap();
+    assert!(v["steps"][1].as_str().unwrap().contains(HOSTILE), "{v}");
+    assert!(
+        v["validation_diff"].to_string().contains("\\u001b"),
+        "the JSON diff carries the raw ESC: {v}"
+    );
+}
+
+#[test]
+fn plan_status_escapes_validator_evidence() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let report = json!({"steps": [
+        {"step": 1, "result": "step_invalid", "evidence": format!("EVIDENCE {HOSTILE}"),
+         "observed": format!("OBSERVED {HOSTILE}")},
+        {"step": 2, "result": "pass", "evidence": "ok"}]})
+    .to_string();
+    at_validator(&env, &mut p);
+    validated_with(&env, &mut p, &report);
+    env.sr(&[
+        "validate",
+        "revise",
+        "T-1",
+        "--dispatch",
+        "ctx_fake3",
+        &format!("NOTE {HOSTILE}"),
+    ]);
+
+    let status = ok(&p.in_wt(&["plan", "status"]));
+    assert_all_escaped(&status);
+    for want in ["EVIDENCE", "OBSERVED", "NOTE"] {
+        assert!(
+            status.contains(&format!("{want} {HOSTILE_ESCAPED}")),
+            "{want}: {status}"
+        );
+    }
+    let v: Value = serde_json::from_str(&env.sr(&["task", "show", "T-1", "--json"])).unwrap();
+    let kept = v["pipeline"]["validation"]["report"]["steps"][0]["evidence"]
+        .as_str()
+        .unwrap();
+    assert!(kept.contains(HOSTILE), "{kept:?}");
+}
+
+#[test]
+fn task_show_escapes_suspect_and_validation_evidence() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reach(&env, &mut p, "building");
+    ok(&p.in_wt(&[
+        "validate",
+        "suspect",
+        "--dispatch",
+        "ctx_fake1",
+        "--step",
+        "2",
+        "--evidence",
+        &format!("SUSPECT {HOSTILE}\nsecond line"),
+    ]));
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert_all_escaped(&shown);
+    assert!(
+        shown.contains(&format!(
+            "untrusted worker text): SUSPECT {HOSTILE_ESCAPED}\n"
+        )),
+        "{shown}"
+    );
+    let t = env.task("T-1");
+    assert!(
+        t["pipeline"]["suspect_steps"][0]["evidence"]
+            .as_str()
+            .unwrap()
+            .contains(HOSTILE),
+        "the stored evidence stays raw"
+    );
+
+    // A validation's step_invalid evidence, observed text and the user's note.
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let report = json!({"steps": [
+        {"step": 1, "result": "step_invalid", "evidence": format!("EVIDENCE {HOSTILE}"),
+         "observed": format!("OBSERVED {HOSTILE}")},
+        {"step": 2, "result": "pass", "evidence": "ok"}]})
+    .to_string();
+    at_validator(&env, &mut p);
+    validated_with(&env, &mut p, &report);
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert_all_escaped(&shown);
+    for want in ["evidence: EVIDENCE", "observed: OBSERVED"] {
+        assert!(
+            shown.contains(&format!("{want} {HOSTILE_ESCAPED}")),
+            "{want}: {shown}"
+        );
+    }
+    env.sr(&[
+        "validate",
+        "revise",
+        "T-1",
+        "--dispatch",
+        "ctx_fake3",
+        &format!("NOTE {HOSTILE}"),
+    ]);
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert_all_escaped(&shown);
+    assert!(
+        shown.contains(&format!("revision requested: NOTE {HOSTILE_ESCAPED}")),
+        "{shown}"
+    );
+}
+
+#[test]
+fn task_advance_escapes_suspect_evidence_in_its_refusal() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reach(&env, &mut p, "building");
+    ok(&p.in_wt(&[
+        "validate",
+        "suspect",
+        "--dispatch",
+        "ctx_fake1",
+        "--step",
+        "2",
+        "--evidence",
+        &format!("SUSPECT {HOSTILE}"),
+    ]));
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_r1");
+    ok(&p.submit("review", "ctx_fake2", CLEAN));
+    p.done("ctx_fake2", "succeeded", false);
+    assert_eq!(p.stage(), "awaiting_validation");
+    let e = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(e.contains("--despite-suspect"), "{e}");
+    assert_all_escaped(&e);
+    assert!(e.contains(&format!("SUSPECT {HOSTILE_ESCAPED}")), "{e}");
+}
+
+#[test]
+fn task_show_escapes_adjudicator_text() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    adjudicating(&env, &mut p, FAIL_SECOND);
+
+    let out = ok(&p.in_wt(&exec_args("ctx_fake4", "2", "head", &["echo", HOSTILE])));
+    let check = rerun_id(&out);
+    let fix = json!({"rulings":[{"step":2,"ruling":"not_real","reason":"step_wrong","action":"fix",
+        "why": format!("WHY {HOSTILE}"),
+        "evidence":[{"kind":"plan_fact","quote":PLAN_FACT}],
+        "new_step": format!("The CLI prints usage {HOSTILE}."),
+        "assertion_old":"The CLI prints","assertion_new":"The CLI prints",
+        "fix_check":check}]})
+    .to_string();
+    ok(&p.submit("adjudicate", "ctx_fake4", &fix));
+    p.done("ctx_fake4", "succeeded", false);
+
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert_all_escaped(&shown);
+    for want in [
+        format!("why (untrusted adjudicator text): WHY {HOSTILE_ESCAPED}"),
+        format!("+   2. The CLI prints usage {HOSTILE_ESCAPED}."),
+        format!("rerun 1 head: 'echo' '{HOSTILE_ESCAPED}'"),
+        format!("            {HOSTILE_ESCAPED}\n"),
+    ] {
+        assert!(shown.contains(&want), "{want}: {shown}");
+    }
+
+    // The JSON keeps the raw diff and the raw why.
+    let t = env.task("T-1");
+    assert!(
+        t["pipeline"]["adjudication"]["amendment_diff"]
+            .as_str()
+            .unwrap()
+            .contains(HOSTILE)
+    );
+    assert!(
+        t["pipeline"]["waivers"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains(HOSTILE)
+    );
+}
+
+#[test]
+fn doc_show_and_diff_escape_the_body() {
+    let env = setup(true);
+    env.init();
+    env.sr(&[
+        "task",
+        "add",
+        &format!("Spec {HOSTILE}"),
+        "--kind",
+        "doc",
+        "--brief",
+        "Write the spec.",
+    ]);
+    env.sr(&["task", "start", "T-1"]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_w");
+    let one = format!("# Spec\n\nThe design {HOSTILE}.\nA tab\there, **bold**.\n");
+    let two = format!("# Spec\n\nThe design {HOSTILE}, revised.\nA tab\there, **bold**.\n");
+    ok(&doc_submit(&p, &write_doc(&env, "d1.md", &one)));
+    ok(&doc_submit(&p, &write_doc(&env, "d2.md", &two)));
+
+    for args in [
+        ["doc", "show", "T-1"].as_slice(),
+        ["doc", "show", "T-1", "--rev", "1"].as_slice(),
+    ] {
+        let shown = env.sr(args);
+        assert_all_escaped(&shown);
+        assert!(
+            shown.contains(&format!("The design {HOSTILE_ESCAPED}"))
+                && shown.contains("A tab\there, **bold**."),
+            "{shown}"
+        );
+    }
+    let diff = env.sr(&["doc", "diff", "T-1", "--from", "1"]);
+    assert_all_escaped(&diff);
+    assert!(
+        diff.contains(&format!("+The design {HOSTILE_ESCAPED}, revised.")),
+        "{diff}"
+    );
+    for args in [
+        ["doc", "list"].as_slice(),
+        ["doc", "list", "T-1"].as_slice(),
+    ] {
+        let listed = env.sr(args);
+        assert_all_escaped(&listed);
+        assert!(
+            listed.contains(&format!("Spec {HOSTILE_ESCAPED}")),
+            "{listed}"
+        );
+    }
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert_all_escaped(&shown);
+
+    // The JSON keeps the raw body, and it hashes to the printed sha256.
+    let v: Value = serde_json::from_str(&env.sr(&["doc", "show", "T-1", "--json"])).unwrap();
+    assert_eq!(v["body"].as_str().unwrap(), two);
+    assert_eq!(sha256_hex(&two), v["sha256"].as_str().unwrap());
+}
+
+#[test]
+fn decisions_show_escapes_context_quotes_and_reasons() {
+    let env = setup(true);
+    // The question the user was asked, which `decisions show` prints as "asked:".
+    let transcript = env.chat();
+    let hostile_json = r"Which loader design?\u001b[2J\u202e\u2028\udb40\udc67";
+    fs::write(
+        &transcript,
+        CHAT_FIXTURE.replace("Which loader design?", hostile_json),
+    )
+    .unwrap();
+    env.init();
+    env.chat_sr(&["task", "add", "Load advisories", "--kind", "build"]);
+    ok(&env.in_chat(&["decisions", "mine", "T-1"]));
+    let shown = env.sr(&["decisions", "show", "T-1"]);
+    assert_all_escaped(&shown);
+    assert!(
+        shown.contains("asked: Which loader design?\\u{001b}[2J\\u{202e} \\u{e0067}"),
+        "{shown}"
+    );
+
+    let keys = env.decision_keys();
+    env.chat_sr(&[
+        "decisions",
+        "add",
+        "T-1",
+        "--quote",
+        &format!("never poll {HOSTILE}\nsecond line"),
+        "--reason",
+        &format!("REASON {HOSTILE}"),
+    ]);
+    env.chat_sr(&[
+        "decisions",
+        "drop",
+        "T-1",
+        &keys[0],
+        "--reason",
+        &format!("DROPPED {HOSTILE}"),
+    ]);
+    let shown = env.sr(&["decisions", "show", "T-1", "--all"]);
+    assert_all_escaped(&shown);
+    for want in [
+        format!("| never poll {HOSTILE_ESCAPED}\n  | second line"),
+        "DROPPED A\\u{001b}[2J\\u{202e}B C\\u{e0067}D".to_owned(),
+    ] {
+        assert!(shown.contains(&want), "{want}: {shown}");
+    }
+
+    // The JSON keeps the raw text.
+    let v: Value = serde_json::from_str(&env.sr(&["decisions", "show", "T-1", "--json"])).unwrap();
+    let quotes = v["in_force"]["entries"].to_string();
+    assert!(quotes.contains("\\u001b"), "{quotes}");
+}
+
+#[test]
+fn task_list_and_show_escape_titles_and_orca_fields() {
+    let env = setup(true);
+    env.init();
+    env.sr(&[
+        "task",
+        "add",
+        &format!("Build {HOSTILE}"),
+        "--kind",
+        "build",
+        "--brief",
+        "Build the thing.",
+    ]);
+    env.sr(&["task", "start", "T-1"]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_b");
+    // What a hostile Orca or gh could have put in the rows sr copies.
+    p.workers.insert(
+        "ctx_fake1".into(),
+        json!({"dispatchId": "ctx_fake1", "state": format!("state {HOSTILE}"),
+            "liveness": format!("live {HOSTILE}"), "terminal": "term_b"}),
+    );
+    p.flush();
+    let conn = db(&env);
+    conn.execute(
+        "UPDATE task SET pr_url = ?1",
+        [format!("https://example.test/pr/1 {HOSTILE}")],
+    )
+    .unwrap();
+
+    let list = env.sr(&["task", "list"]);
+    assert_all_escaped(&list);
+    assert!(list.contains(&format!("Build {HOSTILE_ESCAPED}")), "{list}");
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert_all_escaped(&shown);
+    for want in [
+        format!("[build] Build {HOSTILE_ESCAPED}"),
+        format!("pr         https://example.test/pr/1 {HOSTILE_ESCAPED}"),
+        format!("state=state {HOSTILE_ESCAPED} liveness=live {HOSTILE_ESCAPED}"),
+    ] {
+        assert!(shown.contains(&want), "{want}: {shown}");
+    }
+
+    // The JSON keeps every raw byte.
+    let rows: Value = serde_json::from_str(&env.sr(&["task", "list", "--json"])).unwrap();
+    assert_eq!(rows[0]["title"], format!("Build {HOSTILE}"));
+    let t = env.task("T-1");
+    assert_eq!(t["task"]["title"], format!("Build {HOSTILE}"));
+    assert_eq!(
+        t["task"]["last_worker"]["state"],
+        format!("state {HOSTILE}")
+    );
+    assert_eq!(
+        t["task"]["pr_url"],
+        format!("https://example.test/pr/1 {HOSTILE}")
+    );
+}
+
+#[test]
+fn stats_escapes_titles() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", &format!("Chore {HOSTILE}")]);
+    env.sr(&["task", "start", "T-1"]);
+    let started: String = db(&env)
+        .query_row("SELECT started_at FROM attempt WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let model = format!("claude-sonnet-5-5 {HOSTILE}");
+    transcript(&env, "s1", &started, &[("m1", &model, 20)]);
+    env.set_workers(
+        json!([{"dispatchId": "ctx_fake1", "state": "succeeded", "liveness": "exited"}]),
+    );
+    let _ = env.sr_in(
+        &env.repo,
+        &["task", "show", "T-1"],
+        &[("SR_USAGE_GRACE_MS", "0")],
+    );
+
+    let text = env.sr(&["stats", "--all"]);
+    assert_all_escaped(&text);
+    assert!(text.contains(&format!("Chore {HOSTILE_ESCAPED}")), "{text}");
+    assert!(
+        text.contains(&format!("claude-sonnet-5-5 {HOSTILE_ESCAPED}")),
+        "{text}"
+    );
+    let v: Value = serde_json::from_str(&env.sr(&["stats", "--json"])).unwrap();
+    assert_eq!(v["by_task"][0]["title"], format!("Chore {HOSTILE}"));
+}
+
+#[test]
+fn overview_escapes_needs_you_lines() {
+    let (env, _other) = chief_env();
+    // Orca's own failure text, as JSON escapes the fake prints verbatim.
+    fs::write(
+        env.root.join("send_fail"),
+        r"Orca said \u001b[2J\u202eB\u2028C\udb40\udc67D",
+    )
+    .unwrap();
+    ok(&add_handoff(&env, "An idea nobody has seen"));
+    let ov = ok(&as_chief(&env, &["overview"]));
+    assert_all_escaped(&ov);
+    assert!(
+        ov.contains("wake handoff H-1 not delivered: failed: ")
+            && ov.contains("Orca said \\u{001b}[2J\\u{202e}B\\u{2028}C\\u{e0067}D"),
+        "{ov}"
+    );
+
+    // The JSON keeps the raw line.
+    let json: Value = serde_json::from_str(&ok(&as_chief(&env, &["overview", "--json"]))).unwrap();
+    assert!(json.to_string().contains("\\u001b"), "{json}");
+}
+
+#[test]
+fn role_and_feature_claim_escape_titles() {
+    // The Director's claim lists the open work of its repo.
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", &format!("Chore {HOSTILE}")]);
+    caller(&env, "run_fake");
+    let out = ok(&env.sr_in(
+        &env.repo,
+        &["role", "claim", "director"],
+        &[("ORCA_TERMINAL_HANDLE", "term_me")],
+    ));
+    assert_all_escaped(&out);
+    assert!(out.contains(&format!("Chore {HOSTILE_ESCAPED}")), "{out}");
+
+    // So does a feature chat's.
+    let env = feature_design(&["1"]);
+    open_feature(&env);
+    db(&env)
+        .execute(
+            "UPDATE task SET title = ?1 WHERE id > 1",
+            [format!("Build {HOSTILE}")],
+        )
+        .unwrap();
+    let out = claim_feature(&env);
+    assert_all_escaped(&out);
+    assert!(out.contains(&format!("Build {HOSTILE_ESCAPED}")), "{out}");
+}
+
+#[test]
+fn watch_show_escapes_the_cancel_reason() {
+    let (env, _wt, _) = merge_fixture();
+    add_watch(&env, &MERGE_ARGS);
+    env.sr(&[
+        "watch",
+        "cancel",
+        "W-1",
+        "--reason",
+        &format!("why {HOSTILE}"),
+    ]);
+
+    let shown = env.sr(&["watch", "show", "W-1"]);
+    assert_all_escaped(&shown);
+    assert!(shown.contains("canceled"), "{shown}");
+    assert!(
+        shown.contains("why A\\u{001b}[2J\\u{202e}B\\u{2028}C\\u{e0067}D"),
+        "{shown}"
+    );
+    let listed = env.sr(&["watch", "list"]);
+    assert_all_escaped(&listed);
+
+    // The cancel reason is stored raw, and the JSON shows it as stored.
+    let events = wevents(&env, "W-1", "canceled");
+    assert!(events[0].contains(HOSTILE), "{events:?}");
+}
+
+const SUBJECT_U2065: &str = "feat: Add the thing \u{2065}hidden";
+
+/// [`design_at_ready`], where T-2's commit subject (its layer's PR title) holds U+2065, which
+/// no input check refuses.
+fn design_at_ready_with_a_hidden_subject(env: &Env) -> Pipe<'_> {
+    install_gh_stack(env);
+    fs::copy(env.root.join("gh-stack"), env.root.join("gh")).unwrap();
+    design_with_tasks(env, &["1", "2,3"]);
+    give_gate(env);
+    let mut p = Pipe::new(env, "T-2");
+    env.sr(&["task", "start", "T-2"]);
+    let b = last_dispatch(env);
+    through_gate_started_with(env, &mut p, "T-2", &b, &|p| {
+        fs::write(p.wt.join("T-2.rs"), "T-2.rs\n").unwrap();
+        git(&p.wt, &["add", "T-2.rs"]);
+        git(&p.wt, &["commit", "-q", "-m", SUBJECT_U2065]);
+        git(&p.wt, &["rev-parse", "HEAD"])
+    });
+    checked_after_gate(env, &mut p, "T-2", &[1]);
+    built_and_checked(env, &mut p, "T-4", &[2, 3]);
+    run_design_gate(env, &mut p, "T-3", "1", PASS_ONE);
+    assert_eq!(stage_of(env, "T-3"), "ready");
+    p
+}
+
+#[test]
+fn stack_push_plan_escapes_u2065() {
+    let env = setup(true);
+    let _p = design_at_ready_with_a_hidden_subject(&env);
+    let (text, sha) = design_plan(&env);
+    assert!(!text.contains('\u{2065}'), "{text:?}");
+    assert!(text.contains("Add the thing \\u{2065}hidden"), "{text}");
+
+    // What is printed is not what is hashed or pushed: the printed sha256 is the one the push
+    // takes, and the PR opens with the raw title.
+    let out = ok(&gh_sr(&env, &["stack", "push", DS, "--sha", &sha[..12]]));
+    assert!(!out.contains('\u{2065}'), "{out:?}");
+    let creates: Vec<String> = gh_log(&env)
+        .lines()
+        .filter(|l| l.starts_with("gh pr create"))
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        creates.iter().any(|c| c.contains('\u{2065}')),
+        "the PR is opened with the raw title: {creates:?}"
+    );
+}
+
+#[test]
+fn stack_ready_escapes_unchecked_commit_text() {
+    let env = setup(true);
+    let mut p = drafted_design(&env);
+    // A layer with no PR in a repo that accepts drafts: its PR text is the commit message, which
+    // no push check has read. Point layer 1 at a commit whose subject holds an escape sequence,
+    // a bidi override and a line separator, and forget its PR.
+    let tree = git(&env.repo, &["rev-parse", "origin/main^{tree}"]);
+    let parent = git(&env.repo, &["rev-parse", "origin/main"]);
+    let hostile = git(
+        &env.repo,
+        &[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            parent.trim(),
+            "-m",
+            "feat: Add \u{1b}[2J\u{202e}thing\u{2028}x",
+        ],
+    );
+    let conn = db(&env);
+    let (id, shas): (i64, String) = conn
+        .query_row("SELECT id, pushed_shas FROM stack_push", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    let mut shas: serde_json::Map<String, Value> = serde_json::from_str(&shas).unwrap();
+    let first = shas.keys().next().unwrap().clone();
+    shas.insert(first, json!(hostile.trim()));
+    // The test database only: the trigger keeps a real push row fixed.
+    conn.execute_batch("DROP TRIGGER stack_push_results_once")
+        .unwrap();
+    conn.execute(
+        "UPDATE stack_push SET pushed_shas = ?2, pr_numbers = '[null,102]' WHERE id = ?1",
+        rusqlite::params![id, Value::Object(shas).to_string()],
+    )
+    .unwrap();
+    let _ = &mut p;
+
+    let out = gh_sr(&env, &["stack", "ready", DS]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_all_escaped(&text);
+    assert!(
+        text.contains("title: feat: Add \\u{001b}[2J\\u{202e}thing\\u{2028}x"),
+        "{text}"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("has no PR, and this repo accepts drafts"),
+        "{err}"
+    );
+    assert!(
+        !is_draft(&env, 101) || is_draft(&env, 102),
+        "a preview marks nothing ready"
+    );
 }

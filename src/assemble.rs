@@ -4599,6 +4599,23 @@ mod tests {
     }
 
     #[test]
+    fn escape_keeps_its_list() {
+        // Stored and relayed text must not change: the wider list applies at the print only.
+        for c in [
+            '\u{feff}',
+            '\u{2028}',
+            '\u{2060}',
+            '\u{e0067}',
+            '\u{ad}',
+            '\u{fe0f}',
+        ] {
+            let s = format!("a{c}b");
+            assert_eq!(escape(&s), s);
+        }
+        assert_eq!(escape("\u{200d}\u{202e}"), "\\u{200d}\\u{202e}");
+    }
+
+    #[test]
     fn an_open_merge_keeps_a_commit_the_branch_holds_as_a_parent() {
         let fx = Fx::new();
         let first = fx.rev("main");

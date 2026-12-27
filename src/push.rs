@@ -1638,7 +1638,10 @@ pub fn show_plan(ctx: &mut Ctx, name: &str, workspace: Option<&str>) -> Result<(
             st.carrier
         );
     }
-    outln!("{}", loaded.plan.printed().trim_end());
+    outln!(
+        "{}",
+        crate::design::escape(loaded.plan.printed().trim_end())
+    );
     // Outside the plan's sha256: it is for the user to read, not what the push does.
     for line in crate::check::push_lines(&ctx.conn, st.id)? {
         outln!("{line}");
@@ -2258,7 +2261,7 @@ pub fn push_cmd(
         return Ok(());
     }
     if sha.is_none() {
-        outln!("{}", plan.printed().trim_end());
+        outln!("{}", crate::design::escape(plan.printed().trim_end()));
     }
 
     // A by-hand stack that completes a design waits for that design's check (D-37). A design
@@ -2593,7 +2596,7 @@ pub fn push_cmd(
                     "layer {}: reusing PR #{} ({})",
                     layer.position,
                     p.number,
-                    p.url
+                    crate::design::escape(&p.url)
                 );
                 numbers.push(Some(p.number));
             }
