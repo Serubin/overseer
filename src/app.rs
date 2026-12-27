@@ -1241,7 +1241,7 @@ pub fn task_list(
             r.kind,
             r.stage.map_or("-", |s| s.as_str()),
             need,
-            r.title,
+            crate::design::escape(&r.title),
             waits
         );
     }
@@ -1328,7 +1328,13 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             target.path
         );
     }
-    outln!("{}  {}  [{}] {}", row.id, row.status, row.kind, row.title);
+    outln!(
+        "{}  {}  [{}] {}",
+        row.id,
+        row.status,
+        row.kind,
+        crate::design::escape(&row.title)
+    );
     outln!("workspace  {target}");
     if let (Some(run), Some(chat)) = (&row.run, run_chat) {
         outln!("run       {run} (bound with --local-bind; chat {chat})");
@@ -1358,7 +1364,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
         outln!("base       {b} ({base_kind}{after})");
     }
     if let Some(u) = &row.pr_url {
-        outln!("pr         {u}");
+        outln!("pr         {}", crate::design::escape(u));
     }
     if !row.waits.is_empty() {
         outln!("waiting on {}", row.waits.join(", "));
@@ -1366,11 +1372,11 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     if let Some(w) = &row.last_worker {
         outln!(
             "worker     {} {} state={} liveness={} outcome={}",
-            w.dispatch_id,
-            w.agent.as_deref().unwrap_or("-"),
-            w.state.as_deref().unwrap_or("-"),
-            w.liveness.as_deref().unwrap_or("-"),
-            w.outcome.as_deref().unwrap_or("-")
+            crate::design::escape(&w.dispatch_id),
+            crate::design::escape(w.agent.as_deref().unwrap_or("-")),
+            crate::design::escape(w.state.as_deref().unwrap_or("-")),
+            crate::design::escape(w.liveness.as_deref().unwrap_or("-")),
+            crate::design::escape(w.outcome.as_deref().unwrap_or("-"))
         );
     }
     if let Some(p) = &pipeline {
@@ -1432,9 +1438,9 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
                 "  {:<14} {:<9} {} effort {} {}  {}",
                 a.dispatch_id,
                 a.role,
-                a.model.as_deref().unwrap_or("-"),
-                a.effort.as_deref().unwrap_or("-"),
-                a.outcome.as_deref().unwrap_or("-"),
+                crate::design::escape(a.model.as_deref().unwrap_or("-")),
+                crate::design::escape(a.effort.as_deref().unwrap_or("-")),
+                crate::design::escape(a.outcome.as_deref().unwrap_or("-")),
                 a.usage.describe()
             );
         }

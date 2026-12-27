@@ -252,14 +252,14 @@ fn line(r: &Row) {
     };
     outln!(
         "{:<18} {:>5} {:>9} {:>9} {:>9} {:>9} {:>9}  {}",
-        r.key,
+        crate::design::escape(&r.key),
         n,
         human(r.tokens.input_tokens as f64),
         human(r.tokens.cache_write_tokens as f64),
         human(r.tokens.cache_read_tokens as f64),
         human(r.tokens.output_tokens as f64),
         human(r.weighted),
-        r.title.as_deref().unwrap_or("")
+        crate::design::escape(r.title.as_deref().unwrap_or(""))
     );
 }
 

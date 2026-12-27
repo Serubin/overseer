@@ -369,7 +369,7 @@ fn unmet_designs(conn: &Connection, members: &[i64]) -> Result<Vec<String>> {
 }
 
 fn print_text(r: &Report) {
-    outln!("Chief of Staff: {}", r.chief_of_staff.state);
+    outln!("Chief of Staff: {}", escape(&r.chief_of_staff.state));
     if r.groups.is_empty() {
         outln!("no registered workspaces");
     }
@@ -379,7 +379,11 @@ fn print_text(r: &Report) {
             .path
             .as_ref()
             .map_or(String::new(), |p| format!(" ({})", escape(p)));
-        outln!("== {}{path} (Director: {}) ==", g.name, g.director.state);
+        outln!(
+            "== {}{path} (Director: {}) ==",
+            escape(&g.name),
+            escape(&g.director.state)
+        );
         let sections = [
             ("needs you", &g.needs_you),
             (
@@ -396,17 +400,26 @@ fn print_text(r: &Report) {
             }
             outln!("{title}");
             for l in lines {
-                outln!("  {l}");
+                outln!("  {}", escape(l));
             }
         }
     }
     outln!("");
     outln!("chats");
-    outln!("  Chief of Staff  {}", r.chief_of_staff.state);
+    outln!("  Chief of Staff  {}", escape(&r.chief_of_staff.state));
     for g in &r.groups {
-        outln!("  {}  {}", g.director.title, g.director.state);
+        outln!(
+            "  {}  {}",
+            escape(&g.director.title),
+            escape(&g.director.state)
+        );
         for f in &g.feature_chats {
-            outln!("  {}  {} (design {})", escape(&f.title), f.state, f.design);
+            outln!(
+                "  {}  {} (design {})",
+                escape(&f.title),
+                escape(&f.state),
+                f.design
+            );
         }
     }
 }

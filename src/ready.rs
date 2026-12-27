@@ -1061,7 +1061,7 @@ pub fn ready_cmd(
 }
 
 fn print_plan(f: &Facts, st: &Stack) {
-    outln!("{}", f.text.trim_end());
+    outln!("{}", crate::design::escape(f.text.trim_end()));
     outln!("sha256 {}", f.sha256);
     for it in &f.items {
         match (&it.pr, it.own) {
