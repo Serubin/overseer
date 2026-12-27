@@ -1577,7 +1577,7 @@ pub fn print_adjudication(a: &AdjudicationView, waivers: &[RulingView]) {
             "  amendment r{} applied:",
             a.amendment_revision.unwrap_or_default()
         );
-        for l in d.lines() {
+        for l in crate::design::escape(d).lines() {
             outln!("    {l}");
         }
     }
@@ -1599,34 +1599,40 @@ fn print_ruling(r: &RulingView) {
         "  {:<14} step {} ({}{carried}) - {}",
         r.status,
         r.step,
-        r.reason.as_deref().unwrap_or(&r.ruling),
-        flow::first_line(&r.text)
+        crate::design::escape(r.reason.as_deref().unwrap_or(&r.ruling)),
+        crate::design::escape(flow::first_line(&r.text))
     );
     if !r.why.is_empty() {
         outln!(
             "        why (untrusted adjudicator text): {}",
-            flow::first_line(&r.why)
+            crate::design::escape(flow::first_line(&r.why))
         );
     }
     if !r.evidence.is_empty() {
-        outln!("        evidence: {}", r.evidence.join(", "));
+        outln!(
+            "        evidence: {}",
+            crate::design::escape(&r.evidence.join(", "))
+        );
     }
     for x in &r.reruns {
         outln!(
             "        rerun {} {}: {} -> {}{}",
             x.id,
             x.side,
-            x.command.lines().next().unwrap_or(""),
+            crate::design::escape(x.command.lines().next().unwrap_or("")),
             x.exit_status
                 .map_or("no exit status".to_owned(), |c| format!("exit {c}")),
             if x.timed_out { " (timed out)" } else { "" }
         );
         if !x.first_line.is_empty() {
-            outln!("            {}", x.first_line);
+            outln!("            {}", crate::design::escape(&x.first_line));
         }
     }
     if let (Some(old), Some(new)) = (&r.assertion_old, &r.assertion_new) {
-        outln!("        assertion: {old:?} -> {new:?}");
+        outln!(
+            "        assertion: {}",
+            crate::design::escape(&format!("{old:?} -> {new:?}"))
+        );
     }
 }
 

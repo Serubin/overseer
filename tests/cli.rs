@@ -38598,3 +38598,302 @@ fn parallel_check_exec_waits_in_the_window_after_an_amendment() {
     });
     assert!(ok(&out).contains("rerun 1: item 1"));
 }
+
+// ---- the rest of the worker text sr prints, escaped at the print (D-60) -------------------
+
+const HOSTILE: &str = "A\u{1b}[2J\u{202e}B\u{2028}C\u{e0067}D";
+const HOSTILE_ESCAPED: &str = "A\\u{001b}[2J\\u{202e}B\\u{2028}C\\u{e0067}D";
+
+/// No raw escape sequence, bidi override, line separator or tag character reaches the terminal.
+fn assert_all_escaped(out: &str) {
+    for c in ['\u{1b}', '\u{7}', '\u{202e}', '\u{2028}', '\u{e0067}'] {
+        assert!(!out.contains(c), "raw U+{:04X}: {out:?}", c as u32);
+    }
+}
+
+fn sha256_hex(text: &str) -> String {
+    let mut child = Command::new("shasum")
+        .args(["-a", "256"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), text.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&out.stdout)[..64].to_owned()
+}
+
+fn hostile_plan() -> String {
+    format!(
+        "# Plan\n\nBody {HOSTILE} stays.\nA tab\there, **bold** and `code`.\n\n\
+         ## Scope\n\nIn: the thing. Out: everything else.\n\n## VALIDATION\n\n1. `cargo test` passes {HOSTILE}.\n   Continued line.\n\
+         2. The CLI prints help.\n"
+    )
+}
+
+/// Starts T-1 with `hostile_plan` as r1; returns its full sha256.
+fn hostile_plan_submitted(env: &Env, p: &mut Pipe) -> String {
+    env.init_as("merged");
+    env.sr(&[
+        "task",
+        "add",
+        "Build it",
+        "--kind",
+        "build",
+        "--brief",
+        "Build the thing.",
+    ]);
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_b");
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, hostile_plan()).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    out.split("sha256 ").nth(1).unwrap()[..64].to_owned()
+}
+
+#[test]
+fn plan_show_escapes_steps_and_body() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    hostile_plan_submitted(&env, &mut p);
+
+    let full = env.sr(&["plan", "show", "T-1"]);
+    assert_all_escaped(&full);
+    assert!(
+        full.contains(&format!(
+            "Body {HOSTILE_ESCAPED} stays.\nA tab\there, **bold** and `code`."
+        )),
+        "{full}"
+    );
+    assert!(
+        full.contains(&format!(
+            "  1. `cargo test` passes {HOSTILE_ESCAPED}.\n        Continued line."
+        )),
+        "{full}"
+    );
+
+    let summary = env.sr(&["plan", "show", "T-1", "--summary"]);
+    assert_all_escaped(&summary);
+    assert!(
+        summary.contains(&format!("passes {HOSTILE_ESCAPED}.")),
+        "{summary}"
+    );
+    assert!(!summary.contains("Body "), "{summary}");
+
+    // The JSON stays raw, and its body still hashes to the printed sha256.
+    let v: Value = serde_json::from_str(&env.sr(&["plan", "show", "T-1", "--json"])).unwrap();
+    let body = v["body"].as_str().unwrap();
+    assert!(body.contains(HOSTILE), "{body:?}");
+    assert!(v["steps"][0].as_str().unwrap().contains(HOSTILE));
+    assert_eq!(sha256_hex(body), v["sha256"].as_str().unwrap());
+    assert!(full.contains(v["sha256"].as_str().unwrap()), "{full}");
+    let stored: String = db(&env)
+        .query_row("SELECT body FROM plan WHERE revision = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, body);
+}
+
+#[test]
+fn plan_amend_validation_escapes_the_diff() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reach(&env, &mut p, "building");
+    let section = format!("\n1. `cargo test` passes.\n2. The CLI prints {HOSTILE}.\n");
+    let out = ok(&amend(&env, &section));
+    assert_all_escaped(&out);
+    assert!(
+        out.contains(&format!("+   2. The CLI prints {HOSTILE_ESCAPED}.")),
+        "{out}"
+    );
+    assert!(out.contains("-   2. The CLI prints help."), "{out}");
+
+    let shown = env.sr(&["plan", "show", "T-1", "--rev", "2"]);
+    assert_all_escaped(&shown);
+    assert!(
+        shown.contains(&format!("+   2. The CLI prints {HOSTILE_ESCAPED}.")),
+        "{shown}"
+    );
+
+    // The stored steps and the JSON stay raw.
+    let v: Value =
+        serde_json::from_str(&env.sr(&["plan", "show", "T-1", "--rev", "2", "--json"])).unwrap();
+    assert!(v["steps"][1].as_str().unwrap().contains(HOSTILE), "{v}");
+    assert!(
+        v["validation_diff"].to_string().contains("\\u001b"),
+        "the JSON diff carries the raw ESC: {v}"
+    );
+}
+
+#[test]
+fn plan_status_escapes_validator_evidence() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let report = json!({"steps": [
+        {"step": 1, "result": "step_invalid", "evidence": format!("EVIDENCE {HOSTILE}"),
+         "observed": format!("OBSERVED {HOSTILE}")},
+        {"step": 2, "result": "pass", "evidence": "ok"}]})
+    .to_string();
+    at_validator(&env, &mut p);
+    validated_with(&env, &mut p, &report);
+    env.sr(&[
+        "validate",
+        "revise",
+        "T-1",
+        "--dispatch",
+        "ctx_fake3",
+        &format!("NOTE {HOSTILE}"),
+    ]);
+
+    let status = ok(&p.in_wt(&["plan", "status"]));
+    assert_all_escaped(&status);
+    for want in ["EVIDENCE", "OBSERVED", "NOTE"] {
+        assert!(
+            status.contains(&format!("{want} {HOSTILE_ESCAPED}")),
+            "{want}: {status}"
+        );
+    }
+    let v: Value = serde_json::from_str(&env.sr(&["task", "show", "T-1", "--json"])).unwrap();
+    let kept = v["pipeline"]["validation"]["report"]["steps"][0]["evidence"]
+        .as_str()
+        .unwrap();
+    assert!(kept.contains(HOSTILE), "{kept:?}");
+}
+
+#[test]
+fn task_show_escapes_suspect_and_validation_evidence() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reach(&env, &mut p, "building");
+    ok(&p.in_wt(&[
+        "validate",
+        "suspect",
+        "--dispatch",
+        "ctx_fake1",
+        "--step",
+        "2",
+        "--evidence",
+        &format!("SUSPECT {HOSTILE}\nsecond line"),
+    ]));
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert_all_escaped(&shown);
+    assert!(
+        shown.contains(&format!(
+            "untrusted worker text): SUSPECT {HOSTILE_ESCAPED}\n"
+        )),
+        "{shown}"
+    );
+    let t = env.task("T-1");
+    assert!(
+        t["pipeline"]["suspect_steps"][0]["evidence"]
+            .as_str()
+            .unwrap()
+            .contains(HOSTILE),
+        "the stored evidence stays raw"
+    );
+
+    // A validation's step_invalid evidence, observed text and the user's note.
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let report = json!({"steps": [
+        {"step": 1, "result": "step_invalid", "evidence": format!("EVIDENCE {HOSTILE}"),
+         "observed": format!("OBSERVED {HOSTILE}")},
+        {"step": 2, "result": "pass", "evidence": "ok"}]})
+    .to_string();
+    at_validator(&env, &mut p);
+    validated_with(&env, &mut p, &report);
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert_all_escaped(&shown);
+    for want in ["evidence: EVIDENCE", "observed: OBSERVED"] {
+        assert!(
+            shown.contains(&format!("{want} {HOSTILE_ESCAPED}")),
+            "{want}: {shown}"
+        );
+    }
+    env.sr(&[
+        "validate",
+        "revise",
+        "T-1",
+        "--dispatch",
+        "ctx_fake3",
+        &format!("NOTE {HOSTILE}"),
+    ]);
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert_all_escaped(&shown);
+    assert!(
+        shown.contains(&format!("revision requested: NOTE {HOSTILE_ESCAPED}")),
+        "{shown}"
+    );
+}
+
+#[test]
+fn task_advance_escapes_suspect_evidence_in_its_refusal() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reach(&env, &mut p, "building");
+    ok(&p.in_wt(&[
+        "validate",
+        "suspect",
+        "--dispatch",
+        "ctx_fake1",
+        "--step",
+        "2",
+        "--evidence",
+        &format!("SUSPECT {HOSTILE}"),
+    ]));
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_r1");
+    ok(&p.submit("review", "ctx_fake2", CLEAN));
+    p.done("ctx_fake2", "succeeded", false);
+    assert_eq!(p.stage(), "awaiting_validation");
+    let e = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(e.contains("--despite-suspect"), "{e}");
+    assert_all_escaped(&e);
+    assert!(e.contains(&format!("SUSPECT {HOSTILE_ESCAPED}")), "{e}");
+}
+
+#[test]
+fn task_show_escapes_adjudicator_text() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    adjudicating(&env, &mut p, FAIL_SECOND);
+
+    let out = ok(&p.in_wt(&exec_args("ctx_fake4", "2", "head", &["echo", HOSTILE])));
+    let check = rerun_id(&out);
+    let fix = json!({"rulings":[{"step":2,"ruling":"not_real","reason":"step_wrong","action":"fix",
+        "why": format!("WHY {HOSTILE}"),
+        "evidence":[{"kind":"plan_fact","quote":PLAN_FACT}],
+        "new_step": format!("The CLI prints usage {HOSTILE}."),
+        "assertion_old":"The CLI prints","assertion_new":"The CLI prints",
+        "fix_check":check}]})
+    .to_string();
+    ok(&p.submit("adjudicate", "ctx_fake4", &fix));
+    p.done("ctx_fake4", "succeeded", false);
+
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert_all_escaped(&shown);
+    for want in [
+        format!("why (untrusted adjudicator text): WHY {HOSTILE_ESCAPED}"),
+        format!("+   2. The CLI prints usage {HOSTILE_ESCAPED}."),
+        format!("rerun 1 head: 'echo' '{HOSTILE_ESCAPED}'"),
+        format!("            {HOSTILE_ESCAPED}\n"),
+    ] {
+        assert!(shown.contains(&want), "{want}: {shown}");
+    }
+
+    // The JSON keeps the raw diff and the raw why.
+    let t = env.task("T-1");
+    assert!(
+        t["pipeline"]["adjudication"]["amendment_diff"]
+            .as_str()
+            .unwrap()
+            .contains(HOSTILE)
+    );
+    assert!(
+        t["pipeline"]["waivers"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains(HOSTILE)
+    );
+}
