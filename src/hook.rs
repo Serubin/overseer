@@ -191,7 +191,7 @@ pub fn stop_main() {
     });
     let (stdout, stderr) = render(res);
     if let Some(line) = stderr {
-        errln!("{line}");
+        crate::out::stderr_raw_line(format_args!("{line}"));
     }
     if let Some(json) = stdout {
         outln!("{json}");
