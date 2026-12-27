@@ -3110,6 +3110,8 @@ except to add a `Superseded by` line.
 - **Not changed:** `design::escape` still passes U+061C, U+2028, U+2029 and U+2060 to U+2064,
   plan bodies print as written, and interrupt answers are the user's own text. A later task
   can widen the escape.
+- **Superseded by:** D-60 in part: the escape covers more invisible characters, and plan text,
+  suspect-step evidence and the other worker text sr prints is escaped.
 
 ## D-59: A stack GitHub merged in one step closes
 
@@ -3140,3 +3142,57 @@ except to add a `Superseded by` line.
   highest recorded one keeps the stack open, as D-50 and D-51 already do for per-PR merges.
   Non-design stacks, spr sets and PRs closed without merging are as before. sr still never
   edits or retargets a PR.
+
+## D-60: Escape the rest of the worker text sr prints
+
+- **Date:** 2026-12-26
+- **Decision:** Builds task T-398. No migration. Supersedes D-58 in part (see its `Superseded
+  by` line). Nothing that sr prints to a person is raw worker text any more. The escape is at the
+  print: stored rows, sha256 values, `--json`, specs, hooks and Orca relays stay byte for byte.
+  - **The list.** `design::is_escaped` decides, with one character of look-behind. Escaped, on
+    top of the controls and U+200B to U+200F, U+202A to U+202E, U+2066 to U+2069 and U+FEFF of
+    D-58: U+061C, U+2028 and U+2029, U+2060 to U+206F (word joiner, invisible operators,
+    the unassigned U+2065 and the deprecated U+206A to U+206F), U+00AD, U+034F, U+180E,
+    U+FFF0 to U+FFFB, U+1BCA0 to U+1BCA3, U+1D173 to U+1D17A, the tag block U+E0000 to U+E007F
+    and the reserved default-ignorable code points U+E0080 to U+E00FF and U+E01F0 to U+E0FFF.
+    U+200D and U+200C stay escaped as before, so ZWJ emoji sequences and Persian ZWNJ print as
+    `\u{200d}` and `\u{200c}`; the England, Scotland and Wales flags print a black flag and
+    escapes.
+  - **Variation selectors.** U+FE0E and U+FE0F print raw after any character that is not a
+    selector. U+FE00 to U+FE0D and U+E0100 to U+E01EF print raw only after a Han ideograph, and
+    U+180B to U+180D and U+180F only after a Mongolian letter. Every other selector is escaped,
+    which also stops the interleaved `a<VS>b<VS>` encoding. What is left is about one byte per
+    Han ideograph and one bit per printed character.
+  - **Left raw.** Hangul fillers, Khmer inherent vowels, Arabic prepended marks and visible
+    spaces: real script, or layout only, and none can hide other text.
+  - **stderr.** `out::stderr_line`, so every `errln!`, escapes. The two hook prints that the
+    worker's Claude Code reads use `out::stderr_raw_line` and stay raw.
+  - **Prints.** `sr plan show` (with and without `--summary`), `sr plan status`, `sr plan
+    amend-validation`, the suspect, validation and adjudicator lines of `sr task show`, doc
+    bodies and diffs, decision context, quotes and reasons, task titles, the Orca fields and the
+    PR URL, the role and feature claims, `sr stats`, `sr overview`, `sr task sweep`, the feature
+    cleanup and cleanup reporter lines, `sr watch show`, `sr stack ready` and the push plan.
+    The amendment diff is escaped at its prints, never in `diff_text`.
+  - **Stored or relayed text that changes.** `assemble::escape` keeps its list, so the text
+    sr stores and sends back (`watch::clean`, send-back reports, git and gh errors) is as before.
+    `design::escape` output that is stored, hashed or relayed changes only for the newly listed
+    characters: `interrupt::history` in a worker spec, `sr check` and `sr check rerun` output,
+    and the design-check lines that `ready::plan_text` hashes. A `--sha` or needs-you pin taken
+    before the upgrade from a plan whose design-check lines held such a character is refused as
+    not matching and must be taken again; an unfinished `stack_ready` row with a changed hash
+    also loses its stored `--despite-design-check` words and a new row begins. Both fail safe.
+  - **Plans that are copied.** There is no switch on whether stdout is a terminal: the
+    coordinator and the Director read sr through a pipe. `sr plan show --json` and `sr doc show
+    --json` are the byte-exact paths, and a test pins that the plan body there hashes to the
+    printed sha256. The push plan and the ready plan print escaped, while the text posted and
+    hashed stays raw; the printed sha256 is the one `--sha` takes.
+- **Why:** D-58 left plan text, suspect-step evidence and several invisible characters raw, so
+  the rule that no worker text reaches the terminal unescaped did not hold.
+- **Threat model:** A worker hides, fakes or reorders what the user or the Director reads with
+  escape sequences, bidi controls, line-separator characters, invisible characters, tag
+  characters or variation selectors. Each is printed as `\u{...}`, and multi-line text stays one
+  indented block.
+- **Not changed:** `sr adjudicate rerun` output, which the adjudicator reads between nonce
+  markers; `--json`; specs, hooks and relays; the input refusal lists; the HTML UI, which askama
+  escapes; and rows that `watch::clean` already stored escaped. A literal `\u{202e}` in worker
+  text still looks like an escaped character, as before.
