@@ -3335,3 +3335,68 @@ except to add a `Superseded by` line.
   attempts and the failed-start release in `app.rs`, where a `dispatch_not_found` fails the
   terminals step without blocking the rest of cleanup (a follow-up); `steps`, `gone_worktree`,
   `preflight` and `delete_branch`; migrations.
+
+## D-63: Close a question nobody can answer any more
+
+- **Date:** 2026-12-28
+- **Decision:** Builds task T-415, migration `0034_question_closed.sql`. A question is open,
+  answered or closed, never two of them. Closing records who, when and why
+  (`question.closed_at`, `closed_by`, `closed_reason`) and never an answer. The trigger
+  `question_answer_once` is replaced by `question_settle_once`: a row is updated once, either to
+  answered or to closed with a non-empty reason; every other column stays immutable and DELETE
+  stays refused.
+  - **The one place a question closes.** `store::close_question` writes the close and a
+    `question_closed` event, closes the question's open waits through `close_wait`, and voids its
+    open or unacted needs-you items with the reason `Q-n closed: <reason>`. It returns any answer
+    the user gave the Chief of Staff that was never relayed.
+  - **Task close.** `store::add_event` inserts the event, then, for a `done` or `canceled` one,
+    closes each open question of the task with the event's actor and the reason `T-n <kind>`. It
+    is the only production writer of `task_event`, so `task done|cancel`, automatic close, sweep,
+    check, push, doc, stack and stack cleanup all close questions, and so does any later route.
+    An answer the user gave the Chief of Staff that was never relayed goes raw into the
+    question's `question_closed` event (also in the migration backfill), so `sr task show` has
+    it. Held answers wait in a per-process buffer that `add_event` fills; the command prints them
+    once it has committed: `sr task done|cancel` on stdout as `sr question close` does, escaped,
+    and automatic close or any other route on stderr, so `--json` output stays parseable.
+    `sr doc approve` writes its `done` event with `store::insert_event`, relays the approval as the
+    answer to the writer's open question, and then closes every other question of the task whatever
+    the relay returned. If the relay failed, that question closes with the task, unanswered, and
+    the warning says the writer was not told and prints the `orca orchestration reply` that tells
+    it; `sr answer` could no longer record it.
+  - **Late questions and replies.** A question or escalation that reaches ingest for a task that
+    already closed is stored, closed with `T-n was already <kind>` and opens no wait. An Orca
+    reply to a closed question is kept as an `answered_after_close` event; the question stays
+    closed.
+  - **Readers.** `store::OPEN_QUESTION` (`answer IS NULL AND closed_at IS NULL`) replaces each
+    bare `answer IS NULL`: `sr questions`, role claims and feature chats, status and the NEED
+    count, the needs-you base, relay, flow and the stop hook. With the waits closed too, the
+    task lists, overview, web page and `sr watch` drop the question.
+  - **Backfill.** The migration closes every open question on a task that already has a done or
+    canceled event, with actor `sr` and the reason `T-n was already <kind>`, and closes its open
+    waits. Nothing else changes, and only when sr is upgraded.
+  - **`sr question close Q-n --reason "<why>" [--confirm-workspace W]`.** Refused from a worker,
+    with the workspace and reply-run guards of `sr answer`. It refuses an answered or closed
+    question, an empty reason, a question on a closed task, a question with no attempt, a
+    question whose attempt `AttemptFacts::is_running()` still counts as running, and one with an
+    open wait. Nothing is sent to Orca. If the question's needs-you item holds an unrelayed answer
+    from the user, the close goes ahead and prints it, escaped.
+  - **`sr answer` after the worker ended.** When Orca refuses the reply with `dispatch_inactive`
+    or `dispatch_not_found`, no answer is recorded and sr syncs again. It names
+    `sr question close Q-n --reason "<why>"` only when its own facts then allow it. Otherwise the
+    error says Orca refused the reply, that sr still counts the worker as running, and that the
+    question closes with the task; for `dispatch_inactive` it also says it becomes closable once
+    Orca reports the worker ended. `sr answer` on a closed question names who closed it and why.
+- **Why:** Seventeen questions of finished tasks could not be answered (`dispatch_inactive`) and
+  could not be closed, so they stayed in every list. Recording an answer nobody gave would make
+  history lie.
+- **Threat model:** Question text, the reason and the user's answer are untrusted or hostile
+  and go through the existing escape on every print. A worker cannot close a question, its own or
+  another's. Orca's error code alone never shows the worker ended (D-62): only sr's attempt facts
+  do. Closing never answers, never clears a wait of a running worker and never touches
+  interrupts, plan decisions or needs-you items of other kinds.
+- **Landing order:** After T-412, rebased onto it, so `0034_question_closed` follows
+  `0033_extra_worktrees`. Once either lands, existing MIGRATIONS entries never move.
+  `migration_0034_follows_its_predecessor` pins the order on this branch.
+- **Not changed:** answering by any new route; when ingest closes the waits of ended attempts;
+  reopening a closed question; the cross-workspace scope of `sr questions`; the Chief of Staff
+  has no close command.

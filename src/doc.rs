@@ -1018,16 +1018,10 @@ pub fn decide(ctx: &mut Ctx, a: Decide<'_>) -> Result<()> {
         None,
     )?;
     close_approval_waits(&tx, id, &format!("r{rev} {decision}"), "coordinator")?;
+    // The writer's open question is the approval's answer; it closes with the task only after.
+    let done_body = format!("doc r{rev} sha256 {short} approved");
     if a.approve {
-        store::add_event(
-            &tx,
-            id,
-            None,
-            "done",
-            "coordinator",
-            Some(&format!("doc r{rev} sha256 {short} approved")),
-            None,
-        )?;
+        store::insert_event(&tx, id, None, "done", "coordinator", Some(&done_body), None)?;
     }
     tx.commit()?;
     outln!("{} doc r{rev} {}", t.task_ref, decision.replace('_', " "));
@@ -1044,7 +1038,13 @@ pub fn decide(ctx: &mut Ctx, a: Decide<'_>) -> Result<()> {
             note.unwrap_or("")
         )
     };
-    let writer_waiting = relay(ctx, &t, &d, &text)?;
+    let relayed = relay(ctx, &t, &d, &text);
+    if a.approve {
+        // The task is done, so no question of it stays open, whatever the relay did.
+        let held = store::close_open_questions(&ctx.conn, id, "coordinator", "done", None)?;
+        store::print_held(&held);
+    }
+    let writer_waiting = relayed?;
     if !a.approve {
         if !writer_waiting {
             outln!(
@@ -1058,7 +1058,8 @@ pub fn decide(ctx: &mut Ctx, a: Decide<'_>) -> Result<()> {
 }
 
 /// Relays `text` as the answer to the writer's open question about `d`. A failure is a warning
-/// with the command that retries it. Returns whether a question was open.
+/// that says the writer was not told and the Orca command that tells it. Returns whether a
+/// question was open.
 fn relay(ctx: &mut Ctx, t: &TaskRow, d: &DocRow, text: &str) -> Result<bool> {
     let Some((qid, msg)) = open_question_after(&ctx.conn, d.attempt_id, d.event_id)? else {
         return Ok(false);
@@ -1080,14 +1081,22 @@ fn relay(ctx: &mut Ctx, t: &TaskRow, d: &DocRow, text: &str) -> Result<bool> {
         Ok(_) => {
             store::record_answer(&ctx.conn, qid, text, "coordinator")?;
             outln!("relayed to the writer as the answer to Q-{qid}");
+            Ok(true)
         }
-        Err(e) => errln!(
-            "sr: warning: the decision is recorded, but relaying it to the writer failed: \
-             {e:#}\nRelay it with: sr answer Q-{qid} {}",
-            shell_quote(text)
-        ),
+        Err(e) => {
+            let run_flag = run
+                .map(|r| format!(" --run {}", shell_quote(&r)))
+                .unwrap_or_default();
+            errln!(
+                "sr: warning: the decision is recorded and Q-{qid} is closed with the task, but \
+                 relaying it to the writer failed: {e:#}\nThe writer was not told. If it still \
+                 runs, tell it with: orca orchestration reply --id {}{run_flag} --body {}",
+                shell_quote(&msg),
+                shell_quote(text)
+            );
+            Ok(true)
+        }
     }
-    Ok(true)
 }
 
 /// After an approval: the mirror path and cleanup. The writer is usually still running, so the

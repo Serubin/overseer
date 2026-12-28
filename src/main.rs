@@ -194,6 +194,9 @@ enum Cmd {
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
+    /// Questions: close one that nobody can answer any more.
+    #[command(subcommand)]
+    Question(QuestionCmd),
     /// Append a note to a task. Inside a task worktree the task comes from SR_TASK or the path.
     Note {
         /// `[T-n] <text>`
@@ -1391,6 +1394,23 @@ enum YesNo {
 }
 
 #[derive(Subcommand)]
+enum QuestionCmd {
+    /// Director: close a question without answering it, once its worker has ended. Nothing is
+    /// sent to Orca; history records who closed it and why. Refused while the worker may still
+    /// be waiting (use `sr answer`), and from a worker.
+    Close {
+        /// Question id, Q-n.
+        question: String,
+        /// Why nobody can answer it any more.
+        #[arg(long)]
+        reason: String,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum NeedsCmd {
     /// The chat that owns a task: file the stop that waits for the user. One stop is one item;
     /// filing it again returns the open one.
@@ -1468,7 +1488,11 @@ impl Cmd {
     /// Whether the command changes state, so rerunning it to recover lost output is unsafe.
     fn changes_state(&self) -> bool {
         match self {
-            Cmd::Init { .. } | Cmd::Answer { .. } | Cmd::Note { .. } | Cmd::Assume { .. } => true,
+            Cmd::Init { .. }
+            | Cmd::Answer { .. }
+            | Cmd::Question(_)
+            | Cmd::Note { .. }
+            | Cmd::Assume { .. } => true,
             Cmd::Interrupt(i) => !matches!(i, InterruptCmd::Show { .. }),
             Cmd::Repo(RepoCmd::Set { .. }) => true,
             Cmd::Repo(RepoCmd::Show { .. }) => false,
@@ -2248,6 +2272,11 @@ fn run(cli: Cli) -> Result<()> {
             needs.as_deref(),
             confirm_workspace.as_deref(),
         ),
+        Cmd::Question(QuestionCmd::Close {
+            question,
+            reason,
+            confirm_workspace,
+        }) => app::question_close(&mut ctx, &question, &reason, confirm_workspace.as_deref()),
         Cmd::Questions {
             all,
             all_workspaces,
@@ -2367,6 +2396,10 @@ fn main() -> ExitCode {
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let changes_state = cli.cmd.changes_state();
     let res = run(cli);
+    match &res {
+        Ok(()) => sr::store::eprint_held(&sr::store::take_held()),
+        Err(_) => drop(sr::store::take_held()),
+    }
     match (res, sr::out::finish()) {
         (Err(e), _) => {
             errln!("sr: {e:#}");

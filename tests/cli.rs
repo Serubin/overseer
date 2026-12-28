@@ -99,6 +99,10 @@ case "$1 $2" in
   "orchestration reply")
     if [ -f "$FAKE_DIR/reply_hook" ]; then sh "$FAKE_DIR/reply_hook"; fi
     if [ -f "$FAKE_DIR/reply_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
+    if [ -f "$FAKE_DIR/reply_inactive" ]; then
+      code=$(cat "$FAKE_DIR/reply_inactive"); [ -n "$code" ] || code=dispatch_inactive
+      printf '{"ok":false,"error":{"code":"%s","message":"Worker dispatch is not active."}}\n' "$code"; exit 1
+    fi
     echo '{"ok":true,"result":{}}' ;;
   "repo set")
     echo '{"ok":true,"result":{}}' ;;
@@ -6979,6 +6983,14 @@ fn approving_a_doc_closes_the_task_and_cleanup_needs_no_done_when() {
         "{reply}"
     );
 
+    assert_eq!(open_questions(&env), 0, "approval leaves no question open");
+    assert_eq!(
+        settled(&env, 1)
+            .0
+            .as_deref()
+            .map(|a| a.starts_with("Doc revision 1")),
+        Some(true)
+    );
     let t = env.task("T-1");
     assert_eq!(t["task"]["status"], "done");
     assert_eq!(db_events(&env, "doc_approved").len(), 1);
@@ -7661,13 +7673,13 @@ fn a_doc_reviewer_start_says_when_hooks_are_off() {
 }
 
 #[test]
-fn a_failed_relay_still_records_the_approval_and_prints_the_retry() {
+fn a_failed_relay_still_records_the_approval_and_closes_the_question() {
     let env = setup(true);
     doc_started(&env, &[]);
     let mut p = Pipe::new(&env, "T-1");
     p.live("ctx_fake1", "term_w");
     let sha = sha_of(&ok(&doc_submit(&p, &write_doc(&env, "d.md", DOC_MD))));
-    p.ask("ctx_fake1", "Doc r1 is ready");
+    let q = p.ask("ctx_fake1", "Doc r1 is ready");
     fs::write(env.root.join("reply_err"), "").unwrap();
     let out = env.sr_in(
         &env.repo,
@@ -7677,8 +7689,33 @@ fn a_failed_relay_still_records_the_approval_and_prints_the_retry() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
     assert!(err.contains("relaying it to the writer failed"), "{err}");
-    assert!(err.contains("sr answer Q-1 'Doc revision 1"), "{err}");
+    assert!(err.contains("The writer was not told"), "{err}");
+    assert!(
+        err.contains(&format!("orchestration reply --id '{q}' "))
+            && err.contains("--body 'Doc revision 1"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("sr answer"),
+        "no command that would refuse: {err}"
+    );
     assert_eq!(env.task("T-1")["task"]["status"], "done");
+
+    // The question is closed with the task, not left open and not answered.
+    assert_eq!(open_questions(&env), 0);
+    let (answer, by, reason) = settled(&env, 1);
+    assert_eq!(answer, None);
+    assert_eq!(by.as_deref(), Some("coordinator"));
+    assert_eq!(reason.as_deref(), Some("T-1 done"));
+    assert_eq!(open_waits(&env), 0);
+    assert!(event_bodies(&env, "answered").is_empty());
+    assert!(!env.sr(&["questions"]).contains("Q-1"));
+
+    // Neither command the old warning offered would work, and sr no longer names either.
+    let err = env.sr_err(&["answer", "Q-1", "approved"]);
+    assert!(err.contains("Q-1 is closed"), "{err}");
+    let err = env.sr_err(&["question", "close", "Q-1", "--reason", "x"]);
+    assert!(err.contains("already closed"), "{err}");
 }
 
 #[test]
@@ -40475,4 +40512,733 @@ fn extra_worktree_hooks_on_prints_no_section_without_rows() {
     start_plain(&env, &[]);
     let shown = env.sr(&["task", "show", "T-1"]);
     assert!(!shown.contains("extra worktrees"), "{shown}");
+}
+
+// ---- closing a question nobody can answer any more (D-63) -----------------------------------
+
+fn worker_row(dispatch: &str, ended: bool) -> Value {
+    if ended {
+        json!({"dispatchId": dispatch, "state": "failed", "liveness": "exited"})
+    } else {
+        json!({"dispatchId": dispatch, "state": "ready", "liveness": "live"})
+    }
+}
+
+fn escalation_on(run: &str, id: &str, dispatch: &str, text: &str) -> Value {
+    json!({"id": id, "run_id": run, "type": "escalation", "from_handle": format!("dispatch:{dispatch}"),
+           "to_handle": format!("run:{run}"), "subject": "Blocked", "body": text, "thread_id": id,
+           "created_at": "2026-11-20T10:00:00Z",
+           "payload": json!({"dispatchId": dispatch}).to_string()})
+}
+
+/// A started misc task T-1 whose worker is live and has asked Q-1.
+fn asked_env(text: &str) -> Env {
+    let env = setup(false);
+    env.init();
+    add_misc(&env, "Chat task");
+    caller(&env, "run_x");
+    env.sr(&["task", "start", "T-1", "--local-bind"]);
+    env.set_workers(json!([worker_row("ctx_fake1", false)]));
+    env.set_inbox(json!([question_on("run_x", "msg_q1", "ctx_fake1", text)]));
+    env.sr(&["questions"]);
+    env
+}
+
+fn end_worker(env: &Env, dispatch: &str) {
+    env.set_workers(json!([worker_row(dispatch, true)]));
+}
+
+/// `(answer, closed_by, closed_reason)` of question `q`.
+fn settled(env: &Env, q: i64) -> (Option<String>, Option<String>, Option<String>) {
+    db(env)
+        .query_row(
+            "SELECT answer, closed_by, closed_reason FROM question WHERE id = ?1",
+            [q],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+}
+
+fn open_questions(env: &Env) -> i64 {
+    db(env)
+        .query_row(
+            "SELECT count(*) FROM question WHERE answer IS NULL AND closed_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn held_chief_answer(env: &Env, text: &str) {
+    db(env)
+        .execute(
+            "INSERT INTO needs_you(task_id, kind, ref_id, pin, asker, user_here, question, choices,
+                                   decision, decision_text, decision_via, decided_at, decision_seq)
+             VALUES (1, 'question', 1, 'Q-1', 'chief', 0, 'Which db?', '[]',
+                     'answer', ?1, 'chief', '2026-12-28T10:00:00Z', 1)",
+            [text],
+        )
+        .unwrap();
+}
+
+fn event_bodies(env: &Env, kind: &str) -> Vec<String> {
+    db(env)
+        .prepare("SELECT body FROM task_event WHERE kind = ?1 ORDER BY id")
+        .unwrap()
+        .query_map([kind], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn open_waits(env: &Env) -> i64 {
+    db(env)
+        .query_row(
+            "SELECT count(*) FROM wait WHERE closed_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn closing_a_task_by_any_route_closes_its_questions() {
+    let env = setup(false);
+    env.init();
+    add_misc(&env, "Done one");
+    add_misc(&env, "Canceled one");
+    caller(&env, "run_x");
+    env.sr(&["task", "start", "T-1", "--local-bind"]);
+    env.sr(&["task", "start", "T-2", "--local-bind"]);
+    env.set_workers(json!([
+        worker_row("ctx_fake1", false),
+        worker_row("ctx_fake2", false)
+    ]));
+    env.set_inbox(json!([
+        question_on("run_x", "msg_q1", "ctx_fake1", "Which db?"),
+        escalation_on("run_x", "msg_e1", "ctx_fake1", "need a token"),
+        question_on("run_x", "msg_q3", "ctx_fake2", "Which port?"),
+    ]));
+    env.sr(&["questions"]);
+    assert_eq!(open_waits(&env), 2);
+
+    env.sr(&["task", "done", "T-1"]);
+    env.sr(&["task", "cancel", "T-2"]);
+
+    assert_eq!(env.sr(&["questions"]).trim(), "no open questions");
+    assert_eq!(open_waits(&env), 0, "their waits close with them");
+    for (q, why) in [(1, "T-1 done"), (2, "T-1 done"), (3, "T-2 canceled")] {
+        let (answer, by, reason) = settled(&env, q);
+        assert_eq!(answer, None, "Q-{q}: closing is not answering");
+        assert_eq!(by.as_deref(), Some("coordinator"), "Q-{q}");
+        assert_eq!(reason.as_deref(), Some(why), "Q-{q}");
+    }
+    assert!(
+        event_bodies(&env, "answered").is_empty(),
+        "history shows no answer nobody gave"
+    );
+    assert_eq!(event_bodies(&env, "question_closed").len(), 3);
+    assert!(!env.log().contains("orchestration reply"));
+
+    // A question that reaches sr after its task closed never opens.
+    env.set_inbox(json!([
+        question_on("run_x", "msg_q4", "ctx_fake1", "Too late?"),
+        escalation_on("run_x", "msg_e2", "ctx_fake2", "too late"),
+    ]));
+    assert_eq!(env.sr(&["questions"]).trim(), "no open questions");
+    assert_eq!(open_waits(&env), 0);
+    assert_eq!(
+        settled(&env, 4).2.as_deref(),
+        Some("T-1 was already done"),
+        "{:?}",
+        settled(&env, 4)
+    );
+    assert_eq!(
+        settled(&env, 5).2.as_deref(),
+        Some("T-2 was already canceled")
+    );
+}
+
+#[test]
+fn question_close_refuses_while_the_worker_may_wait() {
+    let env = asked_env("Which db?");
+    let err = env.sr_err(&["question", "close", "Q-1", "--reason", "gone"]);
+    assert!(
+        err.contains("sr counts the worker of Q-1 as running")
+            && err.contains("sr answer Q-1 <answer>"),
+        "{err}"
+    );
+    assert_eq!(settled(&env, 1), (None, None, None));
+    assert_eq!(open_waits(&env), 1, "the wait of a running worker stays");
+    assert!(event_bodies(&env, "question_closed").is_empty());
+
+    // A question with no attempt cannot show that its worker ended.
+    db(&env)
+        .execute(
+            "INSERT INTO question(task_id, kind, text) VALUES (1, 'escalation', 'orphan')",
+            [],
+        )
+        .unwrap();
+    end_worker(&env, "ctx_fake1");
+    let err = env.sr_err(&["question", "close", "Q-2", "--reason", "gone"]);
+    assert!(err.contains("Q-2 has no attempt"), "{err}");
+    assert_eq!(settled(&env, 2), (None, None, None));
+
+    // An answered question is not closed over its answer.
+    db(&env)
+        .execute(
+            "UPDATE question SET answer = 'yes', answered_at = '2026-12-28T00:00:00Z',
+             answered_by = 'coordinator' WHERE id = 2",
+            [],
+        )
+        .unwrap();
+    let err = env.sr_err(&["question", "close", "Q-2", "--reason", "gone"]);
+    assert!(err.contains("Q-2 is already answered: yes"), "{err}");
+
+    // Once the worker ended, the same question closes.
+    env.sr(&["question", "close", "Q-1", "--reason", "gone"]);
+    assert_eq!(settled(&env, 1).1.as_deref(), Some("coordinator"));
+    let again = env.sr_err(&["question", "close", "Q-1", "--reason", "twice"]);
+    assert!(
+        again.contains("Q-1 is already closed by coordinator"),
+        "{again}"
+    );
+}
+
+fn refused_or_ok(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+#[test]
+fn question_close_refuses_a_worker() {
+    let env = asked_env("Which db?");
+    end_worker(&env, "ctx_fake1");
+    for task in ["T-1", "T-2"] {
+        let out = env.sr_in(
+            &env.root,
+            &["question", "close", "Q-1", "--reason", "mine"],
+            &[("SR_TASK", task)],
+        );
+        let err = refused(&out);
+        assert!(err.contains("refusing `question close`"), "{task}: {err}");
+    }
+    let wt: String = db(&env)
+        .query_row("SELECT worktree FROM task WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    let wt = PathBuf::from(wt);
+    if !wt.is_dir() {
+        git(
+            &env.repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "sr/t-1",
+                wt.to_str().unwrap(),
+            ],
+        );
+    }
+    assert!(wt.is_dir());
+    let err = refused(&env.sr_in(&wt, &["question", "close", "Q-1", "--reason", "mine"], &[]));
+    assert!(err.contains("is the worktree of T-1"), "{err}");
+    assert_eq!(settled(&env, 1), (None, None, None), "still open");
+    assert!(event_bodies(&env, "question_closed").is_empty());
+}
+
+#[test]
+fn question_close_records_who_when_and_why() {
+    let env = asked_env("Which db?");
+    end_worker(&env, "ctx_fake1");
+    for bad in ["", "   "] {
+        let err = env.sr_err(&["question", "close", "Q-1", "--reason", bad]);
+        assert!(err.contains("--reason is empty"), "{err}");
+    }
+    assert_eq!(settled(&env, 1), (None, None, None));
+
+    let out = env.sr(&[
+        "question",
+        "close",
+        "Q-1",
+        "--reason",
+        "the worker ended without it",
+    ]);
+    assert_eq!(out.trim(), "Q-1 closed");
+    assert_eq!(
+        settled(&env, 1),
+        (
+            None,
+            Some("coordinator".to_owned()),
+            Some("the worker ended without it".to_owned())
+        )
+    );
+    assert!(!env.log().contains("orchestration reply"), "nothing sent");
+    assert!(event_bodies(&env, "answered").is_empty());
+    assert_eq!(
+        event_bodies(&env, "question_closed"),
+        ["Q-1 closed: the worker ended without it"]
+    );
+    assert_eq!(open_waits(&env), 0);
+
+    let t = env.task("T-1");
+    let q = &t["questions"][0];
+    assert_eq!(q["answer"], Value::Null, "{t}");
+    assert_eq!(q["closed"]["by"], "coordinator", "{t}");
+    assert_eq!(q["closed"]["reason"], "the worker ended without it", "{t}");
+    assert!(
+        q["closed"]["at"].as_str().is_some_and(|a| a.ends_with('Z')),
+        "{t}"
+    );
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(
+        shown.contains("closed by coordinator at") && !shown.contains("answered:"),
+        "{shown}"
+    );
+    let all = env.sr(&["questions", "--all"]);
+    assert!(
+        all.contains("Q-1 T-1 (question) Which db?")
+            && all.contains("closed by coordinator at")
+            && all.contains("the worker ended without it"),
+        "{all}"
+    );
+    let err = env.sr_err(&["question", "close", "Q-1", "--reason", "again"]);
+    assert!(
+        err.contains("Q-1 is already closed by coordinator"),
+        "{err}"
+    );
+    let err = env.sr_err(&["answer", "Q-1", "too late"]);
+    assert!(
+        err.contains("Q-1 is closed, not answerable: closed by coordinator at")
+            && err.contains("the worker ended without it"),
+        "{err}"
+    );
+    assert!(!env.log().contains("--body too late"));
+}
+
+#[test]
+fn closed_question_leaves_lists_counts_and_needs() {
+    let env = setup(false);
+    env.init();
+    add_misc(&env, "Ended");
+    add_misc(&env, "Running");
+    caller(&env, "run_x");
+    env.sr(&["task", "start", "T-1", "--local-bind"]);
+    env.sr(&["task", "start", "T-2", "--local-bind"]);
+    env.set_workers(json!([
+        worker_row("ctx_fake1", false),
+        worker_row("ctx_fake2", false)
+    ]));
+    env.set_inbox(json!([
+        question_on("run_x", "msg_q1", "ctx_fake1", "Which db?"),
+        escalation_on("run_x", "msg_e1", "ctx_fake1", "need a token"),
+        question_on("run_x", "msg_q3", "ctx_fake2", "Which port?"),
+    ]));
+    let before = env.task("T-1");
+    assert_eq!(before["task"]["needs_you"], 2, "{before}");
+    assert_eq!(env.task("T-2")["task"]["needs_you"], 1);
+    db(&env)
+        .execute_batch(
+            "INSERT INTO wait(task_id, kind, reason, opened_event_id)
+               VALUES (1, 'external', 'ci', (SELECT min(id) FROM task_event));
+             INSERT INTO needs_you(task_id, kind, ref_id, pin, asker, user_here, question, choices)
+               VALUES (1, 'question', 1, 'Q-1', 'owner', 1, 'Which db?', '[]');
+             INSERT INTO needs_you(task_id, kind, ref_id, pin, asker, user_here, question, choices)
+               VALUES (2, 'question', 3, 'Q-3', 'owner', 1, 'Which port?', '[]');",
+        )
+        .unwrap();
+
+    env.set_workers(json!([
+        worker_row("ctx_fake1", true),
+        worker_row("ctx_fake2", false)
+    ]));
+    env.sr(&["question", "close", "Q-1", "--reason", "worker ended"]);
+    env.sr(&["question", "close", "Q-2", "--reason", "worker ended"]);
+
+    let t1 = env.task("T-1");
+    assert_eq!(t1["task"]["needs_you"], 0, "{t1}");
+    assert_ne!(t1["task"]["status"], "waiting", "{t1}");
+    let list: Value = serde_json::from_str(&env.sr(&["task", "list", "--json"])).unwrap();
+    let need = |id: &str| -> Value {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == id)
+            .unwrap()["needs_you"]
+            .clone()
+    };
+    assert_eq!(need("T-1"), 0, "{list}");
+    assert_eq!(
+        need("T-2"),
+        1,
+        "the running worker's question stays: {list}"
+    );
+    let open = env.sr(&["questions"]);
+    assert!(
+        open.contains("Q-3") && !open.contains("Q-1 ") && !open.contains("Q-2 "),
+        "{open}"
+    );
+    let json_open: Value = serde_json::from_str(&env.sr(&["questions", "--json"])).unwrap();
+    assert_eq!(json_open.as_array().unwrap().len(), 1, "{json_open}");
+    let overview = env.sr(&["overview"]);
+    assert!(
+        !overview.contains("Which db?") && !overview.contains("need a token"),
+        "{overview}"
+    );
+
+    let db = db(&env);
+    let (closed, why): (Option<String>, Option<String>) = db
+        .query_row(
+            "SELECT voided_at, void_reason FROM needs_you WHERE ref_id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(closed.is_some(), "its needs-you item is void");
+    assert_eq!(why.as_deref(), Some("Q-1 closed: worker ended"));
+    let other: Option<String> = db
+        .query_row(
+            "SELECT voided_at FROM needs_you WHERE ref_id = 3",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(other.is_none(), "another question's item is untouched");
+    let external: i64 = db
+        .query_row(
+            "SELECT count(*) FROM wait WHERE kind = 'external' AND closed_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(external, 1, "a wait of another kind stays");
+}
+
+#[test]
+fn question_close_prints_an_unrelayed_chief_answer() {
+    let env = asked_env("Which db?");
+    end_worker(&env, "ctx_fake1");
+    db(&env)
+        .execute(
+            "INSERT INTO needs_you(task_id, kind, ref_id, pin, asker, user_here, question, choices,
+                                   decision, decision_text, decision_via, decided_at, decision_seq)
+             VALUES (1, 'question', 1, 'Q-1', 'chief', 0, 'Which db?', '[]',
+                     'answer', ?1, 'chief', '2026-12-28T10:00:00Z', 1)",
+            [HOSTILE_A],
+        )
+        .unwrap();
+    let out = env.sr(&["question", "close", "Q-1", "--reason", "worker ended"]);
+    assert_no_raw_controls(&out);
+    assert!(out.starts_with("Q-1 closed\n"), "{out}");
+    assert!(
+        out.contains(
+            "N-1 held the user's answer, not relayed: ANSWER\\u{001b}]0;pwned\\u{0007}\\u{202e}\n  next line"
+        ),
+        "{out}"
+    );
+    let void: Option<String> = db(&env)
+        .query_row("SELECT void_reason FROM needs_you WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(void.as_deref(), Some("Q-1 closed: worker ended"));
+    assert!(!env.log().contains("orchestration reply"), "never relayed");
+    assert_eq!(settled(&env, 1).0, None);
+}
+
+#[test]
+fn answer_after_worker_ended_names_question_close() {
+    let env = asked_env("Which db?");
+    end_worker(&env, "ctx_fake1");
+    fs::write(env.root.join("reply_inactive"), "").unwrap();
+    let err = env.sr_err(&["answer", "Q-1", "sqlite"]);
+    assert!(
+        err.contains("Orca refused the reply (dispatch_inactive)")
+            && err.contains("sr question close Q-1 --reason"),
+        "{err}"
+    );
+    assert_eq!(settled(&env, 1), (None, None, None), "nothing recorded");
+    assert!(event_bodies(&env, "answered").is_empty());
+
+    let out = env.sr(&["question", "close", "Q-1", "--reason", "worker ended"]);
+    assert_eq!(out.trim(), "Q-1 closed");
+
+    // An escalation closes the same way.
+    env.set_inbox(json!([escalation_on(
+        "run_x",
+        "msg_e1",
+        "ctx_fake1",
+        "need a token"
+    )]));
+    let err = env.sr_err(&["answer", "Q-2", "here"]);
+    assert!(err.contains("sr question close Q-2 --reason"), "{err}");
+}
+
+#[test]
+fn answer_refused_while_worker_still_counts_as_running() {
+    let env = asked_env("Which db?");
+    for code in ["dispatch_inactive", "dispatch_not_found"] {
+        fs::write(env.root.join("reply_inactive"), code).unwrap();
+        let err = env.sr_err(&["answer", "Q-1", "sqlite"]);
+        assert!(
+            err.contains(&format!("Orca refused the reply ({code})"))
+                && err.contains("sr counts the worker of Q-1 as running")
+                && err.contains("`sr task done T-1`"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("sr question close Q-1 --reason"),
+            "Orca's code alone does not show the worker ended: {err}"
+        );
+        assert_eq!(settled(&env, 1), (None, None, None));
+        assert_eq!(open_waits(&env), 1, "the wait stays");
+    }
+    let err = env.sr_err(&["answer", "Q-1", "sqlite"]);
+    assert!(
+        err.contains("becomes closable once Orca reports") || err.contains("closes with its task"),
+        "{err}"
+    );
+    assert!(event_bodies(&env, "answered").is_empty());
+}
+
+#[test]
+fn orca_reply_to_closed_question_keeps_it_closed() {
+    let env = asked_env("Which db?");
+    end_worker(&env, "ctx_fake1");
+    env.sr(&["question", "close", "Q-1", "--reason", "worker ended"]);
+    let reply = json!({"id": "msg_a1", "run_id": "run_x", "type": "status",
+        "from_handle": "run:run_x", "to_handle": "dispatch:ctx_fake1",
+        "subject": "Re: Question", "body": "use sqlite", "thread_id": "msg_q1",
+        "created_at": "2026-11-21T10:05:00Z", "payload": "{}"});
+    env.set_inbox(json!([
+        question_on("run_x", "msg_q1", "ctx_fake1", "Which db?"),
+        reply
+    ]));
+    env.sr(&["questions"]);
+    env.sr(&["questions"]);
+    assert_eq!(
+        settled(&env, 1),
+        (
+            None,
+            Some("coordinator".to_owned()),
+            Some("worker ended".to_owned())
+        ),
+        "the reply does not turn the close into an answer"
+    );
+    assert_eq!(
+        event_bodies(&env, "answered_after_close"),
+        ["Q-1: use sqlite"],
+        "kept once"
+    );
+    assert!(event_bodies(&env, "answered").is_empty());
+    let q = &env.task("T-1")["questions"][0];
+    assert_eq!(q["answer"], Value::Null);
+}
+
+#[test]
+fn closed_question_text_and_reason_are_escaped() {
+    let env = asked_env(HOSTILE_Q);
+    end_worker(&env, "ctx_fake1");
+    let reason = "gone\u{1b}[2J\u{202e}\nline two";
+    let out = env.sr(&["question", "close", "Q-1", "--reason", reason]);
+    assert_no_raw_controls(&out);
+    for cmd in [
+        &["questions", "--all"][..],
+        &["task", "show", "T-1"],
+        &["answer", "Q-1", "late"],
+        &["question", "close", "Q-1", "--reason", "again"],
+    ] {
+        let out = env.sr_in(&env.repo, cmd, &[]);
+        let text = refused_or_ok(&out);
+        assert_no_raw_controls(&text);
+        assert!(!text.contains('\u{7}'), "{cmd:?}: {text:?}");
+        assert!(
+            text.contains("gone\\u{001b}[2J\\u{202e}\n"),
+            "{cmd:?}: {text}"
+        );
+    }
+    let shown = env.sr(&["questions", "--all"]);
+    assert!(
+        shown.contains("Which way?\\u{001b}[2J\\u{202e}\n    second line"),
+        "{shown}"
+    );
+    let t = env.task("T-1");
+    assert_eq!(t["questions"][0]["text"], HOSTILE_Q, "JSON stays raw");
+    assert_eq!(t["questions"][0]["closed"]["reason"], reason);
+}
+
+#[test]
+fn task_close_keeps_and_prints_an_unrelayed_chief_answer() {
+    let env = asked_env("Which db?");
+    db(&env)
+        .execute(
+            "INSERT INTO needs_you(task_id, kind, ref_id, pin, asker, user_here, question, choices,
+                                   decision, decision_text, decision_via, decided_at, decision_seq)
+             VALUES (1, 'question', 1, 'Q-1', 'chief', 0, 'Which db?', '[]',
+                     'answer', ?1, 'chief', '2026-12-28T10:00:00Z', 1)",
+            [HOSTILE_A],
+        )
+        .unwrap();
+    let out = env.sr(&["task", "done", "T-1"]);
+    assert_no_raw_controls(&out);
+    assert!(
+        out.contains(
+            "N-1 held the user's answer, not relayed: ANSWER\\u{001b}]0;pwned\\u{0007}\\u{202e}\n  next line"
+        ),
+        "{out}"
+    );
+    let bodies = event_bodies(&env, "question_closed");
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0].contains(&format!("held the user's answer, not relayed: {HOSTILE_A}")),
+        "the event keeps the raw answer: {bodies:?}"
+    );
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert_no_raw_controls(&shown);
+    assert!(
+        shown.contains("held the user's answer, not relayed: ANSWER"),
+        "{shown}"
+    );
+    assert!(!env.log().contains("orchestration reply"), "never relayed");
+}
+
+#[test]
+fn automatic_close_with_a_held_answer_keeps_json_output_clean() {
+    let env = setup(true);
+    let wt = settled_task_as(&env, "pushed");
+    env.push_branch(&wt);
+    db(&env)
+        .execute(
+            "INSERT INTO question(task_id, kind, text) VALUES (1, 'question', 'Which db?')",
+            [],
+        )
+        .unwrap();
+    held_chief_answer(&env, HOSTILE_A);
+    let out = env.sr_detect(&["task", "list", "--json"], &[]);
+    let stdout = ok(&out);
+    let rows: Value = serde_json::from_str(&stdout).expect("stdout stays JSON");
+    assert_eq!(rows[0]["status"], "done");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_no_raw_controls(&stderr);
+    assert!(
+        stderr.contains("N-1 held the user's answer, not relayed: ANSWER"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("held the user's answer"), "{stdout}");
+    assert_eq!(open_questions(&env), 0);
+    let bodies = event_bodies(&env, "question_closed");
+    assert!(
+        bodies.len() == 1 && bodies[0].contains(&format!("not relayed: {HOSTILE_A}")),
+        "{bodies:?}"
+    );
+}
+
+#[test]
+fn approving_a_doc_closes_every_other_question_of_the_task() {
+    let env = setup(true);
+    doc_started(&env, &[]);
+    let mut p = Pipe::new(&env, "T-1");
+    p.live("ctx_fake1", "term_w");
+    let sha = sha_of(&ok(&doc_submit(&p, &write_doc(&env, "d.md", DOC_MD))));
+    p.ask("ctx_fake1", "Doc r1 is ready");
+    p.ask("ctx_fake1", "Which heading style?");
+    env.sr(&["questions"]);
+    assert_eq!(open_questions(&env), 2);
+    env.sr(&["doc", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]]);
+    assert_eq!(open_questions(&env), 0);
+    let answered: i64 = db(&env)
+        .query_row(
+            "SELECT count(*) FROM question WHERE answer IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let closed: i64 = db(&env)
+        .query_row(
+            "SELECT count(*) FROM question WHERE closed_reason = 'T-1 done'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!((answered, closed), (1, 1));
+    assert_eq!(open_waits(&env), 0);
+}
+
+#[test]
+fn a_question_left_open_on_a_closed_task_is_refused_without_a_dead_end() {
+    let env = asked_env("Which db?");
+    end_worker(&env, "ctx_fake1");
+    env.sr(&["task", "done", "T-1"]);
+    // Only a crash between a close and its questions' close could leave one like this.
+    db(&env)
+        .execute(
+            "INSERT INTO question(task_id, attempt_id, kind, text) VALUES (1, 1, 'question', 'late')",
+            [],
+        )
+        .unwrap();
+    let err = env.sr_err(&["question", "close", "Q-2", "--reason", "x"]);
+    assert!(err.contains("T-1 is already done"), "{err}");
+    fs::write(env.root.join("reply_inactive"), "").unwrap();
+    let err = env.sr_err(&["answer", "Q-2", "sqlite"]);
+    assert!(
+        !err.contains("sr task done") && !err.contains("sr task cancel"),
+        "{err}"
+    );
+    assert!(!err.contains("sr question close Q-2"), "{err}");
+}
+
+#[test]
+fn sweep_closes_the_questions_of_the_task_it_closes() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    reach(&env, &mut p, "validation_failed");
+    env.sr(&["repo", "set", "--done-when", "pr"]);
+    env.push_branch(&p.wt);
+    let tip = tip_of(&env, 1);
+    fs::write(
+        env.root.join("prs_sr_t-1.json"),
+        json!([pr_json(30, "MERGED", &tip)]).to_string(),
+    )
+    .unwrap();
+    db(&env)
+        .execute(
+            "INSERT INTO question(task_id, kind, text) VALUES (1, 'question', 'Which db?')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(open_questions(&env), 1);
+    let q: i64 = db(&env)
+        .query_row("SELECT max(id) FROM question", [], |r| r.get(0))
+        .unwrap();
+    env.sr(&["task", "sweep", "--apply"]);
+    assert_eq!(open_questions(&env), 0);
+    let (answer, by, reason) = settled(&env, q);
+    assert_eq!(answer, None);
+    assert_eq!(by.as_deref(), Some("sr"));
+    assert_eq!(reason.as_deref(), Some("T-1 done"));
+}
+
+#[test]
+fn a_refused_reply_for_a_question_with_no_attempt_does_not_promise_it_will_close() {
+    let env = asked_env("Which db?");
+    db(&env)
+        .execute(
+            "INSERT INTO question(task_id, orca_message_id, kind, text)
+             VALUES (1, 'msg_noattempt', 'question', 'orphan')",
+            [],
+        )
+        .unwrap();
+    fs::write(env.root.join("reply_inactive"), "").unwrap();
+    let err = env.sr_err(&["answer", "Q-2", "sqlite"]);
+    assert!(
+        err.contains("Orca refused the reply (dispatch_inactive)")
+            && err.contains("Q-2 has no attempt"),
+        "{err}"
+    );
+    assert!(!err.contains("becomes closable"), "{err}");
+    assert!(!err.contains("sr task done"), "{err}");
+    assert_eq!(settled(&env, 2), (None, None, None));
 }

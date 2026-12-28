@@ -276,7 +276,10 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
         .query_map(params![task_id], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<String>>>()?;
     let open_escalations: i64 = conn.query_row(
-        "SELECT count(*) FROM question WHERE task_id = ?1 AND kind = 'escalation' AND answer IS NULL",
+        &format!(
+            "SELECT count(*) FROM question WHERE task_id = ?1 AND kind = 'escalation' AND {}",
+            crate::store::OPEN_QUESTION
+        ),
         params![task_id],
         |r| r.get(0),
     )?;
