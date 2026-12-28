@@ -40150,3 +40150,56 @@ fn extra_worktree_the_hooks_record_through_the_binary() {
     done_cal(&env);
     assert!(!target.exists());
 }
+
+#[test]
+fn extra_worktree_gone_directory_with_commits_nowhere_else_is_kept() {
+    let (env, _wt) = extra_env();
+    let extra = extra_detached(&env, "scratch-commits");
+    fs::write(extra.join("work.txt"), "work\n").unwrap();
+    git(&extra, &["add", "work.txt"]);
+    git(&extra, &["commit", "-q", "-m", "scratch work"]);
+    let sha = git(&extra, &["rev-parse", "HEAD"]);
+    fs::remove_dir_all(&extra).unwrap();
+    let (out, _) = done_cal(&env);
+    let (state, reason, _) = extra_row(&env, &extra);
+    assert_eq!(state, "kept", "{out}");
+    let reason = reason.unwrap();
+    assert!(reason.contains("1 commit(s)"), "{reason}");
+    assert!(
+        reason.contains(&format!("git branch <name> {sha}")),
+        "{reason}"
+    );
+    assert!(
+        listed(&env).contains(extra.to_str().unwrap()),
+        "kept registration"
+    );
+    // Once the commit is on a branch, the rerun clears the registration.
+    git(&env.repo, &["branch", "rescued", &sha]);
+    ok(&env.sr_cal(&["task", "cleanup", "--all"]));
+    assert_eq!(extra_row(&env, &extra).0, "gone");
+    assert!(!listed(&env).contains(extra.to_str().unwrap()));
+}
+
+#[test]
+fn extra_worktree_hooks_off_note_shows_without_any_rows() {
+    let env = setup(false);
+    let cfg = fs::read_to_string(env.root.join("config.toml")).unwrap_or_default();
+    fs::write(
+        env.root.join("config.toml"),
+        format!("{cfg}[hooks]\nenabled = false\n"),
+    )
+    .unwrap();
+    start_plain(&env, &[]);
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(shown.contains("extra worktrees"), "{shown}");
+    assert!(shown.contains("worker hooks were not on"), "{shown}");
+    assert!(shown.contains("(off)"), "{shown}");
+}
+
+#[test]
+fn extra_worktree_hooks_on_prints_no_section_without_rows() {
+    let env = setup(false);
+    start_plain(&env, &[]);
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(!shown.contains("extra worktrees"), "{shown}");
+}

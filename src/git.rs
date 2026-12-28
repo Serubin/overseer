@@ -241,6 +241,22 @@ pub fn worktree_list(repo: &Path) -> Result<Vec<Worktree>> {
     Ok(out)
 }
 
+/// `p` with `.` and `..` resolved lexically; git writes a relative `gitdir` under
+/// `worktree.useRelativePaths`.
+fn lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// `(admin name, worktree path)` for each directory under `<common>/worktrees/`, from its
 /// `gitdir` file with the trailing `/.git` dropped.
 fn admin_dirs(common: &Path) -> Vec<(String, String)> {
@@ -260,7 +276,7 @@ fn admin_dirs(common: &Path) -> Vec<(String, String)> {
         let path = if Path::new(dir).is_absolute() {
             dir.to_owned()
         } else {
-            e.path().join(dir).to_string_lossy().into_owned()
+            lexical(&e.path().join(dir)).to_string_lossy().into_owned()
         };
         out.push((name, path));
     }
@@ -599,6 +615,37 @@ mod tests {
         let stamp = creation_stamp(&common, "plain").unwrap();
         assert!(stamp.line.starts_with(&"0".repeat(40)) && stamp.time > 1_600_000_000);
         assert!(creation_stamp(&common, "missing").is_none());
+    }
+
+    #[test]
+    fn extra_worktree_list_joins_admin_ids_when_git_writes_relative_gitdirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let rel = root.join("rel");
+        git_in(
+            &repo,
+            &[
+                "-c",
+                "worktree.useRelativePaths=true",
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                rel.to_str().unwrap(),
+            ],
+        );
+        let gitdir = std::fs::read_to_string(repo.join(".git/worktrees/rel/gitdir")).unwrap();
+        // Older git writes an absolute path; the join must hold either way.
+        let list = worktree_list(&repo).unwrap();
+        let w = list
+            .iter()
+            .find(|w| w.path == rel.to_str().unwrap())
+            .unwrap();
+        assert_eq!(w.admin.as_deref(), Some("rel"), "gitdir was {gitdir:?}");
     }
 
     #[test]

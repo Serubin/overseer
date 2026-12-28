@@ -488,6 +488,20 @@ fn remove_live(s: &Settle, w: &git::Worktree) -> Result<(Outcome, &'static str, 
     }
     let dir = Path::new(&w.path);
     if w.prunable.is_some() || !dir.exists() {
+        // The registration's HEAD may be the last thing keeping commits reachable.
+        if let Some(head) = w.head.as_deref().filter(|h| !h.bytes().all(|b| b == b'0')) {
+            let own = w
+                .branch
+                .as_deref()
+                .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b));
+            let unique = git::commits_on_no_other_ref(s.repo, head, own)?;
+            if unique > 0 {
+                return kept(format!(
+                    "its directory is gone but it had {unique} commit(s) that no other branch has; \
+                     save them with `git branch <name> {head}` and rerun"
+                ));
+            }
+        }
         git::run(s.repo, &["worktree", "remove", "--", &w.path])
             .context("git worktree remove (without --force)")?;
         return Ok((
