@@ -134,6 +134,11 @@ case "$1 $2" in
     if [ -f "$FAKE_DIR/run_use_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
     echo "$4" > "$FAKE_DIR/run_current"
     printf '{"ok":true,"result":{"runId":"%s"}}\n' "$4" ;;
+  "worktree list")
+    meta=""
+    if [ -f "$FAKE_DIR/runtime_id" ]; then meta=",\"_meta\":{\"runtimeId\":\"$(cat "$FAKE_DIR/runtime_id")\"}"; fi
+    if [ -f "$FAKE_DIR/err_list" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}'"$meta"'}'; exit 1; fi
+    if [ -f "$FAKE_DIR/worktrees.json" ]; then printf '{"ok":true,"result":%s%s}\n' "$(cat "$FAKE_DIR/worktrees.json")" "$meta"; else printf '{"ok":true,"result":{"worktrees":[],"truncated":false}%s}\n' "$meta"; fi ;;
   "terminal rename")
     if [ -f "$FAKE_DIR/rename_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
     echo '{"ok":true,"result":{}}' ;;
@@ -12460,13 +12465,17 @@ fn cleanup_prunes_only_the_tasks_own_stale_registration() {
     fs::remove_dir_all(&wt).unwrap();
     env.sr(&["task", "cleanup", "T-1"]);
     let w = steps(&env, "worktree").pop().unwrap();
-    assert!(w.starts_with("skipped: "), "{w}");
-    assert!(
-        w.contains("git worktree prune") && w.contains(other.to_str().unwrap()),
-        "{w}"
+    assert_eq!(
+        w,
+        format!("taken: pruned the stale registration of {}", wt.display())
     );
-    assert!(branch_exists(&env, "sr/t-1"), "nothing was pruned");
-    assert!(git(&env.repo, &["worktree", "list", "--porcelain"]).contains(wt.to_str().unwrap()));
+    assert!(!branch_exists(&env, "sr/t-1"), "its branch is free to go");
+    let list = git(&env.repo, &["worktree", "list", "--porcelain"]);
+    assert!(!list.contains(wt.to_str().unwrap()), "{list}");
+    assert!(
+        list.contains(other.to_str().unwrap()),
+        "another task's stale registration is not pruned: {list}"
+    );
 }
 
 #[test]
@@ -20168,11 +20177,13 @@ fn stack_task_cleanup_hints_never_name_a_bare_retry() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(
-        text.contains("then `sr task cleanup --keep-remote`"),
-        "{text}"
-    );
+    // Another stale registration no longer holds the stack task's own back (D-61), so there is
+    // no retry to hint at, and the stray one is left for its owner.
+    assert!(text.contains("pruned the stale registration of"), "{text}");
     assert!(!text.contains("`sr task cleanup`"), "{text}");
+    let list = git(&env.repo, &["worktree", "list", "--porcelain"]);
+    assert!(list.contains("stray"), "{list}");
+    assert!(!list.contains(wt_of(&env, 3).to_str().unwrap()), "{list}");
 }
 
 // ---- watches (D-29) -------------------------------------------------------------------------------
@@ -39284,4 +39295,911 @@ fn stack_ready_escapes_unchecked_commit_text() {
         !is_draft(&env, 101) || is_draft(&env, 102),
         "a preview marks nothing ready"
     );
+}
+
+// ---- extra worktrees a task's workers made (D-61) -------------------------------------------
+
+/// A landed task whose own worktree cleanup would remove, in a calibrated Orca runtime.
+fn extra_env() -> (Env, PathBuf) {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    calibrate(&env);
+    (env, wt)
+}
+
+/// The admin directory of the linked worktree at `path`, and the first line of its reflog.
+fn registration(path: &Path) -> (String, String) {
+    let dotgit = fs::read_to_string(path.join(".git")).unwrap();
+    let admin = PathBuf::from(dotgit.trim().strip_prefix("gitdir: ").unwrap());
+    let log = fs::read_to_string(admin.join("logs/HEAD")).unwrap();
+    (
+        admin.file_name().unwrap().to_str().unwrap().to_owned(),
+        log.lines().next().unwrap().to_owned(),
+    )
+}
+
+/// Records the existing worktree at `path` against T-1, as the worker hooks would.
+fn record_extra(env: &Env, path: &Path, branch_created: bool) {
+    let (admin, stamp) = registration(path);
+    let head = git(path, &["rev-parse", "HEAD"]);
+    let branch = git_cmd()
+        .arg("-C")
+        .arg(path)
+        .args(["symbolic-ref", "-q", "HEAD"])
+        .output()
+        .unwrap();
+    let branch = branch
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&branch.stdout).trim().to_owned());
+    db(env)
+        .execute(
+            "INSERT INTO task_extra_worktree
+                (task_id, repo_id, path, admin_id, stamp, branch, branch_created, head, branch_state)
+             VALUES (1, 1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                path.to_str().unwrap(),
+                admin,
+                stamp,
+                branch,
+                branch_created,
+                head,
+                if branch.is_some() && branch_created {
+                    "pending"
+                } else {
+                    "none"
+                },
+            ],
+        )
+        .unwrap();
+}
+
+/// A detached worktree at the tip of `main`, recorded.
+fn extra_detached(env: &Env, name: &str) -> PathBuf {
+    let path = env.root.join(name);
+    git(
+        &env.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            path.to_str().unwrap(),
+            "main",
+        ],
+    );
+    record_extra(env, &path, false);
+    path
+}
+
+/// A worktree on the new branch `branch`, recorded as made for it.
+fn extra_on_branch(env: &Env, name: &str, branch: &str) -> PathBuf {
+    let path = env.root.join(name);
+    git(
+        &env.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            branch,
+            path.to_str().unwrap(),
+            "main",
+        ],
+    );
+    record_extra(env, &path, true);
+    path
+}
+
+fn extra_row(env: &Env, path: &Path) -> (String, Option<String>, String) {
+    db(env)
+        .query_row(
+            "SELECT state, reason, branch_state FROM task_extra_worktree WHERE path = ?1",
+            [path.to_str().unwrap()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+}
+
+fn extra_lines(env: &Env) -> Vec<String> {
+    steps(env, "extra_worktree")
+}
+
+fn listed(env: &Env) -> String {
+    git(&env.repo, &["worktree", "list", "--porcelain"])
+}
+
+fn done_cal(env: &Env) -> (String, String) {
+    let out = env.sr_cal(&["task", "done", "T-1"]);
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn extra_worktree_is_removed_when_the_task_closes() {
+    let (env, wt) = extra_env();
+    let detached = extra_detached(&env, "scratch-base");
+    let branched = extra_on_branch(&env, "branch-wt", "scratch/cmp");
+    let (out, _) = done_cal(&env);
+    assert!(
+        !wt.exists() && !detached.exists() && !branched.exists(),
+        "{out}"
+    );
+    assert!(
+        !branch_exists(&env, "scratch/cmp"),
+        "the branch made for it goes too"
+    );
+    assert!(
+        out.contains(&format!(
+            "cleanup  extra_worktree taken: {}: removed",
+            detached.display()
+        )),
+        "{out}"
+    );
+    assert_eq!(extra_row(&env, &detached).0, "removed");
+    let (state, _, branch) = extra_row(&env, &branched);
+    assert_eq!((state.as_str(), branch.as_str()), ("removed", "deleted"));
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(shown.contains("extra worktrees"), "{shown}");
+    assert!(shown.contains(detached.to_str().unwrap()), "{shown}");
+    let json = env.task("T-1");
+    assert_eq!(json["extra_worktrees"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn extra_worktree_keeps_whatever_holds_work_and_says_why() {
+    type Make = fn(&Env, &Path) -> Option<Sleeper>;
+    type Fix = fn(&Env, &Path);
+    let cases: Vec<(&str, &str, Make, Fix)> = vec![
+        (
+            "dirty",
+            "uncommitted or untracked",
+            |_, p| {
+                fs::write(p.join("README"), "changed\n").unwrap();
+                None
+            },
+            |_, p| {
+                git(p, &["checkout", "--", "README"]);
+            },
+        ),
+        (
+            "untracked",
+            "uncommitted or untracked",
+            |_, p| {
+                fs::write(p.join("new.txt"), "x\n").unwrap();
+                None
+            },
+            |_, p| fs::remove_file(p.join("new.txt")).unwrap(),
+        ),
+        (
+            "ignored",
+            "ignored files that are not build output",
+            |env, p| {
+                let ex = env.repo.join(".git/info/exclude");
+                let mut t = fs::read_to_string(&ex).unwrap_or_default();
+                t.push_str("notes.local\n");
+                fs::write(&ex, t).unwrap();
+                fs::write(p.join("notes.local"), "mine\n").unwrap();
+                None
+            },
+            |_, p| fs::remove_file(p.join("notes.local")).unwrap(),
+        ),
+        (
+            "nested",
+            "nested git repos",
+            |env, p| {
+                let ex = env.repo.join(".git/info/exclude");
+                let mut t = fs::read_to_string(&ex).unwrap_or_default();
+                t.push_str("inner/\n");
+                fs::write(&ex, t).unwrap();
+                fs::create_dir(p.join("inner")).unwrap();
+                git(&p.join("inner"), &["init", "-q"]);
+                None
+            },
+            |_, p| fs::remove_dir_all(p.join("inner")).unwrap(),
+        ),
+        (
+            "rebase",
+            "a git operation is in progress",
+            |_, p| {
+                let dir = git(
+                    p,
+                    &[
+                        "rev-parse",
+                        "--path-format=absolute",
+                        "--git-path",
+                        "rebase-merge",
+                    ],
+                );
+                fs::create_dir(&dir).unwrap();
+                None
+            },
+            |_, p| {
+                let dir = git(
+                    p,
+                    &[
+                        "rev-parse",
+                        "--path-format=absolute",
+                        "--git-path",
+                        "rebase-merge",
+                    ],
+                );
+                fs::remove_dir(dir).unwrap();
+            },
+        ),
+        (
+            "locked",
+            "git worktree unlock",
+            |env, p| {
+                git(&env.repo, &["worktree", "lock", p.to_str().unwrap()]);
+                None
+            },
+            |env, p| {
+                git(&env.repo, &["worktree", "unlock", p.to_str().unwrap()]);
+            },
+        ),
+        (
+            "process",
+            "processes are still running in it",
+            |_, p| Some(Sleeper::spawn(None, p)),
+            |_, _| {},
+        ),
+        (
+            "commit",
+            "1 commit(s) that no other branch has",
+            |_, p| {
+                fs::write(p.join("work.txt"), "w\n").unwrap();
+                git(p, &["add", "work.txt"]);
+                git(p, &["commit", "-q", "-m", "work"]);
+                None
+            },
+            |env, p| {
+                let head = git(p, &["rev-parse", "HEAD"]);
+                git(&env.repo, &["branch", "saved", &head]);
+            },
+        ),
+    ];
+    for (name, reason, make, fix) in cases {
+        let (env, wt) = extra_env();
+        let extra = extra_detached(&env, "scratch-base");
+        let mut sleeper = make(&env, &extra);
+        let (out, _) = done_cal(&env);
+        assert!(extra.is_dir(), "{name}: removed anyway\n{out}");
+        assert!(
+            !wt.exists(),
+            "{name}: the task's own worktree is unaffected"
+        );
+        let line = extra_lines(&env).pop().unwrap();
+        assert!(
+            line.starts_with(&format!("skipped: {}: kept: ", extra.display()))
+                && line.contains(reason),
+            "{name}: {line}"
+        );
+        assert!(
+            out.contains(extra.to_str().unwrap()) && out.contains(reason),
+            "{name}: {out}"
+        );
+        let shown = env.sr(&["task", "show", "T-1"]);
+        assert!(
+            shown.contains(extra.to_str().unwrap()) && shown.contains(reason),
+            "{name}: {shown}"
+        );
+        assert_eq!(extra_row(&env, &extra).0, "kept", "{name}");
+        // Settled by hand, the next run removes it.
+        if let Some(s) = sleeper.as_mut() {
+            s.kill();
+        }
+        fix(&env, &extra);
+        ok(&env.sr_cal(&["task", "cleanup", "T-1"]));
+        assert!(
+            !extra.exists(),
+            "{name}: not removed on rerun\n{:?}",
+            extra_lines(&env)
+        );
+        assert_eq!(extra_row(&env, &extra).0, "removed", "{name}");
+    }
+}
+
+#[test]
+fn extra_worktree_is_kept_when_orca_cannot_be_read_or_is_incomplete() {
+    for (name, setup_fail) in [("unreadable", true), ("truncated", false)] {
+        let (env, _wt) = extra_env();
+        let extra = extra_detached(&env, "scratch-base");
+        if setup_fail {
+            fs::write(env.root.join("err_list"), "").unwrap();
+        } else {
+            fs::write(
+                env.root.join("worktrees.json"),
+                json!({"worktrees": [], "truncated": true}).to_string(),
+            )
+            .unwrap();
+        }
+        let out = env.sr_cal(&["task", "done", "T-1"]);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(extra.is_dir(), "{name}: {text}");
+        let line = extra_lines(&env).pop().unwrap();
+        assert!(
+            line.contains("kept") && line.contains("may belong to Orca"),
+            "{name}: {line}"
+        );
+        let _ = fs::remove_file(env.root.join("err_list"));
+        let _ = fs::remove_file(env.root.join("worktrees.json"));
+        ok(&env.sr_cal(&["task", "cleanup", "T-1"]));
+        assert!(!extra.exists(), "{name}: the rerun removes it");
+    }
+}
+
+#[test]
+fn extra_worktree_without_a_runtime_that_sees_processes_is_kept() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    let extra = extra_detached(&env, "scratch-base");
+    // No runtime id: the probe cannot prove that nothing runs in it.
+    ok(&env.sr_in(&env.repo, &["task", "done", "T-1"], &[]));
+    assert!(!wt.exists());
+    assert!(extra.is_dir());
+    let line = extra_lines(&env).pop().unwrap();
+    assert!(line.contains("cannot tell whether it is in use"), "{line}");
+}
+
+#[test]
+fn extra_worktree_build_output_alone_does_not_hold_it() {
+    let (env, _wt) = extra_env();
+    let ex = env.repo.join(".git/info/exclude");
+    fs::write(&ex, "target/\n").unwrap();
+    let extra = extra_detached(&env, "scratch-base");
+    fs::create_dir(extra.join("target")).unwrap();
+    fs::write(extra.join("target/out.o"), "o").unwrap();
+    done_cal(&env);
+    assert!(!extra.exists(), "{:?}", extra_lines(&env));
+}
+
+#[test]
+fn extra_worktree_branches_follow_the_branch_rule() {
+    let (env, _wt) = extra_env();
+    // A branch that existed before the worker's command is never deleted.
+    git(&env.repo, &["branch", "preexisting"]);
+    let pre = env.root.join("pre-wt");
+    git(
+        &env.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            pre.to_str().unwrap(),
+            "preexisting",
+        ],
+    );
+    record_extra(&env, &pre, false);
+    // A created branch with a commit no other ref has keeps its worktree and the branch.
+    let unique = extra_on_branch(&env, "unique-wt", "scratch/unique");
+    fs::write(unique.join("u.txt"), "u\n").unwrap();
+    git(&unique, &["add", "u.txt"]);
+    git(&unique, &["commit", "-q", "-m", "unique"]);
+    // A worker that removed its own `-b` worktree leaves the branch for sr.
+    let own = extra_on_branch(&env, "own-wt", "scratch/own");
+    git(&env.repo, &["worktree", "remove", own.to_str().unwrap()]);
+    assert!(branch_exists(&env, "scratch/own"));
+    // A created branch another worktree has checked out is kept.
+    let held = extra_on_branch(&env, "held-wt", "scratch/held");
+    git(&env.repo, &["worktree", "remove", held.to_str().unwrap()]);
+    let other = env.root.join("other-wt");
+    git(
+        &env.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            other.to_str().unwrap(),
+            "scratch/held",
+        ],
+    );
+
+    done_cal(&env);
+    assert!(!pre.exists() && branch_exists(&env, "preexisting"));
+    assert_eq!(extra_row(&env, &pre).2, "none");
+    assert!(unique.is_dir() && branch_exists(&env, "scratch/unique"));
+    assert_eq!(extra_row(&env, &unique).0, "kept");
+    assert!(
+        !branch_exists(&env, "scratch/own"),
+        "{:?}",
+        extra_lines(&env)
+    );
+    let (state, reason, branch) = extra_row(&env, &own);
+    assert_eq!(
+        (state.as_str(), branch.as_str()),
+        ("removed", "deleted"),
+        "{reason:?}"
+    );
+    assert!(branch_exists(&env, "scratch/held"));
+    assert_eq!(extra_row(&env, &held).2, "kept");
+    assert!(
+        other.is_dir(),
+        "a worktree the task did not make is never touched"
+    );
+}
+
+#[test]
+fn extra_worktree_gone_directory_clears_only_its_own_registration() {
+    let (env, _wt) = extra_env();
+    let gone = extra_detached(&env, "gone-wt");
+    let unrelated = env.root.join("unrelated-wt");
+    git(
+        &env.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            unrelated.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::remove_dir_all(&gone).unwrap();
+    fs::remove_dir_all(&unrelated).unwrap();
+    done_cal(&env);
+    let list = listed(&env);
+    assert!(!list.contains(gone.to_str().unwrap()), "{list}");
+    assert!(list.contains(unrelated.to_str().unwrap()), "{list}");
+    assert_eq!(extra_row(&env, &gone).0, "gone");
+}
+
+#[test]
+fn extra_worktree_a_directory_already_gone_with_its_registration_is_already_removed() {
+    let (env, _wt) = extra_env();
+    let extra = extra_detached(&env, "scratch-base");
+    git(&env.repo, &["worktree", "remove", extra.to_str().unwrap()]);
+    done_cal(&env);
+    let (state, reason, _) = extra_row(&env, &extra);
+    assert_eq!(state, "removed");
+    assert_eq!(reason.as_deref(), Some("already removed"));
+}
+
+#[test]
+fn extra_worktree_a_locked_gone_directory_is_kept_and_the_unlock_command_printed() {
+    let (env, _wt) = extra_env();
+    let extra = extra_detached(&env, "scratch-base");
+    git(&env.repo, &["worktree", "lock", extra.to_str().unwrap()]);
+    fs::remove_dir_all(&extra).unwrap();
+    let (out, _) = done_cal(&env);
+    assert!(out.contains("git worktree unlock"), "{out}");
+    assert!(listed(&env).contains(extra.to_str().unwrap()));
+}
+
+#[test]
+fn extra_worktree_the_tasks_own_gone_worktree_is_not_blocked_by_another_stale_one() {
+    let env = setup(false);
+    let wt = kept_task(&env);
+    let other = env.root.join("other-wt");
+    git(
+        &env.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other",
+            other.to_str().unwrap(),
+        ],
+    );
+    fs::remove_dir_all(&other).unwrap();
+    fs::remove_dir_all(&wt).unwrap();
+    env.sr(&["task", "cleanup", "T-1"]);
+    let w = steps(&env, "worktree").pop().unwrap();
+    assert_eq!(
+        w,
+        format!("taken: pruned the stale registration of {}", wt.display())
+    );
+    let list = listed(&env);
+    assert!(!list.contains(wt.to_str().unwrap()), "{list}");
+    assert!(
+        list.contains(other.to_str().unwrap()),
+        "the other registration stays"
+    );
+}
+
+#[test]
+fn extra_worktree_identity_follows_a_move_and_refuses_a_reused_name() {
+    let (env, _wt) = extra_env();
+    let moved = extra_detached(&env, "before-move");
+    let after = env.root.join("after-move");
+    git(
+        &env.repo,
+        &[
+            "worktree",
+            "move",
+            moved.to_str().unwrap(),
+            after.to_str().unwrap(),
+        ],
+    );
+    // A registration under the recorded name that is not the recorded one.
+    let first = env.root.join("a").join("base");
+    fs::create_dir(env.root.join("a")).unwrap();
+    git(
+        &env.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            first.to_str().unwrap(),
+            "main",
+        ],
+    );
+    record_extra(&env, &first, false);
+    git(&env.repo, &["worktree", "remove", first.to_str().unwrap()]);
+    git(&env.repo, &["commit", "-q", "--allow-empty", "-m", "later"]);
+    let second = env.root.join("b").join("base");
+    fs::create_dir(env.root.join("b")).unwrap();
+    git(
+        &env.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            second.to_str().unwrap(),
+            "main",
+        ],
+    );
+    assert_eq!(registration(&second).0, "base", "git reused the name");
+    done_cal(&env);
+    assert!(
+        !after.exists(),
+        "the moved worktree was removed at its new path"
+    );
+    let (state, path_now): (String, String) = db(&env)
+        .query_row(
+            "SELECT state, path FROM task_extra_worktree WHERE admin_id = 'before-move'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state, "removed");
+    assert_eq!(path_now, after.to_str().unwrap());
+    assert!(
+        second.is_dir(),
+        "somebody else's worktree under a reused name is kept"
+    );
+    let (state, reason, _) = extra_row(&env, &first);
+    assert_eq!(state, "kept");
+    assert!(reason.unwrap().contains("reused"));
+}
+
+#[test]
+fn extra_worktree_with_an_expired_creation_entry_is_kept_with_that_reason() {
+    let (env, _wt) = extra_env();
+    let extra = extra_detached(&env, "scratch-base");
+    let (admin, _) = registration(&extra);
+    fs::remove_file(
+        env.repo
+            .join(".git/worktrees")
+            .join(admin)
+            .join("logs/HEAD"),
+    )
+    .unwrap();
+    let (out, _) = done_cal(&env);
+    assert!(extra.is_dir(), "{out}");
+    let (state, reason, _) = extra_row(&env, &extra);
+    assert_eq!(state, "kept");
+    assert!(reason.unwrap().contains("no creation entry"), "{out}");
+}
+
+#[test]
+fn extra_worktree_keep_worktree_keeps_the_extras_until_a_plain_rerun() {
+    let (env, wt) = extra_env();
+    let extra = extra_detached(&env, "scratch-base");
+    ok(&env.sr_cal(&["task", "done", "T-1", "--keep-worktree"]));
+    assert!(wt.is_dir() && extra.is_dir());
+    assert_eq!(extra_lines(&env), ["skipped: --keep-worktree"]);
+    let all = env.sr_cal(&["task", "cleanup", "--all"]);
+    let text = String::from_utf8_lossy(&all.stdout).into_owned();
+    assert!(text.contains("kept on request"), "{text}");
+    assert!(extra.is_dir());
+    ok(&env.sr_cal(&["task", "cleanup", "T-1"]));
+    assert!(!wt.exists() && !extra.exists());
+}
+
+#[test]
+fn extra_worktree_is_never_touched_when_it_belongs_to_someone_else() {
+    let (env, _wt) = extra_env();
+    // A path under .claude/worktrees: where chats and tasks keep theirs.
+    let chat = env.repo.join(".claude/worktrees/a-chat");
+    git(
+        &env.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            chat.to_str().unwrap(),
+            "main",
+        ],
+    );
+    record_extra(&env, &chat, false);
+    // A worktree Orca lists.
+    let orca = extra_detached(&env, "orca-owned");
+    fs::write(
+        env.root.join("worktrees.json"),
+        json!({"worktrees": [{"path": orca.to_str().unwrap()}], "truncated": false}).to_string(),
+    )
+    .unwrap();
+    // Under $HOME/orca/workspaces.
+    let ws = env.root.join("home/orca/workspaces/proj/wt");
+    fs::create_dir_all(ws.parent().unwrap()).unwrap();
+    git(
+        &env.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            ws.to_str().unwrap(),
+            "main",
+        ],
+    );
+    record_extra(&env, &ws, false);
+    // Another task's worktree.
+    let other = env.root.join("task-two");
+    git(
+        &env.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            other.to_str().unwrap(),
+            "main",
+        ],
+    );
+    record_extra(&env, &other, false);
+    db(&env)
+        .execute(
+            "INSERT INTO task(workspace_id, title, kind, worktree) VALUES (1, 'two', 'build', ?1)",
+            [other.to_str().unwrap()],
+        )
+        .unwrap();
+    done_cal(&env);
+    for p in [&chat, &orca, &ws, &other] {
+        assert!(p.is_dir(), "{} was removed", p.display());
+        assert_eq!(extra_row(&env, p).0, "kept");
+    }
+    let lines = extra_lines(&env).join("\n");
+    for why in [
+        "belongs to Orca",
+        "Orca's workspace root",
+        ".claude/worktrees",
+        "belongs to T-2",
+    ] {
+        assert!(lines.contains(why), "{why}: {lines}");
+    }
+}
+
+#[test]
+fn extra_worktree_is_removed_on_cancel_even_when_the_task_worktree_is_kept() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    calibrate(&env);
+    let extra = extra_detached(&env, "scratch-base");
+    let out = env.sr_cal(&["task", "cancel", "T-1", "--reason", "x"]);
+    assert!(out.status.success());
+    assert!(wt.is_dir(), "the unlanded task worktree stays");
+    assert!(!extra.exists());
+}
+
+#[test]
+fn extra_worktree_is_removed_on_an_automatic_close() {
+    let (env, wt) = extra_env();
+    let extra = extra_detached(&env, "scratch-base");
+    let rt = runtime_of(&env);
+    env.sr_closed(
+        &["task", "list"],
+        &[
+            ("SR_DETECT_MAX", "2"),
+            ("ORCA_RUNTIME_SOURCE_INCARNATION", &rt),
+        ],
+        true,
+    );
+    assert_eq!(env.task("T-1")["task"]["status"], "done");
+    assert!(!wt.exists() && !extra.exists(), "{:?}", extra_lines(&env));
+}
+
+#[test]
+fn extra_worktree_is_removed_on_a_sweep() {
+    let env = setup(true);
+    let wts = many_tasks(&env, "pr", 1);
+    env.push_branch(&wts[0]);
+    branch_prs(&env, 1, vec![pr_json(31, "MERGED", &tip_of(&env, 1))]);
+    calibrate(&env);
+    let extra = env.root.join("scratch-base");
+    git(
+        &env.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            extra.to_str().unwrap(),
+            "main",
+        ],
+    );
+    record_extra(&env, &extra, false);
+    ok(&env.sr_cal(&["task", "sweep", "--apply"]));
+    assert!(!extra.exists(), "{:?}", extra_lines(&env));
+    assert!(!wts[0].exists(), "{:?}", steps(&env, "worktree"));
+}
+
+#[test]
+fn extra_worktree_cleanup_all_picks_up_a_kept_one_again() {
+    let (env, _wt) = extra_env();
+    let extra = extra_detached(&env, "scratch-base");
+    fs::write(extra.join("new.txt"), "x\n").unwrap();
+    done_cal(&env);
+    assert!(extra.is_dir());
+    fs::remove_file(extra.join("new.txt")).unwrap();
+    ok(&env.sr_cal(&["task", "cleanup", "--all"]));
+    assert!(!extra.exists());
+}
+
+#[test]
+fn extra_worktree_path_with_control_characters_prints_on_one_line() {
+    let (env, _wt) = extra_env();
+    let weird = env.root.join("evil\n\u{202e}name");
+    git(
+        &env.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            weird.to_str().unwrap(),
+            "main",
+        ],
+    );
+    record_extra(&env, &weird, false);
+    let (out, _) = done_cal(&env);
+    let lines: Vec<&str> = out
+        .lines()
+        .filter(|l| l.contains("extra_worktree"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{out}");
+    assert!(
+        lines[0].contains("evil\\u{000a}\\u{202e}name"),
+        "one line, both characters escaped: {}",
+        lines[0]
+    );
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(shown.contains("evil\\u{000a}\\u{202e}name"), "{shown}");
+    assert!(!shown.contains('\u{202e}'));
+    assert!(!weird.exists());
+}
+
+#[test]
+fn extra_worktree_the_hooks_record_through_the_binary() {
+    let (env, wt) = extra_env();
+    let rt = runtime_of(&env);
+    db(&env)
+        .execute(
+            "UPDATE attempt SET terminal = 'term_w1' WHERE task_id = 1",
+            [],
+        )
+        .unwrap();
+    let hook = |sub: &str, event: &str, id: &str, cmd: &str| {
+        let input = json!({
+            "hook_event_name": event, "tool_name": "Bash", "tool_use_id": id,
+            "cwd": wt, "tool_input": {"command": cmd},
+        })
+        .to_string();
+        let mut child = env
+            .cmd_plain(
+                &wt,
+                &["worker-hook", sub],
+                &[
+                    ("ORCA_TERMINAL_HANDLE", "term_w1"),
+                    ("ORCA_WORKTREE_ID", &format!("x::{}", wt.display())),
+                    ("ORCA_RUNTIME_SOURCE_INCARNATION", &rt),
+                ],
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), input.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let target = env.root.join("hooked");
+    let cmd = format!("git worktree add --detach {} HEAD", target.display());
+    hook("pre-tool", "PreToolUse", "tu1", &cmd);
+    git(
+        &wt,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            target.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    hook("post-tool", "PostToolUse", "tu1", &cmd);
+    assert_eq!(extra_row(&env, &target).0, "recorded");
+    let denied = hook("pre-tool", "PreToolUse", "tu2", "ls");
+    assert!(denied.is_empty());
+    let agent = json!({
+        "hook_event_name": "PreToolUse", "tool_name": "Agent", "tool_use_id": "tu3",
+        "cwd": wt, "tool_input": {"isolation": "worktree"},
+    })
+    .to_string();
+    let mut child = env
+        .cmd_plain(&wt, &["worker-hook", "pre-tool"], &[])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), agent.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("\"permissionDecision\":\"deny\""));
+    done_cal(&env);
+    assert!(!target.exists());
+}
+
+#[test]
+fn extra_worktree_gone_directory_with_commits_nowhere_else_is_kept() {
+    let (env, _wt) = extra_env();
+    let extra = extra_detached(&env, "scratch-commits");
+    fs::write(extra.join("work.txt"), "work\n").unwrap();
+    git(&extra, &["add", "work.txt"]);
+    git(&extra, &["commit", "-q", "-m", "scratch work"]);
+    let sha = git(&extra, &["rev-parse", "HEAD"]);
+    fs::remove_dir_all(&extra).unwrap();
+    let (out, _) = done_cal(&env);
+    let (state, reason, _) = extra_row(&env, &extra);
+    assert_eq!(state, "kept", "{out}");
+    let reason = reason.unwrap();
+    assert!(reason.contains("1 commit(s)"), "{reason}");
+    assert!(
+        reason.contains(&format!("git branch <name> {sha}")),
+        "{reason}"
+    );
+    assert!(
+        listed(&env).contains(extra.to_str().unwrap()),
+        "kept registration"
+    );
+    // Once the commit is on a branch, the rerun clears the registration.
+    git(&env.repo, &["branch", "rescued", &sha]);
+    ok(&env.sr_cal(&["task", "cleanup", "--all"]));
+    assert_eq!(extra_row(&env, &extra).0, "gone");
+    assert!(!listed(&env).contains(extra.to_str().unwrap()));
+}
+
+#[test]
+fn extra_worktree_hooks_off_note_shows_without_any_rows() {
+    let env = setup(false);
+    let cfg = fs::read_to_string(env.root.join("config.toml")).unwrap_or_default();
+    fs::write(
+        env.root.join("config.toml"),
+        format!("{cfg}[hooks]\nenabled = false\n"),
+    )
+    .unwrap();
+    start_plain(&env, &[]);
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(shown.contains("extra worktrees"), "{shown}");
+    assert!(shown.contains("worker hooks were not on"), "{shown}");
+    assert!(shown.contains("(off)"), "{shown}");
+}
+
+#[test]
+fn extra_worktree_hooks_on_prints_no_section_without_rows() {
+    let env = setup(false);
+    start_plain(&env, &[]);
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(!shown.contains("extra worktrees"), "{shown}");
 }

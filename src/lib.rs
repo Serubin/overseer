@@ -18,6 +18,7 @@ pub mod detect;
 pub mod doc;
 pub mod done;
 pub mod durable;
+pub mod extras;
 pub mod feature;
 pub mod flow;
 pub mod gate;

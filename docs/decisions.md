@@ -1386,6 +1386,7 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-39 in part: the sweep skips an approved task whose branch has no commits of
   its own.
 - **Superseded by:** D-40 in part: the probe also runs on macOS.
+- **Superseded by:** D-61 in part: the `worktree` step prunes a missing worktree's registration with `git worktree remove` for that one path, whatever other stale registrations exist, and no longer names `git worktree prune`.
 
 ## D-28: Stacked work: local bases, ordered stacks, one push as a native GitHub stack
 
@@ -3196,3 +3197,96 @@ except to add a `Superseded by` line.
   markers; `--json`; specs, hooks and relays; the input refusal lists; the HTML UI, which askama
   escapes; and rows that `watch::clean` already stored escaped. A literal `\u{202e}` in worker
   text still looks like an escaped character, as before.
+
+## D-61: Clean up the extra worktrees a task's workers make
+
+- **Date:** 2026-12-27
+- **Decision:** Builds task T-412. Migration 0033 adds `task_extra_worktree` and
+  `worktree_probe`. Supersedes D-27 in part (see its `Superseded by` line). Every git worktree a
+  task's worker adds to the task's repo with `git worktree add`, outside the excluded places
+  below, is recorded against the task, and a new cleanup step `extra_worktree` removes each one
+  that holds no unsaved work when the task closes by any route and on every `sr task cleanup`
+  rerun. Worktrees made by the user, a chat, another task, a feature chat or Orca are never
+  recorded, and never removed if they are.
+  - **Recording.** `sr worker-hook pre-tool` and `post-tool` are registered in each task
+    worktree's `.claude/settings.local.json` for `PreToolUse` (`Bash`, `Agent|Task`),
+    `PostToolUse` and `PostToolUseFailure` (`Bash`). A Bash call is looked at only when a small
+    lexical shell splitter finds a simple command that is `git`, git's global options, then
+    `worktree add`; text in quotes, heredocs, comments, `$( )`, `bash -c`, `eval` and arguments
+    of other commands never counts. For such a call `pre-tool` stores the repo's worktrees (by
+    admin id), its branch tips and its directory in a `worktree_probe` row keyed by attempt and
+    `tool_use_id`; the result event (success or failure) lists them again, deletes the row and
+    takes each registration whose admin id is new. Everything else costs one `sr` exec. Rows
+    older than a day are dropped on the next probe.
+  - **Attribution.** A new registration is recorded only when all hold: the session is a
+    running attempt of a task (terminal handle, and the task worktree for `pre-tool`); the first
+    line of its `logs/HEAD`, git's creation entry, is dated inside the call's window; its path
+    is not the main checkout, any task's or feature chat's worktree, a repo or workspace
+    checkout, anything under `<main>/.claude/worktrees/`, anything under
+    `~/orca/workspaces/` or a path `orca worktree list --json` returns; and the count fits. If
+    more registrations qualify than the call has counted commands, none is recorded and an
+    `extra_worktree_unattributed` event names them. A literal path (resolved against the
+    call's starting directory, `-C` and earlier `cd`s in the same sequence) must equal the
+    registration's canonical path; a path with a variable or glob relies on the other rules and
+    on one free slot per such command.
+  - **Identity.** A row is the registration's admin directory name plus the creation entry
+    line, never read from the worker-writable `.git` file, so it survives `git worktree move`
+    (the row follows the new path) and a gone directory. A reused admin name has a different
+    entry and is kept, unless another row already holds the new registration. An entry the
+    reflog no longer has (`git gc`, `reflog expire`) keeps the worktree with that reason
+    instead of calling it removed; a registration with no admin directory is "already removed".
+  - **Removal.** The step runs after `worktree` and before `branch`, honours `--keep-worktree`,
+    a stale Orca read and a running terminal as the `worktree` step does, and makes one
+    `orca worktree list --json` call. For each recorded or kept row it keeps the worktree, with
+    the reason in `sr task show` and the cleanup output, when it is on the exclusion list, is
+    locked (the `git worktree unlock` command is printed), is not a registered, real,
+    top-of-tree directory, has a process in it (`Scan::probe`; a scan that cannot prove absence
+    keeps it), has an uncommitted or untracked path, a git operation in progress, a nested repo
+    or an ignored file that is not build output, a lean-owned file or a verified durable copy
+    (the same checks as the task's own worktree, shared with `cleanup::preflight`), or HEAD
+    commits that no other local branch or remote-tracking ref has. A detached checkout of a
+    commit on another ref loses nothing and is removed. Removal is `git worktree remove`, never
+    `--force`. A directory that is already gone has only its own registration dropped, by the
+    same command; no repo-wide `git worktree prune` runs, and the task's own `gone_worktree`
+    now does the same. A branch the worker made for the worktree (absent from the snapshot) is
+    deleted by the branch rule once its worktree is gone, whether sr or the worker removed it:
+    no other worktree has it, nothing rebases it, its tip is on another ref, and the delete is
+    the compare-and-swap `delete_if_at`.
+  - **Output.** One `cleanup_extra_worktree` event and line per row, `<path>: <state>:
+    <reason>`, through `design::escape_inline`, which also escapes newlines, carriage returns
+    and tabs so a worker-chosen path cannot start a line of its own. `sr task show` has an
+    "Extra worktrees" section and `--json` has `extra_worktrees`. `cleanup::leftovers` reports
+    `extra_worktree`, so `sr task cleanup --all` picks the task up again.
+  - **Subagent isolation.** A `PreToolUse` hook on `Agent` denies `isolation: "worktree"`, as
+    `EnterWorktree` is already denied, and tells the worker to use `git worktree add`, which is
+    recorded. The docs do not say whether the result names such a worktree.
+  - **Worker instructions.** Every worker template that dispatches into a task worktree says:
+    remove any worktree you create outside it with `git worktree remove <path>` and delete a
+    branch you made for it as soon as you no longer need it, and do not use subagent isolation.
+  - **When Orca cannot be read.** At record time the hook still records (a transient failure
+    must not lose the worktree) and relies on the other exclusions; at removal every row is
+    kept with "cannot read Orca's worktrees, so it may belong to Orca", and a truncated list or
+    one that omits a host counts as unreadable.
+- **Why:** About twenty tasks ran `git worktree add` themselves, mostly detached checkouts of a
+  base commit to compare behaviour. Nothing removed them, and a leftover stale registration also
+  blocked `gone_worktree` for other tasks.
+- **Threat model:** Paths, branch names, command text and hook JSON come from workers. The
+  command text is read, never run. Paths go to git as separate arguments after `--`, only when
+  git itself listed them (read with `-z`) and `reclaim::managed` accepts them. Every print is
+  escaped onto one line; rows keep the raw text. A worker cannot point sr at a worktree that
+  existed before its command: only a new admin id with a creation entry inside its window is
+  recorded. A pre-existing worktree the worker removes and recreates inside the window is
+  already lost to the worker. The residual false attribution needs another actor to make a
+  worktree in this repo outside the excluded places while the worker runs a counted command with
+  a variable path, or one naming that exact path, whose own add fails; removal still keeps
+  anything with unsaved work, unique commits or a process in it.
+- **Not recorded:** Worktrees added by a script, Makefile, `bash -c`, `eval` or alias; a call
+  that times out or is interrupted if neither result event fires; a `run_in_background` call if
+  its result event fires at launch; worktrees under `<main>/.claude/worktrees/`; repos that
+  write no worktree reflog (`core.logAllRefUpdates=false`, bare repos); Codex workers and tasks
+  with hooks off or a settings file sr did not write; sessions started before the upgrade; and
+  closed tasks, which are not backfilled. The first two exclusions narrow the design's "at any
+  path": they are the safe side of an unattributable worktree, and the worker instruction is the
+  only cover there.
+- **Not changed:** Worktrees of chats, the Director, feature chats and Orca; plain clones and
+  temp files; the task's own worktree rules; `--force` is never used.

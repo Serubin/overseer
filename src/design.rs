@@ -92,6 +92,15 @@ pub fn escape(s: &str) -> String {
     out
 }
 
+/// `escape(s)` for text that must stay on one line: newlines, carriage returns and tabs are
+/// escaped too, so worker text cannot start a line of its own.
+pub fn escape_inline(s: &str) -> String {
+    escape(s)
+        .replace('\n', "\\u{000a}")
+        .replace('\r', "\\u{000d}")
+        .replace('\t', "\\u{0009}")
+}
+
 /// `escape(s)` with every line after the first indented by `indent`, so multi-line worker text
 /// stays readable and cannot pass for a line of its own.
 pub fn escape_block(s: &str, indent: &str) -> String {
@@ -1922,6 +1931,14 @@ pub fn list(ctx: &mut Ctx, all: bool, json: bool, workspace: Option<&str>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_worktree_escape_inline_keeps_text_on_one_line() {
+        let got = escape_inline("a\nb\r\tc\u{202e}d");
+        assert_eq!(got, "a\\u{000a}b\\u{000d}\\u{0009}c\\u{202e}d");
+        assert!(!got.contains(['\n', '\r', '\t']));
+        assert_eq!(escape_inline("plain /tmp/x"), "plain /tmp/x");
+    }
 
     const APPROVED_DESIGN: &str = "# Design: fewer interrupts\n\n**Goal:** you approve the \
         design and check results.\n\n## Key decisions\n- **Design record:** goal and items.\n\n\

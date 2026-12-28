@@ -1,10 +1,13 @@
 //! Claude Code hooks for workers: the Stop gate that blocks a worker from ending its turn before
 //! it has handed back to sr or Orca (D-30), and the SessionStart hook that re-injects task state
-//! after compaction (D-31, in [`compact`]).
+//! after compaction (D-31, in [`compact`]), and the tool hooks that record a worker's own git
+//! worktrees (D-61, in [`worktrees`]).
 
 mod compact;
+mod worktrees;
 
 pub use compact::{context_main, session_start_main, session_start_with};
+pub use worktrees::{Add, ToolDeps, counted_adds, post_main, post_with, pre_main, pre_with};
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -60,6 +63,12 @@ pub fn settings(sr: &str) -> Value {
     json!({
         "Stop": [{ "hooks": [hook("stop")] }],
         "SessionStart": [{ "matcher": "compact", "hooks": [hook("session-start")] }],
+        "PreToolUse": [
+            { "matcher": "Bash", "hooks": [hook("pre-tool")] },
+            { "matcher": "Agent|Task", "hooks": [hook("pre-tool")] },
+        ],
+        "PostToolUse": [{ "matcher": "Bash", "hooks": [hook("post-tool")] }],
+        "PostToolUseFailure": [{ "matcher": "Bash", "hooks": [hook("post-tool")] }],
     })
 }
 

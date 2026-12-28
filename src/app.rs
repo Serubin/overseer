@@ -1281,6 +1281,20 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     let mut decided = crate::interrupt::decided(&ctx.conn, id)?;
     let check = crate::check::recorded_for(&ctx.conn, id)?;
     let usage_total = view::usage_total(&attempts);
+    let extras = crate::extras::rows(&ctx.conn, id)?;
+    let hooks_state: Option<String> = ctx
+        .conn
+        .query_row(
+            "SELECT body FROM task_event WHERE task_id = ?1 AND kind = 'worker_hooks'
+             ORDER BY id DESC LIMIT 1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let recording_off = hooks_state
+        .as_deref()
+        .is_some_and(|b| b != "on" && !b.starts_with("on; applies"));
     let (_, target) = task_title_and_workspace(&ctx.conn, id)?;
     let current = current_workspace(&ctx.conn).unwrap_or_else(|e| {
         errln!("sr: warning: {e:#}");
@@ -1313,6 +1327,8 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             "decided": decided,
             "design_check": check.as_ref().map(|c| c.view(&ctx.conn)).transpose()?,
             "attempts": attempts, "usage_total": usage_total,
+            "extra_worktrees": extras,
+            "worker_hooks": hooks_state,
             "workspace": {"path": target.path, "orca_id": target.orca_id},
             "current_workspace": current.as_ref().map(|c| &c.path),
             "other_workspace": elsewhere,
@@ -1452,6 +1468,18 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             "  usage total {}{unknown}",
             usage::tokens_line(&usage_total.tokens)
         );
+    }
+    if !extras.is_empty() || recording_off {
+        outln!("\nextra worktrees (recorded by the worker hooks):");
+        if recording_off {
+            outln!(
+                "  the worker hooks were not on for this task ({}), so a worktree a worker made is not recorded or cleaned up",
+                crate::design::escape_inline(hooks_state.as_deref().unwrap_or(""))
+            );
+        }
+        for line in crate::extras::show_lines(&extras) {
+            outln!("  {line}");
+        }
     }
     if !brief.trim().is_empty() {
         outln!("\nbrief:\n{}", crate::design::escape(brief.trim_end()));
@@ -1904,7 +1932,7 @@ fn why_kept(report: &cleanup::Report, id: i64) -> String {
         .find(|s| s.step == "terminals" && s.outcome != "taken" && report.terminals_held)
         .or_else(|| {
             // The stack task's layer refs and origin branches come after what the worktree kept.
-            ["worktree|branch|trust", "layers", "remote"]
+            ["worktree|extra_worktree|branch|trust", "layers", "remote"]
                 .iter()
                 .find_map(|group| {
                     report.steps.iter().find(|s| {
@@ -2982,6 +3010,15 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
         "attempt_started"
     };
     store::add_event(&tx, d.task_id, Some(aid), kind, "sr", Some(&detail), None)?;
+    store::add_event(
+        &tx,
+        d.task_id,
+        Some(aid),
+        "worker_hooks",
+        "sr",
+        Some(&hooks_line),
+        None,
+    )?;
     tx.commit()?;
 
     if failed {

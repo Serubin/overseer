@@ -603,6 +603,13 @@ enum WorkerHookCmd {
     /// context was compacted, as `additionalContext`. Reads the hook input from stdin; always
     /// exits 0, and prints nothing for a session that is not a running sr dispatch.
     SessionStart,
+    /// PreToolUse hook: snapshot the repo's worktrees before a Bash call that runs `git worktree
+    /// add`, and refuse a subagent's worktree isolation. Reads the hook input from stdin; always
+    /// exits 0.
+    PreTool,
+    /// PostToolUse and PostToolUseFailure hook: record the worktrees a Bash call added. Reads the
+    /// hook input from stdin; always exits 0 and prints nothing.
+    PostTool,
     /// Print the state `session-start` injects for one dispatch, with no size cap.
     Context {
         /// The dispatch id (`ctx_...`).
@@ -1528,6 +1535,18 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::WorkerHook(WorkerHookCmd::SessionStart) => {
             if std::panic::catch_unwind(sr::hook::session_start_main).is_err() {
                 errln!("sr worker-hook: internal error; no context injected");
+            }
+            return Ok(());
+        }
+        Cmd::WorkerHook(WorkerHookCmd::PreTool) => {
+            if std::panic::catch_unwind(sr::hook::pre_main).is_err() {
+                errln!("sr worker-hook: internal error; letting the tool run");
+            }
+            return Ok(());
+        }
+        Cmd::WorkerHook(WorkerHookCmd::PostTool) => {
+            if std::panic::catch_unwind(sr::hook::post_main).is_err() {
+                errln!("sr worker-hook: internal error; nothing recorded");
             }
             return Ok(());
         }

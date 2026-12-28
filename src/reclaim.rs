@@ -90,12 +90,10 @@ pub(crate) fn off_limits(conn: &Connection) -> Result<HashSet<PathBuf>> {
 
 /// The worktrees git lists for `repo`, canonical; `Err` says why they could not be listed.
 pub(crate) fn worktrees_of(repo: &str) -> Result<Vec<PathBuf>, String> {
-    let out = git::run(Path::new(repo), &["worktree", "list", "--porcelain"])
-        .map_err(|e| format!("{e:#}"))?;
-    Ok(out
-        .lines()
-        .filter_map(|l| l.strip_prefix("worktree "))
-        .filter_map(|p| std::fs::canonicalize(p).ok())
+    let list = git::worktree_list(Path::new(repo)).map_err(|e| format!("{e:#}"))?;
+    Ok(list
+        .iter()
+        .filter_map(|w| std::fs::canonicalize(&w.path).ok())
         .collect())
 }
 

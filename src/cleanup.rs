@@ -99,7 +99,7 @@ pub(crate) enum Hold {
 }
 
 impl Hold {
-    fn outcome(&self) -> Outcome {
+    pub(crate) fn outcome(&self) -> Outcome {
         match self {
             Hold::Keep(_) => Outcome::Skipped,
             Hold::Error(_) | Hold::Uncheckable(..) => Outcome::Failed,
@@ -364,6 +364,9 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
         for s in ["worktree", "build", "branch", "trust"] {
             step.record(s, Outcome::Skipped, why);
         }
+        if crate::extras::has_open(conn, id).unwrap_or(false) {
+            step.record(EXTRA_STEP, Outcome::Skipped, why);
+        }
         if t.kind == "stack" {
             for s in ["remote", "layers"] {
                 step.record(s, Outcome::Skipped, why);
@@ -461,7 +464,7 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
     } else if let Err(e) = Path::new(&worktree).try_exists() {
         (Outcome::Failed, unknown(&e))
     } else if !Path::new(&worktree).exists() {
-        gone_worktree(repo, &worktree, keep_remote(opts.stack_task))
+        gone_worktree(repo, &worktree)
     } else {
         match &gate {
             Err(h) => {
@@ -521,6 +524,7 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
     let (outcome, detail) = with_target_dir(conn, id, tree);
     step.record("build", outcome, &detail);
     reclaim::mark_handled(conn, id);
+    extra_worktrees(conn, orca, id, &t, opts, build_only.as_deref(), step);
 
     let dependents = t
         .branch
@@ -608,9 +612,71 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
     }
 }
 
+const EXTRA_STEP: &str = "extra_worktree";
+
+/// Settles the worktrees the task's workers made besides its own (D-61), one line each. A task
+/// with none records nothing.
+fn extra_worktrees(
+    conn: &Connection,
+    orca: &Orca,
+    id: i64,
+    t: &TaskRow,
+    opts: &Options,
+    build_only: Option<&str>,
+    step: &Step,
+) {
+    match crate::extras::has_open(conn, id) {
+        Ok(false) => return,
+        Ok(true) => {}
+        Err(e) => {
+            step.record(EXTRA_STEP, Outcome::Failed, &format!("{e:#}"));
+            return;
+        }
+    }
+    if opts.keep_worktree {
+        step.record(EXTRA_STEP, Outcome::Skipped, "--keep-worktree");
+        return;
+    }
+    if let Some(why) = build_only {
+        step.record(EXTRA_STEP, Outcome::Skipped, why);
+        return;
+    }
+    let (paths, runtime) = crate::extras::read_orca(orca, opts.deadline);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let owners = match crate::extras::Owners::load(conn, &t.repo_path, paths, home.as_deref()) {
+        Ok(o) => o,
+        Err(e) => {
+            step.record(EXTRA_STEP, Outcome::Failed, &format!("{e:#}"));
+            return;
+        }
+    };
+    let runtime = runtime.or_else(procs::own_runtime);
+    let durable = crate::config::load()
+        .map(|c| c.cleanup.durable)
+        .map_err(|e| format!("{e:#}"));
+    let settled = crate::extras::settle(&crate::extras::Settle {
+        conn,
+        task_id: id,
+        repo: Path::new(&t.repo_path),
+        owners: &owners,
+        scan: opts.scan.get(),
+        runtime: runtime.as_deref(),
+        durable: &durable,
+    });
+    match settled {
+        Ok(lines) => {
+            for l in lines {
+                step.record(EXTRA_STEP, l.outcome, &l.detail);
+            }
+        }
+        Err(e) => step.record(EXTRA_STEP, Outcome::Failed, &format!("{e:#}")),
+    }
+}
+
 /// What cleanup of a closed task would still have to deal with: `worktree` while its directory
 /// exists, `branch` while its ref does, `terminals` while an attempt's terminal is unreleased,
-/// `layers` while a stack task's layer refs exist.
+/// `extra_worktree` while one of its workers' extra worktrees, or a branch made for one, is
+/// unsettled, `layers` while a stack task's layer refs exist.
 pub fn leftovers(conn: &Connection, id: i64) -> Result<Vec<&'static str>> {
     let (worktree, branch, repo): (Option<String>, Option<String>, String) = conn.query_row(
         "SELECT t.worktree, t.branch, r.path
@@ -631,6 +697,9 @@ pub fn leftovers(conn: &Connection, id: i64) -> Result<Vec<&'static str>> {
     }
     if !unreleased_attempts(conn, id)?.is_empty() {
         left.push("terminals");
+    }
+    if crate::extras::has_open(conn, id)? {
+        left.push(EXTRA_STEP);
     }
     if crate::stack_cleanup::layers_remain(conn, id, Path::new(&repo))? {
         left.push("layers");
@@ -732,42 +801,43 @@ pub fn offline_verdict(conn: &Connection, id: i64, scan: &ScanCell) -> Result<(b
     Ok((true, "cleanup would remove it now".to_owned()))
 }
 
-/// Whether the task's latest worktree step was skipped because of `--keep-worktree`.
+/// Whether the task's latest worktree step, or latest extra-worktree step, was skipped because
+/// of `--keep-worktree`.
 pub fn kept_on_request(conn: &Connection, id: i64) -> Result<bool> {
-    let body: Option<Option<String>> = conn
-        .query_row(
-            "SELECT body FROM task_event WHERE task_id = ?1 AND kind = 'cleanup_worktree'
-             ORDER BY id DESC LIMIT 1",
-            params![id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(body
-        .flatten()
-        .is_some_and(|b| b.starts_with("skipped: --keep-worktree")))
-}
-
-/// A worktree whose directory is gone: drops git's stale registration of it when it is the only
-/// one stale, so its branch no longer looks checked out there.
-fn gone_worktree(repo: &Path, worktree: &str, retry_flags: &str) -> (Outcome, String) {
-    let gone = format!("{worktree} is already gone");
-    let Ok(list) = git::run(repo, &["worktree", "list", "--porcelain"]) else {
-        return (Outcome::Skipped, gone);
-    };
-    let (mut ours, mut locked, mut others) = (false, false, Vec::new());
-    for block in list.split("\n\n") {
-        let path = block.lines().find_map(|l| l.strip_prefix("worktree "));
-        let stale = block.lines().any(|l| l.starts_with("prunable"));
-        let lock = block.lines().any(|l| l.starts_with("locked"));
-        match path {
-            Some(p) if Path::new(p) == Path::new(worktree) => {
-                (ours, locked) = (stale, lock);
-            }
-            Some(p) if stale && !lock => others.push(p.to_owned()),
-            _ => {}
+    for kind in ["cleanup_worktree", "cleanup_extra_worktree"] {
+        let body: Option<Option<String>> = conn
+            .query_row(
+                "SELECT body FROM task_event WHERE task_id = ?1 AND kind = ?2
+                 ORDER BY id DESC LIMIT 1",
+                params![id, kind],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if body
+            .flatten()
+            .is_some_and(|b| b.starts_with("skipped: --keep-worktree"))
+        {
+            return Ok(true);
         }
     }
-    if locked {
+    Ok(false)
+}
+
+/// A worktree whose directory is gone: drops git's stale registration of that one worktree, so
+/// its branch no longer looks checked out there. Other stale registrations are left alone.
+fn gone_worktree(repo: &Path, worktree: &str) -> (Outcome, String) {
+    let gone = format!("{worktree} is already gone");
+    let Ok(list) = git::worktree_list(repo) else {
+        return (Outcome::Skipped, gone);
+    };
+    let Some(ours) = list
+        .iter()
+        .find(|w| Path::new(&w.path) == Path::new(worktree))
+        .filter(|w| w.prunable.is_some())
+    else {
+        return (Outcome::Skipped, gone);
+    };
+    if ours.locked.is_some() {
         return (
             Outcome::Skipped,
             format!(
@@ -775,55 +845,14 @@ fn gone_worktree(repo: &Path, worktree: &str, retry_flags: &str) -> (Outcome, St
             ),
         );
     }
-    if !ours {
-        return (Outcome::Skipped, gone);
-    }
-    if !others.is_empty() {
-        return (
-            Outcome::Skipped,
-            format!(
-                "{gone}, but git still lists it as prunable; not pruned because `git worktree \
-                 prune` would also drop {}; run it yourself to clear them, then \
-                 `sr task cleanup{retry_flags}`",
-                others.join(", ")
-            ),
-        );
-    }
-    let would = git::run_by(repo, &["worktree", "prune", "--dry-run", "--verbose"], None).and_then(
-        |(ok, out, err)| {
-            anyhow::ensure!(ok, "{err}");
-            Ok(format!("{out}\n{err}")
-                .lines()
-                .filter(|l| l.starts_with("Removing"))
-                .count())
-        },
-    );
-    match would {
-        Ok(1) => {}
-        Ok(n) => {
-            return (
-                Outcome::Skipped,
-                format!(
-                    "{gone}, but `git worktree prune` would drop {n} registrations, not just \
-                     this one; run it yourself, then `sr task cleanup{retry_flags}`"
-                ),
-            );
-        }
-        Err(e) => {
-            return (
-                Outcome::Failed,
-                format!("{gone}; git worktree prune --dry-run: {e:#}"),
-            );
-        }
-    }
-    match git::run(repo, &["worktree", "prune"]) {
+    match git::run(repo, &["worktree", "remove", "--", worktree]) {
         Ok(_) => (
             Outcome::Taken,
             format!("pruned the stale registration of {worktree}"),
         ),
         Err(e) => (
             Outcome::Failed,
-            format!("{gone}; git worktree prune: {e:#}"),
+            format!("{gone}; git worktree remove: {e:#}"),
         ),
     }
 }
@@ -2234,6 +2263,37 @@ fn preflight(
     lean: Option<&lean::Claim>,
     durable: &Result<Vec<crate::config::Durable>, String>,
 ) -> Result<Result<Preflight, Hold>> {
+    if let Err(h) = clean_tree(wt)? {
+        return Ok(Err(h));
+    }
+    let head = raw_commit(wt, "HEAD")?;
+    if let Some(why) = not_expected("HEAD", &head, expect) {
+        return Ok(Err(Hold::Keep(why)));
+    }
+    let met = match gate_says(gate, &head)? {
+        Ok(d) => d,
+        Err(why) => return Ok(Err(why)),
+    };
+    Ok(ignored_files(wt, lean, durable)?.map(|mut p| {
+        p.met = met;
+        p
+    }))
+}
+
+/// The tree-safety half of [`preflight`], for a worktree with no done-when gate: clean tree, no
+/// git operation in progress, no nested repo, and no ignored file that is not build output.
+pub(crate) fn tree_checks(
+    wt: &Path,
+    durable: &Result<Vec<crate::config::Durable>, String>,
+) -> Result<Result<(), Hold>> {
+    if let Err(h) = clean_tree(wt)? {
+        return Ok(Err(h));
+    }
+    Ok(ignored_files(wt, None, durable)?.map(drop))
+}
+
+/// No uncommitted or untracked path, and no git operation in progress.
+fn clean_tree(wt: &Path) -> Result<Result<(), Hold>> {
     let dirty = git::run(
         wt,
         &[
@@ -2267,14 +2327,16 @@ fn preflight(
             }
         }
     }
-    let head = raw_commit(wt, "HEAD")?;
-    if let Some(why) = not_expected("HEAD", &head, expect) {
-        return Ok(Err(Hold::Keep(why)));
-    }
-    let met = match gate_says(gate, &head)? {
-        Ok(d) => d,
-        Err(why) => return Ok(Err(why)),
-    };
+    Ok(Ok(()))
+}
+
+/// No nested repo under an ignored path, and no ignored file that is neither build output, a
+/// file sr's lean settings own, nor a verified durable copy. `met` is left empty.
+fn ignored_files(
+    wt: &Path,
+    lean: Option<&lean::Claim>,
+    durable: &Result<Vec<crate::config::Durable>, String>,
+) -> Result<Result<Preflight, Hold>> {
     let status = reclaim::ignored(wt)?;
     let ignored: Vec<&str> = status.iter().map(String::as_str).collect();
     match nested_repos(wt, &ignored) {
@@ -2335,7 +2397,7 @@ fn preflight(
         }
     }
     Ok(Ok(Preflight {
-        met,
+        met: String::new(),
         output,
         lean_deleted,
         copies,
@@ -2465,9 +2527,9 @@ fn delete_branch(
     if branch_tip(repo, &full)?.is_none() {
         return Ok(Err(Hold::Keep("it no longer exists".into())));
     }
-    let checked_out = git::run(repo, &["worktree", "list", "--porcelain"])?
-        .lines()
-        .any(|l| l.strip_prefix("branch ") == Some(full.as_str()));
+    let checked_out = git::worktree_list(repo)?
+        .iter()
+        .any(|w| w.branch.as_deref() == Some(full.as_str()));
     if checked_out {
         return Ok(Err(Hold::Keep(
             "another worktree has it checked out".into(),

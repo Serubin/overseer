@@ -395,6 +395,14 @@ starts from scratch. Each step appears in `sr task show` as a `cleanup_*` event 
 reason anything was kept; once you have dealt with the reason, rerun it with
 `sr task cleanup T-3`.
 
+A worker's own `git worktree add` is recorded against the task by the worker hooks (D-61).
+The `extra_worktree` step removes each recorded one that holds no unsaved work, is not in use
+and is not locked, with the task's own worktree checks and never forces git. A kept one is
+listed with its path and reason in `sr task show` and the cleanup output, and `--keep-worktree`
+keeps it. Worktrees of chats, other tasks, feature chats and Orca are never touched. One sr
+could not attribute to the task (a script, `bash -c`, hooks off, Codex) is left for you, so run
+`git worktree list` before you close such a task.
+
 **Investigation dirs (D-25).** A worker's `investigations/<dir>` is ignored, so it would keep
 the worktree for good. `cleanup.durable` (default `["investigations/=~/investigations"]`, a
 list you edit by hand in `config.toml`; `[]` turns it off) lets cleanup remove the worktree
