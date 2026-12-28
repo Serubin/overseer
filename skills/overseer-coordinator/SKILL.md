@@ -367,13 +367,14 @@ only in a merge commit, or reverted on the base, does not). While the rule is un
 keeps the work and says to run `sr repo set --done-when`. A worker that sent `worker_done` is
 released even if its terminal is still live, and stops blocking once Orca confirms the
 release. `release_pending` clears by itself. A terminal Orca keeps (`retained`) or cannot
-resolve (`release_unknown`), and a dispatch Orca forgot or reports `abandoned`, count as ended
-on their own (D-27) when Orca shows the terminal ended or stale and sr's process probe finds no
-process of the worker; the step records `worker_ended_proven`, for a `succeeded` and a `failed`
-worker alike. sr never closes a terminal for you: the step prints
-`orca terminal close --terminal <handle>` if you want the tab gone. A process the probe finds
-(its pid is named) blocks cleanup, and `--worker-ended` does not clear it: stop the process,
-then rerun. Pass `sr task cleanup T-3 --worker-ended` only when the hold says the probe is
+resolve (`release_unknown`), and a dispatch Orca forgot (also when the worker had reported) or
+reports `abandoned`, count as ended on their own (D-27) when Orca shows the terminal ended or
+stale and sr's process probe finds no process of the worker; the step records
+`worker_ended_proven`, for a `succeeded` and a `failed` worker alike. sr never closes a terminal
+for you: the step prints `orca terminal close --terminal <handle>` if you want the tab gone. A
+process the probe finds (its pid is named; with no terminal handle recorded, one in the
+worktree) blocks cleanup, and `--worker-ended` does not clear it: stop the process, then rerun.
+Pass `sr task cleanup T-3 --worker-ended` only when the hold says the probe is
 inconclusive (sr could not see Orca's terminal processes, as from another host or PID
 namespace) and you know the worker is gone: sr then clears a terminal Orca shows ended or
 stale, and records that you confirmed it. A live or detached terminal keeps blocking. Never

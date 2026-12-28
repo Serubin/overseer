@@ -3290,3 +3290,48 @@ except to add a `Superseded by` line.
   only cover there.
 - **Not changed:** Worktrees of chats, the Director, feature chats and Orca; plain clones and
   temp files; the task's own worktree rules; `--force` is never used.
+
+## D-62: Cleanup treats a forgotten reported worker like an unreported one
+
+- **Date:** 2026-12-28
+- **Decision:** Builds task T-414. No migration. When `orca orchestration worker-release` answers
+  `dispatch_not_found` for a worker that reported its result, `release_reported` judges it with
+  the rules `unreported` already applies to a dispatch `worker-show` no longer knows (D-27).
+  - **The arm.** `unreported` is split: it keeps the `worker-show` call and hands the rest to
+    `forgotten` (the evidence, then the `--worker-ended` rules, then the probe's reason in the
+    hold). `release_reported` calls `forgotten` with the recorded terminal handle only, because
+    the `worker-show` fallback of `handle_of` would get the same answer. A proven end becomes
+    `Release::Proven` (`worker_ended_proven`), a confirmed one `Release::Confirmed`
+    (`worker_ended_confirmed`); both are followed by `worker_released`, so reclaim and the
+    leftovers check see the attempt as released.
+  - **No second set of rules.** Proof is a terminal shown ended or stale plus a conclusive empty
+    probe. A live or detached terminal and a process the probe finds always block, with or
+    without `--worker-ended`. When the probe cannot decide, `--worker-ended` clears an ended or
+    stale terminal, or an attempt with no recorded handle.
+  - **A process in the worktree with no handle.** `evidence` now runs the probe by working
+    directory when no terminal handle is known, and blocks on a process it finds. With no
+    runtime id the probe still cannot prove absence, so proof needs a handle. This tightens
+    every caller of `evidence`: `unreported` (and `settle_orphan` through it), the new arm and
+    the `retained` / `release_unknown` arm, which cleared such an attempt with `--worker-ended`
+    before.
+  - **Other `worker-release` errors** still fail the terminals step. The message now names the
+    rerun that works, `sr task cleanup T-n` with `--worker-ended`, `--confirm-workspace` and
+    `--keep-remote` as given, and says to retry once Orca answers; it no longer says to close
+    the terminal or wait for auto-release, which cannot help. The text for `release_pending`
+    and unknown states is unchanged.
+- **Why:** T-221 could not be cleaned up: Orca had forgotten four dispatches, `worker-release`
+  failed with `dispatch_not_found` before the evidence checks and before `--worker-ended` was
+  read, and every run skipped worktree, build, branch and trust.
+- **Threat model:** Orca forgets a dispatch while its worker is alive (lost state, a restart, a
+  dispatch removed by hand). Orca's answer proves nothing about the processes, so it never
+  clears a worker by itself. `--worker-ended` stays the user's confirmation for an ended or
+  stale terminal or an unknown handle, not a bypass of a block.
+- **Callers checked:** `sr task done`, close, cancel and cleanup, `cleanup --all`, `sweep`,
+  stack cleanup, push and doc closes, and automatic done detection all reach
+  `release_terminals`, so the one change covers them. Sweep, `--all` and automatic close pass
+  `worker_ended: false`: they get the proof path and, failing it, a kept line naming the
+  per-task `--worker-ended` rerun. `sr gc` asks Orca nothing about a worker.
+- **Not changed:** other `worker-release` error codes; the plain release loop for `exited`
+  attempts and the failed-start release in `app.rs`, where a `dispatch_not_found` fails the
+  terminals step without blocking the rest of cleanup (a follow-up); `steps`, `gone_worktree`,
+  `preflight` and `delete_branch`; migrations.

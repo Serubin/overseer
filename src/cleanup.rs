@@ -1220,8 +1220,8 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
 enum Release {
     /// Orca released it.
     Released(String),
-    /// Orca keeps it (`retained`) or cannot resolve it, and `--worker-ended` was given for a
-    /// terminal it shows ended.
+    /// `--worker-ended` was given for a terminal Orca keeps (`retained`), cannot resolve or no
+    /// longer knows, shown ended or stale, or for an attempt with no recorded handle.
     Confirmed(String),
     /// The terminal shows ended or stale and the process probe found nothing of the worker.
     Proven(String),
@@ -1359,6 +1359,16 @@ fn handle_of(
     .map(str::to_owned)
 }
 
+/// The hold text for processes of a worker that `--worker-ended` does not cover.
+fn process_block(found: &[procs::Match], close: &str, rerun: &str) -> String {
+    let names: Vec<String> = found.iter().map(procs::Match::describe).collect();
+    format!(
+        "{PROCESS_FOUND} ({}){close}; stop them, then rerun `{rerun}`; \
+         --worker-ended does not cover a process sr can see",
+        names.join("; ")
+    )
+}
+
 /// Decides from Orca's answer about `handle` and a process scan whether the worker's
 /// processes are gone (D-27). Any Orca error leaves the decision to the caller's rules.
 fn evidence(
@@ -1369,7 +1379,13 @@ fn evidence(
     opts: &Options,
 ) -> Evidence {
     let Some(h) = handle else {
-        return Evidence::Undecided(None);
+        // With no runtime id the probe cannot prove absence, but it can still find a process.
+        return match worktree.map(|w| opts.scan.get().probe(None, Some(w), None)) {
+            Some(Probe::Found(found)) => {
+                Evidence::Block(process_block(&found, "", &rerun_worker_ended(id, opts)))
+            }
+            _ => Evidence::Undecided(None),
+        };
     };
     let Ok((state, runtime)) = terminal_show(orca, h, opts.deadline) else {
         return Evidence::Undecided(None);
@@ -1377,7 +1393,6 @@ fn evidence(
     let probe = opts.scan.get().probe(Some(h), worktree, runtime.as_deref());
     match (state, probe) {
         (state, Probe::Found(found)) => {
-            let names: Vec<String> = found.iter().map(procs::Match::describe).collect();
             let close = if state == TerminalState::Live {
                 format!(
                     "; close its terminal with `orca terminal close --terminal {h}` if it is \
@@ -1386,12 +1401,7 @@ fn evidence(
             } else {
                 String::new()
             };
-            Evidence::Block(format!(
-                "{PROCESS_FOUND} ({}){close}; stop them, then rerun `{}`; \
-                 --worker-ended does not cover a process sr can see",
-                names.join("; "),
-                rerun_plain(id, opts)
-            ))
+            Evidence::Block(process_block(&found, &close, &rerun_plain(id, opts)))
         }
         (TerminalState::Ended(kind), Probe::NoneFound { scanned, runtime }) => {
             let says = if kind == STALE {
@@ -1412,7 +1422,8 @@ fn evidence(
 }
 
 /// Releases a worker that reported `outcome` but whose terminal may be live. Orca answering
-/// `released` or `already_released` ends it. A `retained` terminal, or one Orca cannot resolve
+/// `released` or `already_released` ends it. `dispatch_not_found` is judged like an unreported
+/// worker Orca forgot (`forgotten`). A `retained` terminal, or one Orca cannot resolve
 /// (`release_unknown`), ends when Orca shows it ended or stale and the process probe finds no
 /// process of the worker; when the probe cannot tell, only `--worker-ended` ends it, for a
 /// terminal Orca shows as ended or stale. `release_pending` and anything else keep it
@@ -1449,8 +1460,27 @@ fn release_reported(
         Err(e) if orca::failure_code(&e) == Some("release_unknown") => {
             (serde_json::Value::Null, true)
         }
+        Err(e) if orca::failure_code(&e) == Some("dispatch_not_found") => {
+            let what = format!("Orca no longer reports {dispatch}");
+            let still = format!("worker {dispatch} reported {outcome} but may still be running");
+            return forgotten(orca, id, &what, &still, terminal, worktree, opts).map(|c| {
+                if c.proven {
+                    Release::Proven(c.note)
+                } else {
+                    Release::Confirmed(c.note)
+                }
+            });
+        }
         Err(e) => {
-            return Err(Hold::Error(held(format!("worker-release failed: {e:#}"))));
+            let rerun = if opts.worker_ended {
+                rerun_worker_ended(id, opts)
+            } else {
+                rerun_plain(id, opts)
+            };
+            return Err(Hold::Error(format!(
+                "worker {dispatch} reported {outcome} but sr could not ask Orca to release its \
+                 terminal ({e:#}); retry `{rerun}` once Orca answers"
+            )));
         }
     };
     let state = v.get("state").and_then(serde_json::Value::as_str);
@@ -1725,6 +1755,19 @@ fn unreported(
             )));
         }
     };
+    forgotten(orca, id, &what, &still, terminal, worktree, opts)
+}
+
+/// A worker Orca no longer answers for: ended on the evidence, else on `--worker-ended`'s rules.
+fn forgotten(
+    orca: &Orca,
+    id: i64,
+    what: &str,
+    still: &str,
+    terminal: Option<&str>,
+    worktree: Option<&Path>,
+    opts: &Options,
+) -> Result<Cleared, Hold> {
     let ev = evidence(orca, id, terminal, worktree, opts);
     match &ev {
         Evidence::Ended(note) => {
@@ -1738,7 +1781,7 @@ fn unreported(
         }
         Evidence::Undecided(_) => {}
     }
-    let r = unreported_unproven(orca, id, terminal, opts, &what, &still);
+    let r = unreported_unproven(orca, id, terminal, opts, what, still);
     ev.explain(r)
 }
 

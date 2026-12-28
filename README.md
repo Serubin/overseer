@@ -1532,7 +1532,8 @@ process, in these cases, for a `succeeded` and a `failed` worker alike:
   `user_takeover`, `user_kept`, `user_requested`, `external_terminal`, `identity_unproven`,
   `no_owned_resource`);
 - Orca answers it with `release_unknown` (the recorded terminal no longer resolves);
-- Orca no longer knows the dispatch (`dispatch_not_found`);
+- Orca no longer knows the dispatch (`dispatch_not_found`), whether it answers that to
+  `worker-show` or to the release of a worker that reported: both follow these same rules;
 - Orca reports the dispatch `abandoned`.
 
 The proof is recorded as a `worker_ended_proven` event from `sr`. sr never closes a terminal
@@ -1540,7 +1541,8 @@ Orca keeps for you: the step names `orca terminal close --terminal <handle>` so 
 the tab.
 
 A **process the probe finds blocks cleanup, and `--worker-ended` does not clear it**: the hold
-names each pid. A live or detached terminal and any other Orca error keep blocking as well.
+names each pid, and so does a process found in the worktree when no terminal handle is
+recorded. A live or detached terminal and any other Orca error keep blocking as well.
 When the probe is inconclusive, the old rules apply and the hold says why:
 
 - `--worker-ended` clears a terminal Orca shows ended or stale, and an attempt with no recorded
