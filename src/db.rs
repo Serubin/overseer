@@ -42,6 +42,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0031_feature_chat.sql"),
     include_str!("migrations/0032_plan_converging.sql"),
     include_str!("migrations/0033_extra_worktrees.sql"),
+    include_str!("migrations/0034_question_closed.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -1756,6 +1757,7 @@ mod tests {
              ALTER TABLE task ADD COLUMN plan_converging INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE stack ADD COLUMN kind TEXT NOT NULL DEFAULT 'before';
              ALTER TABLE stack ADD COLUMN design_task_id INTEGER;
+             ALTER TABLE question ADD COLUMN closed_at TEXT;
              CREATE TEMP TABLE design_check(id, task_id, attempt_id, result, event_id);",
         )
         .unwrap();
@@ -1767,7 +1769,8 @@ mod tests {
              ALTER TABLE task DROP COLUMN result_check;
              ALTER TABLE task DROP COLUMN plan_converging;
              ALTER TABLE stack DROP COLUMN kind;
-             ALTER TABLE stack DROP COLUMN design_task_id;",
+             ALTER TABLE stack DROP COLUMN design_task_id;
+             ALTER TABLE question DROP COLUMN closed_at;",
         )
         .unwrap();
         stages
@@ -2560,7 +2563,15 @@ mod tests {
             )
             .unwrap();
         }
-        let stage = |conn: &Connection| stage_of(conn, 1);
+        // Today's code reads the older schema with the later question column as a stand-in.
+        let stage = |conn: &Connection| {
+            conn.execute_batch("ALTER TABLE question ADD COLUMN closed_at TEXT")
+                .unwrap();
+            let st = stage_of(conn, 1);
+            conn.execute_batch("ALTER TABLE question DROP COLUMN closed_at")
+                .unwrap();
+            st
+        };
         // Today's code reads the older schema with the new column as a stand-in.
         conn.execute_batch(
             "ALTER TABLE task ADD COLUMN plan_converging INTEGER NOT NULL DEFAULT 0",
@@ -2654,5 +2665,213 @@ mod tests {
             )
             .is_err()
         );
+    }
+    const MIGRATION_0034: &str = include_str!("migrations/0034_question_closed.sql");
+
+    fn index_of_0034() -> usize {
+        MIGRATIONS
+            .iter()
+            .position(|m| *m == MIGRATION_0034)
+            .expect("0034 is registered")
+    }
+
+    #[test]
+    fn migration_0034_follows_its_predecessor() {
+        let at = index_of_0034();
+        let has_0033 = MIGRATIONS.contains(&include_str!("migrations/0033_extra_worktrees.sql"));
+        let want = if has_0033 {
+            include_str!("migrations/0033_extra_worktrees.sql")
+        } else {
+            include_str!("migrations/0032_plan_converging.sql")
+        };
+        assert_eq!(MIGRATIONS[at - 1], want);
+        assert_eq!(
+            at + 1,
+            MIGRATIONS.len(),
+            "0034 is the newest migration here"
+        );
+    }
+
+    #[test]
+    fn migration_0034_closes_open_questions_on_closed_tasks() {
+        let at = index_of_0034();
+        let conn = open_memory_at(at).unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 'done', 'build');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 'canceled', 'build');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 'open', 'build');
+             INSERT INTO attempt(task_id, orca_dispatch_id) VALUES (1, 'ctx_1');
+             INSERT INTO attempt(task_id, orca_dispatch_id) VALUES (2, 'ctx_2');
+             INSERT INTO attempt(task_id, orca_dispatch_id) VALUES (3, 'ctx_3');
+             INSERT INTO task_event(task_id, kind, actor) VALUES (1, 'done', 'coordinator');
+             INSERT INTO task_event(task_id, kind, actor) VALUES (2, 'done', 'coordinator');
+             INSERT INTO task_event(task_id, kind, actor) VALUES (2, 'canceled', 'coordinator');
+             INSERT INTO question(task_id, attempt_id, kind, text) VALUES (1, 1, 'question', 'q1');
+             INSERT INTO question(task_id, attempt_id, kind, text) VALUES (1, 1, 'escalation', 'q2');
+             INSERT INTO question(task_id, attempt_id, kind, text, answer, answered_at, answered_by)
+               VALUES (1, 1, 'question', 'q3', 'yes', '2026-01-01T00:00:00Z', 'coordinator');
+             INSERT INTO question(task_id, attempt_id, kind, text) VALUES (2, 2, 'question', 'q4');
+             INSERT INTO question(task_id, attempt_id, kind, text) VALUES (3, 3, 'question', 'q5');
+             INSERT INTO task_event(task_id, kind, actor) VALUES (1, 'wait_opened', 'sr');
+             INSERT INTO wait(task_id, kind, reason, attempt_id, question_id, opened_event_id)
+               VALUES (1, 'user_input', 'Q-1', 1, 1, last_insert_rowid());
+             INSERT INTO task_event(task_id, kind, actor) VALUES (2, 'wait_opened', 'sr');
+             INSERT INTO wait(task_id, kind, reason, attempt_id, question_id, opened_event_id)
+               VALUES (2, 'user_input', 'Q-4', 2, 4, last_insert_rowid());
+             INSERT INTO needs_you(task_id, kind, ref_id, pin, asker, user_here, question, choices,
+                                   decision, decision_text, decision_via, decided_at, decision_seq)
+               VALUES (2, 'question', 4, 'Q-4', 'chief', 0, 'q', '[]',
+                       'answer', 'use sqlite', 'chief', '2026-12-28T10:00:00Z', 1);
+             INSERT INTO task_event(task_id, kind, actor) VALUES (3, 'wait_opened', 'sr');
+             INSERT INTO wait(task_id, kind, reason, attempt_id, question_id, opened_event_id)
+               VALUES (3, 'user_input', 'Q-5', 3, 5, last_insert_rowid());",
+        )
+        .unwrap();
+        apply(&conn, at + 1, MIGRATIONS[at]).unwrap();
+
+        let state = |q: i64| -> (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) {
+            conn.query_row(
+                "SELECT answer, closed_at, closed_by, closed_reason FROM question WHERE id = ?1",
+                [q],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        };
+        let (a, at1, by, why) = state(1);
+        assert!(a.is_none() && at1.is_some());
+        assert_eq!(by.as_deref(), Some("sr"));
+        assert_eq!(why.as_deref(), Some("T-1 was already done"));
+        assert_eq!(state(2).3.as_deref(), Some("T-1 was already done"));
+        assert_eq!(state(3).0.as_deref(), Some("yes"), "an answer stays");
+        assert!(state(3).1.is_none());
+        assert_eq!(
+            state(4).3.as_deref(),
+            Some("T-2 was already canceled"),
+            "the latest closing event names how it closed"
+        );
+        assert!(
+            state(5).1.is_none(),
+            "a question on an open task stays open"
+        );
+
+        let events = |kind: &str| -> Vec<String> {
+            conn.prepare("SELECT body FROM task_event WHERE kind = ?1 ORDER BY id")
+                .unwrap()
+                .query_map([kind], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(
+            events("question_closed"),
+            [
+                "Q-1 closed: T-1 was already done",
+                "Q-2 closed: T-1 was already done",
+                "Q-4 closed: T-2 was already canceled\nN-1 held the user's answer, not relayed: use sqlite"
+            ]
+        );
+        assert_eq!(
+            events("wait_closed"),
+            ["user_input: Q-1 closed", "user_input: Q-4 closed"]
+        );
+        let waits: Vec<(i64, Option<String>)> = conn
+            .prepare(
+                "SELECT w.question_id, e.body FROM wait w
+                 LEFT JOIN task_event e ON e.id = w.closed_event_id
+                 WHERE w.closed_at IS NOT NULL ORDER BY w.id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            waits,
+            [
+                (1, Some("user_input: Q-1 closed".to_owned())),
+                (4, Some("user_input: Q-4 closed".to_owned()))
+            ]
+        );
+        let open: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM wait WHERE closed_at IS NULL AND question_id = 5",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(open, 1, "the wait of a running task's question stays");
+    }
+
+    #[test]
+    fn question_settles_once_as_answered_or_closed() {
+        let conn = open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 't', 'build');
+             INSERT INTO question(task_id, kind, text) VALUES (1, 'question', 'a');
+             INSERT INTO question(task_id, kind, text) VALUES (1, 'question', 'b');
+             INSERT INTO question(task_id, kind, text) VALUES (1, 'question', 'c');",
+        )
+        .unwrap();
+        let now = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
+        let append_only = "append-only";
+        // Closed rows need who and a reason; answered rows must not look closed.
+        for bad in [
+            format!("UPDATE question SET closed_at = {now}, closed_by = 'x' WHERE id = 1"),
+            format!(
+                "UPDATE question SET closed_at = {now}, closed_by = 'x', closed_reason = '  ' WHERE id = 1"
+            ),
+            format!("UPDATE question SET closed_at = {now}, closed_reason = 'r' WHERE id = 1"),
+            "UPDATE question SET closed_by = 'x', closed_reason = 'r' WHERE id = 1".to_owned(),
+            format!(
+                "UPDATE question SET closed_at = {now}, closed_by = 'x', closed_reason = 'r',
+                 answer = 'a', answered_at = {now} WHERE id = 1"
+            ),
+            format!(
+                "UPDATE question SET answer = 'a', answered_at = {now}, closed_by = 'x' WHERE id = 1"
+            ),
+            format!(
+                "UPDATE question SET text = 'z', closed_at = {now}, closed_by = 'x', closed_reason = 'r' WHERE id = 1"
+            ),
+            "UPDATE question SET text = 'z' WHERE id = 1".to_owned(),
+        ] {
+            refuses(&conn, &bad, append_only);
+        }
+        conn.execute(
+            &format!(
+                "UPDATE question SET closed_at = {now}, closed_by = 'coordinator',
+                 closed_reason = 'worker ended' WHERE id = 1"
+            ),
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            &format!("UPDATE question SET answer = 'yes', answered_at = {now}, answered_by = 'c' WHERE id = 2"),
+            [],
+        )
+        .unwrap();
+        // Settled once: neither a second close, a late answer, nor an edit.
+        for bad in [
+            format!("UPDATE question SET answer = 'late', answered_at = {now} WHERE id = 1"),
+            format!(
+                "UPDATE question SET closed_at = {now}, closed_by = 'x', closed_reason = 'r' WHERE id = 1"
+            ),
+            format!(
+                "UPDATE question SET closed_at = {now}, closed_by = 'x', closed_reason = 'r' WHERE id = 2"
+            ),
+            "UPDATE question SET closed_reason = 'other' WHERE id = 1".to_owned(),
+            "UPDATE question SET answer = 'other' WHERE id = 2".to_owned(),
+        ] {
+            refuses(&conn, &bad, append_only);
+        }
+        refuses(&conn, "DELETE FROM question WHERE id = 3", append_only);
     }
 }

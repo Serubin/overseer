@@ -80,14 +80,15 @@ pub(crate) fn first_question(
         About::Plan { after, .. } | About::Since(after) => after,
     };
     let asked: Vec<(i64, String, bool, String)> = conn
-        .prepare(
-            "SELECT q.id, q.orca_message_id, q.answer IS NULL, q.text FROM question q
+        .prepare(&format!(
+            "SELECT q.id, q.orca_message_id, {}, q.text FROM question q
              WHERE q.attempt_id = ?1 AND q.kind = 'question' AND q.orca_message_id IS NOT NULL
                AND EXISTS (SELECT 1 FROM task_event e WHERE e.attempt_id = q.attempt_id
                            AND e.kind = 'question' AND e.orca_message_id = q.orca_message_id
                            AND e.id > ?2)
              ORDER BY q.id",
-        )?
+            store::OPEN_QUESTION_Q
+        ))?
         .query_map(params![aid, after], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?

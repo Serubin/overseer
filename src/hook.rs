@@ -399,9 +399,12 @@ fn decide(conn: &Connection, handle: &str, worktrees: &[PathBuf]) -> Result<Opti
     };
     let (a, kind) = (&tied.a, tied.kind);
     let asked: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM question
-                       WHERE attempt_id = ?1 AND answer IS NULL
-                         AND kind IN ('question', 'escalation'))",
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM question
+                           WHERE attempt_id = ?1 AND {}
+                             AND kind IN ('question', 'escalation'))",
+            crate::store::OPEN_QUESTION
+        ),
         params![a.id],
         |r| r.get(0),
     )?;

@@ -336,6 +336,15 @@ pub struct QuestionRow {
     pub options: Option<String>,
     pub asked_at: String,
     pub answer: Option<String>,
+    /// Set when the question was closed instead of answered.
+    pub closed: Option<QuestionClosed>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct QuestionClosed {
+    pub at: String,
+    pub by: Option<String>,
+    pub reason: Option<String>,
 }
 
 /// Questions filtered by task, workspace and the run they were asked on (the message's run,
@@ -348,14 +357,18 @@ pub fn questions(
     run: Option<&str>,
 ) -> Result<Vec<QuestionRow>> {
     let mut stmt = conn.prepare(
-        "SELECT q.id, q.task_id, w.path, q.kind, q.text, q.options, q.asked_at, q.answer
-         FROM question q JOIN task t ON t.id = q.task_id JOIN workspace w ON w.id = t.workspace_id
-         LEFT JOIN orca_message m ON m.id = q.orca_message_id
-         LEFT JOIN attempt a ON a.id = q.attempt_id
-         WHERE (?1 IS NULL OR q.task_id = ?1) AND (?2 IS NULL OR t.workspace_id IN (SELECT value FROM json_each(?2)))
-           AND (?3 = 0 OR q.answer IS NULL)
-           AND (?4 IS NULL OR coalesce(m.run_id, a.orca_run_id, w.orca_run_id) = ?4)
-         ORDER BY q.id",
+        &format!(
+            "SELECT q.id, q.task_id, w.path, q.kind, q.text, q.options, q.asked_at, q.answer,
+                    q.closed_at, q.closed_by, q.closed_reason
+             FROM question q JOIN task t ON t.id = q.task_id JOIN workspace w ON w.id = t.workspace_id
+             LEFT JOIN orca_message m ON m.id = q.orca_message_id
+             LEFT JOIN attempt a ON a.id = q.attempt_id
+             WHERE (?1 IS NULL OR q.task_id = ?1) AND (?2 IS NULL OR t.workspace_id IN (SELECT value FROM json_each(?2)))
+               AND (?3 = 0 OR ({}))
+               AND (?4 IS NULL OR coalesce(m.run_id, a.orca_run_id, w.orca_run_id) = ?4)
+             ORDER BY q.id",
+            crate::store::OPEN_QUESTION_Q
+        ),
     )?;
     let rows = stmt
         .query_map(params![task_id, workspace_id, open_only, run], |r| {
@@ -368,6 +381,14 @@ pub fn questions(
                 options: r.get(5)?,
                 asked_at: r.get(6)?,
                 answer: r.get(7)?,
+                closed: match r.get::<_, Option<String>>(8)? {
+                    Some(at) => Some(QuestionClosed {
+                        at,
+                        by: r.get(9)?,
+                        reason: r.get(10)?,
+                    }),
+                    None => None,
+                },
             })
         })?
         .collect::<rusqlite::Result<_>>()?;

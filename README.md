@@ -330,6 +330,28 @@ carry `workspace`. The flags combine.
 `sr answer` records the answer and replies to the worker through Orca. Answering an
 escalation clears `needs_attention`.
 
+A question nobody can answer any more is closed, not answered, so history never shows an answer
+that was not given. Closing a task (`sr task done|cancel`, automatic close, sweep) closes its open
+questions and their waits, and a question that reaches sr after its task closed is closed on
+arrival. For a task that is still open, the Director closes a question once its worker has ended:
+
+```sh
+sr question close Q-4 --reason "the worker ended; the task was redone from scratch"
+```
+
+Nothing is sent to Orca. `sr question close` is refused from a worker, for an answered or closed
+question, with an empty reason, for a question on a closed task, for a question with no attempt, and
+while sr still counts the worker as running or the question has an open wait (answer it with `sr answer`). If the user had already answered it through the
+Chief of Staff, the close prints that answer, which was never relayed; closing the task does the
+same (on stderr when sr closes the task itself) and keeps it in the question's closing event.
+`sr doc approve` relays the approval to the writer, then closes every question of the task; if the
+relay failed it says the writer was not told and prints the `orca orchestration reply` that tells
+it. When Orca refuses an
+`sr answer` because the dispatch is gone, `sr answer` names this command only if sr's own records
+show the worker ended; otherwise the question closes with its task. `sr questions --all`,
+`sr task show` and `--json` label a closed question with who closed it, when and why. Upgrading
+closes the questions already left open on closed tasks.
+
 ### Check status
 
 ```sh

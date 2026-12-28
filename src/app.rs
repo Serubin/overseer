@@ -1487,9 +1487,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     if !questions.is_empty() {
         outln!("\nquestions:");
         for q in &questions {
-            let state = q.answer.as_deref().map_or("OPEN".to_owned(), |a| {
-                format!("answered: {}", crate::design::escape_block(a, "      "))
-            });
+            let state = question_state_words(q, "      ").unwrap_or_else(|| "OPEN".to_owned());
             outln!(
                 "  {} ({}) {} -- {}",
                 q.id,
@@ -1654,6 +1652,7 @@ pub fn task_finish(
         }
     }
     outln!("T-{id} {kind}");
+    store::print_held(&store::take_held());
     if let Some(w) = &waived {
         outln!("{w}");
     }
@@ -3430,6 +3429,9 @@ pub fn answer(
             crate::design::escape_block(&a, "  ")
         );
     }
+    if let Some(closed) = question_closed_words(&ctx.conn, qid)? {
+        bail!("Q-{qid} is closed, not answerable: {closed}");
+    }
     if msg_id.is_empty() {
         bail!("Q-{qid} has no Orca message to reply to");
     }
@@ -3455,7 +3457,15 @@ pub fn answer(
     }
     record_cross(&ctx.conn, task_id, "coordinator", cross)?;
     crate::decisions::record_chat(&ctx.conn, task_id, "answer");
-    ctx.orca.run(&cmd)?;
+    if let Err(e) = ctx.orca.run(&cmd) {
+        return Err(match orca::failure_code(&e) {
+            Some(code @ ("dispatch_inactive" | "dispatch_not_found")) => {
+                let code = code.to_owned();
+                ended_worker_error(ctx, qid, &code)
+            }
+            _ => e,
+        });
+    }
     store::record_answer(&ctx.conn, qid, text, "coordinator")?;
     let tx = ctx
         .conn
@@ -3472,6 +3482,228 @@ pub fn answer(
     tx.commit()?;
     crate::relay::answered_by_hand(&ctx.conn, task_id, qid)?;
     outln!("Q-{qid} answered");
+    Ok(())
+}
+
+/// How a settled question ended, escaped for printing; `None` while it is open.
+fn question_state_words(q: &view::QuestionRow, indent: &str) -> Option<String> {
+    if let Some(c) = &q.closed {
+        return Some(format!(
+            "closed by {} at {}: {}",
+            crate::design::escape(c.by.as_deref().unwrap_or("?")),
+            crate::design::escape(&c.at),
+            crate::design::escape_block(c.reason.as_deref().unwrap_or(""), indent)
+        ));
+    }
+    q.answer
+        .as_deref()
+        .map(|a| format!("answered: {}", crate::design::escape_block(a, indent)))
+}
+
+/// Who closed question `qid` and why, escaped for printing; `None` while it is not closed.
+fn question_closed_words(conn: &Connection, qid: i64) -> Result<Option<String>> {
+    let row: Option<(String, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT closed_at, closed_by, closed_reason FROM question
+             WHERE id = ?1 AND closed_at IS NOT NULL",
+            params![qid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(at, by, why)| {
+        format!(
+            "closed by {} at {at}: {}",
+            crate::design::escape(by.as_deref().unwrap_or("?")),
+            crate::design::escape_block(why.as_deref().unwrap_or(""), "  ")
+        )
+    }))
+}
+
+/// Why `sr question close` refuses a question.
+struct CloseRefusal {
+    why: String,
+    /// The worker may still be waiting for the answer, so `sr answer` is the route.
+    worker_may_wait: bool,
+}
+
+/// Why `sr question close` would refuse Q-`qid` now, from sr's own facts; `None` when it would
+/// close. A question closes only once its worker has ended and nothing waits on it.
+fn question_close_refusal(conn: &Connection, qid: i64) -> Result<Option<CloseRefusal>> {
+    type Row = (i64, Option<String>, Option<String>, Option<i64>);
+    let row: Option<Row> = conn
+        .query_row(
+            "SELECT task_id, answer, closed_at, attempt_id FROM question WHERE id = ?1",
+            params![qid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((task, answer, closed, attempt)) = row else {
+        bail!("no such question Q-{qid}")
+    };
+    let fixed = |why: String| {
+        Ok(Some(CloseRefusal {
+            why,
+            worker_may_wait: false,
+        }))
+    };
+    if let Some(a) = answer {
+        return fixed(format!(
+            "Q-{qid} is already answered: {}",
+            crate::design::escape_block(&a, "  ")
+        ));
+    }
+    if closed.is_some() {
+        let words = question_closed_words(conn, qid)?.unwrap_or_default();
+        return fixed(format!("Q-{qid} is already {words}"));
+    }
+    if let Some(kind) = store::closed_kind(conn, task)? {
+        return fixed(format!(
+            "T-{task} is already {kind}, so Q-{qid} was already closed with it; a question \
+             left open on a closed task is not closed by hand"
+        ));
+    }
+    let Some(attempt) = attempt else {
+        return fixed(format!(
+            "Q-{qid} has no attempt, so sr cannot tell that its worker ended"
+        ));
+    };
+    let facts = conn.query_row(
+        "SELECT outcome, orca_state, liveness FROM attempt WHERE id = ?1",
+        params![attempt],
+        |r| status::AttemptFacts::from_columns(r, 0),
+    )?;
+    let waiting: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM wait WHERE question_id = ?1 AND closed_at IS NULL)",
+        params![qid],
+        |r| r.get(0),
+    )?;
+    let why = if facts.is_running() {
+        format!("sr counts the worker of Q-{qid} as running, so it may still be waiting")
+    } else if waiting {
+        format!("Q-{qid} still has an open wait, so its worker may still be waiting")
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(CloseRefusal {
+        why,
+        worker_may_wait: true,
+    }))
+}
+
+/// The error for a reply Orca refused because the dispatch is gone. It names `sr question
+/// close` only when sr's own facts, after syncing again, would let it; Orca's code alone does
+/// not show the worker ended (D-62).
+fn ended_worker_error(ctx: &mut Ctx, qid: i64, code: &str) -> anyhow::Error {
+    ctx.sync(None);
+    let refusal = match question_close_refusal(&ctx.conn, qid) {
+        Ok(r) => r,
+        Err(e) => {
+            return anyhow::anyhow!(
+                "Orca refused the reply ({code}), and sr could not check whether Q-{qid} can be \
+                 closed: {e:#}"
+            );
+        }
+    };
+    let task = ctx
+        .conn
+        .query_row(
+            "SELECT task_id FROM question WHERE id = ?1",
+            params![qid],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0);
+    match refusal {
+        None => anyhow::anyhow!(
+            "Orca refused the reply ({code}) and sr's records show the worker ended; no answer was \
+             recorded. Close the question instead: `sr question close Q-{qid} --reason \"<why>\"`"
+        ),
+        Some(r) if !r.worker_may_wait => anyhow::anyhow!(
+            "Orca refused the reply ({code}) and no answer was recorded: {}",
+            r.why
+        ),
+        Some(r) => {
+            let clears = if code == "dispatch_inactive" {
+                "it becomes closable once Orca reports the worker ended, and it closes with its \
+                 task"
+            } else {
+                "it closes with its task"
+            };
+            anyhow::anyhow!(
+                "Orca refused the reply ({code}), but sr cannot close Q-{qid} yet: {}. No answer was \
+                 recorded; {clears} (`sr task done T-{task}` or `sr task cancel T-{task}`)",
+                r.why
+            )
+        }
+    }
+}
+
+/// `sr question close`: the Director closes a question whose worker has ended.
+pub fn question_close(
+    ctx: &mut Ctx,
+    question: &str,
+    reason: &str,
+    confirm: Option<&str>,
+) -> Result<()> {
+    if let Some(why) = crate::flow::worker_context(&ctx.conn)? {
+        bail!(
+            "refusing `question close`: {why}. Closing a question is the Director's call; a \
+             worker never closes one, its own or another's"
+        );
+    }
+    ctx.sync(None);
+    let qid = store::parse_question_id(question)?;
+    let reason = reason.trim();
+    if reason.is_empty() {
+        bail!("--reason is empty: say why Q-{qid} can no longer be answered");
+    }
+    let row: Option<(i64, String, Option<String>, Option<i64>)> = ctx
+        .conn
+        .query_row(
+            "SELECT q.task_id, coalesce(q.orca_message_id, ''), w.orca_run_id, q.attempt_id
+             FROM question q
+             JOIN task t ON t.id = q.task_id JOIN workspace w ON w.id = t.workspace_id
+             WHERE q.id = ?1",
+            params![qid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((task_id, msg_id, ws_run, attempt)) = row else {
+        bail!("no such question Q-{qid}")
+    };
+    let action = format!("close Q-{qid}");
+    let cross = check_workspace(
+        ctx,
+        task_id,
+        &CrossWorkspace {
+            action: &action,
+            confirm,
+            implicit: false,
+            owner: Owner::Skip("closing applies the reply rule below"),
+        },
+    )?;
+    let run = bind::reply_run(&ctx.conn, &msg_id, attempt, ws_run.as_deref())?;
+    if let Some(r) = run.as_deref() {
+        bind::guard_reply(ctx, &format!("T-{task_id}"), r, ws_run.as_deref())?;
+    }
+    if run.is_none() || run.as_deref() == ws_run.as_deref() {
+        crate::feature::guard_with(ctx, task_id, &action, run.as_deref())?;
+    }
+    let tx = ctx
+        .conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(r) = question_close_refusal(&tx, qid)? {
+        let route = if r.worker_may_wait {
+            format!(". While it runs, answer it with `sr answer Q-{qid} <answer>`")
+        } else {
+            String::new()
+        };
+        bail!("refusing to close Q-{qid}: {}{route}", r.why);
+    }
+    record_cross(&tx, task_id, "coordinator", cross)?;
+    let held = store::close_question(&tx, qid, "coordinator", reason)?;
+    tx.commit()?;
+    outln!("Q-{qid} closed");
+    store::print_held(&held);
     Ok(())
 }
 
@@ -3530,15 +3762,20 @@ pub fn questions(
     for q in qs {
         let opts = q
             .options
-            .map(|o| format!("  options: {}", crate::design::escape_block(&o, "    ")))
+            .as_ref()
+            .map(|o| format!("  options: {}", crate::design::escape_block(o, "    ")))
             .unwrap_or_default();
         let place = if all_workspaces || mine {
             format!(" [{}]", q.workspace)
         } else {
             String::new()
         };
+        let state = question_state_words(&q, "    ")
+            .filter(|_| all && q.closed.is_some())
+            .map(|s| format!(" -- {s}"))
+            .unwrap_or_default();
         outln!(
-            "{} {}{place} ({}) {}{}",
+            "{} {}{place} ({}) {}{}{state}",
             q.id,
             q.task,
             q.kind,
