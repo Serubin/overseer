@@ -109,6 +109,7 @@ case "$1 $2" in
       trap - TERM
     fi
     if [ -f "$FAKE_DIR/release_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
+    if [ -f "$FAKE_DIR/release_gone" ]; then echo '{"ok":false,"error":{"code":"dispatch_not_found","message":"Worker Dispatch was not found."}}'; exit 1; fi
     if [ -f "$FAKE_DIR/release_unknown" ]; then echo '{"ok":false,"error":{"code":"release_unknown","message":"The recorded terminal no longer resolves; whether its process is gone cannot be proven."}}'; exit 1; fi
     reason=""
     if [ -f "$FAKE_DIR/release_reason" ]; then reason=",\"reason\":\"$(cat "$FAKE_DIR/release_reason")\""; fi
@@ -12239,6 +12240,278 @@ fn abandoned_dispatch_with_a_flag_is_cleared_when_the_probe_is_inconclusive() {
     ok(&env.sr_in(&env.repo, &["task", "done", "T-1", "--worker-ended"], &[]));
     assert_cleaned(&env, &wt);
     assert_eq!(confirmations(&env).len(), 1);
+}
+
+/// Orca forgot the dispatch: `worker-show` and `worker-release` both answer `dispatch_not_found`
+/// while the worker row keeps the reported state sr ingested.
+fn forget(env: &Env) {
+    fs::write(env.root.join("worker_gone"), "").unwrap();
+    fs::write(env.root.join("release_gone"), "").unwrap();
+}
+
+fn assert_release_asked(env: &Env) {
+    assert!(
+        env.log()
+            .contains("orchestration worker-release --dispatch ctx_fake1"),
+        "{}",
+        env.log()
+    );
+}
+
+#[test]
+fn forgotten_reported_worker_with_stale_terminal_and_no_process_is_cleaned_up() {
+    let env = setup(false);
+    let wt = reported_task(&env, Some("term_forgot_a"));
+    forget(&env);
+    fs::write(env.root.join("terminal_gone"), "").unwrap();
+    calibrate(&env);
+
+    ok(&env.sr_cal(&["task", "done", "T-1"]));
+    assert_release_asked(&env);
+    assert_cleaned(&env, &wt);
+    let proven = events_of(&env, "T-1", "worker_ended_proven");
+    assert_eq!(proven.len(), 1, "{proven:?}");
+    assert!(
+        proven[0].contains("Orca no longer reports ctx_fake1"),
+        "{proven:?}"
+    );
+    assert!(
+        proven[0].contains("answers its terminal term_forgot_a as stale"),
+        "{proven:?}"
+    );
+    assert!(events_of(&env, "T-1", "worker_ended_confirmed").is_empty());
+    assert!(confirmations(&env).is_empty());
+    assert!(step(&env, "terminals").starts_with("taken: "));
+}
+
+#[test]
+fn forgotten_reported_failed_worker_with_closed_terminal_is_cleaned_up() {
+    let env = setup(false);
+    let wt = reported_failed_task(&env, "term_forgot_b");
+    forget(&env);
+    fs::write(env.root.join("terminal_closed"), "").unwrap();
+    calibrate(&env);
+
+    ok(&env.sr_cal(&["task", "done", "T-1"]));
+    assert_release_asked(&env);
+    assert_cleaned(&env, &wt);
+    assert_eq!(events_of(&env, "T-1", "worker_ended_proven").len(), 1);
+    assert!(events_of(&env, "T-1", "worker_ended_confirmed").is_empty());
+}
+
+#[test]
+fn forgotten_reported_worker_with_inconclusive_probe_needs_worker_ended() {
+    let env = setup(false);
+    let wt = reported_task(&env, Some("term_forgot_c"));
+    forget(&env);
+    fs::write(env.root.join("terminal_gone"), "").unwrap();
+
+    ok(&env.sr_in(&env.repo, &["task", "done", "T-1"], &[]));
+    assert_release_asked(&env);
+    assert!(wt.is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let t = step(&env, "terminals");
+    assert!(t.starts_with("skipped: "), "{t}");
+    assert!(t.contains("reported succeeded"), "{t}");
+    assert!(t.contains("sr task cleanup T-1 --worker-ended"), "{t}");
+    assert!(!t.contains("wait for Orca's auto-release"), "{t}");
+    assert!(events_of(&env, "T-1", "worker_ended_proven").is_empty());
+
+    ok(&env.sr_in(
+        &env.repo,
+        &["task", "cleanup", "T-1", "--worker-ended"],
+        &[],
+    ));
+    assert_cleaned(&env, &wt);
+    assert_eq!(events_of(&env, "T-1", "worker_ended_confirmed").len(), 1);
+    assert_eq!(confirmations(&env).len(), 1);
+}
+
+#[test]
+fn forgotten_reported_worker_without_a_terminal_handle_needs_worker_ended() {
+    let env = setup(false);
+    let wt = reported_task(&env, None);
+    forget(&env);
+
+    ok(&env.sr_in(&env.repo, &["task", "done", "T-1"], &[]));
+    assert_release_asked(&env);
+    assert!(wt.is_dir());
+    let t = step(&env, "terminals");
+    assert!(t.contains("reported succeeded"), "{t}");
+    assert!(t.contains("no terminal handle"), "{t}");
+    assert!(t.contains("sr task cleanup T-1 --worker-ended"), "{t}");
+
+    ok(&env.sr_in(
+        &env.repo,
+        &["task", "cleanup", "T-1", "--worker-ended"],
+        &[],
+    ));
+    assert_cleaned(&env, &wt);
+    assert_eq!(events_of(&env, "T-1", "worker_ended_confirmed").len(), 1);
+}
+
+#[test]
+fn forgotten_reported_worker_with_live_terminal_blocks_even_with_worker_ended() {
+    for detached in [false, true] {
+        let env = setup(false);
+        let wt = reported_task(&env, Some("term_forgot_e"));
+        forget(&env);
+        if detached {
+            fs::write(env.root.join("terminal_detached"), "").unwrap();
+        }
+        calibrate(&env);
+        for flag in [false, true] {
+            let mut args = vec!["task", if flag { "cleanup" } else { "done" }, "T-1"];
+            if flag {
+                args.push("--worker-ended");
+            }
+            ok(&env.sr_cal(&args));
+            assert_release_asked(&env);
+            assert!(wt.is_dir(), "detached={detached} flag={flag}");
+            assert!(branch_exists(&env, "sr/t-1"));
+            let t = steps(&env, "terminals").pop().unwrap();
+            assert!(t.contains("reported succeeded"), "{t}");
+            assert!(
+                t.contains("orca terminal close --terminal term_forgot_e"),
+                "{t}"
+            );
+        }
+        assert!(events_of(&env, "T-1", "worker_released").is_empty());
+        assert!(events_of(&env, "T-1", "worker_ended_proven").is_empty());
+        assert!(confirmations(&env).is_empty());
+    }
+}
+
+#[test]
+fn forgotten_reported_worker_whose_process_is_found_blocks_even_with_worker_ended() {
+    let env = setup(false);
+    let handle = format!("term_forgot_f_{}", std::process::id());
+    let wt = reported_task(&env, Some(&handle));
+    forget(&env);
+    fs::write(env.root.join("terminal_closed"), "").unwrap();
+    calibrate(&env);
+    let mut sleeper = Sleeper::spawn(Some(&handle), &env.root);
+    let pid = sleeper.0.id();
+
+    ok(&env.sr_cal(&["task", "done", "T-1", "--worker-ended"]));
+    assert_release_asked(&env);
+    assert!(wt.is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let t = steps(&env, "terminals").pop().unwrap();
+    assert!(t.contains("reported succeeded"), "{t}");
+    assert!(t.contains(&format!("pid {pid}")), "{t}");
+    assert!(t.contains("--worker-ended does not cover a process"), "{t}");
+    assert!(confirmations(&env).is_empty());
+    assert!(events_of(&env, "T-1", "worker_released").is_empty());
+
+    sleeper.kill();
+    ok(&env.sr_cal(&["task", "cleanup", "T-1"]));
+    assert_cleaned(&env, &wt);
+}
+
+#[test]
+fn forgotten_reported_other_release_error_still_fails() {
+    let env = setup(false);
+    let wt = reported_task(&env, Some("term_forgot_g"));
+    forget(&env);
+    fs::remove_file(env.root.join("release_gone")).unwrap();
+    fs::write(env.root.join("release_err"), "").unwrap();
+    fs::write(env.root.join("terminal_gone"), "").unwrap();
+
+    let err = env.sr_err(&["task", "done", "T-1", "--worker-ended"]);
+    assert!(err.contains("failed at terminals"), "{err}");
+    assert!(wt.is_dir());
+    let t = step(&env, "terminals");
+    assert!(t.starts_with("failed: "), "{t}");
+    assert!(t.contains("once Orca answers"), "{t}");
+    assert!(t.contains("sr task cleanup T-1 --worker-ended"), "{t}");
+    assert!(events_of(&env, "T-1", "worker_ended_confirmed").is_empty());
+}
+
+#[test]
+fn forgotten_reported_worker_is_cleaned_up_by_sweep() {
+    let env = setup(true);
+    let wts = many_tasks(&env, "pr", 1);
+    env.push_branch(&wts[0]);
+    branch_prs(&env, 1, vec![pr_json(31, "MERGED", &tip_of(&env, 1))]);
+    env.set_inbox(json!([{"id": "msg_d", "run_id": "run_fake", "type": "worker_done",
+        "from_handle": "term_x", "to_handle": "run:run_fake", "subject": "ok", "body": "done",
+        "created_at": "2026-11-20T11:00:00Z",
+        "payload": json!({"taskId": "task_fake1", "dispatchId": "ctx_fake1", "outcome": "succeeded"}).to_string()}]));
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "succeeded", "liveness": "live", "terminal": "term_forgot_h"}]));
+    forget(&env);
+    fs::write(env.root.join("terminal_gone"), "").unwrap();
+    calibrate(&env);
+
+    let out = env.sr_cal(&["task", "sweep", "--apply"]);
+    ok(&out);
+    assert_release_asked(&env);
+    assert!(!wts[0].exists(), "{:?}", steps(&env, "worktree"));
+    assert!(!branch_exists(&env, "sr/t-1"));
+    assert_eq!(events_of(&env, "T-1", "worker_ended_proven").len(), 1);
+}
+
+#[test]
+fn forgotten_reported_worker_without_a_handle_with_a_process_in_its_worktree_blocks() {
+    let env = setup(false);
+    let wt = reported_task(&env, None);
+    forget(&env);
+    let mut sleeper = Sleeper::spawn(None, &wt);
+    let pid = sleeper.0.id();
+
+    ok(&env.sr_in(&env.repo, &["task", "done", "T-1", "--worker-ended"], &[]));
+    assert_release_asked(&env);
+    assert!(wt.is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let t = steps(&env, "terminals").pop().unwrap();
+    assert!(t.contains("reported succeeded"), "{t}");
+    assert!(t.contains(&format!("pid {pid}")), "{t}");
+    assert!(
+        t.contains("rerun `sr task cleanup T-1 --worker-ended`"),
+        "{t}"
+    );
+    assert!(t.contains("--worker-ended does not cover a process"), "{t}");
+    assert!(events_of(&env, "T-1", "worker_released").is_empty());
+    assert!(confirmations(&env).is_empty());
+
+    sleeper.kill();
+    ok(&env.sr_in(
+        &env.repo,
+        &["task", "cleanup", "T-1", "--worker-ended"],
+        &[],
+    ));
+    assert_cleaned(&env, &wt);
+}
+
+#[test]
+fn forgotten_worker_without_a_handle_with_a_process_in_its_worktree_blocks() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "ready", "liveness": "live"}]));
+    env.task("T-1");
+    env.set_workers(json!([]));
+    fs::write(env.root.join("worker_gone"), "").unwrap();
+    let mut sleeper = Sleeper::spawn(None, &wt);
+    let pid = sleeper.0.id();
+
+    ok(&env.sr_in(&env.repo, &["task", "done", "T-1", "--worker-ended"], &[]));
+    assert!(wt.is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let t = steps(&env, "terminals").pop().unwrap();
+    assert!(t.contains(&format!("pid {pid}")), "{t}");
+    assert!(t.contains("--worker-ended does not cover a process"), "{t}");
+    assert!(confirmations(&env).is_empty());
+
+    sleeper.kill();
+    ok(&env.sr_in(
+        &env.repo,
+        &["task", "cleanup", "T-1", "--worker-ended"],
+        &[],
+    ));
+    assert_cleaned(&env, &wt);
 }
 
 // ---- spr PRs ----------------------------------------------------------------------------------
