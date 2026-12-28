@@ -145,6 +145,184 @@ pub fn is_ancestor(dir: &Path, ancestor: &str, of: &str) -> Result<bool> {
     .0)
 }
 
+/// One registration from `git worktree list`, joined to git's own admin directory name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Worktree {
+    /// The path as git lists it; worker-chosen, so escape it before printing.
+    pub path: String,
+    pub head: Option<String>,
+    /// The full ref checked out; `None` when detached or bare.
+    pub branch: Option<String>,
+    pub bare: bool,
+    /// The lock reason, empty when git gave none.
+    pub locked: Option<String>,
+    /// Why git calls the registration prunable (its directory is gone).
+    pub prunable: Option<String>,
+    /// The directory name under `<common>/worktrees/`; `None` for the main worktree.
+    pub admin: Option<String>,
+}
+
+/// The creation entry of a registration's HEAD reflog: its first line and the second it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stamp {
+    pub line: String,
+    pub time: i64,
+}
+
+/// `git <args>` in `dir`, stdout untrimmed; fails on a nonzero exit.
+fn run_raw(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .with_context(|| format!("running git {}", args.join(" ")))?;
+    if !out.status.success() {
+        bail!(
+            "git {} failed in {}: {}",
+            args.join(" "),
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(out.stdout)
+}
+
+/// The repo's common git directory, absolute.
+pub fn git_common_dir(repo: &Path) -> Result<PathBuf> {
+    Ok(PathBuf::from(run(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?))
+}
+
+/// Every worktree of the repo at `repo`, from `git worktree list --porcelain -z`, so a newline
+/// in a path cannot start a field of its own. Each linked one carries the name of its admin
+/// directory, read from git's own `gitdir` files and never from the worktree.
+pub fn worktree_list(repo: &Path) -> Result<Vec<Worktree>> {
+    let raw = run_raw(repo, &["worktree", "list", "--porcelain", "-z"])?;
+    let mut out: Vec<Worktree> = Vec::new();
+    let mut cur: Option<Worktree> = None;
+    for field in raw.split(|b| *b == 0) {
+        let text = String::from_utf8_lossy(field);
+        if text.is_empty() {
+            out.extend(cur.take());
+            continue;
+        }
+        if let Some(p) = text.strip_prefix("worktree ") {
+            out.extend(cur.take());
+            cur = Some(Worktree {
+                path: p.to_owned(),
+                ..Worktree::default()
+            });
+            continue;
+        }
+        let Some(w) = cur.as_mut() else { continue };
+        if let Some(h) = text.strip_prefix("HEAD ") {
+            w.head = Some(h.to_owned());
+        } else if let Some(b) = text.strip_prefix("branch ") {
+            w.branch = Some(b.to_owned());
+        } else if text == "bare" {
+            w.bare = true;
+        } else if text == "locked" || text.starts_with("locked ") {
+            w.locked = Some(text.strip_prefix("locked ").unwrap_or("").to_owned());
+        } else if text == "prunable" || text.starts_with("prunable ") {
+            w.prunable = Some(text.strip_prefix("prunable ").unwrap_or("").to_owned());
+        }
+    }
+    out.extend(cur.take());
+    let admins = admin_dirs(&git_common_dir(repo)?);
+    for w in &mut out {
+        w.admin = admins
+            .iter()
+            .find(|(_, p)| *p == w.path)
+            .map(|(name, _)| name.clone());
+    }
+    Ok(out)
+}
+
+/// `(admin name, worktree path)` for each directory under `<common>/worktrees/`, from its
+/// `gitdir` file with the trailing `/.git` dropped.
+fn admin_dirs(common: &Path) -> Vec<(String, String)> {
+    let Ok(entries) = std::fs::read_dir(common.join("worktrees")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in entries.flatten() {
+        let Some(name) = e.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(e.path().join("gitdir")) else {
+            continue;
+        };
+        let text = text.strip_suffix('\n').unwrap_or(&text);
+        let dir = text.strip_suffix("/.git").unwrap_or(text);
+        let path = if Path::new(dir).is_absolute() {
+            dir.to_owned()
+        } else {
+            e.path().join(dir).to_string_lossy().into_owned()
+        };
+        out.push((name, path));
+    }
+    out
+}
+
+/// The first line of the HEAD reflog of linked worktree `admin`: the zero-to-HEAD entry git
+/// writes when it creates the registration. `None` when there is no such entry.
+pub fn creation_stamp(common: &Path, admin: &str) -> Option<Stamp> {
+    use std::io::BufRead as _;
+    let f = std::fs::File::open(common.join("worktrees").join(admin).join("logs/HEAD")).ok()?;
+    let mut line = String::new();
+    std::io::BufReader::new(f.take(8192))
+        .read_line(&mut line)
+        .ok()?;
+    let line = line.strip_suffix('\n')?.to_owned();
+    let head = line.split('\t').next()?;
+    let time = head
+        .rsplit_once("> ")?
+        .1
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    Some(Stamp { line, time })
+}
+
+/// `refs/heads/*` with their tips.
+pub fn branch_tips(repo: &Path) -> Result<std::collections::BTreeMap<String, String>> {
+    let out = run(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/heads",
+        ],
+    )?;
+    Ok(out
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .map(|(r, o)| (r.to_owned(), o.to_owned()))
+        .collect())
+}
+
+/// How many commits reachable from `commit` no local branch or remote-tracking ref has,
+/// ignoring the branch `except` (a short name) when given.
+pub fn commits_on_no_other_ref(repo: &Path, commit: &str, except: Option<&str>) -> Result<u64> {
+    anyhow::ensure!(
+        !commit.is_empty() && commit.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{commit:?} is not a commit id"
+    );
+    let mut args = vec!["rev-list", "--count", commit, "--not"];
+    let skip = except.map(|b| format!("--exclude={b}"));
+    if let Some(s) = &skip {
+        args.push(s);
+    }
+    args.extend(["--branches", "--remotes"]);
+    let n = run(repo, &args)?;
+    n.parse()
+        .with_context(|| format!("git rev-list --count said {n:?}"))
+}
+
 pub fn ref_exists(dir: &Path, r: &str) -> bool {
     run(
         dir,
@@ -370,6 +548,76 @@ pub fn run_by(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn extra_worktree_list_reads_a_hostile_path_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let evil = root.join("a\nlocked forged\nprunable x\nworktree /etc\u{202e}");
+        git_in(
+            &repo,
+            &["worktree", "add", "-q", "--detach", evil.to_str().unwrap()],
+        );
+        let plain = root.join("plain");
+        git_in(
+            &repo,
+            &["worktree", "add", "-q", "-b", "br", plain.to_str().unwrap()],
+        );
+        let list = worktree_list(&repo).unwrap();
+        assert_eq!(list.len(), 3, "{list:?}");
+        assert_eq!(list[0].admin, None);
+        let e = list
+            .iter()
+            .find(|w| w.path == evil.to_str().unwrap())
+            .unwrap();
+        assert!(e.locked.is_none() && e.prunable.is_none() && e.branch.is_none());
+        assert!(e.admin.is_some(), "{e:?}");
+        let p = list
+            .iter()
+            .find(|w| w.path == plain.to_str().unwrap())
+            .unwrap();
+        assert_eq!(p.branch.as_deref(), Some("refs/heads/br"));
+        assert_eq!(p.admin.as_deref(), Some("plain"));
+        let common = git_common_dir(&repo).unwrap();
+        let stamp = creation_stamp(&common, "plain").unwrap();
+        assert!(stamp.line.starts_with(&"0".repeat(40)) && stamp.time > 1_600_000_000);
+        assert!(creation_stamp(&common, "missing").is_none());
+    }
+
+    #[test]
+    fn extra_worktree_counts_commits_no_other_ref_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(dir.path()).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git_in(&repo, &["checkout", "-q", "-b", "feat"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "three"]);
+        let tip = run(&repo, &["rev-parse", "feat"]).unwrap();
+        assert_eq!(commits_on_no_other_ref(&repo, &tip, None).unwrap(), 0);
+        assert_eq!(
+            commits_on_no_other_ref(&repo, &tip, Some("feat")).unwrap(),
+            2
+        );
+        assert!(commits_on_no_other_ref(&repo, "--all", None).is_err());
+    }
 
     #[test]
     fn output_by_kills_at_the_deadline() {

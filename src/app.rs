@@ -1281,6 +1281,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     let mut decided = crate::interrupt::decided(&ctx.conn, id)?;
     let check = crate::check::recorded_for(&ctx.conn, id)?;
     let usage_total = view::usage_total(&attempts);
+    let extras = crate::extras::rows(&ctx.conn, id)?;
     let (_, target) = task_title_and_workspace(&ctx.conn, id)?;
     let current = current_workspace(&ctx.conn).unwrap_or_else(|e| {
         errln!("sr: warning: {e:#}");
@@ -1313,6 +1314,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             "decided": decided,
             "design_check": check.as_ref().map(|c| c.view(&ctx.conn)).transpose()?,
             "attempts": attempts, "usage_total": usage_total,
+            "extra_worktrees": extras,
             "workspace": {"path": target.path, "orca_id": target.orca_id},
             "current_workspace": current.as_ref().map(|c| &c.path),
             "other_workspace": elsewhere,
@@ -1452,6 +1454,16 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             "  usage total {}{unknown}",
             usage::tokens_line(&usage_total.tokens)
         );
+    }
+    if !extras.is_empty() {
+        let hooks_off = config::load().is_ok_and(|c| !c.hooks.enabled);
+        outln!(
+            "\nextra worktrees (recorded by the worker hooks{}):",
+            if hooks_off { ", which are now off" } else { "" }
+        );
+        for line in crate::extras::show_lines(&extras) {
+            outln!("  {line}");
+        }
     }
     if !brief.trim().is_empty() {
         outln!("\nbrief:\n{}", crate::design::escape(brief.trim_end()));
@@ -1904,7 +1916,7 @@ fn why_kept(report: &cleanup::Report, id: i64) -> String {
         .find(|s| s.step == "terminals" && s.outcome != "taken" && report.terminals_held)
         .or_else(|| {
             // The stack task's layer refs and origin branches come after what the worktree kept.
-            ["worktree|branch|trust", "layers", "remote"]
+            ["worktree|extra_worktree|branch|trust", "layers", "remote"]
                 .iter()
                 .find_map(|group| {
                     report.steps.iter().find(|s| {

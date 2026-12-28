@@ -41,6 +41,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0030_handoffs_needs.sql"),
     include_str!("migrations/0031_feature_chat.sql"),
     include_str!("migrations/0032_plan_converging.sql"),
+    include_str!("migrations/0033_extra_worktrees.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -2608,5 +2609,50 @@ mod tests {
             [],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn migration_0033_adds_extra_worktrees_and_probes() {
+        let conn = open_memory_at(32).unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');
+             INSERT INTO task(workspace_id, title, kind, worktree)
+               VALUES (1, 't', 'build', '/r/w1');
+             INSERT INTO attempt(task_id, orca_dispatch_id, role, config_role)
+               VALUES (1, 'ctx_a', 'builder', 'builder');",
+        )
+        .unwrap();
+        apply(&conn, 33, MIGRATIONS[32]).unwrap();
+        let add = |admin: &str, stamp: &str, state: &str| {
+            conn.execute(
+                "INSERT INTO task_extra_worktree(task_id, repo_id, path, admin_id, stamp, state)
+                 VALUES (1, 1, '/x', ?1, ?2, ?3)",
+                rusqlite::params![admin, stamp, state],
+            )
+        };
+        add("base", "line", "recorded").unwrap();
+        assert!(
+            add("base", "line", "recorded").is_err(),
+            "one row per registration"
+        );
+        add("base", "other line", "kept").unwrap();
+        assert!(add("b", "l", "bogus").is_err());
+        assert!(add("b", "", "recorded").is_err(), "a stamp is never empty");
+        assert!(add("", "l", "recorded").is_err());
+        conn.execute(
+            "INSERT INTO worktree_probe(attempt_id, tool_use_id, taken_at, snapshot)
+             VALUES (1, 'tu', 5, '{}')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO worktree_probe(attempt_id, tool_use_id, taken_at, snapshot)
+                 VALUES (1, 'tu', 6, '{}')",
+                [],
+            )
+            .is_err()
+        );
     }
 }

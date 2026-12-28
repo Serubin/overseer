@@ -1589,8 +1589,31 @@ yet`. `--json` adds `cleanup_eligible` and `cleanup_hint`. `sr ui` shows the cac
 chip on a card and a line above the done lane. The hint is advisory: cleanup asks Orca again.
 
 A worktree you removed yourself is not a dead end: with it gone, cleanup finishes the branch
-and trust steps, and drops git's stale registration of it (`git worktree prune`) when it is the
-only stale one; if others are stale too it names the command and prunes nothing.
+and trust steps, and drops git's stale registration of that one worktree
+(`git worktree remove`). Other stale registrations stay as they are; sr never runs a repo-wide
+`git worktree prune`.
+
+#### Extra worktrees a worker made
+
+A worker that runs `git worktree add` for itself (a detached checkout of a base commit to
+compare behaviour, say) leaves a worktree sr did not make. The worker hooks in each task
+worktree's `.claude/settings.local.json` record such a worktree against the task when the Bash
+call's own command text runs `git worktree add` and the new registration is dated inside that
+call; `sr task show` lists them under "extra worktrees". When the task closes by any route, or
+`sr task cleanup` is rerun, the `extra_worktree` step removes each recorded worktree that holds
+no unsaved work and is not in use, with the same checks as the task's own worktree (no
+uncommitted, untracked or non-build ignored files, no nested repo, no git operation in
+progress, no process in it, not locked), never `--force`. A commit that exists on no other
+local branch or remote-tracking ref keeps it; a detached checkout of a commit that is on
+another ref does not. A branch made for the worktree goes once it holds nothing unique. A
+worktree that cannot be removed safely stays, and `sr task show` and the cleanup output give
+its path and why. `--keep-worktree` keeps the extras too. Worktrees made by you, a chat, another
+task, a feature chat or Orca (anything under `.claude/worktrees/` or `~/orca/workspaces/`, or
+that `orca worktree list` returns) are never recorded or removed. sr does not record a
+worktree made by a script, `bash -c`, `eval` or a background command, by a task whose hooks
+are off (`hooks.enabled`), or by a worker that does not read `.claude/settings.local.json`
+(Codex); workers are told to remove any worktree they make. Subagent worktree isolation is
+denied. Tasks closed before this need no backfill (D-61).
 
 #### Mark merged tasks done
 

@@ -881,6 +881,18 @@ mod tests {
                 .unwrap();
         assert_eq!(v["hooks"]["SessionStart"][0]["matcher"], "compact");
         assert!(v["hooks"]["Stop"][0]["hooks"][0]["command"].is_string());
+        assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "Bash");
+        assert_eq!(
+            v["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            format!("{SR} worker-hook pre-tool || true")
+        );
+        for event in ["PostToolUse", "PostToolUseFailure"] {
+            assert_eq!(
+                v["hooks"][event][0]["hooks"][0]["command"],
+                format!("{SR} worker-hook post-tool || true"),
+                "{event}"
+            );
+        }
     }
 
     #[test]
