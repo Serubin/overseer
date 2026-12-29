@@ -1033,7 +1033,7 @@ pub fn plan_amend_validation(
     Ok(())
 }
 
-fn close_approval_waits(conn: &Connection, id: i64, why: &str) -> Result<()> {
+pub(crate) fn close_approval_waits(conn: &Connection, id: i64, why: &str) -> Result<()> {
     let open: Vec<i64> = conn
         .prepare(
             "SELECT id FROM wait WHERE task_id = ?1 AND kind = 'plan_approval' AND closed_at IS NULL",
@@ -1230,6 +1230,11 @@ pub(crate) fn decision_text(d: Option<&Decision>) -> String {
             "approved automatically by plan review {}, not by the user (at {})",
             interrupt::reviewer_of(&d.actor).unwrap_or_default(),
             d.decided_at
+        ),
+        Some(d) if d.decision == "approved" && d.actor == "sr" && d.note.is_some() => format!(
+            "approved (recorded by sr at {}): {}",
+            d.decided_at,
+            d.note.as_deref().unwrap_or("")
         ),
         Some(d) if d.decision == "approved" => {
             format!("approved (recorded by {} at {})", d.actor, d.decided_at)

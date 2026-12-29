@@ -107,14 +107,16 @@ Every worker starts fresh. Reviewers and validators never edit code.
 
 ### A design's stack
 
-The combined tests are the repo's gate commands. You approve them once per stack, and again only
-if they change.
+The combined tests are the repo's gate commands. You approve them once per repo, and again only
+if they change. sr reuses an approval only for a stack on the repo's saved gate whose commands match
+the newest text you approved, and says which approval it rests on. A stack's own `--gate-file`
+always asks, and approving one reaches no other stack.
 
 ```mermaid
 flowchart TD
   design(["Asks you: approve the design"]) --> tasks["Member tasks, each runs its own life"]
   tasks -->|"ready tasks join"| asm["Assembly"]
-  asm --> gplan(["Asks you: approve the combined tests, once per stack and again if they change"])
+  asm --> gplan(["Asks you: approve the combined tests, once per repo and again if they change"])
   gplan --> gate["Combined tests"]
   gate -->|"a step fails"| sadj["Adjudicator reruns it"]
   sadj -->|"real: send one task back"| tasks

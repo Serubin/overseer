@@ -129,11 +129,38 @@ pub fn read_gate_file(path: &Path) -> Result<Vec<String>> {
 /// The synthetic gate plan. It depends only on the stack name and the commands, so the same gate
 /// text always has the same sha256.
 pub fn plan_body(stack_name: &str, commands: &[String]) -> String {
+    render_body(
+        stack_name,
+        commands,
+        &format!(
+            "sr wrote this plan; no worker did. Approving it lets a validator run the commands below,\n\
+             with your permissions, on the top layer of stack {stack_name} at every assembly, until the gate\n\
+             text changes.\n\n\
+             If this is the repo's saved gate (not a `--gate-file`), approving it also lets sr approve\n\
+             these same commands, without asking, on any gate plan it newly writes for another stack of\n\
+             this repo that uses the saved gate. That lasts while this text is the newest saved gate you\n\
+             approved for the repo, until you request changes on it or revise it. Approving a\n\
+             `--gate-file` text reaches no other stack.\n\n"
+        ),
+    )
+}
+
+/// The wording before an approval reached other stacks; revisions in it stay valid and count.
+fn plan_body_v1(stack_name: &str, commands: &[String]) -> String {
+    render_body(
+        stack_name,
+        commands,
+        &format!(
+            "sr wrote this plan; no worker did. Approving it lets a validator run the commands below,\n\
+             with your permissions, on the top layer of stack {stack_name} at every assembly, until the gate\n\
+             text changes.\n\n"
+        ),
+    )
+}
+
+fn render_body(stack_name: &str, commands: &[String], opening: &str) -> String {
     let mut body = format!(
-        "# Stack {stack_name}: repo gate\n\n\
-         sr wrote this plan; no worker did. Approving it lets a validator run the commands below,\n\
-         with your permissions, on the top layer of stack {stack_name} at every assembly, until the gate\n\
-         text changes.\n\n\
+        "# Stack {stack_name}: repo gate\n\n{opening}\
          ## Scope\n\n\
          In scope: each gate command, run once, from the root of the stack task's worktree, which is\n\
          detached at the top layer's commit. Out of scope: changing code, fixing a failure, pushing,\n\
@@ -312,11 +339,25 @@ pub struct GatePlan {
     /// A `--gate-file` whose text equals the current gate: nothing was written, so the stack
     /// was not recorded as file-gated.
     pub file_unrecorded: bool,
+    /// The user's earlier approval this revision was approved on, set only when sr approved it.
+    pub carried_from: Option<String>,
 }
 
 /// Writes a new plan revision for the stack task when there is none, the text changed, or the
-/// latest was declined or revised after a verdict; otherwise writes nothing.
+/// latest was declined or revised after a verdict; otherwise writes nothing. A revision it
+/// writes for the repo's saved gate is approved at once when the user approved the same text
+/// for this repo ([`carry_new`]).
 pub fn ensure_plan(conn: &mut Connection, stack: &Stack, r: &Resolved) -> Result<GatePlan> {
+    let worker = flow::worker_context(conn)?;
+    ensure_plan_as(conn, stack, r, worker.as_deref())
+}
+
+fn ensure_plan_as(
+    conn: &mut Connection,
+    stack: &Stack,
+    r: &Resolved,
+    worker: Option<&str>,
+) -> Result<GatePlan> {
     let body = plan_body(&stack.name, &r.commands);
     let steps = pipeline::validation_steps(&body)?;
     pipeline::scope_section(&body)?;
@@ -331,7 +372,7 @@ pub fn ensure_plan(conn: &mut Connection, stack: &Stack, r: &Resolved) -> Result
                 params![p.id],
                 |r| r.get(0),
             )?;
-            p.body != body
+            (p.body != body && p.body != plan_body_v1(&stack.name, &r.commands))
                 || revised
                 || p.decision
                     .as_ref()
@@ -354,6 +395,7 @@ pub fn ensure_plan(conn: &mut Connection, stack: &Stack, r: &Resolved) -> Result
             approved: p.is_approved(),
             wrote: false,
             file_unrecorded: r.file.is_some() && recorded.as_deref() != Some("file"),
+            carried_from: None,
         });
     }
     let from = match (&r.source, &r.file) {
@@ -382,14 +424,167 @@ pub fn ensure_plan(conn: &mut Connection, stack: &Stack, r: &Resolved) -> Result
         "INSERT INTO stack_gate(stack_id, plan_id, source, commands) VALUES (?1, ?2, ?3, ?4)",
         params![stack.id, plan_id, r.source.as_str(), r.commands.join("\n")],
     )?;
+    let carried = if r.source == Source::Repo {
+        carry_new(&tx, stack, plan_id, revision, &sha, &r.commands, worker)?
+    } else {
+        None
+    };
     tx.commit()?;
     Ok(GatePlan {
         revision,
         sha,
-        approved: false,
+        approved: carried.is_some(),
         wrote: true,
         file_unrecorded: false,
+        carried_from: carried.map(|c| c.describe()),
     })
+}
+
+// ---- carrying the user's approval ---------------------------------------------------------
+
+/// A gate approval the user gave for a repo's saved gate.
+#[derive(Debug, Clone)]
+struct Root {
+    task: i64,
+    revision: i64,
+    sha: String,
+    decided_at: String,
+    event_id: i64,
+    commands: Vec<String>,
+}
+
+impl Root {
+    /// `T-12 r2 sha256 abcdef123456 on 2026-12-20`.
+    fn describe(&self) -> String {
+        format!(
+            "T-{} r{} sha256 {} on {}",
+            self.task,
+            self.revision,
+            &self.sha[..SHA_PREFIX.min(self.sha.len())],
+            self.decided_at.get(..10).unwrap_or(&self.decided_at)
+        )
+    }
+}
+
+/// The repo's newest gate approval by the user: the `coordinator` decision with the highest event
+/// id on a plan of a stack that used the repo's saved gate, whose record still holds together.
+/// `None` when the user never approved one, or the newest was withdrawn since.
+fn newest_user_approval(conn: &Connection, repo_id: i64) -> Result<Option<Root>> {
+    let mut stmt = conn.prepare(
+        "SELECT p.task_id, p.revision, p.sha256, p.body, d.event_id, d.decided_at, g.commands,
+                s.name
+         FROM plan_decision d JOIN plan p ON p.id = d.plan_id
+         JOIN stack_gate g ON g.plan_id = p.id
+         JOIN stack s ON s.id = g.stack_id
+         JOIN workspace w ON w.id = s.workspace_id
+         WHERE w.repo_id = ?1 AND p.amends IS NULL AND g.source = 'repo'
+           AND d.decision = 'approved' AND d.actor = 'coordinator'
+         ORDER BY d.event_id DESC",
+    )?;
+    let mut rows = stmt.query(params![repo_id])?;
+    while let Some(row) = rows.next()? {
+        let (body, stored, name): (String, String, String) =
+            (row.get(3)?, row.get(6)?, row.get(7)?);
+        let sha: String = row.get(2)?;
+        let Ok(commands) = parse_commands(&stored) else {
+            continue;
+        };
+        let whole = sha == crate::sha256::hex(body.as_bytes())
+            && (body == plan_body(&name, &commands) || body == plan_body_v1(&name, &commands));
+        if !whole {
+            continue;
+        }
+        let root = Root {
+            task: row.get(0)?,
+            revision: row.get(1)?,
+            sha,
+            decided_at: row.get(5)?,
+            event_id: row.get(4)?,
+            commands,
+        };
+        return Ok(Some(root));
+    }
+    Ok(None)
+}
+
+/// Whether the user asked for changes to, or revised the gate verdict of, a plan of this repo
+/// with `commands`, after the decision at `after_event`.
+fn withdrawn_since(
+    conn: &Connection,
+    repo_id: i64,
+    after_event: i64,
+    commands: &[String],
+) -> Result<bool> {
+    let mut stmt = conn.prepare(
+        "SELECT g.commands FROM stack_gate g JOIN plan p ON p.id = g.plan_id
+         JOIN stack s ON s.id = g.stack_id JOIN workspace w ON w.id = s.workspace_id
+         WHERE w.repo_id = ?1 AND p.amends IS NULL AND (
+             EXISTS (SELECT 1 FROM plan_decision c WHERE c.plan_id = p.id
+                       AND c.decision = 'changes_requested' AND c.event_id > ?2)
+          OR EXISTS (SELECT 1 FROM verdict v JOIN verdict_decision vd ON vd.verdict_id = v.id
+                      WHERE v.plan_id = p.id AND vd.decision = 'revise' AND vd.event_id > ?2))",
+    )?;
+    let stored = stmt
+        .query_map(params![repo_id, after_event], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(stored
+        .iter()
+        .any(|s| parse_commands(s).is_ok_and(|c| c == commands)))
+}
+
+/// Approves the revision `ensure_plan` just wrote when its commands are the repo's newest
+/// user-approved saved gate text, and returns that approval. Writes nothing for a worker, while
+/// the user has an unacted gate decision pending with the Chief of Staff, or with no match.
+fn carry_new(
+    tx: &Connection,
+    stack: &Stack,
+    plan_id: i64,
+    revision: i64,
+    sha: &str,
+    commands: &[String],
+    worker: Option<&str>,
+) -> Result<Option<Root>> {
+    if worker.is_some() {
+        return Ok(None);
+    }
+    let pending = crate::needs::unacted(tx)?
+        .into_iter()
+        .any(|i| i.task == stack.carrier && i.kind == crate::needs::Kind::Gate);
+    if pending {
+        return Ok(None);
+    }
+    let repo_id: i64 = tx.query_row(
+        "SELECT repo_id FROM workspace WHERE id = ?1",
+        params![stack.workspace_id],
+        |r| r.get(0),
+    )?;
+    let Some(root) = newest_user_approval(tx, repo_id)? else {
+        return Ok(None);
+    };
+    if root.commands != commands || withdrawn_since(tx, repo_id, root.event_id, commands)? {
+        return Ok(None);
+    }
+    let short = &sha[..SHA_PREFIX.min(sha.len())];
+    let note = format!(
+        "the same gate text the user approved for this repo as {}, not a new approval",
+        root.describe()
+    );
+    let ev = store::add_event(
+        tx,
+        stack.carrier,
+        None,
+        "plan_approved",
+        "sr",
+        Some(&format!("r{revision} sha256 {short}: {note}")),
+        None,
+    )?;
+    tx.execute(
+        "INSERT INTO plan_decision(plan_id, decision, note, actor, event_id)
+         VALUES (?1, 'approved', ?2, 'sr', ?3)",
+        params![plan_id, note, ev],
+    )?;
+    flow::close_approval_waits(tx, stack.carrier, &format!("r{revision} approved: {note}"))?;
+    Ok(Some(root))
 }
 
 /// The lines `sr stack assemble` prints after the assembly, naming what the gate plan needs.
@@ -397,6 +592,12 @@ pub fn plan_lines(stack: &Stack, plan: &GatePlan, stage: Option<Stage>) -> Strin
     let c = stack.carrier;
     let short = &plan.sha[..SHA_PREFIX.min(plan.sha.len())];
     let r = plan.revision;
+    if let Some(from) = &plan.carried_from {
+        return format!(
+            "gate plan r{r} approved: same commands the user approved as {from}; sr task advance \
+             T-{c} starts the gate"
+        );
+    }
     if !plan.approved {
         return format!(
             "gate plan r{r} sha256 {short} awaits approval: show the user sr plan show T-{c}, \
@@ -1718,5 +1919,341 @@ mod tests {
         fs::write(&f, "echo `x`").unwrap();
         assert!(format!("{:#}", read_gate_file(&f).unwrap_err()).contains("backtick"));
         assert!(read_gate_file(d.path()).is_err());
+    }
+    // ---- carrying the user's approval ----
+
+    fn gate_conn() -> Connection {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute(
+            "INSERT INTO repo(id, path, default_base) VALUES (1, '/r', 'main')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workspace(id, orca_id, repo_id, path) VALUES (1, 'ws', 1, '/r')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    /// Stack `s<n>` with stack task `100 + n`.
+    fn add_stack(conn: &Connection, n: i64) -> Stack {
+        conn.execute(
+            "INSERT INTO task(id, workspace_id, title, kind) VALUES (?1, 1, 'Stack', 'stack')",
+            params![100 + n],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stack(id, workspace_id, name, trunk, carrier_task_id)
+             VALUES (?1, 1, ?2, 'main', ?3)",
+            params![n, format!("s{n}"), 100 + n],
+        )
+        .unwrap();
+        Stack {
+            id: n,
+            workspace_id: 1,
+            name: format!("s{n}"),
+            trunk: "main".into(),
+            carrier: 100 + n,
+            kind: crate::stack::Kind::Before,
+            design_task_id: None,
+        }
+    }
+
+    fn repo_text(text: &[&str]) -> Resolved {
+        Resolved {
+            commands: text.iter().map(|c| (*c).to_owned()).collect(),
+            source: Source::Repo,
+            file: None,
+        }
+    }
+
+    fn plan_id(conn: &Connection, st: &Stack) -> i64 {
+        conn.query_row(
+            "SELECT id FROM plan WHERE task_id = ?1 ORDER BY revision DESC LIMIT 1",
+            params![st.carrier],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn decide_as(conn: &Connection, st: &Stack, plan: i64, decision: &str, actor: &str) {
+        let ev =
+            store::add_event(conn, st.carrier, None, "plan_approved", actor, None, None).unwrap();
+        conn.execute(
+            "INSERT INTO plan_decision(plan_id, decision, actor, event_id) VALUES (?1, ?2, ?3, ?4)",
+            params![plan, decision, actor, ev],
+        )
+        .unwrap();
+    }
+
+    /// A gate plan written straight into the tables: any body, sha and `amends`.
+    fn raw_plan(
+        conn: &Connection,
+        st: &Stack,
+        body: &str,
+        sha: &str,
+        commands: &str,
+        amends: Option<i64>,
+    ) -> i64 {
+        let ev =
+            store::add_event(conn, st.carrier, None, "plan_submitted", "sr", None, None).unwrap();
+        let rev: i64 = conn
+            .query_row(
+                "SELECT coalesce(max(revision), 0) + 1 FROM plan WHERE task_id = ?1",
+                params![st.carrier],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO plan(task_id, revision, body, sha256, steps, event_id, amends)
+             VALUES (?1, ?2, ?3, ?4, '[]', ?5, ?6)",
+            params![st.carrier, rev, body, sha, ev, amends],
+        )
+        .unwrap();
+        let id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO stack_gate(stack_id, plan_id, source, commands) VALUES (?1, ?2, 'repo', ?3)",
+            params![st.id, id, commands],
+        )
+        .unwrap();
+        id
+    }
+
+    fn sha_of(body: &str) -> String {
+        crate::sha256::hex(body.as_bytes())
+    }
+
+    fn user_approves(conn: &mut Connection, st: &Stack, text: &[&str]) {
+        ensure_plan_as(conn, st, &repo_text(text), None).unwrap();
+        let id = plan_id(conn, st);
+        decide_as(conn, st, id, "approved", "coordinator");
+    }
+
+    fn decisions_of(conn: &Connection, st: &Stack) -> Vec<(String, String)> {
+        conn.prepare(
+            "SELECT d.decision, d.actor FROM plan_decision d JOIN plan p ON p.id = d.plan_id
+             WHERE p.task_id = ?1 ORDER BY p.revision",
+        )
+        .unwrap()
+        .query_map(params![st.carrier], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    fn open_plan_waits(conn: &Connection, st: &Stack) -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM wait WHERE task_id = ?1 AND kind = 'plan_approval'
+               AND closed_at IS NULL",
+            params![st.carrier],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn carry_counts_only_user_approvals() {
+        let mut conn = gate_conn();
+        let text = ["echo x"];
+        let cmds = repo_text(&text).commands;
+        // Approvals that are not the user's, written for the same text.
+        for (n, actor) in [
+            (1, "sr"),
+            (2, "plan-reviewer:ctx_r"),
+            (3, "adjudicator:ctx_a"),
+        ] {
+            let st = add_stack(&conn, n);
+            ensure_plan_as(&mut conn, &st, &repo_text(&text), None).unwrap();
+            let id = plan_id(&conn, &st);
+            decide_as(&conn, &st, id, "approved", actor);
+            assert!(newest_user_approval(&conn, 1).unwrap().is_none(), "{actor}");
+        }
+        // The next stack with that text still asks.
+        let st = add_stack(&conn, 4);
+        let plan = ensure_plan_as(&mut conn, &st, &repo_text(&text), None).unwrap();
+        assert!(!plan.approved && plan.carried_from.is_none());
+        assert_eq!(open_plan_waits(&conn, &st), 1);
+
+        // An amendment is not a root.
+        let st = add_stack(&conn, 5);
+        ensure_plan_as(&mut conn, &st, &repo_text(&text), None).unwrap();
+        let first = plan_id(&conn, &st);
+        let body = plan_body(&st.name, &cmds);
+        let amend = raw_plan(&conn, &st, &body, &sha_of(&body), "echo x", Some(first));
+        decide_as(&conn, &st, amend, "approved", "coordinator");
+        assert!(newest_user_approval(&conn, 1).unwrap().is_none());
+
+        // A body that does not hold the stored commands, or a sha that does not hold the body.
+        let st = add_stack(&conn, 6);
+        let other = plan_body(&st.name, &repo_text(&["echo y"]).commands);
+        let id = raw_plan(&conn, &st, &other, &sha_of(&other), "echo x", None);
+        decide_as(&conn, &st, id, "approved", "coordinator");
+        assert!(newest_user_approval(&conn, 1).unwrap().is_none());
+        let st = add_stack(&conn, 7);
+        let id = raw_plan(
+            &conn,
+            &st,
+            &plan_body(&st.name, &cmds),
+            "0".repeat(64).as_str(),
+            "echo x",
+            None,
+        );
+        decide_as(&conn, &st, id, "approved", "coordinator");
+        assert!(newest_user_approval(&conn, 1).unwrap().is_none());
+
+        // An approval of a --gate-file text is not a root either.
+        let st = add_stack(&conn, 8);
+        let file = Resolved {
+            source: Source::File,
+            file: Some("/g.txt".into()),
+            ..repo_text(&text)
+        };
+        ensure_plan_as(&mut conn, &st, &file, None).unwrap();
+        let id = plan_id(&conn, &st);
+        decide_as(&conn, &st, id, "approved", "coordinator");
+        assert!(newest_user_approval(&conn, 1).unwrap().is_none());
+
+        // Positive control: the old wording with a user approval is a root, and carries.
+        let st = add_stack(&conn, 9);
+        let v1 = plan_body_v1(&st.name, &cmds);
+        let id = raw_plan(&conn, &st, &v1, &sha_of(&v1), "echo x", None);
+        decide_as(&conn, &st, id, "approved", "coordinator");
+        let root = newest_user_approval(&conn, 1).unwrap().unwrap();
+        assert_eq!((root.task, root.revision), (109, 1));
+        let st = add_stack(&conn, 10);
+        let plan = ensure_plan_as(&mut conn, &st, &repo_text(&text), None).unwrap();
+        assert!(plan.approved && plan.wrote);
+        assert!(plan.carried_from.unwrap().starts_with("T-109 r1 sha256 "));
+        assert_eq!(
+            decisions_of(&conn, &st),
+            [("approved".to_owned(), "sr".to_owned())]
+        );
+        assert_eq!(open_plan_waits(&conn, &st), 0);
+        // The carried decision is no root: the root is still the user's.
+        assert_eq!(newest_user_approval(&conn, 1).unwrap().unwrap().task, 109);
+    }
+
+    #[test]
+    fn carry_skipped_in_worker_context() {
+        let mut conn = gate_conn();
+        let text = ["echo x"];
+        let first = add_stack(&conn, 1);
+        user_approves(&mut conn, &first, &text);
+        let st = add_stack(&conn, 2);
+        let plan = ensure_plan_as(
+            &mut conn,
+            &st,
+            &repo_text(&text),
+            Some("SR_TASK=T-1 is set"),
+        )
+        .unwrap();
+        assert!(plan.wrote && !plan.approved && plan.carried_from.is_none());
+        assert!(decisions_of(&conn, &st).is_empty());
+        assert_eq!(open_plan_waits(&conn, &st), 1);
+        // The same setup without a worker carries.
+        let st = add_stack(&conn, 3);
+        let plan = ensure_plan_as(&mut conn, &st, &repo_text(&text), None).unwrap();
+        assert!(plan.approved && plan.carried_from.is_some());
+        assert_eq!(
+            decisions_of(&conn, &st),
+            [("approved".to_owned(), "sr".to_owned())]
+        );
+    }
+
+    /// The user's newest approval is of text Y; stack 2 waits at r1 with X and, if `via`, a gate
+    /// decision the user gave the Chief of Staff on r1's pin.
+    fn chief_fixture(decision: Option<&str>) -> (Connection, Stack) {
+        let mut conn = gate_conn();
+        let first = add_stack(&conn, 1);
+        user_approves(&mut conn, &first, &["echo y"]);
+        let st = add_stack(&conn, 2);
+        let first = ensure_plan_as(&mut conn, &st, &repo_text(&["echo x"]), None).unwrap();
+        assert!(!first.approved);
+        if let Some(d) = decision {
+            conn.execute(
+                "INSERT INTO needs_you(task_id, kind, pin, asker, user_here, question, choices,
+                                       decision, decision_via, decided_at, decision_seq)
+                 VALUES (?1, 'gate', ?2, 'chief', 0, 'q', '[]', ?3, 'chief',
+                         strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 1)",
+                params![st.carrier, format!("r1 {}", &first.sha[..12]), d],
+            )
+            .unwrap();
+        }
+        (conn, st)
+    }
+
+    #[test]
+    fn carry_never_lands_over_a_chief_decision() {
+        for decision in ["changes", "approve"] {
+            let (mut conn, st) = chief_fixture(Some(decision));
+            let y = repo_text(&["echo y"]);
+            let plan = ensure_plan_as(&mut conn, &st, &y, None).unwrap();
+            assert!(
+                plan.wrote && plan.revision == 2 && !plan.approved,
+                "{decision}"
+            );
+            assert!(decisions_of(&conn, &st).is_empty(), "{decision}");
+            crate::needs::refresh_all(&conn).unwrap();
+            let plan = ensure_plan_as(&mut conn, &st, &y, None).unwrap();
+            assert!(!plan.wrote && !plan.approved, "{decision}");
+            assert!(decisions_of(&conn, &st).is_empty(), "{decision}");
+            assert_eq!(open_plan_waits(&conn, &st), 1, "{decision}");
+        }
+        // Positive control: with no item the same call carries.
+        let (mut conn, st) = chief_fixture(None);
+        let plan = ensure_plan_as(&mut conn, &st, &repo_text(&["echo y"]), None).unwrap();
+        assert!(plan.wrote && plan.revision == 2 && plan.approved);
+        assert_eq!(
+            decisions_of(&conn, &st),
+            [("approved".to_owned(), "sr".to_owned())]
+        );
+    }
+
+    #[test]
+    fn old_wording_writes_no_new_revision() {
+        let mut conn = gate_conn();
+        let st = add_stack(&conn, 1);
+        let r = repo_text(&["echo x", "echo z"]);
+        let v1 = plan_body_v1(&st.name, &r.commands);
+        let id = raw_plan(&conn, &st, &v1, &sha_of(&v1), "echo x\necho z", None);
+        let rows = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT count(*) FROM plan", [], |r| r.get(0))
+                .unwrap()
+        };
+        let plan = ensure_plan_as(&mut conn, &st, &r, None).unwrap();
+        assert!(!plan.wrote && !plan.approved && plan.revision == 1);
+        assert_eq!(rows(&conn), 1);
+        assert!(decisions_of(&conn, &st).is_empty());
+        decide_as(&conn, &st, id, "approved", "coordinator");
+        let plan = ensure_plan_as(&mut conn, &st, &r, None).unwrap();
+        assert!(!plan.wrote && plan.approved && plan.revision == 1);
+        assert_eq!(rows(&conn), 1);
+        assert_eq!(
+            decisions_of(&conn, &st),
+            [("approved".to_owned(), "coordinator".to_owned())]
+        );
+        // Any other body difference still writes a revision.
+        let other = repo_text(&["echo x"]);
+        assert!(ensure_plan_as(&mut conn, &st, &other, None).unwrap().wrote);
+    }
+
+    #[test]
+    fn the_old_wording_is_kept_verbatim() {
+        let c = vec!["true".to_owned()];
+        assert_eq!(
+            plan_body_v1("s", &c),
+            "# Stack s: repo gate\n\n\
+             sr wrote this plan; no worker did. Approving it lets a validator run the commands below,\n\
+             with your permissions, on the top layer of stack s at every assembly, until the gate\n\
+             text changes.\n\n\
+             ## Scope\n\n\
+             In scope: each gate command, run once, from the root of the stack task's worktree, which is\n\
+             detached at the top layer's commit. Out of scope: changing code, fixing a failure, pushing,\n\
+             and any command not listed.\n\n\
+             ## VALIDATION\n\n\
+             1. From the worktree root, run `true`; it exits 0.\n"
+        );
     }
 }

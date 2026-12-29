@@ -18338,6 +18338,334 @@ fn stack_gate_plan_commands_on_the_stack_task() {
     assert_eq!(gate_plan_rows(&env, 3), 2);
 }
 
+// ---- carrying the user's approval to a new stack of the same repo --------------------------
+
+/// The `k`th one-task misc stack `s<k>` (task T-(2k-1), stack task T-(2k)), not yet assembled.
+/// Returns the stack task's ref.
+fn carry_stack(env: &Env, k: u32) -> String {
+    if k == 1 {
+        env.init();
+        give_identity(env);
+    }
+    env.sr(&["task", "add", &format!("Layer {k}"), "--kind", "misc"]);
+    let task = format!("T-{}", 2 * k - 1);
+    env.sr(&["stack", "add", &format!("s{k}"), &task]);
+    env.sr(&["task", "start", &task]);
+    commit_in(&wt_of(env, 2 * k - 1), &format!("f{k}.txt"));
+    settle_workers(env, k);
+    format!("T-{}", 2 * k)
+}
+
+/// The gate text `commands` on stack `s<k>`, assembled: sets the repo gate unless `file`, which
+/// is passed as `--gate-file` instead. Returns the assemble output.
+fn carry_assemble(env: &Env, k: u32, commands: &[&str], file: bool) -> String {
+    let name = format!("s{k}");
+    if file {
+        let f = write_note(env, &format!("gate{k}.txt"), commands.join("\n").as_bytes());
+        env.sr(&["stack", "assemble", &name, "--gate-file", &f])
+    } else {
+        set_gate(env, commands);
+        env.sr(&["stack", "assemble", &name])
+    }
+}
+
+fn carry_open_waits(env: &Env, carrier: i64) -> String {
+    gate_db(
+        env,
+        &format!("SELECT count(*) FROM wait WHERE task_id = {carrier} AND closed_at IS NULL"),
+    )
+    .unwrap()
+}
+
+fn gate_decision_actor(env: &Env, carrier: i64) -> Option<String> {
+    gate_db(
+        env,
+        &format!(
+            "SELECT d.actor FROM plan_decision d JOIN plan p ON p.id = d.plan_id
+             WHERE p.task_id = {carrier} ORDER BY p.revision DESC LIMIT 1"
+        ),
+    )
+}
+
+#[test]
+fn stack_gate_carry_same_text_needs_no_new_approval() {
+    let env = setup(true);
+    let a = carry_stack(&env, 1);
+    let out = carry_assemble(&env, 1, &["true"], false);
+    assert!(out.contains("awaits approval"), "{out}");
+    approve_gate(&env, &a);
+    let (_, sha) = plan_head(&env, &a);
+    let date = gate_db(
+        &env,
+        "SELECT substr(decided_at, 1, 10) FROM plan_decision WHERE actor = 'coordinator'",
+    )
+    .unwrap();
+
+    let b = carry_stack(&env, 2);
+    let out = carry_assemble(&env, 2, &["true"], false);
+    let from = format!("T-2 r1 sha256 {} on {date}", &sha[..12]);
+    assert!(
+        out.contains(&format!(
+            "gate plan r1 approved: same commands the user approved as {from}; sr task advance \
+             {b} starts the gate"
+        )),
+        "{out}"
+    );
+    assert_eq!(gate_plan_rows(&env, 4), 1);
+    for cmd in [["plan", "status", &b], ["plan", "show", &b]] {
+        let shown = env.sr(&cmd);
+        assert!(
+            shown.contains("approved (recorded by sr at")
+                && shown.contains(&format!(
+                    "the same gate text the user approved for this repo as {from}"
+                )),
+            "{shown}"
+        );
+    }
+    assert_eq!(gate_decision_actor(&env, 4).as_deref(), Some("sr"));
+    assert_eq!(stage_of(&env, &b), "awaiting_gate");
+    assert_ne!(status_of(&env, &b), "waiting");
+    assert_eq!(carry_open_waits(&env, 4), "0");
+    let shown = env.sr(&["task", "show", &b]);
+    assert!(shown.contains("not a new approval"), "{shown}");
+
+    let before = starts(&env).len();
+    let out = env.sr(&["task", "advance", &b]);
+    assert!(out.contains("T-4 gate started at"), "{out}");
+    assert_eq!(starts(&env).len(), before + 1);
+    let role: String = db(&env)
+        .query_row(
+            "SELECT role FROM attempt WHERE task_id = 4 ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(role, "validator");
+}
+
+#[test]
+fn stack_gate_carry_stops_for_first_changed_and_new_file_gates() {
+    let env = setup(false);
+    let a = carry_stack(&env, 1);
+    let out = carry_assemble(&env, 1, &["true"], false);
+    assert!(out.contains("awaits approval"), "{out}");
+    assert_eq!(stage_of(&env, &a), "gate_approval", "a first gate asks");
+    approve_gate(&env, &a);
+
+    let b = carry_stack(&env, 2);
+    let out = carry_assemble(&env, 2, &["true", "echo changed"], false);
+    assert!(out.contains("awaits approval"), "{out}");
+    assert_eq!(stage_of(&env, &b), "gate_approval", "changed commands ask");
+
+    let c = carry_stack(&env, 3);
+    let out = carry_assemble(&env, 3, &["echo new file"], true);
+    assert!(out.contains("awaits approval"), "{out}");
+    assert_eq!(
+        stage_of(&env, &c),
+        "gate_approval",
+        "a new --gate-file asks"
+    );
+
+    // A --gate-file always asks, even with the commands the user approved for the repo.
+    let d = carry_stack(&env, 4);
+    let out = carry_assemble(&env, 4, &["true"], true);
+    assert!(out.contains("awaits approval"), "{out}");
+    assert_eq!(stage_of(&env, &d), "gate_approval", "a --gate-file asks");
+    assert_eq!(gate_decision_actor(&env, 8), None);
+    // The repo's saved gate is still the approved text, and a new stack on it carries.
+    let e = carry_stack(&env, 5);
+    let out = carry_assemble(&env, 5, &["true"], false);
+    assert!(
+        out.contains("gate plan r1 approved: same commands"),
+        "{out}"
+    );
+    assert_eq!(stage_of(&env, &e), "awaiting_gate");
+}
+
+#[test]
+fn stack_gate_carry_file_gates_neither_carry_nor_become_the_basis() {
+    let env = setup(false);
+    let a = carry_stack(&env, 1);
+    carry_assemble(&env, 1, &["true"], false);
+    approve_gate(&env, &a);
+    // The user approves a --gate-file text F on another stack, after X.
+    let b = carry_stack(&env, 2);
+    carry_assemble(&env, 2, &["echo f"], true);
+    approve_gate(&env, &b);
+    // X still carries to a new stack on the repo gate.
+    let c = carry_stack(&env, 3);
+    let out = carry_assemble(&env, 3, &["true"], false);
+    assert!(
+        out.contains("gate plan r1 approved: same commands"),
+        "{out}"
+    );
+    assert_eq!(stage_of(&env, &c), "awaiting_gate");
+    // Setting the repo gate to F asks: its approval was for one stack's file only.
+    let d = carry_stack(&env, 4);
+    let out = carry_assemble(&env, 4, &["echo f"], false);
+    assert!(out.contains("awaits approval"), "{out}");
+    assert_eq!(stage_of(&env, &d), "gate_approval");
+}
+
+#[test]
+fn stack_gate_carry_is_per_repo() {
+    let env = setup(false);
+    let a = carry_stack(&env, 1);
+    carry_assemble(&env, 1, &["true"], false);
+    approve_gate(&env, &a);
+    // A second registered repo with a stack of its own and the same gate text.
+    let other = second_repo(&env, "other");
+    let sr = |args: &[&str]| ok(&sr_at(&env, &other, "repo2", args));
+    ok(&sr_at(&env, &other, "repo2", &init_args(&env, &[])));
+    git(&other, &["config", "user.name", "Sr User"]);
+    git(&other, &["config", "user.email", "sr.user@example.invalid"]);
+    sr(&["task", "add", "Other layer", "--kind", "misc"]);
+    sr(&["stack", "add", "o", "T-3"]);
+    sr(&["task", "start", "T-3"]);
+    commit_in(&other.join(".claude/worktrees/t-3"), "o.txt");
+    settle_workers(&env, 2);
+    sr(&["repo", "set", "--gate", "true"]);
+    let out = sr(&["stack", "assemble", "o"]);
+    assert!(out.contains("awaits approval"), "{out}");
+    assert_eq!(gate_decision_actor(&env, 4), None);
+    assert_eq!(carry_open_waits(&env, 4), "1");
+}
+
+#[test]
+fn stack_gate_carry_withdrawn_by_changes_or_revise() {
+    // By a request for changes on a waiting plan of the same text.
+    let env = setup(false);
+    let a = carry_stack(&env, 1);
+    let b = carry_stack(&env, 2);
+    carry_assemble(&env, 1, &["true"], false);
+    carry_assemble(&env, 2, &["true"], false);
+    approve_gate(&env, &a);
+    let (rev, sha) = plan_head(&env, &b);
+    env.sr(&[
+        "plan",
+        "request-changes",
+        &b,
+        "--rev",
+        &rev.to_string(),
+        "--sha",
+        &sha[..12],
+        "no",
+    ]);
+    let c = carry_stack(&env, 3);
+    let out = carry_assemble(&env, 3, &["true"], false);
+    assert!(out.contains("awaits approval"), "{out}");
+    assert_eq!(stage_of(&env, &c), "gate_approval");
+    assert_eq!(
+        stage_of(&env, &a),
+        "awaiting_gate",
+        "an approved stack stays approved"
+    );
+    // A fresh user approval of the text lets the next new stack carry again.
+    approve_gate(&env, &c);
+    let d = carry_stack(&env, 4);
+    let out = carry_assemble(&env, 4, &["true"], false);
+    assert!(
+        out.contains("gate plan r1 approved: same commands"),
+        "{out}"
+    );
+    assert_eq!(stage_of(&env, &d), "awaiting_gate");
+
+    // By a revise decision on the gate verdict of the approved plan.
+    const INVALID: &str =
+        r#"{"steps":[{"step":1,"result":"step_invalid","evidence":"STEP1-WRONG","observed":"o"}]}"#;
+    let env = setup(false);
+    let a = carry_stack(&env, 1);
+    carry_assemble(&env, 1, &["true"], false);
+    approve_gate(&env, &a);
+    let mut p = Pipe::new(&env, &a);
+    p.workers.insert(
+        "ctx_fake1".into(),
+        json!({"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+               "state": "succeeded", "liveness": "exited"}),
+    );
+    p.flush();
+    env.sr(&["task", "advance", &a]);
+    p.live("ctx_fake2", "term_v");
+    ok(&p.submit("validate", "ctx_fake2", INVALID));
+    p.done("ctx_fake2", "succeeded", false);
+    env.sr(&[
+        "validate",
+        "revise",
+        &a,
+        "--dispatch",
+        "ctx_fake2",
+        "make step 1 sane",
+    ]);
+    // The validator took dispatch 2, so the next stacks' misc workers are dispatches 3 and 4.
+    let b = carry_stack(&env, 2);
+    settle_workers(&env, 3);
+    let out = carry_assemble(&env, 2, &["true"], false);
+    assert!(out.contains("awaits approval"), "{out}");
+    assert_eq!(stage_of(&env, &b), "gate_approval");
+    approve_gate(&env, &b);
+    let c = carry_stack(&env, 3);
+    settle_workers(&env, 4);
+    let out = carry_assemble(&env, 3, &["true"], false);
+    assert!(
+        out.contains("gate plan r1 approved: same commands"),
+        "{out}"
+    );
+    assert_eq!(stage_of(&env, &c), "awaiting_gate");
+}
+
+#[test]
+fn stack_gate_carry_only_the_newest_approved_text() {
+    let env = setup(false);
+    let a = carry_stack(&env, 1);
+    carry_assemble(&env, 1, &["echo x"], false);
+    approve_gate(&env, &a);
+    let b = carry_stack(&env, 2);
+    let out = carry_assemble(&env, 2, &["echo y"], false);
+    assert!(out.contains("awaits approval"), "{out}");
+    approve_gate(&env, &b);
+    // X was approved first, so a new stack on X asks.
+    let c = carry_stack(&env, 3);
+    let out = carry_assemble(&env, 3, &["echo x"], false);
+    assert!(out.contains("awaits approval"), "{out}");
+    assert_eq!(stage_of(&env, &c), "gate_approval");
+    // Y carries from B.
+    let d = carry_stack(&env, 4);
+    let out = carry_assemble(&env, 4, &["echo y"], false);
+    assert!(
+        out.contains("gate plan r1 approved: same commands the user approved as T-4 r1"),
+        "{out}"
+    );
+    assert_eq!(stage_of(&env, &d), "awaiting_gate");
+}
+
+#[test]
+fn stack_gate_carry_only_on_a_new_revision() {
+    let env = setup(false);
+    let a = carry_stack(&env, 1);
+    let c = carry_stack(&env, 2);
+    let b = carry_stack(&env, 3);
+    carry_assemble(&env, 2, &["echo x"], false);
+    carry_assemble(&env, 1, &["echo x"], false);
+    approve_gate(&env, &a);
+    // The same text again on the waiting stack: the keep path never carries.
+    let out = carry_assemble(&env, 2, &["echo x"], false);
+    assert!(out.contains("awaits approval"), "{out}");
+    assert_eq!(stage_of(&env, &c), "gate_approval");
+    assert_eq!(gate_plan_rows(&env, 4), 1);
+    // The user approves Y on B; a changed text on C writes r2, which carries.
+    carry_assemble(&env, 3, &["echo y"], false);
+    approve_gate(&env, &b);
+    let out = carry_assemble(&env, 2, &["echo y"], false);
+    assert!(
+        out.contains("gate plan r2 approved: same commands the user approved as T-6 r1"),
+        "{out}"
+    );
+    assert_eq!(gate_plan_rows(&env, 4), 2);
+    assert_eq!(stage_of(&env, &c), "awaiting_gate");
+    assert_ne!(status_of(&env, &c), "waiting");
+    assert_eq!(carry_open_waits(&env, 4), "0");
+}
+
 #[test]
 fn stack_gate_advance_starts_the_validator_on_the_top_pinned_to_the_assembly_trunk() {
     let env = setup(true);
@@ -30280,9 +30608,14 @@ fn old_stack_work_holds_the_new_design_check_until_it_lands() {
     let new = build_on(&env, "T-1", "3");
     assert_eq!(new, "T-5");
     built_and_checked(&env, &mut p, "T-5", &[3]);
-    env.sr(&["task", "advance", "T-6"]);
-    approve_gate(&env, "T-6");
     run_design_gate(&env, &mut p, "T-6", "n", PASS_ONE);
+    // The old stack's gate text is the repo's newest approved one, so sr approved this one.
+    let status = env.sr(&["plan", "status", "T-6"]);
+    assert!(
+        status.contains("approved (recorded by sr at")
+            && status.contains("approved for this repo as T-3 r1"),
+        "{status}"
+    );
     // While the old stack's work is not on the trunk, the new stack's check waits.
     let err = env.sr_err(&["design", "check", "T-1"]);
     assert!(err.contains("T-5 is in a second stack, design-t1"), "{err}");
