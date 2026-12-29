@@ -5,10 +5,23 @@ Setup that no skill or `--help` covers. Back to the [README](../README.md).
 ## Releases
 
 Every merge to `main` ships a release. The [release workflow](../.github/workflows/release.yml)
-checks the commit, builds both architectures, publishes a GitHub release and bumps the formula in
+checks the commit (fmt, clippy, tests) on GitHub's Linux runner, builds both Mac architectures on
+a self-hosted runner labelled `local-release`, publishes a GitHub release and bumps the formula in
 [Serubin/homebrew-tap](https://github.com/Serubin/homebrew-tap). You can also run it by hand on
 `main`: `gh workflow run release.yml --ref main`.
 
+- **Where it runs:** the tests run on `ubuntu-latest`. The build waits for them, then runs on
+  `local-release`, a Mac that starts a fresh VM for each job. Only the release workflow, on
+  `main`, may use that label. No pull-request workflow may.
+- **Runner down or refusing:** releases need that runner up and its policy allowing this
+  repository. If it is down, the build stays queued and holds the release slot, so later merges
+  wait behind it. After 24 hours GitHub fails the queued job; see Recovery. If its policy refuses
+  the job, the runner cancels the run.
+- **Rust install:** the VM image has no Rust, so the build downloads a pinned `rustup-init`
+  (`RUSTUP_INIT_VERSION` in the workflow) and checks its pinned SHA-256 before running it. To bump
+  it, take the hash from the `.sha256` file beside the binary on `static.rust-lang.org`
+  (`/rustup/archive/<version>/aarch64-apple-darwin/`), check it against a hash of your own
+  download, and change both values together.
 - **Version:** `YYYY.M.RUN`, such as `2026.12.57`. That is the UTC year and month, then the
   workflow run number. A build made elsewhere reports `0.0.0-dev`.
 - **Order:** one release runs at a time. If several merges land during one, a run waiting in
