@@ -3331,10 +3331,25 @@ except to add a `Superseded by` line.
   `release_terminals`, so the one change covers them. Sweep, `--all` and automatic close pass
   `worker_ended: false`: they get the proof path and, failing it, a kept line naming the
   per-task `--worker-ended` rerun. `sr gc` asks Orca nothing about a worker.
-- **Not changed:** other `worker-release` error codes; the plain release loop for `exited`
-  attempts and the failed-start release in `app.rs`, where a `dispatch_not_found` fails the
-  terminals step without blocking the rest of cleanup (a follow-up); `steps`, `gone_worktree`,
-  `preflight` and `delete_branch`; migrations.
+- **Not changed:** other `worker-release` error codes; the failed-start release in `app.rs`;
+  `steps`, `gone_worktree`, `preflight` and `delete_branch`; migrations.
+- **Amendment (T-429): the exited and failed-start loop.** Replaces the earlier follow-up note.
+  For an attempt that is exited, or whose start failed and left a terminal, `dispatch_not_found`
+  means Orca has nothing left to release. The last loop of `release_terminals` runs the process
+  probe (recorded handle and worktree, sr's own runtime id) before it settles anything.
+  - **A process sr can see blocks.** The loop still asks every attempt. If any blocked, the step
+    returns `Released::Running` listing each hold, each other release error and what was
+    released, with `error` set when another release failed. No event is written for the blocked
+    attempt, so a rerun asks again.
+  - **Nothing found, or the probe cannot decide:** one `worker_released` event (actor `sr`)
+    says the recorded state, that Orca no longer knows the dispatch, and the probe result. An
+    inconclusive probe settles without `--worker-ended` because Orca recorded the attempt as
+    exited, or the start never ran the task, before it forgot it; the note keeps the doubt.
+    A rerun skips the attempt.
+  - **Every other release error** still fails the step, as before.
+  - **Why:** `sr task cleanup T-221` removed the branch and trust entry, then exited 1 on an
+    exited attempt Orca had forgotten. No event was written, so every rerun failed and
+    `--worker-ended` did not apply.
 
 ## D-63: Close a question nobody can answer any more
 
