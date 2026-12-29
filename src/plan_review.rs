@@ -188,7 +188,7 @@ pub(crate) fn start(
         log.as_ref(),
     )?;
     let loose = flow::loose_snapshot(&ctx.conn, t.id, &worktree)?;
-    let head = flow::head(&worktree)?;
+    let head = flow::task_head(&ctx.conn, t.id, &worktree)?;
     let path = app::write_spec(&ctx.data_dir(), &t.task_ref, &spec_text)?;
     let started = app::dispatch_worker(
         ctx,
@@ -490,7 +490,7 @@ pub fn verdict_submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> 
             latest.revision
         );
     }
-    if let Some(why) = flow::judged_state_problem(&worktree, &head_sha)? {
+    if let Some(why) = flow::judged_state_problem(&tx, task_id, &worktree, &head_sha)? {
         store::add_event(
             &tx,
             task_id,

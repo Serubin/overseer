@@ -44,6 +44,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0033_extra_worktrees.sql"),
     include_str!("migrations/0034_question_closed.sql"),
     include_str!("migrations/0035_repo_jj.sql"),
+    include_str!("migrations/0036_task_pinned.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.

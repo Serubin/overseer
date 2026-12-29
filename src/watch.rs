@@ -1755,7 +1755,21 @@ fn blockers(
         }
     }
     let head = git::run_status(wt, &["symbolic-ref", "--short", "-q", "HEAD"])?.1;
-    if head != branch {
+    // A jj workspace is detached on purpose; it counts as on the branch at the branch's tip.
+    let at_tip = head.is_empty()
+        && crate::jj::mode_of_task(&ctx.conn, task)? == crate::jj::Mode::Workers
+        && git::run_status(wt, &["rev-parse", "HEAD"])?.1
+            == git::run_status(
+                wt,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}^{{commit}}"),
+                ],
+            )?
+            .1;
+    if head != branch && !at_tip {
         return Ok(Some(format!(
             "{worktree} has {} checked out, not {branch}",
             if head.is_empty() {

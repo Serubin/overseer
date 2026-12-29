@@ -135,6 +135,16 @@ sr never re-attaches the branch itself. A task counts as ready, and `sr task swe
 close it, only when the branch tip is the commit that passed. A rebase or bisect in progress, and
 stack and check tasks (detached by design), are not reported.
 
+`workers` is still refused by `sr repo set`. When it opens up, `sr task start` makes each task a
+colocated jj workspace named after the task, with the branch `sr/t-N` at the start commit. The
+worker commits with jj. sr moves the branch, not the worker, each time it pins the work: when a
+review, validation or the gate starts, and at `worker_done`. A pin refuses:
+
+- a stale workspace (run `jj workspace update-stale`);
+- a merge commit;
+- a new commit that adds a file named like a secret, such as `.env*` or `*.pem`;
+- a message that the repo's own commit-msg hook rejects.
+
 ## Environment
 
 `SR_DB`, `SR_ORCA`, `SR_CONFIG` and `SR_WORKSPACE` are in the

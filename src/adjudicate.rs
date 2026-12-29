@@ -784,7 +784,7 @@ pub(crate) fn start(
             &ctx.conn,
             t.id,
             &gate.head_sha,
-            &flow::head(t.worktree()?)?,
+            &flow::task_head(&ctx.conn, t.id, t.worktree()?)?,
             "HEAD",
         )?
     {
@@ -808,7 +808,7 @@ pub(crate) fn start(
     let rules = lean::rules(&cfg.lean)?;
     let worktree = t.worktree()?.to_owned();
     let run_id = t.run_id()?.to_owned();
-    if let Some(why) = flow::judged_state_problem(&worktree, &gate.head_sha)? {
+    if let Some(why) = flow::judged_state_problem(&ctx.conn, t.id, &worktree, &gate.head_sha)? {
         bail!(
             "{}'s worktree no longer matches the gate's commit ({why}). Restore the files to let \
              the adjudicator start, or commit them and rerun this to send the task back to review",
@@ -1052,7 +1052,7 @@ pub fn submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
             newest.revision
         );
     }
-    if let Some(why) = flow::judged_state_problem(&worktree, &att.head_sha)? {
+    if let Some(why) = flow::judged_state_problem(&tx, t.id, &worktree, &att.head_sha)? {
         store::add_event(
             &tx,
             t.id,
