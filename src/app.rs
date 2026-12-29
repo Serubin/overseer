@@ -193,6 +193,17 @@ pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
         ),
     };
     done::check_remote(done_when, &repo_path, remote.as_deref())?;
+    let stored_jj: Option<String> = ctx
+        .conn
+        .query_row(
+            "SELECT jj FROM repo WHERE path = ?1",
+            params![repo_path],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if stored_jj.as_deref().is_some_and(|m| m != "off") {
+        crate::jj::check(&repo_path)?;
+    }
     let base = match args.base {
         Some(b) => b,
         None => git::default_base(Path::new(&repo_path)).unwrap_or_else(|| "main".into()),
@@ -407,6 +418,8 @@ struct RepoRow {
     sync_base: bool,
     /// `auto` or `user`: the flow tasks added from now on get (D-34).
     plan_approval: String,
+    /// `off`, `checkout` or `workers`; see [`crate::jj`].
+    jj: String,
 }
 
 /// What `sr repo set` changes; at least one field is set.
@@ -419,6 +432,8 @@ pub struct RepoSet {
     pub sync_base: Option<bool>,
     /// `--plan-approval auto|user`.
     pub plan_approval: Option<&'static str>,
+    /// `--jj off|checkout|workers`.
+    pub jj: Option<crate::jj::Mode>,
 }
 
 fn commands_word(n: usize) -> String {
@@ -446,7 +461,7 @@ fn print_gate(gate: Option<&str>, repo_path: &str) {
 fn repo_of_workspace(conn: &Connection, ws: i64) -> Result<RepoRow> {
     Ok(conn.query_row(
         "SELECT r.id, r.path, r.remote, r.default_base, r.done_when, r.gate, r.sync_base,
-                r.plan_approval
+                r.plan_approval, r.jj
          FROM workspace w JOIN repo r ON r.id = w.repo_id WHERE w.id = ?1",
         params![ws],
         |r| {
@@ -459,6 +474,7 @@ fn repo_of_workspace(conn: &Connection, ws: i64) -> Result<RepoRow> {
                 gate: r.get(5)?,
                 sync_base: r.get(6)?,
                 plan_approval: r.get(7)?,
+                jj: r.get(8)?,
             })
         },
     )?)
@@ -493,6 +509,22 @@ pub fn repo_set(ctx: &mut Ctx, workspace: Option<&str>, set: RepoSet) -> Result<
             "refusing `sr repo set --plan-approval`: {why}. Who approves plans is the user's \
              setting, kept by the Director; a worker never changes it"
         );
+    }
+    if set.jj.is_some()
+        && let Some(why) = crate::flow::worker_context(&ctx.conn)?
+    {
+        bail!(
+            "refusing `sr repo set --jj`: {why}. How sr treats jj is the user's setting, kept by \
+             the Director; a worker never changes it"
+        );
+    }
+    if let Some(m) = set.jj
+        && m != crate::jj::Mode::Off
+    {
+        crate::jj::check(&r.path)?;
+        if m == crate::jj::Mode::Workers {
+            bail!("jj worker mode is not built yet. Use --jj checkout or --jj off.");
+        }
     }
     if let Some(d) = set.done_when {
         done::check_remote(d, &r.path, r.remote.as_deref())?;
@@ -543,7 +575,19 @@ pub fn repo_set(ctx: &mut Ctx, workspace: Option<&str>, set: RepoSet) -> Result<
             params![r.id, p],
         )?;
     }
+    if let Some(m) = set.jj {
+        tx.execute(
+            "UPDATE repo SET jj = ?2 WHERE id = ?1",
+            params![r.id, m.as_str()],
+        )?;
+    }
     tx.commit()?;
+    if let Some(m) = set.jj {
+        outln!("{}: jj {} -> {}", r.path, r.jj, m.as_str());
+        if m == crate::jj::Mode::Checkout {
+            outln!("experimental: sr now notices when jj rewrites a task's branch");
+        }
+    }
     if let Some(p) = set.plan_approval {
         outln!("{}: plan approval {} -> {p}", r.path, r.plan_approval);
         outln!("{PLAN_APPROVAL_NOTE}");
@@ -595,7 +639,7 @@ pub fn repo_show(ctx: &mut Ctx, workspace: Option<&str>, json: bool) -> Result<(
         let v = serde_json::json!({
             "path": r.path, "origin": r.remote, "base": r.base, "done_when": r.done_when,
             "gate": gate, "sync_base": r.sync_base, "sync_base_last": last,
-            "plan_approval": r.plan_approval,
+            "plan_approval": r.plan_approval, "jj": r.jj,
         });
         outln!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
@@ -609,6 +653,11 @@ pub fn repo_show(ctx: &mut Ctx, workspace: Option<&str>, json: bool) -> Result<(
     }
     print_gate(r.gate.as_deref(), &r.path);
     outln!("plan approval {}; {PLAN_APPROVAL_NOTE}", r.plan_approval);
+    if r.jj == "off" {
+        outln!("jj         off");
+    } else {
+        outln!("jj         {} (experimental)", r.jj);
+    }
     match (r.sync_base, sync_base_last(&ctx.conn, r.id)?) {
         (false, _) => outln!("sync base  off"),
         (true, None) => outln!("sync base  on; not run yet"),
@@ -1305,6 +1354,13 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
         None => true,
     };
     let run_chat = row.run.as_deref().map(|r| bind::chat_status(ctx, r));
+    // Nothing runs in jj `off` mode, and a closed task's worktree is not a worry.
+    let jj_on = crate::jj::mode_of_task(&ctx.conn, id)? != crate::jj::Mode::Off;
+    let rewritten = if jj_on && !matches!(row.status.as_str(), "done" | "canceled") {
+        crate::jj::rewritten(&ctx.conn, id)?
+    } else {
+        None
+    };
     let (base, base_kind, base_task): (Option<String>, String, Option<i64>) = ctx.conn.query_row(
         "SELECT base, base_kind, base_task_id FROM task WHERE id = ?1",
         params![id],
@@ -1318,7 +1374,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             o.insert("base_kind".into(), base_kind.clone().into());
             o.insert("base_task".into(), base_task.clone().into());
         }
-        let v = serde_json::json!({
+        let mut v = serde_json::json!({
             "task": task, "run_chat": run_chat, "brief": brief, "questions": questions, "events": events,
             "pipeline": pipeline,
             "decisions": decisions,
@@ -1333,6 +1389,14 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             "current_workspace": current.as_ref().map(|c| &c.path),
             "other_workspace": elsewhere,
         });
+        if jj_on && let Some(o) = v.as_object_mut() {
+            let rw = rewritten.as_ref().map(|r| {
+                serde_json::json!({
+                    "branch": r.branch, "worktree": r.worktree, "head": r.head, "tip": r.tip,
+                })
+            });
+            o.insert("branch_rewritten".into(), rw.into());
+        }
         outln!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
@@ -1357,6 +1421,9 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     }
     if let Some(w) = &row.worktree {
         outln!("worktree   {w} ({})", row.branch.as_deref().unwrap_or("-"));
+    }
+    if let Some(rw) = &rewritten {
+        outln!("!! branch  {}", rw.director_text());
     }
     if let Some(st) = &row.stack {
         let what = match (st.carrier, st.position, &st.fixes) {

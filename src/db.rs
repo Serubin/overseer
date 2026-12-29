@@ -43,6 +43,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0032_plan_converging.sql"),
     include_str!("migrations/0033_extra_worktrees.sql"),
     include_str!("migrations/0034_question_closed.sql"),
+    include_str!("migrations/0035_repo_jj.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -2686,9 +2687,9 @@ mod tests {
         };
         assert_eq!(MIGRATIONS[at - 1], want);
         assert_eq!(
-            at + 1,
-            MIGRATIONS.len(),
-            "0034 is the newest migration here"
+            MIGRATIONS[at + 1],
+            include_str!("migrations/0035_repo_jj.sql"),
+            "0035 follows 0034"
         );
     }
 

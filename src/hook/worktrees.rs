@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use super::{Deps, Env, MAX_STDIN, session_attempt, session_worktrees};
+use super::{Deps, Env, Kind, MAX_STDIN, session_attempt, session_worktrees};
 use crate::design::escape_inline;
 use crate::extras::{self, OrcaPaths, Owned, Owners};
 use crate::orca::Orca;
@@ -118,6 +118,16 @@ const ISOLATION_DENIED: &str = "sr does not allow subagent worktree isolation in
 Make the worktree yourself with `git worktree add <path>` from a Bash call, and remove it with \
 `git worktree remove <path>` once you no longer need it.";
 
+/// The JSON a `PreToolUse` hook prints to deny the call.
+fn deny(reason: &str) -> String {
+    json!({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": reason,
+    }})
+    .to_string()
+}
+
 // ---- the two hooks --------------------------------------------------------------------------
 
 /// The JSON a `PreToolUse` hook prints to deny the call, or `None` to let it run. Takes a
@@ -126,16 +136,12 @@ pub fn pre_with(raw: &[u8], env: &Env, deps: &ToolDeps<'_>) -> Result<Option<Str
     let input = parse(raw)?;
     if matches!(input.tool.as_str(), "Agent" | "Task") {
         if input.isolation.as_deref() == Some("worktree") && (deps.base.hooks_enabled)()? {
-            return Ok(Some(
-                json!({"hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": ISOLATION_DENIED,
-                }})
-                .to_string(),
-            ));
+            return Ok(Some(deny(ISOLATION_DENIED)));
         }
         return Ok(None);
+    }
+    if let Some(reason) = rewritten_worker_done(&input, env, deps)? {
+        return Ok(Some(deny(&reason)));
     }
     let Some(session) = session_for_adds(&input, env, deps, true)? else {
         return Ok(None);
@@ -323,6 +329,44 @@ pub fn post_with(raw: &[u8], env: &Env, deps: &ToolDeps<'_>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Why a builder or planner may not send `worker_done`: its branch was rewritten from another
+/// checkout (jj mode `checkout`). A reviewer or validator is never held back here.
+fn rewritten_worker_done(
+    input: &ToolInput,
+    env: &Env,
+    deps: &ToolDeps<'_>,
+) -> Result<Option<String>> {
+    let Some(command) = input.command.as_deref() else {
+        return Ok(None);
+    };
+    if input.tool != "Bash" || !runs_worker_done(command) || !(deps.base.hooks_enabled)()? {
+        return Ok(None);
+    }
+    let Some(handle) = env.handle.as_deref() else {
+        return Ok(None);
+    };
+    let Some(mut conn) = (deps.base.open)()? else {
+        return Ok(None);
+    };
+    let any_checkout: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM repo WHERE jj = 'checkout')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !any_checkout {
+        return Ok(None);
+    }
+    (deps.base.refresh)(&mut conn)?;
+    let worktrees = session_worktrees(input.cwd.as_deref(), env, deps.base);
+    let Some(tied) = session_attempt(&conn, handle, &worktrees)? else {
+        return Ok(None);
+    };
+    if !matches!(tied.kind, Kind::Builder | Kind::Planner) {
+        return Ok(None);
+    }
+    Ok(crate::jj::rewritten(&conn, tied.a.task_id)?.map(|rw| rw.worker_text()))
 }
 
 struct Session {
@@ -852,6 +896,50 @@ fn parse_add(words: &[Word], cwd: Option<&Path>, home: Option<&Path>) -> Option<
     Some(Add {
         literal: resolve(dir.as_deref(), path, home),
     })
+}
+
+/// Whether `command` runs `orca orchestration send --type worker_done`. Read lexically, never run.
+fn runs_worker_done(command: &str) -> bool {
+    if !command.contains("worker_done") {
+        return false;
+    }
+    let Some(toks) = tokenize(command) else {
+        return false;
+    };
+    let sends = |words: &[&Word]| {
+        let skip = words
+            .iter()
+            .take_while(|w| {
+                matches!(w.text.as_str(), "then" | "do" | "else" | "{" | "!") || is_assignment(w)
+            })
+            .count();
+        let words = &words[skip..];
+        let Some(first) = words.first() else {
+            return false;
+        };
+        // `orca`, a path to it, or a variable that holds it; `echo orchestration ...` is not.
+        let base = first.text.rsplit('/').next().unwrap_or_default();
+        if first.literal && !base.starts_with("orca") {
+            return false;
+        }
+        let text: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        text.windows(2).any(|p| p == ["orchestration", "send"])
+            && (text.windows(2).any(|p| p == ["--type", "worker_done"])
+                || text.contains(&"--type=worker_done"))
+    };
+    let mut words: Vec<&Word> = Vec::new();
+    for t in &toks {
+        match t {
+            Tok::Word(w) => words.push(w),
+            Tok::Sep(_) => {
+                if sends(&words) {
+                    return true;
+                }
+                words.clear();
+            }
+        }
+    }
+    sends(&words)
 }
 
 /// The directory a `cd` command moves to, `None` when it cannot be known.

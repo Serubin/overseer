@@ -1587,7 +1587,7 @@ fn start(
     }
 
     // 3. Clean, 4. no suspect flags.
-    flow::require_clean(t, &worktree, "the gate")?;
+    flow::require_clean(&ctx.conn, t, &worktree, "the gate")?;
     let flags = flow::open_suspects(&ctx.conn, t.id)?;
     if !flags.is_empty() {
         if !despite_suspect {
