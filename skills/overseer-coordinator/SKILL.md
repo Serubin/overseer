@@ -460,7 +460,7 @@ task whose worker may still be running is skipped, and a non-zero exit means a w
 failed: read its line.
 
 **On a schedule.** Tasks that park while nobody runs `sr` are caught by `sr gc --all --parked`
-on a user systemd timer (hourly, `Persistent=true`) or a cron line; the README has both. A
+on a user systemd timer (hourly, `Persistent=true`) or a cron line; docs/operations.md has both. A
 plain shell has no `orca` on `PATH`, and gc refuses to delete without a worker list, so run
 `sr config set orca.bin "$ORCA_CLI_COMMAND"` once from an Orca terminal (`sr config show`
 prints the hint). sr finds Orca through `SR_ORCA`, then `orca.bin`, then `PATH`. Tell the user
