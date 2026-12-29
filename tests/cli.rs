@@ -112,6 +112,8 @@ case "$1 $2" in
       hang release_sleep
       trap - TERM
     fi
+    if [ -f "$FAKE_DIR/release_err_$4" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
+    if [ -f "$FAKE_DIR/release_gone_$4" ]; then echo '{"ok":false,"error":{"code":"dispatch_not_found","message":"Worker Dispatch was not found."}}'; exit 1; fi
     if [ -f "$FAKE_DIR/release_err" ]; then echo '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca runtime is not running"}}'; exit 1; fi
     if [ -f "$FAKE_DIR/release_gone" ]; then echo '{"ok":false,"error":{"code":"dispatch_not_found","message":"Worker Dispatch was not found."}}'; exit 1; fi
     if [ -f "$FAKE_DIR/release_unknown" ]; then echo '{"ok":false,"error":{"code":"release_unknown","message":"The recorded terminal no longer resolves; whether its process is gone cannot be proven."}}'; exit 1; fi
@@ -11796,6 +11798,13 @@ fn calibrate(env: &Env) {
 
 impl Env {
     /// `sr` in the repo with the environment of a process inside Orca's runtime.
+    /// `sr_cal` for a command that must fail; returns its stderr.
+    fn sr_cal_err(&self, args: &[&str]) -> String {
+        let out = self.sr_cal(args);
+        assert!(!out.status.success(), "sr {args:?} unexpectedly succeeded");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+
     fn sr_cal(&self, args: &[&str]) -> Output {
         let rt = runtime_of(self);
         self.sr_in(
@@ -12463,6 +12472,244 @@ fn forgotten_reported_other_release_error_still_fails() {
     assert!(t.contains("once Orca answers"), "{t}");
     assert!(t.contains("sr task cleanup T-1 --worker-ended"), "{t}");
     assert!(events_of(&env, "T-1", "worker_ended_confirmed").is_empty());
+}
+
+/// Adds an attempt of T-1 that sr has not seen in Orca's worker list yet.
+fn add_attempt(env: &Env, n: u32, terminal: Option<&str>) {
+    db(env)
+        .execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id, orca_task_id, config_role, terminal)
+             VALUES (1, ?1, ?2, 'builder', ?3)",
+            rusqlite::params![format!("ctx_fake{n}"), format!("task_fake{n}"), terminal],
+        )
+        .unwrap();
+}
+
+/// An exited worker entry of Orca's list.
+fn exited_worker(n: u32, terminal: Option<&str>) -> Value {
+    let mut w = json!({"dispatchId": format!("ctx_fake{n}"), "taskId": format!("task_fake{n}"),
+                       "state": "succeeded", "liveness": "exited"});
+    if let Some(t) = terminal {
+        w["terminal"] = json!(t);
+    }
+    w
+}
+
+/// T-1 landed with its worker exited, and Orca has forgotten the dispatch.
+fn exited_forgotten_task(env: &Env, terminal: Option<&str>) -> PathBuf {
+    let wt = settled_task(env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    env.set_workers(json!([exited_worker(1, terminal)]));
+    fs::write(env.root.join("release_gone_ctx_fake1"), "").unwrap();
+    wt
+}
+
+fn release_calls(env: &Env) -> usize {
+    env.log().matches("orchestration worker-release").count()
+}
+
+#[test]
+fn exited_forgotten_attempt_is_settled() {
+    let env = setup(false);
+    let wt = exited_forgotten_task(&env, Some("term_exf_a"));
+    calibrate(&env);
+
+    ok(&env.sr_cal(&["task", "done", "T-1"]));
+    assert_eq!(release_calls(&env), 1);
+    assert_cleaned(&env, &wt);
+    let t = step(&env, "terminals");
+    assert!(t.starts_with("taken: released "), "{t}");
+    let released = events_of(&env, "T-1", "worker_released");
+    assert_eq!(released.len(), 1, "{released:?}");
+    assert!(released[0].contains("ctx_fake1 (exited)"), "{released:?}");
+    assert!(
+        released[0].contains("Orca no longer knows the dispatch"),
+        "{released:?}"
+    );
+    assert!(
+        released[0].contains("no process of it among"),
+        "{released:?}"
+    );
+}
+
+#[test]
+fn failed_start_forgotten_attempt_is_settled() {
+    let env = setup(false);
+    env.init();
+    env.sr(&["task", "add", "Flaky start"]);
+    let receipt = FAILED_RECEIPT.lines().next().unwrap().to_owned() + "\n";
+    fs::write(env.root.join("fail_receipt"), receipt).unwrap();
+    fs::write(env.root.join("fail_start"), "").unwrap();
+    env.sr_err(&["task", "start", "T-1"]);
+    assert_eq!(release_calls(&env), 0);
+    fs::write(env.root.join("release_gone_ctx_6d267b89331f"), "").unwrap();
+
+    ok(&env.sr_in(&env.repo, &["task", "cancel", "T-1"], &[]));
+    assert_eq!(release_calls(&env), 1);
+    assert!(step(&env, "terminals").starts_with("taken: released "));
+    let released = events_of(&env, "T-1", "worker_released");
+    assert_eq!(released.len(), 1, "{released:?}");
+    assert!(
+        released[0].contains("ctx_6d267b89331f (start failed)"),
+        "{released:?}"
+    );
+    assert!(
+        released[0].contains("Orca no longer knows the dispatch"),
+        "{released:?}"
+    );
+    assert!(
+        released[0].contains("process probe was inconclusive")
+            || released[0].contains("no process of it among"),
+        "{released:?}"
+    );
+    assert!(!env.repo.join(".claude/worktrees/t-1").exists());
+}
+
+#[test]
+fn exited_forgotten_attempt_rerun_is_clean() {
+    let env = setup(false);
+    let wt = exited_forgotten_task(&env, Some("term_exf_c"));
+    calibrate(&env);
+    ok(&env.sr_cal(&["task", "done", "T-1"]));
+    assert_cleaned(&env, &wt);
+    assert_eq!(
+        (
+            release_calls(&env),
+            events_of(&env, "T-1", "worker_released").len()
+        ),
+        (1, 1)
+    );
+
+    let out = env.sr_cal(&["task", "cleanup", "T-1"]);
+    ok(&out);
+    assert_eq!(release_calls(&env), 1);
+    assert_eq!(events_of(&env, "T-1", "worker_released").len(), 1);
+    let t = steps(&env, "terminals").pop().unwrap();
+    assert!(t.contains("no unreleased worker terminals"), "{t}");
+    assert!(!t.starts_with("failed"), "{t}");
+}
+
+#[test]
+fn exited_forgotten_attempt_with_visible_process_blocks() {
+    let env = setup(false);
+    let handle = format!("term_exf_d_{}", std::process::id());
+    let wt = exited_forgotten_task(&env, Some(&handle));
+    calibrate(&env);
+    let mut sleeper = Sleeper::spawn(Some(&handle), &env.root);
+    let pid = sleeper.0.id();
+
+    ok(&env.sr_cal(&["task", "done", "T-1", "--worker-ended"]));
+    assert_eq!(release_calls(&env), 1);
+    assert!(wt.is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
+    let t = steps(&env, "terminals").pop().unwrap();
+    assert!(t.starts_with("skipped: "), "{t}");
+    assert!(t.contains("ctx_fake1 (exited) is gone from Orca"), "{t}");
+    assert!(t.contains(&format!("pid {pid}")), "{t}");
+    assert!(t.contains("--worker-ended does not cover a process"), "{t}");
+    assert!(events_of(&env, "T-1", "worker_released").is_empty());
+
+    sleeper.kill();
+    ok(&env.sr_cal(&["task", "cleanup", "T-1"]));
+    assert_cleaned(&env, &wt);
+    assert_eq!(release_calls(&env), 2);
+    assert_eq!(events_of(&env, "T-1", "worker_released").len(), 1);
+}
+
+#[test]
+fn exited_attempt_other_release_error_still_fails() {
+    let env = setup(false);
+    exited_forgotten_task(&env, Some("term_exf_e"));
+    fs::remove_file(env.root.join("release_gone_ctx_fake1")).unwrap();
+    fs::write(env.root.join("release_err_ctx_fake1"), "").unwrap();
+
+    let err = env.sr_err(&["task", "done", "T-1"]);
+    assert!(err.contains("failed at terminals"), "{err}");
+    let t = step(&env, "terminals");
+    assert!(t.starts_with("failed: "), "{t}");
+    assert!(t.contains("could not release ctx_fake1"), "{t}");
+    assert!(events_of(&env, "T-1", "worker_released").is_empty());
+}
+
+#[test]
+fn exited_forgotten_process_block_keeps_other_release_error() {
+    for (err_on, gone_on) in [(1u32, 2u32), (2, 1)] {
+        let env = setup(false);
+        let handle = format!("term_exf_f_{}_{err_on}", std::process::id());
+        let wt = settled_task(&env);
+        git(&env.repo, &["cherry-pick", "sr/t-1"]);
+        add_attempt(&env, 2, None);
+        let (h1, h2) = if gone_on == 1 {
+            (Some(handle.as_str()), None)
+        } else {
+            (None, Some(handle.as_str()))
+        };
+        env.set_workers(json!([exited_worker(1, h1), exited_worker(2, h2)]));
+        fs::write(env.root.join(format!("release_err_ctx_fake{err_on}")), "").unwrap();
+        fs::write(env.root.join(format!("release_gone_ctx_fake{gone_on}")), "").unwrap();
+        calibrate(&env);
+        let sleeper = Sleeper::spawn(Some(&handle), &env.root);
+        let pid = sleeper.0.id();
+
+        let err = env.sr_cal_err(&["task", "done", "T-1"]);
+        assert!(err.contains("failed at terminals"), "{err}");
+        assert!(wt.is_dir(), "{err_on}");
+        let t = step(&env, "terminals");
+        assert!(t.starts_with("failed: "), "{t}");
+        assert!(
+            t.contains(&format!(
+                "worker ctx_fake{gone_on} (exited) is gone from Orca"
+            )),
+            "{t}"
+        );
+        assert!(t.contains(&format!("pid {pid}")), "{t}");
+        assert!(
+            t.contains(&format!("could not release ctx_fake{err_on}")),
+            "{t}"
+        );
+        assert!(events_of(&env, "T-1", "worker_released").is_empty());
+        drop(sleeper);
+    }
+}
+
+#[test]
+fn mixed_reported_and_exited_forgotten_task_is_cleaned_up() {
+    let env = setup(false);
+    let wt = reported_task(&env, Some("term_mix_1"));
+    add_attempt(&env, 2, Some("term_mix_2"));
+    add_attempt(&env, 3, Some("term_mix_3"));
+    let done = |n: u32| {
+        json!({"id": format!("msg_{n}"), "run_id": "run_fake", "type": "worker_done",
+            "from_handle": "term_x", "to_handle": "run:run_fake", "subject": "ok", "body": "done",
+            "created_at": "2026-11-20T11:00:00Z",
+            "payload": json!({"taskId": format!("task_fake{n}"),
+                "dispatchId": format!("ctx_fake{n}"), "outcome": "succeeded"}).to_string()})
+    };
+    env.set_inbox(json!([done(1), done(2)]));
+    let live = |n: u32| {
+        json!({"dispatchId": format!("ctx_fake{n}"), "taskId": format!("task_fake{n}"),
+            "state": "succeeded", "liveness": "live", "terminal": format!("term_mix_{n}")})
+    };
+    env.set_workers(json!([
+        live(1),
+        live(2),
+        exited_worker(3, Some("term_mix_3"))
+    ]));
+    fs::write(env.root.join("release_gone_ctx_fake3"), "").unwrap();
+    calibrate(&env);
+
+    ok(&env.sr_cal(&["task", "done", "T-1"]));
+    assert_cleaned(&env, &wt);
+    let t = step(&env, "terminals");
+    assert!(t.starts_with("taken: released "), "{t}");
+    assert!(t.contains("ctx_fake3"), "{t}");
+    assert!(!t.contains("could not release"), "{t}");
+    let released = events_of(&env, "T-1", "worker_released");
+    assert_eq!(released.len(), 3, "{released:?}");
+    assert!(
+        released.iter().any(|e| e.contains("ctx_fake3 (exited)")),
+        "{released:?}"
+    );
 }
 
 #[test]

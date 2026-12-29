@@ -1173,8 +1173,9 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
         confirmed_ids.push(aid);
         released.push(text);
     }
-    for (aid, dispatch, _, already, _, _) in attempts {
-        if already || confirmed_ids.contains(&aid) || reported.iter().any(|r| r.0 == aid) {
+    let mut blocked = Vec::new();
+    for (aid, dispatch, _, already, start_failed, terminal) in &attempts {
+        if *already || confirmed_ids.contains(aid) || reported.iter().any(|r| r.0 == *aid) {
             continue;
         }
         let res = orca.run_by(
@@ -1190,18 +1191,35 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
         let note = match &res {
             Ok(_) => {
                 released.push(dispatch.clone());
-                format!("released the terminal of {dispatch}")
+                Some(format!("released the terminal of {dispatch}"))
+            }
+            Err(e) if orca::failure_code(e) == Some("dispatch_not_found") => {
+                let state = if *start_failed {
+                    "start failed"
+                } else {
+                    "exited"
+                };
+                match forgotten_exited(dispatch, state, terminal.as_deref(), wt, id, opts) {
+                    Ok(note) => {
+                        released.push(dispatch.clone());
+                        Some(note)
+                    }
+                    Err(text) => {
+                        blocked.push(text);
+                        continue;
+                    }
+                }
             }
             Err(e) => {
                 failed.push(format!("{dispatch}: {e:#}"));
-                format!("worker-release {dispatch} failed: {e:#}")
+                None
             }
         };
-        if res.is_ok() {
+        if let Some(note) = note {
             store::add_event(
                 conn,
                 id,
-                Some(aid),
+                Some(*aid),
                 "worker_released",
                 "sr",
                 Some(&note),
@@ -1209,11 +1227,53 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
             )?;
         }
     }
+    if !blocked.is_empty() {
+        blocked.extend(failed.iter().map(|f| format!("could not release {f}")));
+        if !released.is_empty() {
+            blocked.push(format!("released {}", released.join(", ")));
+        }
+        return Ok(Released::Running {
+            why: blocked,
+            error: !failed.is_empty(),
+        });
+    }
     Ok(Released::Done {
         released,
         failed,
         build_only,
     })
+}
+
+/// Settles an exited or failed-start attempt Orca answered `dispatch_not_found` for. Orca
+/// forgetting it proves nothing (D-62), so a process the probe finds blocks (`Err` is the hold
+/// text); an inconclusive probe settles, because Orca recorded the attempt as `state` first.
+fn forgotten_exited(
+    dispatch: &str,
+    state: &str,
+    terminal: Option<&str>,
+    worktree: Option<&Path>,
+    id: i64,
+    opts: &Options,
+) -> Result<String, String> {
+    let probe = opts
+        .scan
+        .get()
+        .probe(terminal, worktree, procs::own_runtime().as_deref());
+    let head = format!("worker {dispatch} ({state}) is gone from Orca");
+    match probe {
+        Probe::Found(found) => Err(format!(
+            "{head} but {}",
+            process_block(&found, "", &rerun_plain(id, opts))
+        )),
+        Probe::NoneFound { scanned, .. } => Ok(format!(
+            "{head}: Orca no longer knows the dispatch, so there is nothing to release; recorded \
+             {state}; no process of it among {scanned} scanned"
+        )),
+        Probe::Inconclusive(why) => Ok(format!(
+            "{head}: Orca no longer knows the dispatch, so there is nothing to release; recorded \
+             {state}; sr's process probe was inconclusive ({why})"
+        )),
+    }
 }
 
 /// How a reported worker's terminal was dealt with.
