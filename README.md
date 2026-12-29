@@ -55,15 +55,17 @@ only when you are talking to it. Otherwise the Chief of Staff asks.
 
 1. **Idea.** You tell the Chief of Staff. It makes a handoff with your exact words and wakes the
    project's Director.
-2. **Design.** The Director writes a design doc. A design lists the results that must hold,
+2. **Design.** A writer worker drafts the design doc. A design lists the results that must hold,
    called "done" items. **You approve the design.** A small request skips this. Your own words
    become the design, and the work starts at once.
 3. **Tasks.** The Director adds build and debug tasks, each linked to the design. Each task runs
    the life below. Its workers plan, build, review and check. They never push.
+   Reviewers also check the work against what you decided in chat. If a later decision replaces an
+   earlier one, the task waits until the Director confirms it.
 4. **Stack.** Finished tasks of one design join a stack. `sr` assembles them, runs the combined
    tests and opens draft PRs.
 5. **Ready.** A whole-design check judges the result. **You mark the PRs ready**, then merge on
-   GitHub. `sr` closes the tasks and cleans up.
+   GitHub. `sr` closes the tasks. Deleting the merged branches on origin asks you first.
 
 The stage names are in the Director skill's
 [Pipeline by stage](skills/overseer-coordinator/SKILL.md#pipeline-by-stage) table.
@@ -72,40 +74,36 @@ The stage names are in the Director skill's
 
 Rounded boxes are the places you are asked. A passing plan review approves the plan by itself
 when the task has a design and the repo allows it. `sr repo set --plan-approval user` makes you
-approve every plan.
+approve the plan of every task added after it is set. You can also ask for changes, which sends the
+task back to Plan.
 
 ```mermaid
 flowchart TD
   plan["Plan"] --> prev["Plan review"]
   prev -->|"findings"| plan
-  prev -->|"pass, automatic approval"| build["Build"]
-  prev -->|"pass, you approve"| pa(["Asks you: approve the plan"])
-  pa -->|"approve"| build
-  pa -->|"changes"| plan
+  prev --> pa(["Asks you: approve the plan, or automatic"])
+  pa --> build["Build"]
   build --> rev["Code review"]
   rev -->|"fail"| build
-  rev -->|"pass"| checks
-  subgraph checks["Side by side"]
-    val["Validation"]
-    dchk["Design check, if the task has one"]
-    adj["Adjudicator reruns a failed step"]
-    val -->|"a step fails"| adj
-  end
-  dchk -->|"fails"| build
-  adj -->|"real"| build
-  adj -->|"unsure"| si(["Asks you: is the step right?"])
-  val -->|"a step looks wrong"| si
-  si -->|"revise"| plan
-  checks -->|"all pass, or failures not real"| ready["Ready"]
+  rev --> checks["Validation and design check, side by side"]
+  checks -->|"fail"| build
+  checks --> ready["Ready"]
   ready -->|"own task"| push(["Asks you: push and PR"])
   ready -->|"in a design"| join["Joins the design's stack"]
-  build -.->|"too many failed rounds"| limit(["Retry, replan, or ask you"])
-  limit -.->|"replan"| plan
 ```
 
-Any stage can also stop at an interrupt. It asks you, because only you can decide or do it. An
-adjudicator reruns a failed validation step first, so a step that fails for a reason outside the
-task does not cost a round. Every worker starts fresh. Reviewers and validators never edit code.
+The design check runs only for a task that has one. An adjudicator reruns a failed validation
+step first, so a step that fails for a reason outside the task does not cost a round. Only a
+step ruled real sends the task back to Build.
+
+You are also asked in these cases:
+
+- The adjudicator is unsure, or a validator says a step is wrong. You may send the task back to
+  Plan.
+- Too many rounds fail. A decider retries or replans, or asks you.
+- An interrupt stops any stage, because only you can decide or do it.
+
+Every worker starts fresh. Reviewers and validators never edit code.
 
 ### A design's stack
 
@@ -129,7 +127,7 @@ flowchart TD
   wask --> tasks
   whole -->|"pass"| mark(["Asks you: mark the PRs ready"])
   mark --> merge(["You merge on GitHub"])
-  merge --> done["Done: tasks close, branches cleaned up"]
+  merge --> done["Done: tasks close"]
 ```
 
 `sr` opens the draft PRs itself and asks nothing. Work added after the push goes back through
