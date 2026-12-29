@@ -1137,6 +1137,7 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
     let joined = design_join
         .map(|j| crate::stack::apply_design_join(&tx, j, id))
         .transpose()?;
+    crate::prompt_test::assign_new_task(&tx, id, ws, kind)?;
     tx.commit()?;
     decisions::record_chat(&ctx.conn, id, "task add");
     outln!("T-{id}");
@@ -2437,6 +2438,7 @@ fn start_task(ctx: &mut Ctx, task: &str, args: StartArgs, acting: Option<i64>) -
             ),
         }
     }
+    crate::prompt_test::refuse_overrides(&ctx.conn, id, &args.overrides)?;
     bind_and_guard(ctx, id, &args, acting.is_some())?;
     record_cross(&ctx.conn, id, "coordinator", cross)?;
     if let Some(b) = base_cross {
@@ -2623,16 +2625,17 @@ fn start_steps(
     *stage = "config";
     let cfg = config::load()?;
     let builder = args.overrides.apply(cfg.role(ConfigRole::Builder))?;
+    let mut change = None;
     let setting = match retry_role {
+        Some(ConfigRole::Planner) if pipeline => {
+            crate::prompt_test::planner_setting(&ctx.conn, id, &cfg, &args.overrides)?
+        }
         Some(r) => args.overrides.apply(cfg.role(r))?,
         None if doc => args.overrides.apply(cfg.role(ConfigRole::Planner))?,
         None if pipeline => {
-            let planner = args.overrides.apply(cfg.role(ConfigRole::Planner))?;
-            if planner.same_as(&cfg.role(ConfigRole::Builder)) {
-                builder
-            } else {
-                planner
-            }
+            let a = crate::prompt_test::author(&ctx.conn, id, &cfg, &args.overrides)?;
+            change = a.change;
+            a.setting
         }
         None => builder,
     };
@@ -2681,7 +2684,7 @@ fn start_steps(
                         .as_ref(),
                 )?
             } else if plan_only {
-                spec::render_planner(
+                spec::render_planner_for(
                     &spec::TaskInfo {
                         house_rules: rules.as_deref(),
                         task_ref: &task_ref,
@@ -2695,9 +2698,10 @@ fn start_steps(
                         jj_workers,
                     },
                     author.as_ref(),
+                    change,
                 )?
             } else if pipeline {
-                spec::render_builder_plan(
+                spec::render_builder_plan_for(
                     &spec::TaskInfo {
                         house_rules: rules.as_deref(),
                         task_ref: &task_ref,
@@ -2711,6 +2715,7 @@ fn start_steps(
                         jj_workers,
                     },
                     author.as_ref(),
+                    change,
                 )?
             } else {
                 spec::render(&spec::SpecInput {

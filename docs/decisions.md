@@ -3506,3 +3506,42 @@ except to add a `Superseded by` line.
   reaches a prompt or a terminal.
 - **Not changed:** code review and doc review verdicts, which neither ask for the marks nor
   refuse them; `planner.md` and every other template; severities and the pass rule.
+
+## D-65: Prompt tests split new tasks at random
+
+- **Date:** 2026-12-29
+- **Decision:** Builds task T-456, migration `0038_prompt_test.sql`, done items 1, 2, 3, 4 and 6
+  of the prompt test design. `sr test propose|approve|start|stop|status` (ids `PT-n`) tries one
+  planner change on half of new build and debug tasks. The changes are `prove-claims` and
+  `tests-can-fail` (a named block in `planner.md` and `builder_plan.md`, from
+  `prompt_change.md`) and `effort-high` (no wording; the planner runs at effort high).
+  - **Start.** `propose` stores the proposal and prints a 12-hex digest of it. The user
+    approves; `approve` must give the digest (as D-29 pins a watch). `start` refuses without the
+    approval, while another test is open, and for `effort-high` when the planner effort is
+    already high or the planner and builder settings match. One test is open at a time.
+  - **Split.** `sr task add` puts a build or debug task of a covered repo in a group, in the
+    same transaction. Tasks of one repo come in pairs, and one `getrandom` byte picks which of a
+    pair gets the change. No flag or variable forces a group. The group sits in
+    `prompt_test_task`; triggers refuse any update or delete, a late insert, a wrong kind, a
+    closed test and a wrong repo. No project named means every repo.
+  - **Which runs.** The group applies to the first plan, a fresh author after plan review
+    findings, and a replan, through `prompt_test::author` and `planner_setting`. A task in a
+    test refuses `--model` and `--effort` on those runs, in both groups. If the planner and
+    builder settings come to match during an `effort-high` test, today's setting runs and a
+    `prompt_test_skip` row says so.
+  - **End.** `stop` ends a test. A test also ends when both groups have the size in first
+    reviews, checked when the next task is made. Tasks keep their group.
+  - **First test.** `start` refuses the first test if failing findings per first review in the
+    first 30 marked reviews differ from those before the marks by more than 1. It names both
+    averages, or how many of the 30 exist.
+- **Why:** The design compares real first plan reviews of two groups. A random split inside
+  each repo, a group nobody can change and a worker who cannot read it keep the comparison
+  fair.
+- **Threat model:** A worker cannot propose, approve, start, stop or read a test. Each command
+  refuses first (`flow::worker_context`). The group is in no event and no worker-readable
+  command. The changed wording names no test. In an `effort-high` test the planner can see its
+  effort in Orca's preamble; that is part of the change.
+- **Not changed:** every prompt with no test, and for the today group, byte for byte
+  (`tests/planner_golden.rs`); the plan reviewer prompts and the pass rule.
+- **Not built here:** the permutation test, harm warnings, dropout counts and the final report
+  (done items 7 and 8). A skipped planner run is not yet counted as a dropout.

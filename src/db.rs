@@ -46,6 +46,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0035_repo_jj.sql"),
     include_str!("migrations/0036_task_pinned.sql"),
     include_str!("migrations/0037_plan_marks.sql"),
+    include_str!("migrations/0038_prompt_test.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -2706,10 +2707,26 @@ mod tests {
     }
 
     #[test]
-    fn migration_0037_follows_0036_and_is_newest() {
+    fn migration_0037_follows_0036_and_precedes_0038() {
         let at = index_of_0037();
         assert_eq!(MIGRATIONS[at - 1], MIGRATION_0036);
-        assert_eq!(at + 1, MIGRATIONS.len(), "0037 is the newest migration");
+        assert_eq!(MIGRATIONS[at + 1], MIGRATION_0038);
+    }
+
+    const MIGRATION_0038: &str = include_str!("migrations/0038_prompt_test.sql");
+
+    fn index_of_0038() -> usize {
+        MIGRATIONS
+            .iter()
+            .position(|m| *m == MIGRATION_0038)
+            .expect("0038 is registered")
+    }
+
+    #[test]
+    fn migration_0038_follows_0037_and_is_newest() {
+        let at = index_of_0038();
+        assert_eq!(MIGRATIONS[at - 1], MIGRATION_0037);
+        assert_eq!(at + 1, MIGRATIONS.len(), "0038 is the newest migration");
     }
 
     #[test]
@@ -2769,6 +2786,110 @@ mod tests {
             let err = conn.execute(sql, []).unwrap_err().to_string();
             assert!(err.contains("append-only"), "{sql}: {err}");
         }
+    }
+
+    #[test]
+    fn prompt_test_triggers_refuse_update_delete_late_insert_wrong_kind_and_second_open() {
+        let conn = open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 'a', 'build');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 'b', 'misc');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 'c', 'debug');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 'd', 'build');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 'e', 'build');
+             INSERT INTO attempt(task_id, orca_dispatch_id) VALUES (4, 'ctx_one');",
+        )
+        .unwrap();
+        let propose = |n: i64| {
+            conn.execute(
+                "INSERT INTO prompt_test(change, measure, size, if_better, if_no_difference,
+                                         if_worse, digest)
+                 VALUES ('prove-claims', 'all-findings', 5, 'a', 'b', 'c', ?1)",
+                rusqlite::params![format!("{n:064}")],
+            )
+            .unwrap();
+        };
+        propose(1);
+        propose(2);
+        let group = |task: i64, pair: i64, arm: &str| {
+            format!(
+                "INSERT INTO prompt_test_task(task_id, test_id, repo_id, pair_no, arm)
+                 VALUES ({task}, 1, 1, {pair}, '{arm}')"
+            )
+        };
+        refuses(&conn, &group(1, 0, "today"), "is not open");
+        refuses(
+            &conn,
+            "UPDATE prompt_test SET started_at = 'now' WHERE id = 1",
+            "only after the user approved",
+        );
+        conn.execute_batch(
+            "UPDATE prompt_test SET approved_at = 'now' WHERE id IN (1, 2);
+             UPDATE prompt_test SET started_at = 'now' WHERE id = 1;",
+        )
+        .unwrap();
+        refuses(
+            &conn,
+            "UPDATE prompt_test SET started_at = 'now' WHERE id = 2",
+            "another prompt test is open",
+        );
+        refuses(
+            &conn,
+            "UPDATE prompt_test SET size = 6 WHERE id = 1",
+            "proposal is fixed",
+        );
+        refuses(
+            &conn,
+            "UPDATE prompt_test SET approved_at = 'later' WHERE id = 1",
+            "set once",
+        );
+        refuses(&conn, "DELETE FROM prompt_test WHERE id = 1", "append-only");
+        refuses(
+            &conn,
+            "UPDATE prompt_test SET stopped_at = 'now' WHERE id = 2",
+            "only a started prompt test stops",
+        );
+
+        refuses(&conn, &group(2, 0, "today"), "only a build or debug task");
+        refuses(
+            &conn,
+            &group(4, 0, "today"),
+            "before the task has any attempt",
+        );
+        conn.execute_batch(&group(1, 0, "today")).unwrap();
+        refuses(&conn, &group(3, 0, "today"), "UNIQUE constraint failed");
+        conn.execute_batch(&group(3, 0, "changed")).unwrap();
+        refuses(
+            &conn,
+            "UPDATE prompt_test_task SET arm = 'changed' WHERE task_id = 1",
+            "keeps its prompt test group",
+        );
+        refuses(
+            &conn,
+            "DELETE FROM prompt_test_task WHERE task_id = 1",
+            "keeps its prompt test group",
+        );
+        conn.execute_batch("INSERT INTO repo(path, default_base) VALUES ('/s', 'main');")
+            .unwrap();
+        refuses(
+            &conn,
+            "INSERT INTO prompt_test_task(task_id, test_id, repo_id, pair_no, arm)
+             VALUES (5, 1, 2, 1, 'today')",
+            "is not the task",
+        );
+
+        conn.execute_batch(
+            "UPDATE prompt_test SET stopped_at = 'now', stop_reason = 'done' WHERE id = 1",
+        )
+        .unwrap();
+        refuses(&conn, &group(5, 1, "today"), "is not open");
+        refuses(
+            &conn,
+            "UPDATE prompt_test SET stop_reason = 'other' WHERE id = 1",
+            "set once",
+        );
     }
 
     #[test]

@@ -38,6 +38,7 @@ pub mod pipeline;
 pub mod plan_review;
 pub mod procs;
 pub mod project;
+pub mod prompt_test;
 pub mod push;
 pub mod ready;
 pub mod reclaim;

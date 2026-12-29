@@ -41933,6 +41933,757 @@ fn a_refused_reply_for_a_question_with_no_attempt_does_not_promise_it_will_close
     assert_eq!(settled(&env, 2), (None, None, None));
 }
 
+// ---- prompt tests (D-65) ------------------------------------------------------------------
+
+/// Plan reviews of misc tasks that nobody reads: each a first review of a revision 1 plan with
+/// `n` blocking findings. `before` is unmarked, `after` carries marks. Takes one task id each.
+fn fake_first_reviews(env: &Env, before: &[usize], after: &[usize]) {
+    let conn = db(env);
+    let rows = before
+        .iter()
+        .map(|n| (*n, 0))
+        .chain(after.iter().map(|n| (*n, 1)));
+    for (i, (n, marked)) in rows.enumerate() {
+        let finding = json!({"severity":"blocker","area":"plan","location":"-","summary":"s",
+            "false_claim":false,"test_proves_nothing":false});
+        let body = json!({"result": if n > 0 { "fail" } else { "pass" },
+            "findings": vec![finding; n]})
+        .to_string();
+        conn.execute(
+            "INSERT INTO task(workspace_id, title, kind) VALUES (1, 'fake review', 'misc')",
+            [],
+        )
+        .unwrap();
+        let task = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO task_event(task_id, kind, actor) VALUES (?1, 'plan_submitted', 'w')",
+            [task],
+        )
+        .unwrap();
+        let event = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO plan(task_id, revision, body, sha256, steps, event_id)
+             VALUES (?1, 1, 'b', 's', '[]', ?2)",
+            rusqlite::params![task, event],
+        )
+        .unwrap();
+        let plan = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id, role, config_role, plan_id, outcome)
+             VALUES (?1, ?2, 'plan_reviewer', 'plan-reviewer', ?3, 'succeeded')",
+            rusqlite::params![task, format!("ctx_review{i}"), plan],
+        )
+        .unwrap();
+        let attempt = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO plan_verdict(task_id, attempt_id, plan_id, result, body, event_id, marked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                task,
+                attempt,
+                plan,
+                if n > 0 { "fail" } else { "pass" },
+                body,
+                event,
+                marked
+            ],
+        )
+        .unwrap();
+    }
+}
+
+/// Reviews that pass the shift check of the first test. Uses 40 task ids.
+fn flat_reviews(env: &Env) {
+    fake_first_reviews(env, &[3; 10], &[3; 30]);
+}
+
+const PROPOSE: [&str; 13] = [
+    "test",
+    "propose",
+    "--change",
+    "prove-claims",
+    "--measure",
+    "all-findings",
+    "--size",
+    "40",
+    "--if-better",
+    "Make it the default.",
+    "--if-no-difference",
+    "Keep today's prompt.",
+    "--if-worse",
+];
+
+/// Proposes a test and returns the 12-hex digest it printed.
+fn propose_test(env: &Env, extra: &[&str]) -> String {
+    let mut args: Vec<&str> = PROPOSE.to_vec();
+    args.push("Drop the change.");
+    args.extend_from_slice(extra);
+    let out = env.sr(&args);
+    out.lines()
+        .find_map(|l| l.strip_prefix("digest    "))
+        .unwrap_or_else(|| panic!("no digest in {out}"))
+        .to_owned()
+}
+
+fn approve_test(env: &Env, id: &str, digest: &str) {
+    env.sr(&["test", "approve", id, "--digest", digest]);
+}
+
+/// Opens a test through SQL, approved and started, so a task can be put in a group.
+fn open_test_sql(env: &Env, change: &str) {
+    db(env)
+        .execute(
+            "INSERT INTO prompt_test(change, measure, size, if_better, if_no_difference, if_worse,
+                                     digest, approved_at, started_at)
+             VALUES (?1, 'all-findings', 50, 'a', 'b', 'c', ?2, 'now', 'now')",
+            rusqlite::params![change, "0".repeat(64)],
+        )
+        .unwrap();
+}
+
+/// Puts a task that has no attempt yet in a group of the open test.
+fn put_in_group(env: &Env, task: i64, arm: &str) {
+    db(env)
+        .execute(
+            "INSERT INTO prompt_test_task(task_id, test_id, repo_id, pair_no, arm)
+             VALUES (?1, (SELECT max(id) FROM prompt_test), 1, ?1, ?2)",
+            rusqlite::params![task, arm],
+        )
+        .unwrap();
+}
+
+const PROVE_HEADING: &str = "## Prove your key claims";
+
+#[test]
+fn prompt_test_start_refuses_without_approval() {
+    let env = setup(true);
+    env.init();
+    flat_reviews(&env);
+    let digest = propose_test(&env, &[]);
+    let err = env.sr_err(&["test", "start", "PT-1"]);
+    assert!(err.contains("PT-1 has no approval from the user"), "{err}");
+    let err = env.sr_err(&["test", "approve", "PT-1", "--digest", "0123456789ab"]);
+    assert!(err.contains("not the digest of PT-1"), "{err}");
+    let err = env.sr_err(&["test", "approve", "PT-1", "--digest", &digest[..6]]);
+    assert!(err.contains("not the digest of PT-1"), "{err}");
+    assert!(env.sr(&["test", "status"]).contains("PT-1 proposed"));
+    approve_test(&env, "PT-1", &digest);
+    assert!(
+        env.sr_err(&["test", "approve", "PT-1", "--digest", &digest])
+            .contains("already approved")
+    );
+    let out = env.sr(&["test", "start", "PT-1"]);
+    assert!(out.contains("PT-1 is open"), "{out}");
+    assert!(env.sr(&["test", "status"]).contains("PT-1 open"));
+}
+
+#[test]
+fn prompt_test_start_refuses_while_another_is_open() {
+    let env = setup(true);
+    env.init();
+    flat_reviews(&env);
+    let digest = propose_test(&env, &[]);
+    propose_test(&env, &[]);
+    approve_test(&env, "PT-1", &digest);
+    approve_test(&env, "PT-2", &digest);
+    env.sr(&["test", "start", "PT-1"]);
+    let err = env.sr_err(&["test", "start", "PT-2"]);
+    assert!(
+        err.contains("PT-1 is open. One prompt test runs at a time"),
+        "{err}"
+    );
+    let err = env.sr_err(&["test", "stop", "PT-1"]);
+    assert!(err.contains("--reason"), "{err}");
+    let out = env.sr(&["test", "stop", "PT-1", "--reason", "enough"]);
+    assert!(out.contains("New tasks get today's prompt."), "{out}");
+    assert!(
+        env.sr_err(&["test", "stop", "PT-1", "--reason", "again"])
+            .contains("already stopped")
+    );
+    assert!(env.sr(&["test", "start", "PT-2"]).contains("PT-2 is open"));
+    assert!(
+        env.sr_err(&["test", "start", "PT-1"])
+            .contains("PT-1 is stopped")
+    );
+}
+
+#[test]
+fn prompt_test_first_test_refused_when_reviews_shifted() {
+    // 3.0 failing findings per review before the marks, 5.0 after: a gap above 1.
+    let env = setup(true);
+    env.init();
+    fake_first_reviews(&env, &[3; 10], &[5; 30]);
+    let digest = propose_test(&env, &[]);
+    approve_test(&env, "PT-1", &digest);
+    let err = env.sr_err(&["test", "start", "PT-1"]);
+    for want in [
+        "PT-1 cannot start",
+        "Plan reviews moved since the marks went live.",
+        "Before the marks: 3.0 failing findings per first review (10 reviews).",
+        "After the marks: 5.0 failing findings per first review (30 reviews).",
+    ] {
+        assert!(err.contains(want), "{want}: {err}");
+    }
+    assert!(env.sr(&["test", "status"]).contains("PT-1 approved"));
+
+    // Fewer than 30 reviews with marks: say how far along.
+    let env = setup(true);
+    env.init();
+    fake_first_reviews(&env, &[3; 10], &[3; 12]);
+    let digest = propose_test(&env, &[]);
+    approve_test(&env, "PT-1", &digest);
+    let err = env.sr_err(&["test", "start", "PT-1"]);
+    assert!(
+        err.contains("Only 12 of 30 first reviews have marks so far."),
+        "{err}"
+    );
+
+    // Nothing from before the marks to compare with.
+    let env = setup(true);
+    env.init();
+    fake_first_reviews(&env, &[], &[3; 30]);
+    let digest = propose_test(&env, &[]);
+    approve_test(&env, "PT-1", &digest);
+    let err = env.sr_err(&["test", "start", "PT-1"]);
+    assert!(
+        err.contains("no first reviews from before the marks"),
+        "{err}"
+    );
+
+    // A gap of exactly 1.0 passes.
+    let env = setup(true);
+    env.init();
+    fake_first_reviews(&env, &[3; 10], &[4; 30]);
+    let digest = propose_test(&env, &[]);
+    approve_test(&env, "PT-1", &digest);
+    assert!(env.sr(&["test", "start", "PT-1"]).contains("PT-1 is open"));
+}
+
+/// Counts of each prompt test table, to show a refused command wrote nothing.
+fn prompt_test_rows(env: &Env) -> (i64, i64, i64, i64) {
+    (
+        count_of(env, "SELECT count(*) FROM prompt_test"),
+        count_of(
+            env,
+            "SELECT count(*) FROM prompt_test WHERE approved_at IS NOT NULL",
+        ),
+        count_of(
+            env,
+            "SELECT count(*) FROM prompt_test WHERE started_at IS NOT NULL",
+        ),
+        count_of(env, "SELECT count(*) FROM prompt_test_task"),
+    )
+}
+
+#[test]
+fn prompt_test_every_command_refuses_a_worker() {
+    let env = setup(true);
+    env.init();
+    flat_reviews(&env);
+    let digest = propose_test(&env, &[]);
+    env.sr(&["task", "add", "Worker task"]);
+    env.sr(&["task", "start", "T-41"]);
+    let wt = env.repo.join(".claude/worktrees/t-41");
+    db(&env)
+        .execute(
+            "UPDATE attempt SET terminal = 'term_w' WHERE task_id = 41",
+            [],
+        )
+        .unwrap();
+    let before = prompt_test_rows(&env);
+    assert_eq!(before, (1, 0, 0, 0));
+    let mut propose: Vec<&str> = PROPOSE.to_vec();
+    propose.push("Drop it.");
+    let approve = ["test", "approve", "PT-1", "--digest", &digest];
+    let commands: [&[&str]; 5] = [
+        &propose,
+        &approve,
+        &["test", "start", "PT-1"],
+        &["test", "stop", "PT-1", "--reason", "x"],
+        &["test", "status"],
+    ];
+    for args in commands {
+        let ways: [(&Path, Vec<(&str, &str)>); 3] = [
+            (&env.repo, vec![("SR_TASK", "T-41")]),
+            (&wt, vec![]),
+            (&env.repo, vec![("ORCA_TERMINAL_HANDLE", "term_w")]),
+        ];
+        for (dir, extra) in ways {
+            let err = refused(&env.sr_in(dir, args, &extra));
+            assert!(
+                err.contains("refusing `sr test`") && err.contains("Only the Director"),
+                "{args:?} {extra:?}: {err}"
+            );
+        }
+    }
+    assert_eq!(prompt_test_rows(&env), before);
+    approve_test(&env, "PT-1", &digest);
+    assert_eq!(prompt_test_rows(&env), (1, 1, 0, 0));
+}
+
+/// A second registered repo `name`, which Orca calls `repo_id`.
+fn registered_repo(env: &Env, name: &str, repo_id: &str) -> PathBuf {
+    let dir = second_repo(env, name);
+    ok(&sr_at(env, &dir, repo_id, &init_args(env, &[])));
+    dir
+}
+
+fn add_build_at(env: &Env, dir: &Path, repo_id: &str, title: &str) {
+    ok(&sr_at(
+        env,
+        dir,
+        repo_id,
+        &[
+            "task",
+            "add",
+            title,
+            "--kind",
+            "build",
+            "--brief",
+            "Build it.",
+        ],
+    ));
+}
+
+/// (task, repo, pair, arm) of every grouped task.
+fn groups(env: &Env) -> Vec<(i64, i64, i64, String)> {
+    let conn = db(env);
+    let mut stmt = conn
+        .prepare("SELECT task_id, repo_id, pair_no, arm FROM prompt_test_task ORDER BY task_id")
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn prompt_test_tasks_split_in_pairs_per_repo() {
+    let env = setup(true);
+    env.init();
+    let other = registered_repo(&env, "other", "repo2");
+    flat_reviews(&env);
+    let digest = propose_test(&env, &[]);
+    approve_test(&env, "PT-1", &digest);
+    env.sr(&["test", "start", "PT-1"]);
+    // Interleaved, so the pairs of one repo are not next to each other.
+    for i in 0..6 {
+        add_build_at(&env, &env.repo, "repo1", &format!("A{i}"));
+        add_build_at(&env, &other, "repo2", &format!("B{i}"));
+        if i == 2 {
+            env.sr(&["task", "add", "A misc task"]);
+        }
+    }
+    let rows = groups(&env);
+    assert_eq!(rows.len(), 12, "{rows:?}");
+    let misc: i64 = count_of(&env, "SELECT id FROM task WHERE title = 'A misc task'");
+    assert!(
+        rows.iter().all(|r| r.0 != misc),
+        "a misc task gets no group"
+    );
+    for repo in [1, 2] {
+        let mine: Vec<_> = rows.iter().filter(|r| r.1 == repo).collect();
+        assert_eq!(mine.len(), 6, "{rows:?}");
+        for pair in 0..3 {
+            let arms: Vec<&str> = mine
+                .iter()
+                .filter(|r| r.2 == pair)
+                .map(|r| r.3.as_str())
+                .collect();
+            assert_eq!(arms.len(), 2, "pair {pair} of repo {repo}: {rows:?}");
+            assert_ne!(arms[0], arms[1], "pair {pair} of repo {repo}: {rows:?}");
+        }
+    }
+    assert!(
+        env.sr(&["test", "status"])
+            .contains("tasks     today 6, changed 6")
+    );
+}
+
+#[test]
+fn prompt_test_only_the_named_projects_join() {
+    let (env, other) = project_env();
+    let outside = registered_repo(&env, "outside", "repo3");
+    flat_reviews(&env);
+    let err = env.sr_err(&[
+        "test",
+        "propose",
+        "--change",
+        "prove-claims",
+        "--measure",
+        "all-findings",
+        "--size",
+        "4",
+        "--if-better",
+        "a",
+        "--if-no-difference",
+        "b",
+        "--if-worse",
+        "c",
+        "--project",
+        "nope",
+    ]);
+    assert!(err.contains("no project named \"nope\""), "{err}");
+    let digest = propose_test(&env, &["--project", "Mira"]);
+    assert!(
+        env.sr(&["test", "status", "PT-1"])
+            .contains("projects  Mira")
+    );
+    approve_test(&env, "PT-1", &digest);
+    env.sr(&["test", "start", "PT-1"]);
+    add_build_at(&env, &env.repo, "repo1", "In the project");
+    add_build_at(&env, &other, "repo2", "Also in it");
+    add_build_at(&env, &outside, "repo3", "Outside it");
+    let repos: Vec<i64> = groups(&env).iter().map(|r| r.1).collect();
+    assert_eq!(repos, [1, 2], "the repo outside the project gets no group");
+}
+
+#[test]
+fn prompt_test_group_cannot_change() {
+    let env = setup(true);
+    env.init();
+    flat_reviews(&env);
+    add_build_at(&env, &env.repo, "repo1", "Started before the test");
+    env.sr(&["task", "start", "T-41"]);
+    let digest = propose_test(&env, &[]);
+    approve_test(&env, "PT-1", &digest);
+    env.sr(&["test", "start", "PT-1"]);
+    add_build_at(&env, &env.repo, "repo1", "Grouped");
+    env.sr(&["task", "add", "Misc"]);
+    let rows = groups(&env);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let conn = db(&env);
+    for sql in [
+        "UPDATE prompt_test_task SET arm = CASE arm WHEN 'today' THEN 'changed' ELSE 'today' END",
+        "UPDATE prompt_test_task SET task_id = task_id + 100",
+        "DELETE FROM prompt_test_task",
+    ] {
+        let err = conn.execute(sql, []).unwrap_err().to_string();
+        assert!(err.contains("keeps its prompt test group"), "{sql}: {err}");
+    }
+    // A task that has begun cannot join late, and a misc task cannot join at all.
+    let join = |task: i64| {
+        conn.execute(
+            "INSERT INTO prompt_test_task(task_id, test_id, repo_id, pair_no, arm)
+             VALUES (?1, 1, 1, 9, 'today')",
+            [task],
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    assert!(join(41).contains("before the task has any attempt"));
+    assert!(join(rows[0].0 + 1).contains("only a build or debug task"));
+    assert_eq!(groups(&env), rows);
+}
+
+/// `text` with each 32-digit hex nonce as `NONCE`, and task `n` as task `N`.
+fn spec_shape(text: &str, n: i64) -> String {
+    let text = text
+        .replace(&format!("T-{n}"), "T-N")
+        .replace(&format!("t-{n}"), "t-N");
+    let bytes: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut j = i;
+        while j < bytes.len() && (bytes[j].is_ascii_digit() || ('a'..='f').contains(&bytes[j])) {
+            j += 1;
+        }
+        if j - i == 32 {
+            out.push_str("NONCE");
+            i = j;
+        } else if j > i {
+            out.extend(&bytes[i..j]);
+            i = j;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+#[test]
+fn prompt_test_wording_reaches_every_planner_run_first_and_fresh_author() {
+    let env = review_env(REVIEW_SPLIT);
+    open_test_sql(&env, "prove-claims");
+    put_in_group(&env, 1, "changed");
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    let first = spec_of(&env, 1);
+    assert!(first.contains("Overseer planner for task T-1"), "{first}");
+    assert_eq!(first.matches(PROVE_HEADING).count(), 1, "{first}");
+    p.live("ctx_fake1", "term_b");
+    submit_plan(&env, &p, PLAN_MD);
+    p.done("ctx_fake1", "succeeded", false);
+    review_round(&env, &mut p, "ctx_fake2", PLAN_FAIL);
+    assert!(
+        !spec_of(&env, 2).contains(PROVE_HEADING),
+        "the plan reviewer prompt names no change"
+    );
+    let out = env.sr(&["task", "advance", "T-1"]);
+    assert!(out.contains("sent to a fresh author: ctx_fake3"), "{out}");
+    let author = spec_of(&env, 3);
+    assert!(author.contains("Overseer planner for task T-1"), "{author}");
+    assert!(author.contains("PLAN-BLOCKER"), "{author}");
+    assert_eq!(author.matches(PROVE_HEADING).count(), 1, "{author}");
+}
+
+#[test]
+fn prompt_test_wording_reaches_every_planner_run_replan() {
+    let env = review_env(REVIEW_SPLIT);
+    open_test_sql(&env, "tests-can-fail");
+    put_in_group(&env, 1, "changed");
+    let mut p = Pipe::new(&env, "T-1");
+    reviewed_to_round_decision(&env, &mut p);
+    assert!(spec_of(&env, 1).contains("## Tests that can fail"));
+    decided(&env, &mut p, REPLAN);
+    advance_worker(&env, &mut p, "term_p2");
+    let spec = spec_of(&env, starts(&env).len());
+    assert!(spec.contains("A new plan is needed"), "{spec}");
+    assert_eq!(spec.matches("## Tests that can fail").count(), 1, "{spec}");
+}
+
+#[test]
+fn prompt_test_today_spec_matches_no_test() {
+    let env = setup(true);
+    defaults(&env);
+    env.init();
+    add_build_at(&env, &env.repo, "repo1", "Same shape");
+    add_build_at(&env, &env.repo, "repo1", "Same shape");
+    open_test_sql(&env, "prove-claims");
+    put_in_group(&env, 2, "today");
+    env.sr(&["task", "start", "T-1"]);
+    env.sr(&["task", "start", "T-2"]);
+    let (outside, today) = (spec_of(&env, 1), spec_of(&env, 2));
+    assert!(
+        outside.contains("Overseer planner for task T-1"),
+        "{outside}"
+    );
+    assert_eq!(spec_shape(&outside, 1), spec_shape(&today, 2));
+    assert!(!today.contains(PROVE_HEADING));
+}
+
+/// `effort high` among the arguments of the nth `worker-start`.
+fn start_has_effort_high(env: &Env, n: usize) -> bool {
+    starts(env)[n].contains("--effort high")
+}
+
+#[test]
+fn prompt_test_effort_high_every_planner_run() {
+    let env = review_env(REVIEW_SPLIT);
+    open_test_sql(&env, "effort-high");
+    put_in_group(&env, 1, "changed");
+    let mut p = Pipe::new(&env, "T-1");
+
+    // A start Orca refuses, then its retry: both on the planner at effort high.
+    fs::write(env.root.join("fail_receipt"), FAILED_RECEIPT).unwrap();
+    fs::write(env.root.join("fail_start"), "").unwrap();
+    env.sr_err(&["task", "start", "T-1"]);
+    env.sr(&["task", "start", "T-1"]);
+    let s = starts(&env);
+    assert!(
+        s[0].contains("--model claude-opus-5-5 --effort high"),
+        "{}",
+        s[0]
+    );
+    assert!(s[1].contains("--retry-of ctx_6d267b89331f"), "{}", s[1]);
+    assert!(start_has_effort_high(&env, 1), "{}", s[1]);
+
+    // A fresh author after a failed plan review.
+    p.live("ctx_fake1", "term_b");
+    submit_plan(&env, &p, PLAN_MD);
+    p.done("ctx_fake1", "succeeded", false);
+    review_round(&env, &mut p, "ctx_fake2", PLAN_FAIL);
+    env.sr(&["task", "advance", "T-1"]);
+    let author = starts(&env).len() - 1;
+    assert!(
+        start_has_effort_high(&env, author),
+        "{}",
+        starts(&env)[author]
+    );
+    assert!(starts(&env)[author].contains("--model claude-opus-5-5"));
+}
+
+#[test]
+fn prompt_test_effort_high_skips_when_settings_come_to_match() {
+    let env = review_env(REVIEW_SPLIT);
+    open_test_sql(&env, "effort-high");
+    put_in_group(&env, 1, "changed");
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    assert!(start_has_effort_high(&env, 0));
+    p.live("ctx_fake1", "term_b");
+    submit_plan(&env, &p, PLAN_MD);
+    p.done("ctx_fake1", "succeeded", false);
+    review_round(&env, &mut p, "ctx_fake2", PLAN_FAIL);
+    // The config changes so the planner and builder match: today's setting runs, and a row says so.
+    fs::write(
+        env.root.join("config.toml"),
+        REVIEW_COMBINED.replace("\"high\"", "\"medium\""),
+    )
+    .unwrap();
+    let out = env.sr(&["task", "advance", "T-1"]);
+    assert!(
+        out.contains("T-1 ran on today's planner setting. The planner and builder settings match."),
+        "{out}"
+    );
+    let last = starts(&env).len() - 1;
+    assert!(
+        starts(&env)[last].contains("--effort medium"),
+        "{}",
+        starts(&env)[last]
+    );
+    assert!(!starts(&env)[last].contains("--effort high"));
+    assert_eq!(count_of(&env, "SELECT count(*) FROM prompt_test_skip"), 1);
+    assert!(!spec_of(&env, 3).contains(PROVE_HEADING));
+}
+
+#[test]
+fn prompt_test_effort_high_replan_runs_at_effort_high() {
+    let env = review_env(REVIEW_SPLIT);
+    open_test_sql(&env, "effort-high");
+    put_in_group(&env, 1, "changed");
+    let mut p = Pipe::new(&env, "T-1");
+    reviewed_to_round_decision(&env, &mut p);
+    decided(&env, &mut p, REPLAN);
+    advance_worker(&env, &mut p, "term_p2");
+    let last = starts(&env).len() - 1;
+    assert!(start_has_effort_high(&env, last), "{}", starts(&env)[last]);
+    assert!(start_has_effort_high(&env, 0));
+}
+
+#[test]
+fn prompt_test_effort_high_start_refuses_a_setting_it_cannot_raise() {
+    let matching = "[planner]\nmodel = \"claude-sonnet-5-5\"\neffort = \"medium\"\n[builder]\nmodel = \"claude-sonnet-5-5\"\neffort = \"medium\"\n[build]\nsccache = false\n[adjudicate]\nenabled = false\n";
+    for (config, want) in [
+        (matching, "The planner and builder settings match"),
+        (COMBINED_CONFIG, "It is already high"),
+    ] {
+        let env = setup(true);
+        fs::write(env.root.join("config.toml"), config).unwrap();
+        env.init();
+        flat_reviews(&env);
+        let out = env.sr(&[
+            "test",
+            "propose",
+            "--change",
+            "effort-high",
+            "--measure",
+            "marked-findings",
+            "--size",
+            "40",
+            "--if-better",
+            "a",
+            "--if-no-difference",
+            "b",
+            "--if-worse",
+            "c",
+        ]);
+        let digest = out
+            .lines()
+            .find_map(|l| l.strip_prefix("digest    "))
+            .unwrap();
+        approve_test(&env, "PT-1", digest);
+        let err = env.sr_err(&["test", "start", "PT-1"]);
+        assert!(err.contains(want), "{err}");
+        assert_eq!(prompt_test_rows(&env), (1, 1, 0, 0));
+    }
+}
+
+#[test]
+fn prompt_test_refuses_planner_overrides_in_both_groups() {
+    let env = review_env(REVIEW_SPLIT);
+    env.sr(&[
+        "task", "add", "Second", "--kind", "build", "--brief", "Two.",
+    ]);
+    open_test_sql(&env, "prove-claims");
+    put_in_group(&env, 1, "changed");
+    put_in_group(&env, 2, "today");
+    for task in ["T-1", "T-2"] {
+        for flag in [["--effort", "low"], ["--model", "claude-haiku-5-5"]] {
+            let mut args = vec!["task", "start", task];
+            args.extend(flag);
+            let err = env.sr_err(&args);
+            assert!(
+                err.contains(&format!(
+                    "{task} is in a prompt test. Its planner setting is fixed."
+                )),
+                "{err}"
+            );
+        }
+    }
+    assert!(starts(&env).is_empty(), "no planner started");
+
+    // The same on `advance`, where a fresh author would start.
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_b");
+    submit_plan(&env, &p, PLAN_MD);
+    p.done("ctx_fake1", "succeeded", false);
+    review_round(&env, &mut p, "ctx_fake2", PLAN_FAIL);
+    let before = starts(&env).len();
+    let err = env.sr_err(&["task", "advance", "T-1", "--effort", "low"]);
+    assert!(
+        err.contains("T-1 is in a prompt test. Its planner setting is fixed."),
+        "{err}"
+    );
+    assert_eq!(starts(&env).len(), before, "no author started");
+    // A worker is told only that the setting is fixed.
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    let err = refused(&env.sr_in(&wt, &["task", "advance", "T-1", "--effort", "low"], &[]));
+    assert!(!err.contains("prompt test"), "{err}");
+
+    // Without a flag it runs.
+    let out = env.sr(&["task", "advance", "T-1"]);
+    assert!(out.contains("sent to a fresh author"), "{out}");
+}
+
+#[test]
+fn prompt_test_group_hidden_from_worker() {
+    let env = review_env(REVIEW_SPLIT);
+    open_test_sql(&env, "prove-claims");
+    put_in_group(&env, 1, "changed");
+    env.sr(&["task", "start", "T-1"]);
+    let p = Pipe::new(&env, "T-1");
+    submit_plan(&env, &p, PLAN_MD);
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    let views: [&[&str]; 6] = [
+        &["task", "show", "T-1", "--json"],
+        &["task", "show", "T-1"],
+        &["task", "list", "--json"],
+        &["plan", "status"],
+        &["plan", "show", "T-1"],
+        &["overview"],
+    ];
+    for dir in [&wt, &env.repo] {
+        for args in views {
+            let out = env.sr_in(dir, args, &[]);
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .to_lowercase();
+            for word in [
+                "prompt test",
+                "prompt_test",
+                "pt-1",
+                "prove-claims",
+                "prove your key",
+                "\"arm\"",
+                "changed group",
+                "today group",
+            ] {
+                assert!(
+                    !text.contains(word),
+                    "{args:?} in {dir:?} shows {word}: {text}"
+                );
+            }
+        }
+    }
+}
+
 // ---- optional jj mode (experimental) ------------------------------------------------------
 
 /// The real jj, or `None` with a printed reason. `SR_JJ_TESTS=require` fails instead.

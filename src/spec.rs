@@ -5,6 +5,7 @@ use askama::Template;
 
 use crate::decisions::ReviewLog;
 use crate::flow::{PinSource, PinnedBase};
+use crate::prompt_test::Change;
 
 #[derive(Template)]
 #[template(path = "worker_spec.md", escape = "none")]
@@ -167,6 +168,7 @@ fn approver(auto_by: Option<&str>) -> String {
 #[template(path = "builder_plan.md", escape = "none")]
 struct BuilderPlan<'a> {
     jj_workers: bool,
+    change: Option<Change>,
     house_rules: Option<&'a str>,
     target_dir: Option<&'a str>,
     task_ref: &'a str,
@@ -187,6 +189,7 @@ struct BuilderPlan<'a> {
 #[template(path = "planner.md", escape = "none")]
 struct Planner<'a> {
     jj_workers: bool,
+    change: Option<Change>,
     house_rules: Option<&'a str>,
     target_dir: Option<&'a str>,
     task_ref: &'a str,
@@ -953,12 +956,22 @@ fn findings_parts<'a>(f: Option<&PlanFindingsInfo<'a>>) -> Result<(i64, &'a str,
 }
 
 pub fn render_builder_plan(t: &TaskInfo<'_>, b: Option<&AuthorBlock<'_>>) -> Result<String> {
+    render_builder_plan_for(t, b, None)
+}
+
+/// [`render_builder_plan`] with the wording of a prompt test's change.
+pub fn render_builder_plan_for(
+    t: &TaskInfo<'_>,
+    b: Option<&AuthorBlock<'_>>,
+    change: Option<Change>,
+) -> Result<String> {
     let (f, replan) = author_parts(b)?;
     let (plan_rev, plan_sha, findings) = findings_parts(f)?;
     let [brief_nonce, findings_nonce] = nonces::<2>(&[t.brief, findings])?;
     let title = one_line(t.title);
     Ok(BuilderPlan {
         jj_workers: t.jj_workers,
+        change,
         house_rules: t.house_rules,
         target_dir: safe_dir(t.target_dir),
         task_ref: t.task_ref,
@@ -979,12 +992,22 @@ pub fn render_builder_plan(t: &TaskInfo<'_>, b: Option<&AuthorBlock<'_>>) -> Res
 
 /// The plan-only spec: the worker stops once its plan is approved and a builder builds it.
 pub fn render_planner(t: &TaskInfo<'_>, b: Option<&AuthorBlock<'_>>) -> Result<String> {
+    render_planner_for(t, b, None)
+}
+
+/// [`render_planner`] with the wording of a prompt test's change.
+pub fn render_planner_for(
+    t: &TaskInfo<'_>,
+    b: Option<&AuthorBlock<'_>>,
+    change: Option<Change>,
+) -> Result<String> {
     let (f, replan) = author_parts(b)?;
     let (plan_rev, plan_sha, findings) = findings_parts(f)?;
     let [brief_nonce, findings_nonce] = nonces::<2>(&[t.brief, findings])?;
     let title = one_line(t.title);
     Ok(Planner {
         jj_workers: t.jj_workers,
+        change,
         house_rules: t.house_rules,
         target_dir: safe_dir(t.target_dir),
         task_ref: t.task_ref,
@@ -3074,5 +3097,65 @@ mod tests {
             assert!(flat.contains(want), "{want}");
         }
         assert_eq!(crate::check::GATE_WAIT_SECS, 480);
+    }
+
+    const BANNED: [&str; 7] = [
+        "group",
+        "experiment",
+        "sr test",
+        "prompt test",
+        "prove-claims",
+        "tests-can-fail",
+        "effort-high",
+    ];
+
+    #[test]
+    fn prompt_test_changed_wording_is_in_every_spawn_shape_and_names_no_test() {
+        let findings = PlanFindingsInfo {
+            rev: 2,
+            sha: "0123456789ab",
+            findings: "1. [blocker] a.rs:1 - gap",
+        };
+        let replan = ReplanInfo {
+            rev: 3,
+            sha: "0123456789ab",
+            block: "Why: wrong approach.",
+        };
+        let blocks = [
+            None,
+            Some(AuthorBlock::Findings(&findings)),
+            Some(AuthorBlock::Replan(&replan)),
+        ];
+        for (change, heading) in [
+            (Change::ProveClaims, "## Prove your key claims"),
+            (Change::TestsCanFail, "## Tests that can fail"),
+        ] {
+            for b in &blocks {
+                for out in [
+                    render_planner_for(&task(), b.as_ref(), Some(change)).unwrap(),
+                    render_builder_plan_for(&task(), b.as_ref(), Some(change)).unwrap(),
+                ] {
+                    assert_eq!(out.matches(heading).count(), 1, "{out}");
+                    let lower = out.to_lowercase();
+                    for word in BANNED {
+                        assert!(!lower.contains(word), "{word} in {out}");
+                    }
+                    let (at, brief) = (out.find(heading).unwrap(), out.find("## Brief").unwrap());
+                    assert!(at < brief, "the wording comes before the brief");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prompt_test_no_change_renders_today_text() {
+        let (plain, none) = (
+            render_planner(&task(), None).unwrap(),
+            render_planner_for(&task(), None, None).unwrap(),
+        );
+        let norm = |s: &str| s.replace(&s[s.find("SR-BRIEF-").unwrap() + 9..][..32], "N");
+        assert_eq!(norm(&plain), norm(&none));
+        assert!(!plain.contains("Prove your key claims"));
+        assert!(!plain.contains("Tests that can fail"));
     }
 }
