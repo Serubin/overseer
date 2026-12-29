@@ -847,7 +847,7 @@ fn print_open_work(ctx: &Ctx, t: &Target) -> Result<()> {
                 r.id,
                 r.status.as_str(),
                 r.stage.map_or("-", |s| s.as_str()),
-                r.title
+                crate::design::escape(&r.title)
             );
             let id = store::parse_task_id(&r.id)?;
             let open = interrupt::open_of(&ctx.conn, id)?;
@@ -857,7 +857,13 @@ fn print_open_work(ctx: &Ctx, t: &Target) -> Result<()> {
         }
     }
     for q in view::questions(&ctx.conn, None, Some(&scope), true, None)? {
-        outln!("  {} {} ({}) {}", q.id, q.task, q.kind, q.text);
+        outln!(
+            "  {} {} ({}) {}",
+            q.id,
+            q.task,
+            q.kind,
+            crate::design::escape_block(&q.text, "      ")
+        );
     }
     for h in handoff::untaken_in(&ctx.conn, &t.scope)? {
         outln!(

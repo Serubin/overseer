@@ -11,8 +11,8 @@ use crate::app::{self, Ctx, Dispatch, Placement, RunAs, resolve_task};
 use crate::config::{self, ConfigRole, Overrides};
 use crate::flow::{self, TaskRow, load_task, plan_row, read_input, require_open};
 use crate::pipeline::{
-    self, HARD_ROUND_CAP, PipelineFacts, ReviewReport, Role, RoundChoice, RoundRules, Scope, Stage,
-    StepOutcome, ValidationReport,
+    self, Continuation, HARD_ROUND_CAP, PipelineFacts, PlanStop, ReviewReport, Role, RoundChoice,
+    RoundRules, Scope, Stage, StepOutcome, ValidationReport,
 };
 use crate::relay::{self, Delivery};
 use crate::status::AttemptFacts;
@@ -39,6 +39,8 @@ pub(crate) struct Item {
 pub(crate) struct Round {
     /// 1-based among the scope's counted failures.
     n: usize,
+    /// The verdict event of the failure.
+    event: i64,
     what: &'static str,
     rev: i64,
     gate: bool,
@@ -107,6 +109,14 @@ fn gate_items(
         .collect())
 }
 
+fn task_id_of(conn: &Connection, event: i64) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT task_id FROM task_event WHERE id = ?1",
+        params![event],
+        |r| r.get(0),
+    )?)
+}
+
 /// Every counted failure of `scope`, oldest first.
 pub(crate) fn failures(
     conn: &Connection,
@@ -126,6 +136,7 @@ pub(crate) fn failures(
                 )?;
                 Round {
                     n,
+                    event,
                     what: "plan review",
                     rev,
                     gate: false,
@@ -133,7 +144,43 @@ pub(crate) fn failures(
                     steps: Vec::new(),
                 }
             }
-            Scope::Build if let Some(c) = crate::check::by_event(conn, event)? => {
+            Scope::Build if !facts.keeps_of(event).is_empty() => {
+                let task = task_id_of(conn, event)?;
+                let first = facts.keeps_of(event)[0].event_id;
+                let kept = crate::supersede::kept_events(conn, task)?
+                    .into_iter()
+                    .find(|k| k.event_id == first)
+                    .context("a kept decision has no event")?;
+                let rev = crate::supersede::rated(conn, task, &kept.key, kept.rating)?
+                    .context("a kept decision's rating is gone")?
+                    .rev;
+                Round {
+                    n,
+                    event,
+                    what: "kept decision",
+                    rev,
+                    gate: false,
+                    items: crate::supersede::kept_items(conn, task, facts, event)?
+                        .into_iter()
+                        .map(|k| Item {
+                            step: None,
+                            compare: k.compare,
+                            show: k.show,
+                        })
+                        .collect(),
+                    steps: Vec::new(),
+                }
+            }
+            Scope::Build if let Some(counted) = facts.counted_check(event) => {
+                let c = crate::check::by_event(conn, counted.check_event)?
+                    .context("a counted design check has no report")?;
+                // The gate that judges the check ran again, so a step it no longer fails is gone.
+                let steps = facts
+                    .plans
+                    .iter()
+                    .find(|p| p.id == counted.gate_plan)
+                    .map(|p| p.steps.clone())
+                    .unwrap_or_default();
                 let rev: i64 = conn.query_row(
                     "SELECT p.revision FROM attempt a JOIN plan p ON p.id = a.plan_id
                      JOIN design_check c ON c.attempt_id = a.id WHERE c.id = ?1",
@@ -142,9 +189,10 @@ pub(crate) fn failures(
                 )?;
                 Round {
                     n,
+                    event,
                     what: "design check",
                     rev,
-                    gate: false,
+                    gate: true,
                     items: c
                         .unmet_items(conn)?
                         .into_iter()
@@ -154,7 +202,7 @@ pub(crate) fn failures(
                             compare,
                         })
                         .collect(),
-                    steps: Vec::new(),
+                    steps,
                 }
             }
             Scope::Build => {
@@ -171,14 +219,38 @@ pub(crate) fn failures(
                 } else {
                     Vec::new()
                 };
-                let items = if gate {
+                let mut items = if gate {
                     gate_items(conn, attempt, &serde_json::from_str(&body)?, &steps)?
                 } else {
                     finding_items(&ReviewReport::from_stored(&body)?)
                 };
+                // The design check that ran beside the gate goes to the builder with it.
+                let beside = if gate {
+                    facts.check_beside(event)
+                } else {
+                    None
+                };
+                if let Some(check) = beside
+                    && let Some(c) = crate::check::by_event(conn, check)?
+                {
+                    items.extend(
+                        c.unmet_items(conn)?
+                            .into_iter()
+                            .map(|(show, compare)| Item {
+                                step: None,
+                                show,
+                                compare,
+                            }),
+                    );
+                }
                 Round {
                     n,
-                    what: if gate { "validation" } else { "code review" },
+                    event,
+                    what: match (gate, beside) {
+                        (true, Some(_)) => "validation and design check",
+                        (true, None) => "validation",
+                        _ => "code review",
+                    },
                     rev,
                     gate,
                     items,
@@ -192,12 +264,16 @@ pub(crate) fn failures(
 
 /// The failures as a worker reads them; with `ids`, the last two rounds name each item.
 fn rounds_text(rounds: &[Round], ids: bool) -> String {
+    render_rounds(rounds, ids, |r| {
+        format!("Failed round {}: {} of plan r{}", r.n, r.what, r.rev)
+    })
+}
+
+fn render_rounds(rounds: &[Round], ids: bool, header: impl Fn(&Round) -> String) -> String {
     let mut out = String::new();
     for (i, r) in rounds.iter().enumerate() {
-        out.push_str(&format!(
-            "Failed round {}: {} of plan r{}\n",
-            r.n, r.what, r.rev
-        ));
+        out.push_str(&header(r));
+        out.push('\n');
         let named = ids && i + 2 >= rounds.len();
         for (j, item) in r.items.iter().enumerate() {
             let id = if named {
@@ -210,6 +286,54 @@ fn rounds_text(rounds: &[Round], ids: bool) -> String {
         out.push('\n');
     }
     out.trim_end().to_owned()
+}
+
+/// The blocking findings of the plan reviews with verdict events in `events`, oldest first, each
+/// under `Earlier round <n>, plan r<rev>`; empty when none match.
+pub(crate) fn earlier_rounds_text(
+    conn: &Connection,
+    facts: &PipelineFacts,
+    events: &[i64],
+) -> Result<String> {
+    let rounds: Vec<Round> = failures(conn, facts, Scope::PlanReview)?
+        .into_iter()
+        .filter(|r| events.contains(&r.event))
+        .collect();
+    Ok(render_rounds(&rounds, false, |r| {
+        format!("Earlier round {}, plan r{}", r.n, r.rev)
+    }))
+}
+
+/// The round decider's reason, as the next worker reads it, when an agent's `retry` answers
+/// exactly the failure with verdict event `failure`.
+pub(crate) fn retry_advice(
+    conn: &Connection,
+    facts: &PipelineFacts,
+    scope: Scope,
+    failure: i64,
+) -> Result<Option<String>> {
+    let Some(d) = facts
+        .answer(scope, failure)
+        .filter(|d| !d.by_user && d.choice == RoundChoice::Retry)
+    else {
+        return Ok(None);
+    };
+    let Some(n) = facts.failures(scope).iter().position(|e| *e == failure) else {
+        return Ok(None);
+    };
+    let reason: String = conn.query_row(
+        "SELECT reason FROM round_decision WHERE event_id = ?1",
+        params![d.event_id],
+        |r| r.get(0),
+    )?;
+    let what = match scope {
+        Scope::PlanReview => "plan review",
+        Scope::Build => "code review or validation",
+    };
+    Ok(Some(format!(
+        "Round decider's advice (retry at failed {what} {} of {HARD_ROUND_CAP}):\n{reason}",
+        n + 1
+    )))
 }
 
 // ---- progress -----------------------------------------------------------------------------
@@ -369,18 +493,42 @@ fn open_scope(facts: &PipelineFacts) -> Scope {
 }
 
 fn decisions_history(conn: &Connection, task_id: i64) -> Result<String> {
-    Ok(decisions(conn, task_id)?
+    let mut lines: Vec<(i64, String)> = decisions(conn, task_id)?
         .iter()
         .map(|d| {
-            format!(
-                "{} ({}, by the {}, at {} of {HARD_ROUND_CAP}): {}\n",
-                d.decision,
-                scope_words(d.scope),
-                d.by,
-                d.count,
-                d.reason
+            (
+                d.event_id,
+                format!(
+                    "{} ({}, by the {}, at {} of {HARD_ROUND_CAP}): {}\n",
+                    d.decision,
+                    scope_words(d.scope),
+                    d.by,
+                    d.count,
+                    d.reason
+                ),
             )
         })
+        .collect();
+    let mut stmt = conn.prepare(
+        "SELECT id, coalesce(body, '') FROM task_event
+         WHERE task_id = ?1 AND kind = 'plan_review_converging'",
+    )?;
+    for row in stmt.query_map(params![task_id], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (id, body) = row?;
+        lines.push((
+            id,
+            format!(
+                "continued ({}, by sr, converging): {body}\n",
+                scope_words(Scope::PlanReview)
+            ),
+        ));
+    }
+    lines.sort_by_key(|(id, _)| *id);
+    Ok(lines
+        .into_iter()
+        .map(|(_, l)| l)
         .collect::<String>()
         .trim_end()
         .to_owned())
@@ -918,13 +1066,16 @@ pub struct DecisionView {
     pub closed: Option<String>,
     pub quote: Option<String>,
     pub at: String,
+    /// The event that recorded it; orders it among the task's other events.
+    #[serde(skip)]
+    pub event_id: i64,
 }
 
 pub(crate) fn decisions(conn: &Connection, task_id: i64) -> Result<Vec<DecisionView>> {
     let rows = conn
         .prepare(
             "SELECT scope, decision, decided_by, actor, reason, lifetime_count, closed, quote,
-                    decided_at
+                    decided_at, event_id
              FROM round_decision WHERE task_id = ?1 ORDER BY id",
         )?
         .query_map(params![task_id], |r| {
@@ -942,6 +1093,7 @@ pub(crate) fn decisions(conn: &Connection, task_id: i64) -> Result<Vec<DecisionV
                 closed: r.get(6)?,
                 quote: r.get(7)?,
                 at: r.get(8)?,
+                event_id: r.get(9)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -954,7 +1106,18 @@ pub struct RoundsView {
     pub plan_reviews: usize,
     pub code_and_validation: usize,
     pub cap: usize,
+    /// The most failed plan reviews before the user must allow each one: 8 on a converging
+    /// task, else `cap`.
+    pub plan_limit: usize,
+    /// The failing counts of the last two plan reviews while sr continues them on its own.
+    pub plan_converging: Option<ConvergingView>,
     pub decisions: Vec<DecisionView>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ConvergingView {
+    pub previous: usize,
+    pub latest: usize,
 }
 
 /// `None` on a task under the old flow, which has no cap.
@@ -970,17 +1133,89 @@ pub(crate) fn view(
         plan_reviews: facts.failures(Scope::PlanReview).len(),
         code_and_validation: facts.failures(Scope::Build).len(),
         cap: HARD_ROUND_CAP,
+        plan_limit: if facts.plan_converging {
+            pipeline::PLAN_REVIEW_LIMIT
+        } else {
+            HARD_ROUND_CAP
+        },
+        plan_converging: converging_view(facts),
         decisions: decisions(conn, id)?,
     }))
 }
 
+/// The counts of the newest failed plan review while sr continues it without the user.
+fn converging_view(facts: &PipelineFacts) -> Option<ConvergingView> {
+    let newest = *facts.failures(Scope::PlanReview).last()?;
+    if !facts.converging.contains(&newest) || facts.plan_decided_since(newest) {
+        return None;
+    }
+    match facts.plan_continuation(newest) {
+        Continuation::Continues {
+            previous, latest, ..
+        } => Some(ConvergingView { previous, latest }),
+        Continuation::Stops(_) => None,
+    }
+}
+
+fn findings_word(n: usize) -> &'static str {
+    if n == 1 { "finding" } else { "findings" }
+}
+
 pub(crate) fn print_counts(v: &RoundsView) {
-    outln!(
-        "rounds     plan reviews {} of {cap}, code reviews and validation {} of {cap}",
-        v.plan_reviews,
-        v.code_and_validation,
-        cap = v.cap
-    );
+    match v.plan_converging {
+        Some(c) => outln!(
+            "rounds     plan reviews {} (converging: {} then {} failing findings, stops at {}), \
+             code reviews and validation {} of {}",
+            v.plan_reviews,
+            c.previous,
+            c.latest,
+            v.plan_limit,
+            v.code_and_validation,
+            v.cap
+        ),
+        None => outln!(
+            "rounds     plan reviews {} of {cap}, code reviews and validation {} of {cap}",
+            v.plan_reviews,
+            v.code_and_validation,
+            cap = v.cap
+        ),
+    }
+}
+
+/// Why a failed plan review of a converging task stops for the user.
+fn plan_stop_text(r: &str, n: usize, stop: PlanStop) -> Option<String> {
+    let more = "only the user can allow more";
+    Some(match stop {
+        PlanStop::NotExtended | PlanStop::BelowCap => return None,
+        PlanStop::NotFalling { previous, latest } => format!(
+            "{r} has {n} failed plan reviews: {latest} failing {}, not fewer than {previous} \
+             before; {more}",
+            findings_word(latest)
+        ),
+        PlanStop::Limit => {
+            let how = if n > pipeline::PLAN_REVIEW_LIMIT {
+                "past"
+            } else {
+                "at"
+            };
+            format!(
+                "{r} has {n} failed plan reviews, {how} the limit of {}; {more}",
+                pipeline::PLAN_REVIEW_LIMIT
+            )
+        }
+        PlanStop::AfterBoundary => format!(
+            "{r} has {n} failed plan reviews: the first since a new review cycle or a replan, \
+             which never continues on its own; {more}"
+        ),
+        PlanStop::AfterUserStop => format!(
+            "{r} has {n} failed plan reviews: an earlier one past {HARD_ROUND_CAP} stopped for \
+             the user, so {more}"
+        ),
+        PlanStop::Unreadable => format!(
+            "{r} has {n} failed plan reviews: a verdict's findings cannot be read, so the count \
+             does not fall; {more}"
+        ),
+    })
 }
 
 /// Why the limit of an agent task's stage is the user's, and what they can do.
@@ -1009,11 +1244,20 @@ pub(crate) fn stuck_next(
                 design::escape(&reason)
             )
         }
-        None if failures.len() >= HARD_ROUND_CAP => format!(
-            "{r} has {} failed {}, at the cap of {HARD_ROUND_CAP}",
-            failures.len(),
-            scope_words(scope)
-        ),
+        None if failures.len() >= HARD_ROUND_CAP => failures
+            .last()
+            .filter(|_| scope == Scope::PlanReview && facts.plan_converging)
+            .and_then(|f| match facts.plan_continuation(*f) {
+                Continuation::Stops(stop) => plan_stop_text(r, failures.len(), stop),
+                Continuation::Continues { .. } => None,
+            })
+            .unwrap_or_else(|| {
+                format!(
+                    "{r} has {} failed {}, at the cap of {HARD_ROUND_CAP}",
+                    failures.len(),
+                    scope_words(scope)
+                )
+            }),
         None => "no round decider reached a decision".to_owned(),
     };
     let unruled = match facts.unruled_gate() {
@@ -1063,6 +1307,7 @@ mod tests {
             .to_vec();
         Round {
             n,
+            event: n as i64,
             what: "x",
             rev: 1,
             gate,
@@ -1205,5 +1450,88 @@ mod tests {
             progress("r1.1", Some(ev)),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn converging_stop_text_names_the_counts() {
+        use pipeline::PlanStop;
+        let text = |n, stop| plan_stop_text("T-3", n, stop).unwrap();
+        assert_eq!(
+            text(
+                6,
+                PlanStop::NotFalling {
+                    previous: 2,
+                    latest: 2
+                }
+            ),
+            "T-3 has 6 failed plan reviews: 2 failing findings, not fewer than 2 before; only \
+             the user can allow more"
+        );
+        assert!(
+            text(
+                5,
+                PlanStop::NotFalling {
+                    previous: 3,
+                    latest: 1
+                }
+            )
+            .contains("1 failing finding, not fewer than 3 before")
+        );
+        assert_eq!(
+            text(8, PlanStop::Limit),
+            "T-3 has 8 failed plan reviews, at the limit of 8; only the user can allow more"
+        );
+        assert!(text(9, PlanStop::Limit).contains("past the limit of 8"));
+        for stop in [
+            PlanStop::Limit,
+            PlanStop::AfterBoundary,
+            PlanStop::AfterUserStop,
+            PlanStop::Unreadable,
+            PlanStop::NotFalling {
+                previous: 1,
+                latest: 1,
+            },
+        ] {
+            assert!(!text(5, stop).contains("cap of"), "{stop:?}");
+        }
+        assert!(plan_stop_text("T-3", 4, PlanStop::NotExtended).is_none());
+    }
+
+    #[test]
+    fn decisions_history_lists_converging_events() {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');
+             INSERT INTO task(workspace_id, title, kind, plan_approval, round_rules, plan_converging)
+               VALUES (1, 't', 'build', 'auto', 'agent', 1);",
+        )
+        .unwrap();
+        let failure =
+            store::add_event(&conn, 1, None, "plan_review_verdict", "worker", None, None).unwrap();
+        record_user(
+            &conn,
+            1,
+            Stage::StuckPlanReviewLimit,
+            Allowed::Round,
+            Some((Scope::PlanReview, vec![failure])),
+        )
+        .unwrap();
+        store::add_event(
+            &conn,
+            1,
+            None,
+            "plan_review_converging",
+            "sr",
+            Some("failed plan review 5: 1 failing finding, down from 3; stops at 8"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            decisions_history(&conn, 1).unwrap(),
+            "retry (plan reviews, by the user, at 1 of 4): the user allowed another round\n\
+             continued (plan reviews, by sr, converging): failed plan review 5: 1 failing \
+             finding, down from 3; stops at 8"
+        );
     }
 }

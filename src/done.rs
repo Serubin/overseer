@@ -140,6 +140,8 @@ pub struct PushedLayer {
     pub sha: String,
     /// `None` for a layer pushed as a branch only, whose PR `sr stack ready` opens.
     pub pr: Option<i64>,
+    /// sr recorded the layer's task merged, which lets it carry the layers below (D-51).
+    pub merged: bool,
 }
 
 impl StackPushed {
@@ -899,7 +901,7 @@ impl Gate {
             )));
         }
         let primary = match self.done_when {
-            DoneWhen::Merged => return self.landed(s.top()),
+            DoneWhen::Merged => return self.top_landed(s),
             DoneWhen::Pushed => self.layers_pushed(s)?,
             DoneWhen::Pr => match self.layers_pushed(s)? {
                 Verdict::Met(d) => self.stack_prs_verdict(s, d),
@@ -909,10 +911,18 @@ impl Gate {
         if matches!(primary, Verdict::Met(_)) {
             return Ok(primary);
         }
-        match (self.landed(s.top()), primary) {
+        match (self.top_landed(s), primary) {
             (Ok(v @ Verdict::Met(_)), _) => Ok(v),
             (Ok(Verdict::Unmet(l)), Verdict::Unmet(p)) => Ok(Verdict::Unmet(format!("{p}; {l}"))),
             (_, primary) => Ok(primary),
+        }
+    }
+
+    /// Whether the top layer has landed: a top sr recorded merged counts (D-51).
+    fn top_landed(&self, s: &StackPushed) -> Result<Verdict> {
+        match s.layers.last() {
+            Some(top) => self.layer_landed(s, top),
+            None => self.landed(s.top()),
         }
     }
 
@@ -983,7 +993,9 @@ impl Gate {
         };
         let verdicts = self.layer_verdicts.get_or_init(|| {
             let shas: Vec<String> = layers.iter().map(|x| x.sha.clone()).collect();
-            crate::cleanup::unlanded_stack(&self.repo, base, &shas).map_err(|e| format!("{e:#}"))
+            let anchors: Vec<bool> = layers.iter().map(|x| x.merged).collect();
+            crate::cleanup::unlanded_stack(&self.repo, base, &shas, &anchors)
+                .map_err(|e| format!("{e:#}"))
         });
         match verdicts {
             Ok(v) => Ok(match &v[i] {
@@ -2154,6 +2166,7 @@ mod tests {
                     branch: (*b).to_owned(),
                     sha: (*sha).to_owned(),
                     pr: Some(101 + i as i64),
+                    merged: false,
                 })
                 .collect(),
             gh_stack: Some(7),

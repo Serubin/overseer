@@ -194,6 +194,9 @@ enum Cmd {
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
+    /// Questions: close one that nobody can answer any more.
+    #[command(subcommand)]
+    Question(QuestionCmd),
     /// Append a note to a task. Inside a task worktree the task comes from SR_TASK or the path.
     Note {
         /// `[T-n] <text>`
@@ -603,6 +606,13 @@ enum WorkerHookCmd {
     /// context was compacted, as `additionalContext`. Reads the hook input from stdin; always
     /// exits 0, and prints nothing for a session that is not a running sr dispatch.
     SessionStart,
+    /// PreToolUse hook: snapshot the repo's worktrees before a Bash call that runs `git worktree
+    /// add`, and refuse a subagent's worktree isolation. Reads the hook input from stdin; always
+    /// exits 0.
+    PreTool,
+    /// PostToolUse and PostToolUseFailure hook: record the worktrees a Bash call added. Reads the
+    /// hook input from stdin; always exits 0 and prints nothing.
+    PostTool,
     /// Print the state `session-start` injects for one dispatch, with no size cap.
     Context {
         /// The dispatch id (`ctx_...`).
@@ -743,14 +753,34 @@ enum DecisionsCmd {
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
     },
+    /// Director: keep a decision a review rated superseded, because it still stands. Only at
+    /// awaiting_decision_confirm, for a key that waits there; the kept decision then counts as a
+    /// failed review and the builder fixes it. Refused from a worker.
+    Keep {
+        task: String,
+        /// The decision's key, as `sr task show` lists it under the hold.
+        key: String,
+        /// Why it still stands. Your own words: never paste the user's.
+        #[arg(long)]
+        reason: String,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
+    },
     /// Director: add a decision the miner missed, in the user's own words. Refused from a
     /// worker.
     Add {
         task: String,
-        /// The user's words, verbatim (at most 1000 characters).
+        /// The user's words, verbatim (at most 1000 characters). With --from, an exact
+        /// substring of that entry's words: the part that survives a later decision.
         #[arg(long)]
         quote: String,
-        /// When the user said it, as a UTC timestamp such as 2026-12-08T20:21:00Z [default: now].
+        /// Take the words from this entry's key (in force, dropped, or reported superseded by
+        /// a review); the entry gets that entry's time unless --at is given.
+        #[arg(long, value_name = "KEY")]
+        from: Option<String>,
+        /// When the user said it, as a UTC timestamp such as 2026-12-08T20:21:00Z [default: now,
+        /// or the --from entry's time].
         #[arg(long, value_name = "TIMESTAMP")]
         at: Option<String>,
         /// Why the entry is added.
@@ -1364,6 +1394,23 @@ enum YesNo {
 }
 
 #[derive(Subcommand)]
+enum QuestionCmd {
+    /// Director: close a question without answering it, once its worker has ended. Nothing is
+    /// sent to Orca; history records who closed it and why. Refused while the worker may still
+    /// be waiting (use `sr answer`), and from a worker.
+    Close {
+        /// Question id, Q-n.
+        question: String,
+        /// Why nobody can answer it any more.
+        #[arg(long)]
+        reason: String,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum NeedsCmd {
     /// The chat that owns a task: file the stop that waits for the user. One stop is one item;
     /// filing it again returns the open one.
@@ -1441,7 +1488,11 @@ impl Cmd {
     /// Whether the command changes state, so rerunning it to recover lost output is unsafe.
     fn changes_state(&self) -> bool {
         match self {
-            Cmd::Init { .. } | Cmd::Answer { .. } | Cmd::Note { .. } | Cmd::Assume { .. } => true,
+            Cmd::Init { .. }
+            | Cmd::Answer { .. }
+            | Cmd::Question(_)
+            | Cmd::Note { .. }
+            | Cmd::Assume { .. } => true,
             Cmd::Interrupt(i) => !matches!(i, InterruptCmd::Show { .. }),
             Cmd::Repo(RepoCmd::Set { .. }) => true,
             Cmd::Repo(RepoCmd::Show { .. }) => false,
@@ -1508,6 +1559,18 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::WorkerHook(WorkerHookCmd::SessionStart) => {
             if std::panic::catch_unwind(sr::hook::session_start_main).is_err() {
                 errln!("sr worker-hook: internal error; no context injected");
+            }
+            return Ok(());
+        }
+        Cmd::WorkerHook(WorkerHookCmd::PreTool) => {
+            if std::panic::catch_unwind(sr::hook::pre_main).is_err() {
+                errln!("sr worker-hook: internal error; letting the tool run");
+            }
+            return Ok(());
+        }
+        Cmd::WorkerHook(WorkerHookCmd::PostTool) => {
+            if std::panic::catch_unwind(sr::hook::post_main).is_err() {
+                errln!("sr worker-hook: internal error; nothing recorded");
             }
             return Ok(());
         }
@@ -1993,9 +2056,22 @@ fn run(cli: Cli) -> Result<()> {
                 reason.as_deref(),
                 confirm_workspace.as_deref(),
             ),
+            DecisionsCmd::Keep {
+                task,
+                key,
+                reason,
+                confirm_workspace,
+            } => sr::decisions::keep_entry(
+                &mut ctx,
+                &task,
+                &key,
+                &reason,
+                confirm_workspace.as_deref(),
+            ),
             DecisionsCmd::Add {
                 task,
                 quote,
+                from,
                 at,
                 reason,
                 confirm_workspace,
@@ -2004,6 +2080,7 @@ fn run(cli: Cli) -> Result<()> {
                 &task,
                 &quote,
                 at.as_deref(),
+                from.as_deref(),
                 &reason,
                 confirm_workspace.as_deref(),
             ),
@@ -2195,6 +2272,11 @@ fn run(cli: Cli) -> Result<()> {
             needs.as_deref(),
             confirm_workspace.as_deref(),
         ),
+        Cmd::Question(QuestionCmd::Close {
+            question,
+            reason,
+            confirm_workspace,
+        }) => app::question_close(&mut ctx, &question, &reason, confirm_workspace.as_deref()),
         Cmd::Questions {
             all,
             all_workspaces,
@@ -2314,6 +2396,10 @@ fn main() -> ExitCode {
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let changes_state = cli.cmd.changes_state();
     let res = run(cli);
+    match &res {
+        Ok(()) => sr::store::eprint_held(&sr::store::take_held()),
+        Err(_) => drop(sr::store::take_held()),
+    }
     match (res, sr::out::finish()) {
         (Err(e), _) => {
             errln!("sr: {e:#}");

@@ -12,11 +12,11 @@ use crate::app::{self, Ctx, Dispatch, Placement, RunAs, resolve_task};
 use crate::config::{self, ConfigRole, Overrides};
 use crate::flow::{self, PlanRow, TaskRow, load_task, plan_row, read_input, require_open};
 use crate::interrupt::{self, Rule};
-use crate::pipeline::{self, PipelineFacts, ReviewReport, Role, Severity, Stage};
+use crate::pipeline::{self, PipelineFacts, ReviewReport, Role, Scope, Severity, Stage};
 use crate::relay::{self, Delivery};
 pub(crate) use crate::spec::AuthorBlock;
 use crate::status::AttemptFacts;
-use crate::{design, lean, spec, store};
+use crate::{design, lean, rounds, spec, store};
 
 /// The id of the question the plan's author has open about the latest revision, if any.
 pub(crate) fn open_plan_question_id(conn: &Connection, task_id: i64) -> Result<Option<i64>> {
@@ -246,11 +246,22 @@ pub(crate) fn send_findings(
         .rev()
         .find(|v| v.plan_id == plan.id && !v.pass)
         .context("internal: no failed plan review to send")?;
-    let findings = flow::review_findings(
+    let mut findings = flow::review_findings(
         &failed.report,
         &format!("Plan review of r{}", plan.revision),
         false,
     );
+    let earlier: Vec<i64> = rows
+        .iter()
+        .filter(|v| !v.pass && v.event_id < failed.event_id)
+        .map(|v| v.event_id)
+        .collect();
+    let earlier = rounds::earlier_rounds_text(&ctx.conn, facts, &earlier)?;
+    if !earlier.is_empty() {
+        findings = format!("{}\n\n{earlier}", findings.trim_end());
+    }
+    let advice = rounds::retry_advice(&ctx.conn, facts, Scope::PlanReview, failed.event_id)?;
+    let findings = flow::with_advice(findings, advice);
     let info = spec::PlanFindingsInfo {
         rev: plan.revision,
         sha: &plan.sha256,
@@ -441,10 +452,7 @@ pub fn verdict_submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> 
     let raw = read_input(file, pipeline::MAX_REPORT_BYTES, "report")?;
     let report = pipeline::parse_review(&raw)?;
     let log = crate::decisions::snapshot_for_attempt(&ctx.conn, aid)?;
-    let keys: Option<Vec<String>> = log
-        .as_ref()
-        .map(|l| l.entries.iter().map(|e| e.key.clone()).collect());
-    pipeline::check_decision_rows(&report, keys.as_deref())?;
+    crate::supersede::check_report(&ctx.conn, task_id, aid, &report)?;
     let pinned = auto
         .then(|| design::pinned(&ctx.conn, task_id))
         .transpose()?
@@ -527,6 +535,31 @@ pub fn verdict_submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> 
             ev
         ],
     )?;
+    // From the 4th failure on, a falling count sends the findings back without the user (D-56).
+    let mut continued = false;
+    if !pass
+        && let pipeline::Continuation::Continues {
+            k,
+            previous,
+            latest: now,
+        } = pipeline::load(&tx, task_id)?.plan_continuation(ev)
+    {
+        let plural = |n: usize| if n == 1 { "finding" } else { "findings" };
+        store::add_event(
+            &tx,
+            task_id,
+            Some(aid),
+            "plan_review_converging",
+            "sr",
+            Some(&format!(
+                "failed plan review {k}: {now} failing {}, down from {previous}; stops at {}",
+                plural(now),
+                pipeline::PLAN_REVIEW_LIMIT
+            )),
+            None,
+        )?;
+        continued = true;
+    }
     // Read again under the write lock, so a design replaced meanwhile is seen.
     let replaced_by = match pinned {
         Some(_) => design::pinned(&tx, task_id)?.and_then(|d| d.replaced_by),
@@ -625,6 +658,9 @@ pub fn verdict_submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> 
     if approve {
         outln!("the plan is approved automatically");
     }
+    if continued {
+        outln!("the failing findings are falling: they go back to the planner without the user");
+    }
     if !raised.is_empty() {
         outln!("the task waits for the user: {}", raised.join(", "));
     }
@@ -667,6 +703,48 @@ pub(crate) fn failed_findings(
         .map(|v| {
             flow::review_findings(&v.report, &format!("Plan review of r{}", p.revision), false)
         }))
+}
+
+/// The `follow_up` findings of every plan review in the approved plan's review cycle, for the
+/// builder and first reviewer; `None` when there are none. The cycle is the chain root's, so a
+/// VALIDATION-only amendment keeps them.
+pub(crate) fn risks_text(
+    conn: &Connection,
+    t: &TaskRow,
+    facts: &PipelineFacts,
+) -> Result<Option<String>> {
+    let Some(approved) = facts.approved_plan() else {
+        return Ok(None);
+    };
+    let root = *facts.chain(approved).last().unwrap_or(&approved);
+    let rows = cycle_verdicts(conn, t.id, &facts.review_cycle_of(root.id))?;
+    let mut out = String::new();
+    for (i, v) in rows.iter().enumerate() {
+        let risks: Vec<_> = v
+            .report
+            .findings
+            .iter()
+            .filter(|f| f.severity == pipeline::Severity::FollowUp)
+            .collect();
+        if risks.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("Plan review round {}, plan r{}:\n", i + 1, v.rev));
+        for (n, f) in risks.iter().enumerate() {
+            out.push_str(&format!(
+                "{}. [follow_up] {} {} - {}\n",
+                n + 1,
+                flow::ser(&f.area),
+                f.location,
+                f.summary
+            ));
+            for l in f.detail.trim().lines() {
+                out.push_str(&format!("   {l}\n"));
+            }
+        }
+        out.push('\n');
+    }
+    Ok((!out.is_empty()).then(|| out.trim_end().to_owned()))
 }
 
 /// Why approving `p` without `--skip-review` or with it is refused, if it is.
@@ -997,8 +1075,8 @@ pub(crate) fn print_history(rounds: &[HistoryRound]) {
                 "  [{}] {} {} - {}",
                 f.severity,
                 f.area,
-                f.location,
-                f.summary
+                crate::design::escape_block(&f.location, "      "),
+                crate::design::escape_block(&f.summary, "      ")
             );
         }
     }

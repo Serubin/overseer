@@ -750,7 +750,7 @@ pub fn list(
             rev,
             sha,
             text("decision"),
-            text("title")
+            crate::design::escape(&text("title"))
         );
         if let Some(p) = r["path"].as_str() {
             outln!("       {p}");
@@ -777,7 +777,7 @@ fn list_revisions(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
         outln!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
-    outln!("{} {}", t.task_ref, t.title);
+    outln!("{} {}", t.task_ref, crate::design::escape(&t.title));
     if docs.is_empty() {
         outln!("no revisions yet");
         return Ok(());
@@ -829,7 +829,10 @@ pub fn show(
     outln!("{} doc r{} (latest r{latest})", t.task_ref, d.revision);
     outln!("sha256    {}", d.sha256);
     outln!("submitted {}", d.submitted_at);
-    outln!("decision  {}", decision_text(d.decision.as_ref()));
+    outln!(
+        "decision  {}",
+        crate::design::escape(&decision_text(d.decision.as_ref()))
+    );
     if t.review {
         outln!(
             "review    {}",
@@ -842,7 +845,11 @@ pub fn show(
         outln!("path      {} (holds the latest, r{latest})", path.display());
     }
     if !summary {
-        outln!("\n----- doc r{} -----\n{}", d.revision, d.body.trim_end());
+        outln!(
+            "\n----- doc r{} -----\n{}",
+            d.revision,
+            crate::design::escape(d.body.trim_end())
+        );
     }
     Ok(())
 }
@@ -874,7 +881,7 @@ pub fn diff(ctx: &mut Ctx, task: Option<&str>, from: i64, to: Option<i64>) -> Re
             b.revision
         );
     } else {
-        outln!("{}", d.trim_end());
+        outln!("{}", crate::design::escape(d.trim_end()));
     }
     Ok(())
 }
@@ -1011,16 +1018,10 @@ pub fn decide(ctx: &mut Ctx, a: Decide<'_>) -> Result<()> {
         None,
     )?;
     close_approval_waits(&tx, id, &format!("r{rev} {decision}"), "coordinator")?;
+    // The writer's open question is the approval's answer; it closes with the task only after.
+    let done_body = format!("doc r{rev} sha256 {short} approved");
     if a.approve {
-        store::add_event(
-            &tx,
-            id,
-            None,
-            "done",
-            "coordinator",
-            Some(&format!("doc r{rev} sha256 {short} approved")),
-            None,
-        )?;
+        store::insert_event(&tx, id, None, "done", "coordinator", Some(&done_body), None)?;
     }
     tx.commit()?;
     outln!("{} doc r{rev} {}", t.task_ref, decision.replace('_', " "));
@@ -1037,7 +1038,13 @@ pub fn decide(ctx: &mut Ctx, a: Decide<'_>) -> Result<()> {
             note.unwrap_or("")
         )
     };
-    let writer_waiting = relay(ctx, &t, &d, &text)?;
+    let relayed = relay(ctx, &t, &d, &text);
+    if a.approve {
+        // The task is done, so no question of it stays open, whatever the relay did.
+        let held = store::close_open_questions(&ctx.conn, id, "coordinator", "done", None)?;
+        store::print_held(&held);
+    }
+    let writer_waiting = relayed?;
     if !a.approve {
         if !writer_waiting {
             outln!(
@@ -1051,7 +1058,8 @@ pub fn decide(ctx: &mut Ctx, a: Decide<'_>) -> Result<()> {
 }
 
 /// Relays `text` as the answer to the writer's open question about `d`. A failure is a warning
-/// with the command that retries it. Returns whether a question was open.
+/// that says the writer was not told and the Orca command that tells it. Returns whether a
+/// question was open.
 fn relay(ctx: &mut Ctx, t: &TaskRow, d: &DocRow, text: &str) -> Result<bool> {
     let Some((qid, msg)) = open_question_after(&ctx.conn, d.attempt_id, d.event_id)? else {
         return Ok(false);
@@ -1073,14 +1081,22 @@ fn relay(ctx: &mut Ctx, t: &TaskRow, d: &DocRow, text: &str) -> Result<bool> {
         Ok(_) => {
             store::record_answer(&ctx.conn, qid, text, "coordinator")?;
             outln!("relayed to the writer as the answer to Q-{qid}");
+            Ok(true)
         }
-        Err(e) => errln!(
-            "sr: warning: the decision is recorded, but relaying it to the writer failed: \
-             {e:#}\nRelay it with: sr answer Q-{qid} {}",
-            shell_quote(text)
-        ),
+        Err(e) => {
+            let run_flag = run
+                .map(|r| format!(" --run {}", shell_quote(&r)))
+                .unwrap_or_default();
+            errln!(
+                "sr: warning: the decision is recorded and Q-{qid} is closed with the task, but \
+                 relaying it to the writer failed: {e:#}\nThe writer was not told. If it still \
+                 runs, tell it with: orca orchestration reply --id {}{run_flag} --body {}",
+                shell_quote(&msg),
+                shell_quote(text)
+            );
+            Ok(true)
+        }
     }
-    Ok(true)
 }
 
 /// After an approval: the mirror path and cleanup. The writer is usually still running, so the
@@ -1708,6 +1724,8 @@ pub fn view(conn: &Connection, data_dir: &Path, id: i64) -> Result<Option<DocVie
                 plan_reviews: 0,
                 code_and_validation: facts.failures().len(),
                 cap: HARD_ROUND_CAP,
+                plan_limit: HARD_ROUND_CAP,
+                plan_converging: None,
                 decisions: rounds::decisions(conn, id)?,
             })
         })
@@ -1750,7 +1768,7 @@ pub fn print_view(v: &DocView) {
             "latest     r{} sha256 {} - {}",
             d.revision,
             d.sha256,
-            decision_text(d.decision.as_ref())
+            crate::design::escape(&decision_text(d.decision.as_ref()))
         );
     }
     if let Some(p) = &v.path {

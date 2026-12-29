@@ -452,6 +452,7 @@ fn close(
     }
     tx.commit()?;
     errln!("T-{id} done ({body})");
+    store::eprint_held(&store::take_held());
     Ok(Some(validated))
 }
 

@@ -99,7 +99,7 @@ pub(crate) enum Hold {
 }
 
 impl Hold {
-    fn outcome(&self) -> Outcome {
+    pub(crate) fn outcome(&self) -> Outcome {
         match self {
             Hold::Keep(_) => Outcome::Skipped,
             Hold::Error(_) | Hold::Uncheckable(..) => Outcome::Failed,
@@ -205,7 +205,7 @@ impl Step<'_> {
         } else if self.to_stderr {
             errln!("{line}");
         } else {
-            outln!("{line}");
+            outln!("{}", crate::design::escape(&line));
         }
     }
 }
@@ -364,6 +364,9 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
         for s in ["worktree", "build", "branch", "trust"] {
             step.record(s, Outcome::Skipped, why);
         }
+        if crate::extras::has_open(conn, id).unwrap_or(false) {
+            step.record(EXTRA_STEP, Outcome::Skipped, why);
+        }
         if t.kind == "stack" {
             for s in ["remote", "layers"] {
                 step.record(s, Outcome::Skipped, why);
@@ -461,7 +464,7 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
     } else if let Err(e) = Path::new(&worktree).try_exists() {
         (Outcome::Failed, unknown(&e))
     } else if !Path::new(&worktree).exists() {
-        gone_worktree(repo, &worktree, keep_remote(opts.stack_task))
+        gone_worktree(repo, &worktree)
     } else {
         match &gate {
             Err(h) => {
@@ -521,6 +524,7 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
     let (outcome, detail) = with_target_dir(conn, id, tree);
     step.record("build", outcome, &detail);
     reclaim::mark_handled(conn, id);
+    extra_worktrees(conn, orca, id, &t, opts, build_only.as_deref(), step);
 
     let dependents = t
         .branch
@@ -608,9 +612,71 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
     }
 }
 
+const EXTRA_STEP: &str = "extra_worktree";
+
+/// Settles the worktrees the task's workers made besides its own (D-61), one line each. A task
+/// with none records nothing.
+fn extra_worktrees(
+    conn: &Connection,
+    orca: &Orca,
+    id: i64,
+    t: &TaskRow,
+    opts: &Options,
+    build_only: Option<&str>,
+    step: &Step,
+) {
+    match crate::extras::has_open(conn, id) {
+        Ok(false) => return,
+        Ok(true) => {}
+        Err(e) => {
+            step.record(EXTRA_STEP, Outcome::Failed, &format!("{e:#}"));
+            return;
+        }
+    }
+    if opts.keep_worktree {
+        step.record(EXTRA_STEP, Outcome::Skipped, "--keep-worktree");
+        return;
+    }
+    if let Some(why) = build_only {
+        step.record(EXTRA_STEP, Outcome::Skipped, why);
+        return;
+    }
+    let (paths, runtime) = crate::extras::read_orca(orca, opts.deadline);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let owners = match crate::extras::Owners::load(conn, &t.repo_path, paths, home.as_deref()) {
+        Ok(o) => o,
+        Err(e) => {
+            step.record(EXTRA_STEP, Outcome::Failed, &format!("{e:#}"));
+            return;
+        }
+    };
+    let runtime = runtime.or_else(procs::own_runtime);
+    let durable = crate::config::load()
+        .map(|c| c.cleanup.durable)
+        .map_err(|e| format!("{e:#}"));
+    let settled = crate::extras::settle(&crate::extras::Settle {
+        conn,
+        task_id: id,
+        repo: Path::new(&t.repo_path),
+        owners: &owners,
+        scan: opts.scan.get(),
+        runtime: runtime.as_deref(),
+        durable: &durable,
+    });
+    match settled {
+        Ok(lines) => {
+            for l in lines {
+                step.record(EXTRA_STEP, l.outcome, &l.detail);
+            }
+        }
+        Err(e) => step.record(EXTRA_STEP, Outcome::Failed, &format!("{e:#}")),
+    }
+}
+
 /// What cleanup of a closed task would still have to deal with: `worktree` while its directory
 /// exists, `branch` while its ref does, `terminals` while an attempt's terminal is unreleased,
-/// `layers` while a stack task's layer refs exist.
+/// `extra_worktree` while one of its workers' extra worktrees, or a branch made for one, is
+/// unsettled, `layers` while a stack task's layer refs exist.
 pub fn leftovers(conn: &Connection, id: i64) -> Result<Vec<&'static str>> {
     let (worktree, branch, repo): (Option<String>, Option<String>, String) = conn.query_row(
         "SELECT t.worktree, t.branch, r.path
@@ -631,6 +697,9 @@ pub fn leftovers(conn: &Connection, id: i64) -> Result<Vec<&'static str>> {
     }
     if !unreleased_attempts(conn, id)?.is_empty() {
         left.push("terminals");
+    }
+    if crate::extras::has_open(conn, id)? {
+        left.push(EXTRA_STEP);
     }
     if crate::stack_cleanup::layers_remain(conn, id, Path::new(&repo))? {
         left.push("layers");
@@ -732,42 +801,43 @@ pub fn offline_verdict(conn: &Connection, id: i64, scan: &ScanCell) -> Result<(b
     Ok((true, "cleanup would remove it now".to_owned()))
 }
 
-/// Whether the task's latest worktree step was skipped because of `--keep-worktree`.
+/// Whether the task's latest worktree step, or latest extra-worktree step, was skipped because
+/// of `--keep-worktree`.
 pub fn kept_on_request(conn: &Connection, id: i64) -> Result<bool> {
-    let body: Option<Option<String>> = conn
-        .query_row(
-            "SELECT body FROM task_event WHERE task_id = ?1 AND kind = 'cleanup_worktree'
-             ORDER BY id DESC LIMIT 1",
-            params![id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(body
-        .flatten()
-        .is_some_and(|b| b.starts_with("skipped: --keep-worktree")))
-}
-
-/// A worktree whose directory is gone: drops git's stale registration of it when it is the only
-/// one stale, so its branch no longer looks checked out there.
-fn gone_worktree(repo: &Path, worktree: &str, retry_flags: &str) -> (Outcome, String) {
-    let gone = format!("{worktree} is already gone");
-    let Ok(list) = git::run(repo, &["worktree", "list", "--porcelain"]) else {
-        return (Outcome::Skipped, gone);
-    };
-    let (mut ours, mut locked, mut others) = (false, false, Vec::new());
-    for block in list.split("\n\n") {
-        let path = block.lines().find_map(|l| l.strip_prefix("worktree "));
-        let stale = block.lines().any(|l| l.starts_with("prunable"));
-        let lock = block.lines().any(|l| l.starts_with("locked"));
-        match path {
-            Some(p) if Path::new(p) == Path::new(worktree) => {
-                (ours, locked) = (stale, lock);
-            }
-            Some(p) if stale && !lock => others.push(p.to_owned()),
-            _ => {}
+    for kind in ["cleanup_worktree", "cleanup_extra_worktree"] {
+        let body: Option<Option<String>> = conn
+            .query_row(
+                "SELECT body FROM task_event WHERE task_id = ?1 AND kind = ?2
+                 ORDER BY id DESC LIMIT 1",
+                params![id, kind],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if body
+            .flatten()
+            .is_some_and(|b| b.starts_with("skipped: --keep-worktree"))
+        {
+            return Ok(true);
         }
     }
-    if locked {
+    Ok(false)
+}
+
+/// A worktree whose directory is gone: drops git's stale registration of that one worktree, so
+/// its branch no longer looks checked out there. Other stale registrations are left alone.
+fn gone_worktree(repo: &Path, worktree: &str) -> (Outcome, String) {
+    let gone = format!("{worktree} is already gone");
+    let Ok(list) = git::worktree_list(repo) else {
+        return (Outcome::Skipped, gone);
+    };
+    let Some(ours) = list
+        .iter()
+        .find(|w| Path::new(&w.path) == Path::new(worktree))
+        .filter(|w| w.prunable.is_some())
+    else {
+        return (Outcome::Skipped, gone);
+    };
+    if ours.locked.is_some() {
         return (
             Outcome::Skipped,
             format!(
@@ -775,55 +845,14 @@ fn gone_worktree(repo: &Path, worktree: &str, retry_flags: &str) -> (Outcome, St
             ),
         );
     }
-    if !ours {
-        return (Outcome::Skipped, gone);
-    }
-    if !others.is_empty() {
-        return (
-            Outcome::Skipped,
-            format!(
-                "{gone}, but git still lists it as prunable; not pruned because `git worktree \
-                 prune` would also drop {}; run it yourself to clear them, then \
-                 `sr task cleanup{retry_flags}`",
-                others.join(", ")
-            ),
-        );
-    }
-    let would = git::run_by(repo, &["worktree", "prune", "--dry-run", "--verbose"], None).and_then(
-        |(ok, out, err)| {
-            anyhow::ensure!(ok, "{err}");
-            Ok(format!("{out}\n{err}")
-                .lines()
-                .filter(|l| l.starts_with("Removing"))
-                .count())
-        },
-    );
-    match would {
-        Ok(1) => {}
-        Ok(n) => {
-            return (
-                Outcome::Skipped,
-                format!(
-                    "{gone}, but `git worktree prune` would drop {n} registrations, not just \
-                     this one; run it yourself, then `sr task cleanup{retry_flags}`"
-                ),
-            );
-        }
-        Err(e) => {
-            return (
-                Outcome::Failed,
-                format!("{gone}; git worktree prune --dry-run: {e:#}"),
-            );
-        }
-    }
-    match git::run(repo, &["worktree", "prune"]) {
+    match git::run(repo, &["worktree", "remove", "--", worktree]) {
         Ok(_) => (
             Outcome::Taken,
             format!("pruned the stale registration of {worktree}"),
         ),
         Err(e) => (
             Outcome::Failed,
-            format!("{gone}; git worktree prune: {e:#}"),
+            format!("{gone}; git worktree remove: {e:#}"),
         ),
     }
 }
@@ -1191,8 +1220,8 @@ fn release_terminals(conn: &Connection, orca: &Orca, id: i64, opts: &Options) ->
 enum Release {
     /// Orca released it.
     Released(String),
-    /// Orca keeps it (`retained`) or cannot resolve it, and `--worker-ended` was given for a
-    /// terminal it shows ended.
+    /// `--worker-ended` was given for a terminal Orca keeps (`retained`), cannot resolve or no
+    /// longer knows, shown ended or stale, or for an attempt with no recorded handle.
     Confirmed(String),
     /// The terminal shows ended or stale and the process probe found nothing of the worker.
     Proven(String),
@@ -1330,6 +1359,16 @@ fn handle_of(
     .map(str::to_owned)
 }
 
+/// The hold text for processes of a worker that `--worker-ended` does not cover.
+fn process_block(found: &[procs::Match], close: &str, rerun: &str) -> String {
+    let names: Vec<String> = found.iter().map(procs::Match::describe).collect();
+    format!(
+        "{PROCESS_FOUND} ({}){close}; stop them, then rerun `{rerun}`; \
+         --worker-ended does not cover a process sr can see",
+        names.join("; ")
+    )
+}
+
 /// Decides from Orca's answer about `handle` and a process scan whether the worker's
 /// processes are gone (D-27). Any Orca error leaves the decision to the caller's rules.
 fn evidence(
@@ -1340,7 +1379,13 @@ fn evidence(
     opts: &Options,
 ) -> Evidence {
     let Some(h) = handle else {
-        return Evidence::Undecided(None);
+        // With no runtime id the probe cannot prove absence, but it can still find a process.
+        return match worktree.map(|w| opts.scan.get().probe(None, Some(w), None)) {
+            Some(Probe::Found(found)) => {
+                Evidence::Block(process_block(&found, "", &rerun_worker_ended(id, opts)))
+            }
+            _ => Evidence::Undecided(None),
+        };
     };
     let Ok((state, runtime)) = terminal_show(orca, h, opts.deadline) else {
         return Evidence::Undecided(None);
@@ -1348,7 +1393,6 @@ fn evidence(
     let probe = opts.scan.get().probe(Some(h), worktree, runtime.as_deref());
     match (state, probe) {
         (state, Probe::Found(found)) => {
-            let names: Vec<String> = found.iter().map(procs::Match::describe).collect();
             let close = if state == TerminalState::Live {
                 format!(
                     "; close its terminal with `orca terminal close --terminal {h}` if it is \
@@ -1357,12 +1401,7 @@ fn evidence(
             } else {
                 String::new()
             };
-            Evidence::Block(format!(
-                "{PROCESS_FOUND} ({}){close}; stop them, then rerun `{}`; \
-                 --worker-ended does not cover a process sr can see",
-                names.join("; "),
-                rerun_plain(id, opts)
-            ))
+            Evidence::Block(process_block(&found, &close, &rerun_plain(id, opts)))
         }
         (TerminalState::Ended(kind), Probe::NoneFound { scanned, runtime }) => {
             let says = if kind == STALE {
@@ -1383,7 +1422,8 @@ fn evidence(
 }
 
 /// Releases a worker that reported `outcome` but whose terminal may be live. Orca answering
-/// `released` or `already_released` ends it. A `retained` terminal, or one Orca cannot resolve
+/// `released` or `already_released` ends it. `dispatch_not_found` is judged like an unreported
+/// worker Orca forgot (`forgotten`). A `retained` terminal, or one Orca cannot resolve
 /// (`release_unknown`), ends when Orca shows it ended or stale and the process probe finds no
 /// process of the worker; when the probe cannot tell, only `--worker-ended` ends it, for a
 /// terminal Orca shows as ended or stale. `release_pending` and anything else keep it
@@ -1420,8 +1460,27 @@ fn release_reported(
         Err(e) if orca::failure_code(&e) == Some("release_unknown") => {
             (serde_json::Value::Null, true)
         }
+        Err(e) if orca::failure_code(&e) == Some("dispatch_not_found") => {
+            let what = format!("Orca no longer reports {dispatch}");
+            let still = format!("worker {dispatch} reported {outcome} but may still be running");
+            return forgotten(orca, id, &what, &still, terminal, worktree, opts).map(|c| {
+                if c.proven {
+                    Release::Proven(c.note)
+                } else {
+                    Release::Confirmed(c.note)
+                }
+            });
+        }
         Err(e) => {
-            return Err(Hold::Error(held(format!("worker-release failed: {e:#}"))));
+            let rerun = if opts.worker_ended {
+                rerun_worker_ended(id, opts)
+            } else {
+                rerun_plain(id, opts)
+            };
+            return Err(Hold::Error(format!(
+                "worker {dispatch} reported {outcome} but sr could not ask Orca to release its \
+                 terminal ({e:#}); retry `{rerun}` once Orca answers"
+            )));
         }
     };
     let state = v.get("state").and_then(serde_json::Value::as_str);
@@ -1696,6 +1755,19 @@ fn unreported(
             )));
         }
     };
+    forgotten(orca, id, &what, &still, terminal, worktree, opts)
+}
+
+/// A worker Orca no longer answers for: ended on the evidence, else on `--worker-ended`'s rules.
+fn forgotten(
+    orca: &Orca,
+    id: i64,
+    what: &str,
+    still: &str,
+    terminal: Option<&str>,
+    worktree: Option<&Path>,
+    opts: &Options,
+) -> Result<Cleared, Hold> {
     let ev = evidence(orca, id, terminal, worktree, opts);
     match &ev {
         Evidence::Ended(note) => {
@@ -1709,7 +1781,7 @@ fn unreported(
         }
         Evidence::Undecided(_) => {}
     }
-    let r = unreported_unproven(orca, id, terminal, opts, &what, &still);
+    let r = unreported_unproven(orca, id, terminal, opts, what, still);
     ev.explain(r)
 }
 
@@ -1919,13 +1991,23 @@ pub fn unlanded(repo: &Path, base: &str, tip: &str) -> Result<Option<String>> {
 /// An intermediate layer's content is often rewritten by the layers above it, so merging it
 /// into the trunk can conflict even though it landed. A layer therefore also counts as landed
 /// when it is an ancestor of a higher layer that passes `unlanded`; every other layer gets its
-/// own `unlanded` run (D-50).
-pub fn unlanded_stack(repo: &Path, base: &str, layers: &[String]) -> Result<Vec<Option<String>>> {
+/// own `unlanded` run (D-50). An `anchors` layer, one sr already recorded as merged, counts as
+/// passed without a run against today's trunk and carries its ancestors the same way (D-51).
+pub fn unlanded_stack(
+    repo: &Path,
+    base: &str,
+    layers: &[String],
+    anchors: &[bool],
+) -> Result<Vec<Option<String>>> {
     let mut verdicts: Vec<Option<String>> = vec![None; layers.len()];
     let mut passed: Vec<String> = Vec::new();
     let scratch = Scratch::new(repo)?;
     for (i, sha) in layers.iter().enumerate().rev() {
         let sha = raw_commit(repo, sha)?;
+        if anchors.get(i).copied().unwrap_or(false) {
+            passed.push(sha);
+            continue;
+        }
         let mut carried = false;
         for above in &passed {
             if *above == sha || crate::assemble::is_ancestor_in(&scratch, &sha, above)? {
@@ -2224,6 +2306,37 @@ fn preflight(
     lean: Option<&lean::Claim>,
     durable: &Result<Vec<crate::config::Durable>, String>,
 ) -> Result<Result<Preflight, Hold>> {
+    if let Err(h) = clean_tree(wt)? {
+        return Ok(Err(h));
+    }
+    let head = raw_commit(wt, "HEAD")?;
+    if let Some(why) = not_expected("HEAD", &head, expect) {
+        return Ok(Err(Hold::Keep(why)));
+    }
+    let met = match gate_says(gate, &head)? {
+        Ok(d) => d,
+        Err(why) => return Ok(Err(why)),
+    };
+    Ok(ignored_files(wt, lean, durable)?.map(|mut p| {
+        p.met = met;
+        p
+    }))
+}
+
+/// The tree-safety half of [`preflight`], for a worktree with no done-when gate: clean tree, no
+/// git operation in progress, no nested repo, and no ignored file that is not build output.
+pub(crate) fn tree_checks(
+    wt: &Path,
+    durable: &Result<Vec<crate::config::Durable>, String>,
+) -> Result<Result<(), Hold>> {
+    if let Err(h) = clean_tree(wt)? {
+        return Ok(Err(h));
+    }
+    Ok(ignored_files(wt, None, durable)?.map(drop))
+}
+
+/// No uncommitted or untracked path, and no git operation in progress.
+fn clean_tree(wt: &Path) -> Result<Result<(), Hold>> {
     let dirty = git::run(
         wt,
         &[
@@ -2257,14 +2370,16 @@ fn preflight(
             }
         }
     }
-    let head = raw_commit(wt, "HEAD")?;
-    if let Some(why) = not_expected("HEAD", &head, expect) {
-        return Ok(Err(Hold::Keep(why)));
-    }
-    let met = match gate_says(gate, &head)? {
-        Ok(d) => d,
-        Err(why) => return Ok(Err(why)),
-    };
+    Ok(Ok(()))
+}
+
+/// No nested repo under an ignored path, and no ignored file that is neither build output, a
+/// file sr's lean settings own, nor a verified durable copy. `met` is left empty.
+fn ignored_files(
+    wt: &Path,
+    lean: Option<&lean::Claim>,
+    durable: &Result<Vec<crate::config::Durable>, String>,
+) -> Result<Result<Preflight, Hold>> {
     let status = reclaim::ignored(wt)?;
     let ignored: Vec<&str> = status.iter().map(String::as_str).collect();
     match nested_repos(wt, &ignored) {
@@ -2325,7 +2440,7 @@ fn preflight(
         }
     }
     Ok(Ok(Preflight {
-        met,
+        met: String::new(),
         output,
         lean_deleted,
         copies,
@@ -2455,9 +2570,9 @@ fn delete_branch(
     if branch_tip(repo, &full)?.is_none() {
         return Ok(Err(Hold::Keep("it no longer exists".into())));
     }
-    let checked_out = git::run(repo, &["worktree", "list", "--porcelain"])?
-        .lines()
-        .any(|l| l.strip_prefix("branch ") == Some(full.as_str()));
+    let checked_out = git::worktree_list(repo)?
+        .iter()
+        .any(|w| w.branch.as_deref() == Some(full.as_str()));
     if checked_out {
         return Ok(Err(Hold::Keep(
             "another worktree has it checked out".into(),
@@ -2832,7 +2947,11 @@ mod tests {
         }
 
         fn verdicts(&self) -> Vec<Option<String>> {
-            unlanded_stack(self.repo(), "refs/heads/main", &self.layers).unwrap()
+            self.verdicts_anchored(&[])
+        }
+
+        fn verdicts_anchored(&self, anchors: &[bool]) -> Vec<Option<String>> {
+            unlanded_stack(self.repo(), "refs/heads/main", &self.layers, anchors).unwrap()
         }
     }
 
@@ -2919,7 +3038,7 @@ mod tests {
             st.layers[1].clone(),
             st.squashes[2].clone(),
         ];
-        let v = unlanded_stack(st.repo(), "refs/heads/main", &shas).unwrap();
+        let v = unlanded_stack(st.repo(), "refs/heads/main", &shas, &[]).unwrap();
         assert_eq!(landed_flags(&v), [false, false, true], "{v:?}");
     }
 
@@ -2934,11 +3053,74 @@ mod tests {
         let side = git_in(repo, &["rev-parse", "HEAD"]);
         git_in(repo, &["checkout", "-q", "main"]);
         let top = st.layers[3].clone();
-        let v = unlanded_stack(repo, "refs/heads/main", &[side, top.clone()]).unwrap();
+        let v = unlanded_stack(repo, "refs/heads/main", &[side, top.clone()], &[]).unwrap();
         assert_eq!(landed_flags(&v), [false, true], "{v:?}");
         // A lower layer that landed by itself passes on its own run, not by carry.
-        let v = unlanded_stack(repo, "refs/heads/main", &[st.squashes[0].clone(), top]).unwrap();
+        let v =
+            unlanded_stack(repo, "refs/heads/main", &[st.squashes[0].clone(), top], &[]).unwrap();
         assert_eq!(landed_flags(&v), [true, true], "{v:?}");
+    }
+
+    /// A trunk commit that edits `f` past what the squashes left, so `merge-tree` of any layer
+    /// into `main` conflicts on `f`.
+    fn edit_f_on_main(st: &Squashed) {
+        let repo = st.repo();
+        std::fs::write(repo.join("f"), "v5\n").unwrap();
+        git_in(repo, &["commit", "-q", "-am", "later edit of f"]);
+    }
+
+    #[test]
+    fn squashed_stack_recorded_top_carries_after_a_conflicting_commit() {
+        let st = Squashed::new(false);
+        edit_f_on_main(&st);
+        let v = st.verdicts();
+        assert_eq!(landed_flags(&v), [false; 4], "no anchor: {v:?}");
+        let v = st.verdicts_anchored(&[false, false, false, true]);
+        assert_eq!(landed_flags(&v), [true; 4], "{v:?}");
+    }
+
+    #[test]
+    fn squashed_stack_recorded_layer_does_not_carry_upward() {
+        let st = Squashed::new(false);
+        st.commit_tree_on_main(&st.squashes[2], "revert squash 4");
+        // Layer 2 is recorded: it and layer 1 pass; layer 3 passes its own run, the top does not.
+        let v = st.verdicts_anchored(&[false, true, false, false]);
+        assert_eq!(landed_flags(&v), [true, true, true, false], "{v:?}");
+        // Without layer 3's own pass, a recorded layer 2 still leaves 3 and 4 judged as now.
+        edit_f_on_main(&st);
+        let v = st.verdicts_anchored(&[false, true, false, false]);
+        assert_eq!(landed_flags(&v), [true, true, false, false], "{v:?}");
+    }
+
+    #[test]
+    fn squashed_stack_anchor_carries_only_its_ancestors() {
+        let st = Squashed::new(false);
+        let repo = st.repo();
+        git_in(repo, &["checkout", "-q", "-b", "side", &st.base]);
+        std::fs::write(repo.join("side"), "x\n").unwrap();
+        git_in(repo, &["add", "side"]);
+        git_in(repo, &["commit", "-q", "-m", "side"]);
+        let side = git_in(repo, &["rev-parse", "HEAD"]);
+        git_in(repo, &["checkout", "-q", "main"]);
+        edit_f_on_main(&st);
+        let top = st.layers[3].clone();
+        let v = unlanded_stack(
+            repo,
+            "refs/heads/main",
+            &[side, st.layers[0].clone(), top],
+            &[false, false, true],
+        )
+        .unwrap();
+        assert_eq!(landed_flags(&v), [false, true, true], "{v:?}");
+    }
+
+    #[test]
+    fn squashed_stack_recorded_then_reverted_still_landed() {
+        let st = Squashed::new(false);
+        // The trade-off in D-51: a top sr recorded before the trunk reverted it still counts.
+        st.commit_tree_on_main(&st.squashes[2], "revert squash 4");
+        let v = st.verdicts_anchored(&[false, false, false, true]);
+        assert_eq!(landed_flags(&v), [true; 4], "{v:?}");
     }
 
     #[test]

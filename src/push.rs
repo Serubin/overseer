@@ -870,11 +870,13 @@ pub(crate) fn stack_pushed(
     }
     // A PR `sr stack ready` opened after the push is recorded apart from its row.
     let opened: BTreeMap<String, i64> = ready_opened(conn, stack.id)?.into_iter().collect();
+    let merged = stack::merged_tasks(conn, stack.id)?;
     let layers = complete
         .layers
         .iter()
         .zip(prs)
         .map(|(l, pr)| PushedLayer {
+            merged: merged.contains(&l.task),
             position: l.position,
             branch: l.branch.clone(),
             sha: row
@@ -1109,6 +1111,44 @@ pub(crate) fn recorded_stack_layers(
         .collect())
 }
 
+/// Where GitHub says a merged layer PR landed, judged by its base branch alone.
+#[derive(Debug, PartialEq, Eq)]
+enum MergedBase {
+    Trunk,
+    /// The layer branch directly below `branch` in the latest push: what a one-step stack merge
+    /// leaves on every PR but the lowest.
+    LayerBelow(String),
+    Elsewhere,
+}
+
+/// Classify the base of the merged PR from `branch`; only the exact name of the layer right
+/// below it in `ordered` (bottom first) counts. Neither accepted case proves landing.
+fn merged_base(base: &str, trunk: &str, ordered: &[(String, String)], branch: &str) -> MergedBase {
+    if base == trunk {
+        return MergedBase::Trunk;
+    }
+    match ordered.iter().position(|(b, _)| b == branch) {
+        Some(i) if i >= 1 && ordered[i - 1].0 == base => {
+            MergedBase::LayerBelow(ordered[i - 1].0.clone())
+        }
+        _ => MergedBase::Elsewhere,
+    }
+}
+
+/// For each layer of `recorded_stack_layers`, whether its task has a `stack_merged` row: sr
+/// recorded it merged after a git check of its sha, so it anchors the layers below it (D-51).
+pub(crate) fn merged_layer_anchors(conn: &Connection, st: &Stack) -> Result<Vec<bool>> {
+    let rows = push_rows(conn, st.id)?;
+    let Some(last) = rows.iter().rev().find(|r| r.complete()) else {
+        return Ok(Vec::new());
+    };
+    let merged = stack::merged_tasks(conn, st.id)?;
+    Ok(assemble::layers_of(conn, st.id, last.assembly)?
+        .iter()
+        .map(|l| merged.contains(&l.task))
+        .collect())
+}
+
 /// The PR of every task a complete push or `sr stack ready` opened one for; a later one wins.
 pub(crate) fn recorded_prs_by_task(conn: &Connection, st: &Stack) -> Result<BTreeMap<i64, i64>> {
     let rows = push_rows(conn, st.id)?;
@@ -1197,6 +1237,7 @@ pub(crate) fn sync_merged(conn: &Connection, repo: &Path, st: &Stack) -> Result<
     let has_origin = flow::load_task(conn, st.carrier)?.remote.is_some();
     let mut trunk_fetched = false;
     let ordered = recorded_stack_layers(conn, st)?;
+    let anchors = merged_layer_anchors(conn, st)?;
     let mut verdicts: Option<Vec<Option<String>>> = None;
     let mut to_record: Vec<(i64, i64, String, String)> = Vec::new();
     for (pr, (task, branch, sha)) in &task_of {
@@ -1226,7 +1267,8 @@ pub(crate) fn sync_merged(conn: &Connection, repo: &Path, st: &Stack) -> Result<
             ));
             continue;
         }
-        if p.base_ref != st.trunk {
+        let base = merged_base(&p.base_ref, &st.trunk, &ordered, branch);
+        if base == MergedBase::Elsewhere {
             out.stops.push(format!(
                 "PR #{pr} ({branch}) merged into {}, not the trunk {}, so its work is not on \
                  the trunk",
@@ -1242,19 +1284,30 @@ pub(crate) fn sync_merged(conn: &Connection, repo: &Path, st: &Stack) -> Result<
         let tracking = format!("refs/remotes/origin/{}", st.trunk);
         if verdicts.is_none() {
             let shas: Vec<String> = ordered.iter().map(|(_, s)| s.clone()).collect();
-            verdicts = Some(crate::cleanup::unlanded_stack(repo, &tracking, &shas)?);
+            verdicts = Some(crate::cleanup::unlanded_stack(
+                repo, &tracking, &shas, &anchors,
+            )?);
         }
         let verdict = match (ordered.iter().position(|(b, _)| b == branch), &verdicts) {
             (Some(i), Some(v)) => v[i].clone(),
             _ => crate::cleanup::unlanded(repo, &tracking, sha)?,
         };
         match verdict {
-            Some(why) => out.stops.push(format!(
-                "PR #{pr} ({branch}) is merged on GitHub, but its work ({}) is not on \
-                 origin/{}: {why}",
-                assemble::short(sha),
-                st.trunk
-            )),
+            Some(why) => out.stops.push(match &base {
+                MergedBase::LayerBelow(below) => format!(
+                    "PR #{pr} ({branch}) merged into {}, the layer below it, and its work \
+                     ({}) is not on origin/{}: {why}",
+                    assemble::escape(below),
+                    assemble::short(sha),
+                    st.trunk
+                ),
+                _ => format!(
+                    "PR #{pr} ({branch}) is merged on GitHub, but its work ({}) is not on \
+                     origin/{}: {why}",
+                    assemble::short(sha),
+                    st.trunk
+                ),
+            }),
             None => to_record.push((
                 *task,
                 *pr,
@@ -1585,7 +1638,10 @@ pub fn show_plan(ctx: &mut Ctx, name: &str, workspace: Option<&str>) -> Result<(
             st.carrier
         );
     }
-    outln!("{}", loaded.plan.printed().trim_end());
+    outln!(
+        "{}",
+        crate::design::escape(loaded.plan.printed().trim_end())
+    );
     // Outside the plan's sha256: it is for the user to read, not what the push does.
     for line in crate::check::push_lines(&ctx.conn, st.id)? {
         outln!("{line}");
@@ -2205,7 +2261,7 @@ pub fn push_cmd(
         return Ok(());
     }
     if sha.is_none() {
-        outln!("{}", plan.printed().trim_end());
+        outln!("{}", crate::design::escape(plan.printed().trim_end()));
     }
 
     // A by-hand stack that completes a design waits for that design's check (D-37). A design
@@ -2540,7 +2596,7 @@ pub fn push_cmd(
                     "layer {}: reusing PR #{} ({})",
                     layer.position,
                     p.number,
-                    p.url
+                    crate::design::escape(&p.url)
                 );
                 numbers.push(Some(p.number));
             }
@@ -2726,6 +2782,74 @@ mod tests {
                 pr: Some(pr),
             }),
         }
+    }
+
+    fn merged_base_layers() -> Vec<(String, String)> {
+        (1..=3)
+            .map(|k| {
+                (
+                    format!("sr/stack/s1-s/{k}-t-{}", 10 + k),
+                    format!("{k:0>40}"),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn merged_base_accepts_the_trunk_and_only_the_layer_directly_below() {
+        let o = merged_base_layers();
+        let at = |i: usize| o[i].0.as_str();
+        assert_eq!(merged_base("main", "main", &o, at(0)), MergedBase::Trunk);
+        assert_eq!(merged_base("main", "main", &o, at(2)), MergedBase::Trunk);
+        assert_eq!(
+            merged_base(at(0), "main", &o, at(1)),
+            MergedBase::LayerBelow(at(0).to_owned())
+        );
+        assert_eq!(
+            merged_base(at(1), "main", &o, at(2)),
+            MergedBase::LayerBelow(at(1).to_owned())
+        );
+    }
+
+    #[test]
+    fn merged_base_refuses_every_other_base() {
+        let o = merged_base_layers();
+        let at = |i: usize| o[i].0.as_str();
+        // Two layers below, the layer itself, and the layer above.
+        assert_eq!(merged_base(at(0), "main", &o, at(2)), MergedBase::Elsewhere);
+        assert_eq!(merged_base(at(1), "main", &o, at(1)), MergedBase::Elsewhere);
+        assert_eq!(merged_base(at(2), "main", &o, at(1)), MergedBase::Elsewhere);
+        // The lowest layer has nothing below it, so a layer base is never right for it.
+        assert_eq!(merged_base(at(1), "main", &o, at(0)), MergedBase::Elsewhere);
+        // An unrelated branch.
+        assert_eq!(
+            merged_base("release", "main", &o, at(1)),
+            MergedBase::Elsewhere
+        );
+        // A branch that is not in the latest push.
+        assert_eq!(
+            merged_base(at(0), "main", &o, "sr/stack/s1-s/9-t-99"),
+            MergedBase::Elsewhere
+        );
+        assert_eq!(
+            merged_base(at(0), "main", &[], at(1)),
+            MergedBase::Elsewhere
+        );
+        // Prefix and case look-alikes of the layer below.
+        let prefix = &at(0)[..at(0).len() - 1];
+        assert_eq!(
+            merged_base(prefix, "main", &o, at(1)),
+            MergedBase::Elsewhere
+        );
+        let upper = at(0).to_uppercase();
+        assert_eq!(
+            merged_base(&upper, "main", &o, at(1)),
+            MergedBase::Elsewhere
+        );
+        assert_eq!(
+            merged_base("MAIN", "main", &o, at(1)),
+            MergedBase::Elsewhere
+        );
     }
 
     fn input() -> PlanInput {

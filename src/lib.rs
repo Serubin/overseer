@@ -18,6 +18,7 @@ pub mod detect;
 pub mod doc;
 pub mod done;
 pub mod durable;
+pub mod extras;
 pub mod feature;
 pub mod flow;
 pub mod gate;
@@ -50,6 +51,7 @@ pub mod stack_cleanup;
 pub mod stats;
 pub mod status;
 pub mod store;
+pub mod supersede;
 pub mod sweep;
 pub mod trust;
 pub mod ui;
@@ -58,3 +60,20 @@ pub mod view;
 pub mod wake;
 pub mod watch;
 pub mod worker;
+
+/// Ends a stopped unit-test run's processes; see the file.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "../tests/support/watchdog.rs"]
+mod watchdog;
+
+/// Starts the watchdog before the test harness runs any test.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[used]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+static START_WATCHDOG: extern "C" fn() = {
+    extern "C" fn start() {
+        watchdog::start();
+    }
+    start
+};

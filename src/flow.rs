@@ -22,6 +22,7 @@ use crate::pipeline::{
     self, MAX_PLAN_BYTES, PipelineFacts, ReviewReport, Role, RoundRules, Stage, StepOutcome,
     ValidationReport,
 };
+use crate::plan_review;
 use crate::relay::{self, About, Delivery};
 use crate::rounds::{self, Allowed};
 use crate::stack;
@@ -829,6 +830,12 @@ pub fn plan_submit(ctx: &mut Ctx, file: &Path) -> Result<()> {
     let body = read_input(file, MAX_PLAN_BYTES, "plan")?;
     let steps = pipeline::validation_steps(&body)?;
     pipeline::scope_section(&body)?;
+    let numbered: Vec<(usize, &str)> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (i + 1, s.as_str()))
+        .collect();
+    pipeline::check_steps(&numbered)?;
     let sha = sha256::hex(body.as_bytes());
     let review = config::pipeline_settings()?.plan_review;
     let builder: Option<i64> = {
@@ -930,7 +937,7 @@ pub fn plan_amend_validation(
     let facts = pipeline::load(&tx, id)?;
     let stage = pipeline::derive_stage(&facts);
     let parent = plan_in_force(&tx, id)?;
-    if let Some(why) = amend_refusal(&t, stage, parent.as_ref()) {
+    if let Some(why) = amend_refusal(&t, stage, parent.as_ref(), facts.gate_failed()) {
         bail!("{why}");
     }
     let parent = parent.context("internal: no plan in force")?;
@@ -1009,7 +1016,10 @@ pub fn plan_amend_validation(
         parent.revision
     );
     outln!("{} validation steps", steps.len());
-    outln!("\n{}", diff_text(&diff, parent.revision));
+    outln!(
+        "\n{}",
+        crate::design::escape(&diff_text(&diff, parent.revision))
+    );
     outln!(
         "\nShow the user this VALIDATION diff (`sr plan show {} --summary`), then \
          `sr plan approve {} --rev {rev} --sha {short}` or `sr plan request-changes {} --rev {rev} \
@@ -1037,7 +1047,12 @@ fn close_approval_waits(conn: &Connection, id: i64, why: &str) -> Result<()> {
 }
 
 /// Why `amend-validation` cannot run at `stage`, if it cannot.
-fn amend_refusal(t: &TaskRow, stage: Option<Stage>, plan: Option<&PlanRow>) -> Option<String> {
+fn amend_refusal(
+    t: &TaskRow,
+    stage: Option<Stage>,
+    plan: Option<&PlanRow>,
+    gate_failed: bool,
+) -> Option<String> {
     let r = &t.task_ref;
     let name = stage.map_or("-", Stage::as_str);
     let why = match stage {
@@ -1050,6 +1065,7 @@ fn amend_refusal(t: &TaskRow, stage: Option<Stage>, plan: Option<&PlanRow>) -> O
             | Stage::AwaitingValidation
             | Stage::ValidationIncomplete
             | Stage::ValidationFailed
+            | Stage::GateAndCheckFailed
             | Stage::AdjudicationIncomplete
             | Stage::StepInvalid,
         ) => return None,
@@ -1066,8 +1082,14 @@ fn amend_refusal(t: &TaskRow, stage: Option<Stage>, plan: Option<&PlanRow>) -> O
         Some(Stage::Interrupted) => {
             format!("an interrupt waits for the user; answer it first (`sr task show {r}`)")
         }
+        Some(Stage::DesignChecking) if gate_failed => {
+            "the design check beside the failed gate is still running; wait for it to finish, \
+             then amend at validation_failed or gate_and_check_failed"
+                .to_owned()
+        }
         Some(
             Stage::Ready
+            | Stage::AwaitingDecisionConfirm
             | Stage::AwaitingAssembly
             | Stage::AwaitingDesignCheck
             | Stage::DesignChecking
@@ -1241,7 +1263,7 @@ pub fn plan_status(ctx: &mut Ctx, task: Option<&str>) -> Result<()> {
                      gate runs are the new ones once the user approves"
                 );
             }
-            outln!("{}", decision_line(&p));
+            outln!("{}", crate::design::escape(&decision_line(&p)));
             let facts = pipeline::load(&ctx.conn, id)?;
             outln!(
                 "plan review: {}",
@@ -1251,18 +1273,20 @@ pub fn plan_status(ctx: &mut Ctx, task: Option<&str>) -> Result<()> {
                 outln!(
                     "amendment r{} was declined: {}; r{} stays in force",
                     latest.revision,
-                    latest
-                        .decision
-                        .as_ref()
-                        .and_then(|d| d.note.as_deref())
-                        .unwrap_or(""),
+                    crate::design::escape(
+                        latest
+                            .decision
+                            .as_ref()
+                            .and_then(|d| d.note.as_deref())
+                            .unwrap_or("")
+                    ),
                     p.revision
                 );
             }
         }
     }
     if let Some(text) = revise_context(&ctx.conn, id)? {
-        outln!("\n{text}");
+        outln!("\n{}", crate::design::escape(&text));
     }
     Ok(())
 }
@@ -1293,6 +1317,8 @@ pub fn plan_show(
         v["task"] = Value::from(t.task_ref.clone());
         v["latest_revision"] = Value::from(latest);
         v["validation_diff"] = diff.as_ref().map_or(Value::Null, |(_, d)| diff_json(d));
+        v["superseded_decisions"] =
+            serde_json::to_value(crate::supersede::plan_review_rows(&ctx.conn, id, p.id)?)?;
         v["decisions"] = serde_json::to_value(crate::decisions::view(&ctx.conn, id)?)?;
         if !summary {
             v["body"] = Value::from(p.body.clone());
@@ -1303,8 +1329,17 @@ pub fn plan_show(
     outln!("{} plan r{} (latest r{latest})", t.task_ref, p.revision);
     outln!("sha256    {}", p.sha256);
     outln!("submitted {}", p.submitted_at);
-    outln!("decision  {}", decision_line(&p));
+    outln!("decision  {}", crate::design::escape(&decision_line(&p)));
     outln!("plan review {}", review.text);
+    for (d, old) in crate::supersede::plan_review_rows_with_old(&ctx.conn, id, p.id)? {
+        outln!("  decision {} superseded", crate::design::escape(&d.id));
+        let old = old
+            .as_deref()
+            .map_or(crate::supersede::Old::Missing, crate::supersede::Old::Found);
+        for l in crate::supersede::row_lines(&d, old) {
+            outln!("      {l}");
+        }
+    }
     if summary && !review.findings.is_empty() {
         outln!("  remaining findings (not re-checked by later rounds):");
         for f in &review.findings {
@@ -1314,8 +1349,8 @@ pub fn plan_show(
                 f.rev,
                 f.severity,
                 f.area,
-                f.location,
-                f.summary
+                crate::design::escape_block(&f.location, "      "),
+                crate::design::escape_block(&f.summary, "      ")
             );
         }
     }
@@ -1324,10 +1359,11 @@ pub fn plan_show(
         if p.declined {
             outln!("declined; r{from} stays in force");
         }
-        outln!("\n{}", diff_text(d, *from));
+        outln!("\n{}", crate::design::escape(&diff_text(d, *from)));
     }
     outln!("\nVALIDATION steps ({}):", p.steps.len());
     for (i, s) in p.steps.iter().enumerate() {
+        let s = crate::design::escape(s);
         let mut lines = s.lines();
         outln!("{:>3}. {}", i + 1, lines.next().unwrap_or(""));
         for l in lines {
@@ -1338,7 +1374,11 @@ pub fn plan_show(
         crate::decisions::print_view(&d);
     }
     if !summary {
-        outln!("\n----- plan r{} -----\n{}", p.revision, p.body.trim_end());
+        outln!(
+            "\n----- plan r{} -----\n{}",
+            p.revision,
+            crate::design::escape(p.body.trim_end())
+        );
     }
     Ok(())
 }
@@ -1593,6 +1633,11 @@ pub fn plan_decide(
         return amendment_decided(ctx, &t, &p, kept);
     }
 
+    let risks = if approve && !planner {
+        approval_risks(&ctx.conn, &t, &pipeline::load(&ctx.conn, id)?)?
+    } else {
+        None
+    };
     let text = if approve && planner {
         format!(
             "Plan revision {rev} (sha256 {short}) approved by the user. Your planning task is \
@@ -1602,7 +1647,10 @@ pub fn plan_decide(
     } else if approve {
         format!(
             "Plan revision {rev} (sha256 {short}) approved by the user. Run \"sr plan status\" \
-             to confirm, then build it."
+             to confirm, then build it.{}",
+            risks
+                .as_deref()
+                .map_or_else(String::new, |r| format!("\n\n{r}"))
         )
     } else {
         format!(
@@ -1694,6 +1742,11 @@ pub fn plan_decide(
                      failed, so the builder was not started: {e:#}\nRelay it with: sr answer \
                      Q-{qid} {}\nthen start the build with: sr task advance {}",
                     shell_quote(&text),
+                    t.task_ref
+                ),
+                Some(_) if risks.is_some() => errln!(
+                    "sr: warning: the decision is recorded, but relaying it to the builder \
+                     failed: {e:#}\nRerun `sr task advance {}` to relay it.",
                     t.task_ref
                 ),
                 Some((qid, _)) => errln!(
@@ -1864,13 +1917,16 @@ pub(crate) fn open_question_after(
     }
     Ok(conn
         .query_row(
-            "SELECT q.id, q.orca_message_id FROM question q
-             WHERE q.attempt_id = ?1 AND q.kind = 'question' AND q.answer IS NULL
-               AND q.orca_message_id IS NOT NULL
-               AND EXISTS (SELECT 1 FROM task_event e WHERE e.attempt_id = q.attempt_id
-                           AND e.kind = 'question' AND e.orca_message_id = q.orca_message_id
-                           AND e.id > ?2)
-             ORDER BY q.id DESC LIMIT 1",
+            &format!(
+                "SELECT q.id, q.orca_message_id FROM question q
+                 WHERE q.attempt_id = ?1 AND q.kind = 'question' AND {}
+                   AND q.orca_message_id IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM task_event e WHERE e.attempt_id = q.attempt_id
+                               AND e.kind = 'question' AND e.orca_message_id = q.orca_message_id
+                               AND e.id > ?2)
+                 ORDER BY q.id DESC LIMIT 1",
+                store::OPEN_QUESTION_Q
+            ),
             params![aid, after],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -2045,6 +2101,7 @@ pub(crate) fn advance(
                 | Stage::Assembling
                 | Stage::GateApproval
                 | Stage::Ready
+                | Stage::AwaitingDecisionConfirm
                 | Stage::Pushed
         )
     {
@@ -2110,7 +2167,18 @@ pub(crate) fn advance(
                     None,
                 )?;
             }
-            start_validator(ctx, t, &facts, agent, ov)
+            start_validator(ctx, t, &facts, agent, ov)?;
+            // The design check judges the same commit while the gate runs (D-57).
+            if facts.needs_parallel_check()
+                && let Err(e) = crate::check::start_checker(ctx, t, agent, ov)
+            {
+                errln!(
+                    "sr: the design checker did not start beside the gate: {e:#}; `sr task \
+                     advance {}` starts it once the gate passes",
+                    t.task_ref
+                );
+            }
+            Ok(())
         }
         Stage::AwaitingAdjudication | Stage::AdjudicationIncomplete => {
             crate::adjudicate::start(ctx, t, &facts, agent, ov)
@@ -2126,11 +2194,17 @@ pub(crate) fn advance(
         Stage::Adjudicating if t.kind == "stack" => {
             crate::gate::advance(ctx, t, &facts, stage, agent, despite_suspect, ov)
         }
+        Stage::ReviewFailed if facts.kept_failure_owed().is_some() => {
+            start_builder(ctx, t, &facts, agent, Some(&FollowUp::KeptDecision), ov).map(drop)
+        }
         Stage::ReviewFailed => {
             start_builder(ctx, t, &facts, agent, Some(&FollowUp::Review), ov).map(drop)
         }
         Stage::ValidationFailed => {
             start_builder(ctx, t, &facts, agent, Some(&FollowUp::Validation), ov).map(drop)
+        }
+        Stage::GateAndCheckFailed => {
+            start_builder(ctx, t, &facts, agent, Some(&FollowUp::GateAndCheck), ov).map(drop)
         }
         Stage::AwaitingDesignCheck | Stage::DesignCheckIncomplete => {
             if let Some(moved) = check_ready_head(&ctx.conn, t.id)? {
@@ -2151,6 +2225,28 @@ pub(crate) fn advance(
         Stage::DesignCheckFailed => {
             start_builder(ctx, t, &facts, agent, Some(&FollowUp::DesignCheck), ov).map(drop)
         }
+        Stage::AwaitingDecisionConfirm => {
+            if let Some(moved) = check_ready_head(&ctx.conn, t.id)? {
+                outln!(
+                    "{}: {moved}; run `sr task advance {}` again to review it",
+                    t.task_ref,
+                    t.task_ref
+                );
+                return Ok(());
+            }
+            outln!(
+                "{} is held: review and validation passed, but a review rated a decision \
+                 superseded and the Director has not confirmed it. Nothing starts.",
+                t.task_ref
+            );
+            for u in crate::supersede::unconfirmed_of(&ctx.conn, t.id, &facts)? {
+                for l in u.lines() {
+                    outln!("{l}");
+                }
+            }
+            outln!("{}", hold_next(t, &facts)?);
+            Ok(())
+        }
         Stage::Ready if t.kind == "stack" => crate::gate::advance_ready(ctx, t),
         Stage::Ready => {
             match check_ready_head(&ctx.conn, t.id)? {
@@ -2165,7 +2261,7 @@ pub(crate) fn advance(
                         t.task_ref
                     );
                     for l in crate::adjudicate::ready_lines(&ctx.conn, t.id) {
-                        outln!("{l}");
+                        outln!("{}", crate::design::escape(&l));
                     }
                     for l in crate::check::report_lines(&ctx.conn, t.id)? {
                         outln!("{l}");
@@ -2199,7 +2295,7 @@ pub(crate) fn advance(
                         );
                     }
                     for l in crate::adjudicate::ready_lines(&ctx.conn, t.id) {
-                        outln!("{l}");
+                        outln!("{}", crate::design::escape(&l));
                     }
                     for l in crate::check::report_lines(&ctx.conn, t.id)? {
                         outln!("{l}");
@@ -2223,6 +2319,13 @@ pub(crate) fn advance(
     }
 }
 
+/// The rendered `Known risks to test` block for an author that builds its own plan.
+fn approval_risks(conn: &Connection, t: &TaskRow, facts: &PipelineFacts) -> Result<Option<String>> {
+    plan_review::risks_text(conn, t, facts)?
+        .map(|r| spec::risks_block(&r))
+        .transpose()
+}
+
 /// Tells the plan's author its plan is approved; `true` when it builds it in its own session.
 fn relay_approval(ctx: &mut Ctx, t: &TaskRow) -> Result<bool> {
     let plan = approved_plan(&ctx.conn, t.id)?;
@@ -2242,7 +2345,12 @@ fn relay_approval(ctx: &mut Ctx, t: &TaskRow) -> Result<bool> {
              --outcome succeeded now. sr starts a separate builder for the build."
         )
     } else {
-        format!("{head} Run \"sr plan status\" to confirm, then build it.")
+        let facts = pipeline::load(&ctx.conn, t.id)?;
+        let risks = approval_risks(&ctx.conn, t, &facts)?;
+        format!(
+            "{head} Run \"sr plan status\" to confirm, then build it.{}",
+            risks.map_or_else(String::new, |r| format!("\n\n{r}"))
+        )
     };
     let sent = relay::deliver(
         ctx,
@@ -2378,6 +2486,10 @@ pub(crate) enum FollowUp<'a> {
     Validation,
     /// The "done" items the latest design check found unmet.
     DesignCheck,
+    /// The decisions the Director kept after a review rated them superseded (D-55).
+    KeptDecision,
+    /// The latest failed validation and the unmet design items beside it (D-57).
+    GateAndCheck,
     /// A coordinator's note from `sr stack send-back`, and any gate or assembly report with it.
     SendBack {
         stack: &'a str,
@@ -2387,6 +2499,14 @@ pub(crate) enum FollowUp<'a> {
         /// The short commit of a merge left open in the worktree.
         merging: Option<&'a str>,
     },
+}
+
+/// `findings` followed by the round decider's advice, when there is any.
+pub(crate) fn with_advice(findings: String, advice: Option<String>) -> String {
+    match advice {
+        Some(a) => format!("{}\n\n{a}", findings.trim_end()),
+        None => findings,
+    }
 }
 
 /// A started builder attempt.
@@ -2414,7 +2534,10 @@ pub(crate) fn start_builder(
     let rules = lean::rules(&cfg.lean)?;
     let info = t.info(&worktree, rules.as_deref());
     let spec_text = match follow_up {
-        None => spec::render_builder_build(&info, &plan.info())?,
+        None => {
+            let risks = plan_review::risks_text(&ctx.conn, t, facts)?;
+            spec::render_builder_build(&info, &plan.info(), risks.as_deref())?
+        }
         Some(FollowUp::SendBack {
             stack,
             position,
@@ -2433,13 +2556,72 @@ pub(crate) fn start_builder(
             note,
         )?,
         Some(FollowUp::DesignCheck) => {
-            let text = crate::check::latest(&ctx.conn, t.id, "task")?
-                .context("no design check to send")?
-                .unmet_text(&ctx.conn)?;
+            let check = crate::check::latest(&ctx.conn, t.id, "task")?
+                .context("no design check to send")?;
+            let failure = facts
+                .counted_checks()
+                .into_iter()
+                .find(|c| c.check_event == check.event_id)
+                .map_or(check.event_id, |c| c.id);
+            let text = with_advice(
+                check.unmet_text(&ctx.conn)?,
+                rounds::retry_advice(&ctx.conn, facts, pipeline::Scope::Build, failure)?,
+            );
             spec::render_builder_followup(
                 &info,
                 &plan.info(),
                 &spec::FollowUpSource::DesignCheck,
+                &text,
+            )?
+        }
+        Some(FollowUp::GateAndCheck) => {
+            let gate = facts
+                .attempts
+                .iter()
+                .rev()
+                .find(|a| a.role == Role::Validator && a.verdict.is_some())
+                .context("no gate verdict to send")?;
+            let event = gate.verdict.as_ref().map_or(0, |v| v.event_id);
+            let check = facts
+                .check_beside(event)
+                .context("no unmet design check beside the gate")?;
+            let check = crate::check::by_event(&ctx.conn, check)?
+                .context("the unmet design check is gone")?;
+            let text = format!(
+                "{}\n\n{}",
+                findings_text(&ctx.conn, gate.id, false)?.trim_end(),
+                check.unmet_text(&ctx.conn)?.trim_end()
+            );
+            let text = with_advice(
+                text,
+                rounds::retry_advice(&ctx.conn, facts, pipeline::Scope::Build, event)?,
+            );
+            spec::render_builder_followup(
+                &info,
+                &plan.info(),
+                &spec::FollowUpSource::GateAndCheck,
+                &text,
+            )?
+        }
+        Some(FollowUp::KeptDecision) => {
+            let event = facts
+                .kept_failure_owed()
+                .context("no kept decision to send")?;
+            let items = crate::supersede::kept_items(&ctx.conn, t.id, facts, event)?;
+            let text = items
+                .iter()
+                .enumerate()
+                .map(|(i, k)| format!("{}. {}", i + 1, k.show))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let text = with_advice(
+                text,
+                rounds::retry_advice(&ctx.conn, facts, pipeline::Scope::Build, event)?,
+            );
+            spec::render_builder_followup(
+                &info,
+                &plan.info(),
+                &spec::FollowUpSource::KeptDecision,
                 &text,
             )?
         }
@@ -2457,6 +2639,13 @@ pub(crate) fn start_builder(
                 .find(|a| a.role == want && a.verdict.is_some())
                 .context("no verdict to send")?;
             let text = findings_text(&ctx.conn, last.id, false)?;
+            let advice = match &last.verdict {
+                Some(v) => {
+                    rounds::retry_advice(&ctx.conn, facts, pipeline::Scope::Build, v.event_id)?
+                }
+                None => None,
+            };
+            let text = with_advice(text, advice);
             let source = if validation {
                 spec::FollowUpSource::Validation
             } else {
@@ -2479,6 +2668,10 @@ pub(crate) fn start_builder(
         Some(FollowUp::Review) => format!("{}: fix review findings", t.task_ref),
         Some(FollowUp::Validation) => format!("{}: fix validation failures", t.task_ref),
         Some(FollowUp::DesignCheck) => format!("{}: fix unmet design items", t.task_ref),
+        Some(FollowUp::KeptDecision) => format!("{}: fix kept decisions", t.task_ref),
+        Some(FollowUp::GateAndCheck) => {
+            format!("{}: fix validation and design check", t.task_ref)
+        }
         Some(FollowUp::SendBack { .. }) => format!("{}: fix stack send-back", t.task_ref),
     };
     let last: Option<(String, Option<String>, Option<String>)> = ctx
@@ -2565,7 +2758,14 @@ pub(crate) fn start_builder(
         }
         None => app::dispatch_worker(ctx, &d)?,
     };
-    if let Some(f @ (FollowUp::Review | FollowUp::Validation | FollowUp::DesignCheck)) = follow_up {
+    if let Some(
+        f @ (FollowUp::Review
+        | FollowUp::Validation
+        | FollowUp::DesignCheck
+        | FollowUp::KeptDecision
+        | FollowUp::GateAndCheck),
+    ) = follow_up
+    {
         store::add_event(
             &ctx.conn,
             t.id,
@@ -2577,6 +2777,8 @@ pub(crate) fn start_builder(
                 match f {
                     FollowUp::Validation => "validation",
                     FollowUp::DesignCheck => "design check",
+                    FollowUp::KeptDecision => "kept decision",
+                    FollowUp::GateAndCheck => "validation and design check",
                     _ => "review",
                 },
                 started.dispatch_id
@@ -2592,6 +2794,9 @@ pub(crate) fn start_builder(
             Some(FollowUp::Review) => "review findings sent to the builder".to_owned(),
             Some(FollowUp::Validation) => "validation results sent to the builder".to_owned(),
             Some(FollowUp::DesignCheck) => "unmet design items sent to the builder".to_owned(),
+            Some(FollowUp::KeptDecision) => "kept decisions sent to the builder".to_owned(),
+            Some(FollowUp::GateAndCheck) =>
+                "validation results and unmet design items sent to the builder".to_owned(),
             Some(FollowUp::SendBack { stack, .. }) =>
                 format!("sent back to the builder from stack {stack}"),
         },
@@ -2680,6 +2885,19 @@ pub(crate) fn prior_findings_text(
             out.push('\n');
         }
     }
+    // A decision the Director kept after the last review is part of what the fix must close.
+    let reviewed: i64 = conn.query_row(
+        &format!(
+            "SELECT coalesce(max(event_id), 0) FROM verdict
+             WHERE task_id = ?1 AND plan_id IN ({chain}) AND role = 'reviewer'"
+        ),
+        params![task_id],
+        |r| r.get(0),
+    )?;
+    let facts = pipeline::load(conn, task_id)?;
+    out.push_str(&crate::supersede::kept_text_since(
+        conn, task_id, &facts, reviewed,
+    )?);
     // An unmet design check after the last review is part of what the fix must close.
     let unmet: bool = conn.query_row(
         &format!(
@@ -2797,7 +3015,11 @@ fn start_reviewer(
         None => full_base.clone(),
     };
     let previous_review = last_reviewed.as_ref().and(prior_attempt);
-    let log = crate::decisions::prepare_review_log(ctx, t, previous_review)?;
+    let mut log = crate::decisions::prepare_review_log(ctx, t, previous_review)?;
+    // An auto task's first review is already given its design below the constraints.
+    if last_reviewed.is_none() && crate::interrupt::is_auto(&ctx.conn, t.id)? {
+        log.design = None;
+    }
     let spec_text = match &last_reviewed {
         Some(last) => {
             let findings = prior_findings_text(&ctx.conn, t.id, plan.id, &chain)?;
@@ -2813,7 +3035,19 @@ fn start_reviewer(
                 &log,
             )?
         }
-        None => spec::render_reviewer(&info, &plan.info(), round, &base, &head, &pin, &log)?,
+        None => {
+            let risks = plan_review::risks_text(&ctx.conn, t, facts)?;
+            spec::render_reviewer(
+                &info,
+                &plan.info(),
+                round,
+                &base,
+                &head,
+                &pin,
+                &log,
+                risks.as_deref(),
+            )?
+        }
     };
     let audience = if last_reviewed.is_some() {
         spec::Audience::Checker
@@ -3099,8 +3333,10 @@ pub(crate) fn check_ready_head(conn: &Connection, id: i64) -> Result<Option<Stri
 pub(crate) fn validated_head(conn: &Connection, id: i64) -> Result<Option<String>> {
     let facts = pipeline::load(conn, id)?;
     let stage = pipeline::derive_stage(&facts);
+    // A failed gate whose design check still runs beside it is not validated.
     if facts.stack.is_some()
         || facts.check_task
+        || facts.gate_failed()
         || !stage.is_some_and(|s| s.passed_gate() || s.is_design_check())
     {
         return Ok(None);
@@ -3218,10 +3454,7 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
     let (pass, summary, body, steps) = if role == Role::Reviewer {
         let r = pipeline::parse_review(&raw)?;
         let log = crate::decisions::snapshot_for_attempt(&ctx.conn, aid)?;
-        let keys: Option<Vec<String>> = log
-            .as_ref()
-            .map(|l| l.entries.iter().map(|e| e.key.clone()).collect());
-        pipeline::check_decision_rows(&r, keys.as_deref())?;
+        crate::supersede::check_report(&ctx.conn, task_id, aid, &r)?;
         pipeline::check_plan_rows(&r, None)?;
         let decisions = match &log {
             Some(l) if !l.entries.is_empty() => r.decisions_line(),
@@ -4221,10 +4454,13 @@ pub fn validate_decide(ctx: &mut Ctx, d: ValidateDecide<'_>) -> Result<()> {
             for (step, text) in &proposed {
                 outln!(
                     "proposed step {step} (adjudicator text, untrusted; not applied):\n  {}",
-                    text.lines()
-                        .map(crate::assemble::escape)
-                        .collect::<Vec<_>>()
-                        .join("\n  ")
+                    crate::design::escape(
+                        &text
+                            .lines()
+                            .map(crate::assemble::escape)
+                            .collect::<Vec<_>>()
+                            .join("\n  ")
+                    )
                 );
             }
             if !proposed.is_empty() {
@@ -4379,6 +4615,10 @@ pub struct VerdictView {
     /// Steps of a validation reported `step_invalid`.
     pub invalid_steps: Vec<usize>,
     pub decision: Option<VerdictDecisionView>,
+    /// The old entry's quote for each superseded key of a code review, from the reviewing
+    /// attempt's decision snapshot; not part of the JSON.
+    #[serde(skip)]
+    pub old_quotes: std::collections::BTreeMap<String, String>,
 }
 
 /// The pin recorded on an attempt (`attempt` columns from `first`: sha, ref, local, time,
@@ -4434,15 +4674,19 @@ pub struct PipelineView {
     /// The plan review rounds of the current cycle, while the plan waits on a review; the
     /// findings are the reviewer's text, untrusted.
     pub plan_review: Vec<crate::plan_review::HistoryRound>,
+    /// Decisions a review rated superseded that the Director has yet to drop or keep; the
+    /// words are the reviewer's and the user's, untrusted.
+    pub unconfirmed_decisions: Vec<crate::supersede::UnconfirmedView>,
 }
 
 fn latest_verdict(conn: &Connection, task_id: i64, role: &str) -> Result<Option<VerdictView>> {
-    Ok(conn
+    let found = conn
         .query_row(
             "SELECT a.orca_dispatch_id, v.result, v.head_sha, v.submitted_at, v.body,
                     a.base_pin_sha, a.base_pin_ref, a.base_pin_local, a.base_pin_at,
                     a.base_pin_source,
-                    d.decision, d.note, d.actor, d.decided_at, p.revision, p.steps
+                    d.decision, d.note, d.actor, d.decided_at, p.revision, p.steps,
+                    v.attempt_id
              FROM verdict v JOIN attempt a ON a.id = v.attempt_id JOIN plan p ON p.id = v.plan_id
                   LEFT JOIN verdict_decision d ON d.verdict_id = v.id
              WHERE v.task_id = ?1 AND v.role = ?2 ORDER BY v.id DESC LIMIT 1",
@@ -4455,7 +4699,8 @@ fn latest_verdict(conn: &Connection, task_id: i64, role: &str) -> Result<Option<
                     .unwrap_or_default();
                 let decision: Option<String> = r.get(10)?;
                 let steps: String = r.get(15)?;
-                Ok(VerdictView {
+                let attempt_id: i64 = r.get(16)?;
+                let view = VerdictView {
                     dispatch_id: r.get(0)?,
                     result: r.get(1)?,
                     plan_revision: r.get(14)?,
@@ -4474,10 +4719,21 @@ fn latest_verdict(conn: &Connection, task_id: i64, role: &str) -> Result<Option<
                         }),
                         None => None,
                     },
-                })
+                    old_quotes: Default::default(),
+                };
+                Ok((view, attempt_id))
             },
         )
-        .optional()?)
+        .optional()?;
+    let Some((mut view, attempt_id)) = found else {
+        return Ok(None);
+    };
+    if role == "reviewer"
+        && let Ok(rep) = ReviewReport::from_stored_value(view.report.clone())
+    {
+        view.old_quotes = crate::supersede::old_quotes(conn, attempt_id, &rep.decisions)?;
+    }
+    Ok(Some(view))
 }
 
 pub(crate) fn next_action(
@@ -4543,6 +4799,9 @@ pub(crate) fn next_action(
             rounds(facts, Role::Reviewer) + 1
         ),
         Stage::Reviewing => "the reviewer is reviewing".to_owned(),
+        Stage::ReviewFailed if facts.kept_failure_owed().is_some() => {
+            format!("`sr task advance {r}` sends the kept decision to the builder as a blocker")
+        }
         Stage::ReviewFailed => {
             format!("`sr task advance {r}` sends the review findings to the builder")
         }
@@ -4615,6 +4874,10 @@ pub(crate) fn next_action(
             "the last design checker ended without a report; `sr task advance {r}` starts a \
              fresh one"
         ),
+        Stage::GateAndCheckFailed => format!(
+            "`sr task advance {r}` sends the failed steps and the unmet design items to the \
+             builder"
+        ),
         Stage::Ready => {
             let waived = crate::adjudicate::waived_steps(conn, t.id)?;
             if waived.is_empty() {
@@ -4631,6 +4894,7 @@ pub(crate) fn next_action(
                 )
             }
         }
+        Stage::AwaitingDecisionConfirm => hold_next(t, facts)?,
         Stage::AwaitingAssembly => {
             let name = crate::stack::open_membership(conn, t.id)?
                 .map_or_else(|| "?".to_owned(), |m| m.stack.name);
@@ -4690,6 +4954,22 @@ pub(crate) fn next_action(
         | Stage::Pushing
         | Stage::Pushed => crate::gate::next_action(conn, t, facts, stage)?,
     })
+}
+
+/// What `sr task show` and `sr task advance` say at `awaiting_decision_confirm`.
+fn hold_next(t: &TaskRow, facts: &PipelineFacts) -> Result<String> {
+    let r = &t.task_ref;
+    let keys: Vec<String> = facts.unconfirmed().iter().map(|u| u.key.clone()).collect();
+    Ok(format!(
+        "review and validation passed, but a review rated decision(s) {} superseded; nothing \
+         starts until the Director confirms each one. Read the two quotes below, then \
+         `sr decisions drop {r} <key> --reason \"<names the replacing key or design>\"` (and \
+         `sr decisions add {r} --from <key> --quote \"<surviving words>\" --reason \"...\"` for \
+         any part that survives) when the later decision replaced it, or `sr decisions keep {r} \
+         <key> --reason \"<why it still stands>\"` when it still stands, which sends it to the \
+         builder as a failed review. Tell the user each edit in your next question about the task",
+        keys.join(", ")
+    ))
 }
 
 /// `next_action` for a stack task. Stages it shares with other tasks keep their text.
@@ -4754,6 +5034,11 @@ pub fn pipeline_view(conn: &Connection, id: i64) -> Result<Option<PipelineView>>
         review: latest_verdict(conn, id, "reviewer")?,
         validation: latest_verdict(conn, id, "validator")?,
         suspect_steps: open_suspects(conn, id)?,
+        unconfirmed_decisions: if closed {
+            Vec::new()
+        } else {
+            crate::supersede::unconfirmed_of(conn, id, &facts)?
+        },
     }))
 }
 
@@ -4777,17 +5062,25 @@ pub fn print_pipeline(v: &PipelineView) {
             "plan       r{} sha256 {} - {}{amends}",
             p.revision,
             p.sha256,
-            decision_line(p)
+            crate::design::escape(&decision_line(p))
         );
     }
     crate::plan_review::print_history(&v.plan_review);
+    if !v.unconfirmed_decisions.is_empty() {
+        outln!("unconfirmed decisions (a review rated each superseded; the Director confirms):");
+        for u in &v.unconfirmed_decisions {
+            for l in u.lines() {
+                outln!("  {l}");
+            }
+        }
+    }
     for f in &v.suspect_steps {
         outln!(
             "suspect    step {} ({} {}, untrusted worker text): {}",
             f.step,
             f.role,
             f.dispatch_id,
-            first_line(&f.evidence)
+            crate::design::escape(first_line(&f.evidence))
         );
     }
     if let Some(a) = &v.adjudication {
@@ -4797,7 +5090,7 @@ pub fn print_pipeline(v: &PipelineView) {
             outln!(
                 "waived     step {} ({}) in A-{}",
                 r.step,
-                r.reason.as_deref().unwrap_or(&r.status),
+                crate::design::escape(r.reason.as_deref().unwrap_or(&r.status)),
                 r.adjudication
             );
         }
@@ -4818,18 +5111,29 @@ pub fn print_pipeline(v: &PipelineView) {
                     "  [{}] {} {} - {}",
                     ser(&f.severity),
                     ser(&f.area),
-                    f.location,
-                    f.summary
+                    crate::design::escape_block(&f.location, "      "),
+                    crate::design::escape_block(&f.summary, "      ")
                 );
             }
             for d in &rep.decisions {
                 outln!(
                     "  decision {} {} at {} - {}",
-                    d.id,
+                    crate::design::escape(&d.id),
                     ser(&d.status),
-                    d.location,
-                    first_line(&d.evidence)
+                    crate::design::escape(&d.location),
+                    crate::design::escape(first_line(&d.evidence))
                 );
+                if d.status == pipeline::DecisionStatus::Superseded {
+                    let old = r
+                        .old_quotes
+                        .get(&d.id)
+                        .map_or(crate::supersede::Old::Missing, |q| {
+                            crate::supersede::Old::Found(q)
+                        });
+                    for l in crate::supersede::row_lines(d, old) {
+                        outln!("      {l}");
+                    }
+                }
             }
         }
     }
@@ -4852,7 +5156,10 @@ pub fn print_pipeline(v: &PipelineView) {
             let state = match &r.decision {
                 None => "awaiting the user".to_owned(),
                 Some(d) if d.decision == "accepted" => "accepted".to_owned(),
-                Some(d) => format!("revision requested: {}", d.note.as_deref().unwrap_or("")),
+                Some(d) => format!(
+                    "revision requested: {}",
+                    crate::design::escape(d.note.as_deref().unwrap_or(""))
+                ),
             };
             outln!("           step_invalid: {} ({state})", list.join(", "));
         }
@@ -4864,12 +5171,15 @@ pub fn print_pipeline(v: &PipelineView) {
                     "  {:>3} {:<4} {}",
                     s.step,
                     ser(&s.result),
-                    text.lines().next().unwrap_or("")
+                    crate::design::escape(text.lines().next().unwrap_or(""))
                 );
                 if s.result == StepOutcome::StepInvalid {
-                    outln!("        evidence: {}", first_line(&s.evidence));
+                    outln!(
+                        "        evidence: {}",
+                        crate::design::escape(first_line(&s.evidence))
+                    );
                     if let Some(o) = &s.observed {
-                        outln!("        observed: {}", first_line(o));
+                        outln!("        observed: {}", crate::design::escape(first_line(o)));
                     }
                 }
             }
@@ -5428,6 +5738,7 @@ mod tests {
                 amends: None,
                 review_required: false,
                 auto: false,
+                steps: Vec::new(),
             }],
             attempts: vec![attempt(Role::Builder, None, 4)],
             ..Default::default()

@@ -558,6 +558,8 @@ except to add a `Superseded by` line.
   configured count at zero but not the count toward the cap of 4.
 - **Superseded by:** D-38 in part: follow-ups are recorded as notes while the task runs, and a stack member's are
   offered at the stack's push.
+- **Superseded by:** D-53 in part: the builder fixes a named rule at every place the approved plan applies it, and adds a test for each case the findings or the decider's advice name.
+- **Superseded by:** D-54 in part: the plan reviews' `follow_up` findings reach the builder and the first code reviewer as risks to test.
 
 ## D-17: Lean launch for every worker
 
@@ -1131,6 +1133,7 @@ except to add a `Superseded by` line.
   secrets inside a decision.
 - **Superseded by:** D-35 in part: a plan review of an `auto` task is given the decision log too.
 - **Superseded by:** D-47 in part: an `AskUserQuestion` answer in the Chief of Staff's own transcript also authorises a needs-you decision when it names the item and its pin, and was given after `sr` showed the item there.
+- **Superseded by:** D-55 in part: a contradiction is a `blocker` unless the reviewer shows a later decision that `sr` verifies, and the Director then drops or keeps the entry before the task is ready. A keep is a failed review.
 
 ## D-25: Cleanup removes ignored directories that already have a durable copy
 
@@ -1182,7 +1185,6 @@ except to add a `Superseded by` line.
 - **Out of scope:** Workers writing outside the worktree, sr copying content out, Bazel
   symlinks, spr PR detection, the retry sweep and stale records of worktrees removed by hand
   (T-105).
-
 
 ## D-26: Adjudicating failed validation steps
 
@@ -1384,6 +1386,7 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-39 in part: the sweep skips an approved task whose branch has no commits of
   its own.
 - **Superseded by:** D-40 in part: the probe also runs on macOS.
+- **Superseded by:** D-61 in part: the `worktree` step prunes a missing worktree's registration with `git worktree remove` for that one path, whatever other stale registrations exist, and no longer names `git worktree prune`.
 
 ## D-28: Stacked work: local bases, ordered stacks, one push as a native GitHub stack
 
@@ -1553,7 +1556,6 @@ except to add a `Superseded by` line.
   retries; starting a task bound to a chat's run.
 - **Superseded by:** D-45 in part: a `pr-ready` watch does not fire on a draft, and a `done` watch on a design's
   task fires when the task joins its stack, not only when it is done.
-
 
 ## D-30: Stop hook gate for workers
 
@@ -1768,7 +1770,6 @@ except to add a `Superseded by` line.
   point-in-time check sees; making a `HEAD` move recoverable; submodule contents (the printed
   restore resets the gitlink only).
 
-
 ## D-33: Adversarial plan review before the user's approval
 
 - **Date:** 2026-12-11
@@ -1836,6 +1837,8 @@ except to add a `Superseded by` line.
   review after a replan for failed plan reviews is a full first review.
 - **Superseded by:** D-38 in part: plan review verdicts and remaining findings are relayed only where the user
   approves the plan.
+- **Superseded by:** D-53 in part: the planner is sent the blocking findings of the cycle's earlier failed reviews, and a checklist to run before it resubmits.
+- **Superseded by:** D-54 in part: the plan reviewer's `follow_up` findings are carried to the build, not dropped at approval.
 
 ## D-34: Designs: every build and debug task links to an approved design or to the user's request
 
@@ -2019,6 +2022,9 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-37 in part: an unmet item of a task's design check is a failed round.
 - **Superseded by:** D-42 in part: a design stack's failed gates count from its last passed gate.
 - **Superseded by:** D-39 in part: what happens while a ruling is awaited at the cap or a decider is running.
+- **Superseded by:** D-53 in part: the round decider's `retry` reason goes to the next builder or planner, verbatim and as untrusted text.
+- **Superseded by:** D-56 in part: failed plan reviews of a new build or debug task may pass the 4th while their failing count falls, up to 8.
+- **Superseded by:** D-57 in part: a design check that ran alongside the gate counts only once a gate that settles ready judges it; gates count as before.
 
 ## D-37: A fresh agent checks each task, then the whole design, before it counts as done
 
@@ -2080,6 +2086,7 @@ except to add a `Superseded by` line.
   waits for them.
 - **Superseded by:** D-44 in part: the whole-design check no longer holds a design stack's push, which opens drafts; it holds
   `sr stack ready`, where `--despite-design-check` now goes for a design stack.
+- **Superseded by:** D-57 in part: the per-task design check starts alongside the gate, its reruns wait for the gate on plan steps, and it stays in force across a VALIDATION-only amendment at the same HEAD.
 
 ## D-38: The coordinator only brings the user what needs them
 
@@ -2121,6 +2128,7 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-42 in part: a design stack's task is sent back mid-merge without asking.
 - **Superseded by:** D-47 in part: the Director files each stop that waits for the user as a needs-you item, and the Chief of Staff may ask it when the user is not in the owning chat.
 - **Superseded by:** D-49 in part: the Director's four cases are unchanged, but the Chief of Staff asks them when its chat is connected, and the skills say "Director".
+- **Superseded by:** D-55 in part: the Director confirms a superseded decision itself, with `sr decisions drop`, `add --from` or `keep`, and tells the user each edit in its next question about the task instead of asking first.
 
 ## D-39: The known leftovers of the design-approval stack are fixed
 
@@ -2170,6 +2178,7 @@ except to add a `Superseded by` line.
 - **Out of scope:** The sweep and `merged` watches still count a PR merged into another branch
   (D-27, D-29). A PR landing does not check for commits after the merged head. The plan's
   VALIDATION parser still toggles on any fence. Stored rows are not repaired.
+- **Superseded by:** D-55 in part: "only on the user's word" no longer covers a drop, a survivor `add --from` or a `keep` that answers a superseded row. The Director makes those and tells the user.
 
 ## D-40: The process probe also runs on macOS
 
@@ -2320,6 +2329,7 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-44 in part: a later push of a design stack is no longer held by the whole-design check, and a new
   task's PR opens as a draft, not ready.
 - **Superseded by:** D-50 in part: a merged PR's work counts as on the trunk through the stack, not by its own tip alone.
+- **Superseded by:** D-59 in part: a PR merged into the layer branch directly below it also goes to the landing check.
 
 ## D-44: A design's PRs open as drafts, and `sr stack ready` marks them
 
@@ -2703,3 +2713,690 @@ except to add a `Superseded by` line.
   forge landed.
 - **Out of scope:** Changing the single-tip `unlanded` rule, and the design-landing checks that
   judge a non-stack tip.
+
+## D-51: A layer sr recorded as merged carries the layers below it
+
+- **Date:** 2026-12-24
+- **Decision:** No migration. In D-50's stack walk, a layer of the latest complete push whose
+  task has a `stack_merged` row is an anchor: it counts as passed without a D-12 run against
+  today's trunk, and it carries every lower layer of the same push that is its ancestor, by
+  D-50's scratch-repo ancestry. Every other layer is judged as before. An anchor never carries a
+  layer above it. The anchor's sha is the one sr recorded for that layer
+  (`push::recorded_stack_layers`), never `stack_merged.head_sha`, which can come from GitHub.
+  `cleanup::unlanded_stack` takes the anchors beside the shas; D-12's single-tip `unlanded` is
+  unchanged.
+  - **Where it applies.** Every caller of `unlanded_stack`: `sync_merged`, the stack close and
+    the offline landed note, the stack gate's per-layer test (`PushedLayer::merged`, so the
+    member gate and the `layers` cleanup step agree with the close), and the stack gate's "the
+    top has landed" test, so a recorded top lets the stack task's own cleanup remove its
+    worktree.
+  - **Why it is sound for recording.** `sync_merged` inserts a row only after D-12, or D-50's
+    carry, passed for that recorded sha against the trunk it had just fetched. A later assembly
+    leaves a recorded task out, so a recorded layer present in the latest complete push is the
+    one `sync_merged` judged.
+  - **What stays unlanded.** Work reverted on the trunk, or only in a merge commit, before sr
+    recorded the layer: that layer's D-12 run fails when sr looks, so no row is written and
+    nothing anchors on it.
+- **Why:** D-12 judges a layer against today's trunk, not the trunk where it landed, so landed
+  is not monotonic: any later trunk commit that edits lines next to a landed hunk makes
+  `merge-tree` conflict and flips a landed tip back to unlanded for good. `stack_merged` already
+  treats a recorded task as landed for good (`close_if_landed` and `landed_note` skip recorded
+  members), but D-50's carry ignored it. `sr stack show design-t317` merged as #38 to #41 with
+  only the top recorded; #43 then edited `docs/decisions.md` next to lines the stack added, the
+  top stopped passing, nothing carried, and #38 to #40 stayed open.
+- **Corrections to D-50** (left as written; the log is append-only):
+  - Its trade-off sentence describes a trunk that "holds the top's tree but lost a lower layer's
+    file in a later commit" as judged by the top alone. That trunk is reported unlanded: it no
+    longer matches the top's tree, so merging the top would put the file back and the top fails;
+    the lower layer's own run fails the same way (`squashed_stack_with_reverted_bottom_is_not_landed`).
+    What D-50 accepted is that a higher layer can rewrite or drop a lower layer's change, and
+    the lower layer still counts as landed because the layer above it passed.
+  - "Leaves every layer unlanded" overclaims. The D-12 run is made for every layer the highest
+    passing layer does not carry, so a layer below the reverted change that merges cleanly on
+    its own, leaving the trunk's tree unchanged, still passes. Reverting only the top leaves the
+    layers below it landed, by the third layer's own run
+    (`squashed_stack_with_reverted_top_is_not_all_landed`). A revert of a lower layer's change
+    leaves that layer and every layer above it unlanded, while a layer below it is judged by
+    its own run.
+- **Trade-offs accepted:** Work reverted on the trunk after sr recorded a layer is not seen for
+  that layer, which was already true through the merged-member skip, and now also for the lower
+  layers it carries. Cleanup may then delete their branches and worktrees. The work is still in
+  trunk history, in the squash commit sr verified.
+- **Known limit:** A stack with no recorded layer at or above the conflicting trunk commit
+  stays open and nothing is deleted. That covers a stack where no layer was recorded before a
+  nearby trunk edit, and GitHub merging one layer at a time with sr recording the lower layers,
+  then the top merging and a nearby edit landing before sr looks. Anchors never carry upward,
+  and a landing point read from history plus git's 3-way merge cannot tell a nearby edit from a
+  revert, so anchoring on history would count every later revert as landed. Workaround: run
+  `sr stack show <name>` right after each merge, so sr records the layer while the trunk still
+  matches.
+- **Threat model:** Unchanged from D-12 and D-50. Anchors come from sr's own append-only rows,
+  written only after a git check of sr's recorded shas; a GitHub answer alone never makes a row
+  or a verdict. Whoever can write `sr.db` or `.git/objects` could already forge landed.
+- **Out of scope:** The single-task D-12 rule has the same non-monotonic test, so a squash-merged
+  task whose lines a later commit touches keeps its worktree and branch. A fix would record the
+  trunk sha where a task passed and needs its own design. Not changed here.
+
+## D-52: Planners know the validator's rules, and `sr plan submit` checks two
+
+- **Date:** 2026-12-24
+- **Decision:** Builds items 30 and 31 of design T-364. No migration. It supersedes no earlier
+  entry: the validator's constraints, including its network refusal, are unchanged.
+  - **The rules text.** `templates/validation_rules.md` adds three rules beside the flaky-suite
+    and branch-history rules: no network except fetching dependencies, no history relative to
+    HEAD (`HEAD~N`, `HEAD^`), and a timing-dependent reproducer runs N times with N and the
+    pass count named. The planner, plan-in-builder, plan reviewer and plan re-reviewer specs
+    include the file, so all four carry them.
+  - **The submit check.** `pipeline::check_steps` refuses a VALIDATION step by where text
+    appears. It lexes only the step's code (fenced blocks and inline spans; a step with no code
+    is lexed whole), splits it into simple commands, skips shell keywords and wrappers to find
+    each command's name, and refuses:
+    - a URL with a host other than `localhost`, `127.0.0.1` or `[::1]` given to `curl`, `wget`,
+      `http`, `https`, `xh`, `nc`, `ncat`, `ssh`, `scp`, or `git clone|fetch|pull|ls-remote`;
+    - an argument containing `HEAD~` or `HEAD^` given to `git`.
+
+    The same text elsewhere, such as in a `jq` or `grep` assertion, is accepted. The error names
+    each step, the matched text and the rule, and nothing is stored.
+  - **Who is checked.** Worker-written VALIDATION: `sr plan submit`, and the new text of an
+    adjudicator's `fix` rulings. Not checked: `sr plan amend-validation` and stack gate plans,
+    which the Director writes and the user approves, and the user's own accept of an
+    adjudicator's fixes, which re-applies text already checked at submit.
+  - **Beyond the design's lists.** `if`, `while` and `until` are skipped like `do` and `then`,
+    and a lone `&` separates commands, so `if curl …; then` and `a & curl …` are refused. Both
+    only add refusals of a real client call.
+- **Why:** T-323 and T-324 each spent an adjudicator run on a step the validator refuses for
+  using the network, and T-353 found the planner and plan reviewer never saw that rule.
+- **Trade-offs accepted:** The check is a text match, a mistake-catcher. It misses a call inside
+  `bash -c '…'`, a script, or an option value after `xargs -n 1`. Such a call still reaches the
+  validator, which refuses it as before. In a step with no code, prose that names a client and a
+  URL can be refused; the error names the step, so the planner rewords it or puts the command in
+  a code span.
+- **Threat model:** VALIDATION text is untrusted worker text. The check never runs it, only
+  reads it, and refusing a step adds no way past the validator.
+- **Out of scope:** Checking `ssh` or `nc` host arguments that are not URLs, parsing `-c`
+  strings, and every other item of T-364.
+
+## D-53: The round decider's advice reaches the next worker, and planners get a checklist
+
+- **Date:** 2026-12-23
+- **Decision:** Builds task 2 of design T-364. No migration. Supersedes D-16, D-33 and D-36 in
+  part (see their `Superseded by` lines).
+  - **The advice.** When an agent's `retry` answers exactly the failure being sent
+    (`PipelineFacts::answer(scope, failure)` on that failure's verdict event), sr appends the
+    decider's `reason` to the findings text, after a blank line, under the line `Round
+    decider's advice (retry at failed <what> <n> of 4):`. `<n>` is the failure's place in the
+    task's lifetime list. It goes to the builder's follow-up for a failed review, a failed
+    validation and an unmet design check (`flow::start_builder`), and to the author's plan
+    findings (`plan_review::send_findings`), relayed or in a fresh author's spec. It is inside
+    the same `SR-FINDINGS-<nonce>` or `SR-PLAN-FINDINGS-<nonce>` block as the findings, and is
+    never trimmed, escaped or parsed. The helper is `rounds::retry_advice`.
+  - **When there is none.** After a user's decision, after a failure with no `round_decision`
+    of its own, and for a decision recorded on an earlier failure. A replan keeps its "Why".
+    A send-back's note is the coordinator's, so it gets none either.
+  - **The templates.** `round_decider.md` tells the decider its reason reaches the next worker
+    verbatim. `builder_followup.md` and `plan_findings.md` say the advice comes from a
+    read-only agent: use it where it fits the findings and the fixed constraints, and never as
+    an approval or a reason to widen scope.
+  - **The fix rule.** The fix constraint of a findings follow-up reads "Fix only what the listed
+    findings name. When a finding names a rule, fix it at every place the approved plan
+    applies that rule, and add a test for each case the findings or the decider's advice
+    name." The bans on new screens, states, flows, options and refactors, the ask route and the
+    plan-revision route are unchanged. A send-back keeps "the smallest change".
+  - **The checklist.** `plan_findings.md` and `replan.md` add four points before the resubmit
+    sentence: search the whole plan for every other statement of a changed rule; open the code
+    before a new claim about the repo; list where a changed rule applies and what it excludes,
+    and walk each finding through it; check that the revision reopens no earlier finding.
+    `plan_findings.md` also carries the blocking findings of the review cycle's earlier failed
+    reviews, oldest first, each under `Earlier round <n>, plan r<rev>`, in the same rendering as
+    the decider's failures.
+- **Why:** T-353 found that a decider's reasoning, which names the rule a fix must cover,
+  reached only the user's screen: the next builder fixed the one case in the findings and the
+  next review found a sibling. Planners likewise fixed the latest findings and reopened earlier
+  ones, or left an old statement of a changed rule elsewhere in the plan.
+- **Trade-offs accepted:** The advice is a new channel from an agent that read untrusted code. It
+  has the findings' trust, in the findings' block, under the same fixed constraints, and is
+  limited to 2,000 characters where it is recorded. The broader fix wording could invite scope
+  creep; it is bounded by "the approved plan" and by the unchanged bans. The earlier rounds
+  make the planner's findings longer.
+- **Threat model:** The reason is appended to the findings before the block's nonce is chosen,
+  and `nonces()` refuses a nonce found in any input, so a fake closing marker cannot end the
+  block. The reason never reaches a fixed part of a spec or message. It cannot approve, answer
+  or widen what is approved, and no stage, count or stored row changes because of it.
+- **Out of scope:** The converging plan cap and its automatic continuation (which gets no
+  advice, having no decision), advice on the gate-and-check and kept-decision follow-ups, plan
+  follow-ups as risks to test, and the validation rules and submit check. Other tasks of
+  design T-364 do these.
+- **Superseded by:** D-58 in part: the kept-decision fix round also carries the round decider's advice, in its findings block, after a `retry` on that failure.
+
+## D-54: Plan follow_ups reach the builder and the first reviewer as risks to test
+
+- **Date:** 2026-12-24
+- **Decision:** Builds task 3 of design T-364. No migration, stage or count change. Supersedes
+  D-16 and D-33 in part (see their `Superseded by` lines).
+  - **The risks.** `plan_review::risks_text` collects every `follow_up` finding of every plan
+    review (passed or failed) in the review cycle of the approved plan's chain root, oldest
+    first, each under `Plan review round <n>, plan r<rev>`. A VALIDATION-only amendment keeps
+    its root's risks. `minor` and blocking findings stay out, and so does an earlier cycle: a
+    user's decision ends it.
+  - **The block.** `spec::risks_block` renders `## Known risks to test` with its own
+    `SR-RISKS-<nonce>` block, labelled untrusted and non-binding: add a test for a risk where
+    the approved plan covers the code it names; never widen scope for one. It sits below the
+    fixed constraints and the plan, above the closing line.
+  - **Where it goes.** A separate builder's first spec (`builder_build.md`, also on a restart of
+    the first build); the approval message to a plan's author that builds in its own session,
+    after "then build it", on automatic approval (`relay_approval`) and on the user's approval
+    (`sr plan approve`); and the first code reviewer's spec, including a full review that falls
+    back to `reviewer.md`. Fix rounds, re-reviewers and the planner's "complete" message get
+    none.
+  - **The reviewer's bar.** A listed risk the approved plan does not require a test for, left
+    untested, is at most a `follow_up`. A test the plan requires is judged as before, so a
+    missing one is still `should_fix` or worse, and a risk that is a real defect in the diff
+    is rated at its own severity.
+  - **A failed relay.** When the direct relay to a builder-author fails with a risks block, the
+    warning says to rerun `sr task advance`, never `sr answer` with the text, so reviewer text
+    is not printed to the terminal. `advance` relays the approval and the block.
+- **Why:** T-353 found that plan reviewers' `follow_up` findings stopped at approval, so a
+  risk a reviewer saw in the plan was met again only as a `should_fix` in the code review.
+- **Trade-offs accepted:** The builder's spec grows by the risks. The reviewer cannot fail a
+  build for an untested risk the plan did not require, which is the point of the severity bar.
+- **Threat model:** Follow_up text is untrusted reviewer output. It reaches workers only in its
+  own nonced block, chosen after the text so a fake closing marker cannot end it. It is never
+  printed to a terminal, never an instruction to sr, and changes no stage, count, approval or
+  stored row.
+- **Out of scope:** Risks for validators and design checkers, and the other tasks of design
+  T-364.
+- **Superseded by:** D-58 in part: the risk text, which D-54 says is never printed to a terminal, can reach one through a worker's relayed answer; question, answer and event text is escaped where it prints.
+
+## D-55: A review may rate a decision superseded, and the Director confirms it
+
+- **Date:** 2026-12-23
+- **Decision:** Builds task 4 of design T-364 (items 15 to 21, 36 to 39, 41 and 42). No
+  migration. Supersedes D-24 in part, and D-38 and D-39 in part (see their `Superseded by`
+  lines). The user decided "sr flags, I confirm": `sr` verifies what a reviewer reports and holds
+  the task, and the Director drops or keeps the entry.
+  - **The row.** A decision row of a code review, re-review or auto plan review has a fourth
+    status, `superseded`, with `superseded_by` (another key of the snapshot the attempt was
+    given, or `design`), `quote` (the later words), `replaced` (the old entry's words they
+    replace) and `rest` (`kept`, `contradicted`, `not_addressed` or `none`). A part of an old
+    entry that survives is still judged: a `contradicted` rest needs its `blocker`, and no other
+    rest may have one.
+  - **What `sr` checks.** The cited key exists and is not the row's own, or `design` is cited on
+    a task pinned to an approved design (a request design has no approval and cannot be cited).
+    The later time is strictly after the old one, as parsed instants, never strings. `quote` is
+    an exact substring of the later entry or the design, `replaced` of the old entry, each 20 to
+    500 characters after whitespace collapses, or all of a shorter source. Exactly one
+    `follow_up` finding with `area` `brief` names the key. A key the Director kept on the task
+    may not be called superseded again. A report that fails any of these is refused, as any
+    malformed report is. Reviewers and re-reviewers are given the pinned approved design
+    whenever the task has one, so a code round can cite it.
+  - **The hold.** A key is unconfirmed when the latest review that rated it rated it
+    `superseded` and no `sr decisions drop` or `keep` of it came after. While one is, a task
+    that would be `ready` or `awaiting_assembly`, a design-stack member included, is at
+    `awaiting_decision_confirm` (status `waiting`), and `sr task advance` starts nothing. A later
+    review that rates the key `kept` clears it.
+  - **Confirming.** `sr decisions drop T-n <key> --reason ...` when the later decision replaced
+    it, then `sr decisions add T-n --from <key> --quote ...` for words that survive: the quote
+    must be an exact substring of that entry's words, and the new entry keeps the old time, so
+    it never looks newer than the design that replaced the rest. `sr decisions keep T-n <key>
+    --reason ...` when the old decision still stands: a `decision_kept` event, accepted only at
+    the hold for an unconfirmed key, refused elsewhere with "wait for the hold". A key a later
+    mining no longer has can still be dropped at the hold, or the hold could never clear. Workers
+    are refused all three.
+  - **A keep is a failed review.** The review that reported the row had passed, so `sr` derives
+    one failed build round from the keeps of a hold (several keys kept in one hold are one
+    failure; a keep counts once no key is left to confirm). The limits come first: the hard cap
+    gives `stuck_round_limit` and the soft limit starts the round decider, whose failures block
+    lists the "kept decision". Below them the stage is `review_failed` and `sr task advance`
+    starts a builder whose findings carry each kept row as a `blocker`, with the user's words, the
+    quote the reviewer cited and its evidence, in the findings block. No stored verdict is
+    rewritten.
+  - **The Director's part.** It files the hold as a needs-you item, decides from the two quotes
+    and the design, confirms each key, tells the user each drop, add or keep with both keys and
+    its reason in its next question about the task, and notes it.
+- **Why:** T-353 found that a reviewer is told a decision a later one replaced is "still judged
+  as written", so serial design changes failed rounds on decisions the user had already
+  withdrawn (T-324, T-329). A worker reads untrusted code, so its row alone must not let work
+  through.
+- **Trade-offs accepted:** The Director can drop wrongly; the user sees each drop in its next
+  question, and every edit stays in `sr decisions show` and `sr task show`. A task waits at the
+  hold even when the reviewer is right, which costs one command. A keep costs a full build
+  round.
+- **Threat model:** Reviewer rows and every quote are untrusted worker text: checked by `sr`,
+  escaped when printed, nonced in specs, never an approval. User quotes stay out of task events
+  and the status page; the keep reason is the Director's own words.
+- **Out of scope:** Keeping a decision before the hold (a later task of T-364), and the other
+  tasks of design T-364.
+- **Superseded by:** D-58 in part: `sr task show` and `sr plan show` print the old entry's own words beside the replacing quote, and escape the findings and decision quotes they print.
+
+## D-56: Plan reviews continue past the cap while they converge
+
+- **Date:** 2026-12-24
+- **Decision:** Builds items 1 to 9 of design T-364. Supersedes D-36 in part: the hard cap of 4
+  failed plan reviews no longer stops a new build or debug task whose findings are falling. The
+  build count, and doc, stack and legacy-rule tasks, keep the cap of 4.
+  - **The measure.** A failed plan review's failing count is its number of `blocker` plus
+    `should_fix` findings, read from the stored verdict. A review is falling when its count is
+    strictly lower than the previous failed plan review's in the same run of reviews. A run
+    starts afresh at a new review cycle (D-33) and at a plan-review `replan` decision, by the
+    decider or the user: a replan writes no plan decision, so the cycle alone would join the new
+    revision to the old one. The first failure after a boundary never continues. A verdict that
+    does not parse has no count, so it never falls.
+  - **The rule.** Failures 1 to 3 behave as before. Failure *k* from 4 to 7 goes back to the
+    planner with no decider and no user only when it is falling, is not the first after a
+    boundary, and every failure from 4 to *k*−1 was continued the same way. So once a failure
+    past 4 has stopped for the user, no later one continues on its own: each needs
+    `--allow-another-round`. The 8th failed plan review (`pipeline::PLAN_REVIEW_LIMIT`) stops
+    even when falling, and so does every later one.
+  - **The record.** `sr` writes a `plan_review_converging` task event inside the verdict's write
+    transaction, from integers it computed, for example `failed plan review 5: 1 failing
+    finding, down from 3; stops at 8`. The event is listed in the decision history given to
+    deciders, in `sr task show`'s decided list and in a design check's records. The stop text
+    past failure 4 names the counts that stopped falling, or the limit, never "at the cap of 4".
+    `sr task show --json` adds `plan_limit` and `plan_converging`.
+  - **Data.** Migration 0032 adds `task.plan_converging`, set to 1 only for build and debug tasks
+    created after it with the round decider, and fixed by a trigger like `round_rules`. A task
+    already stopped at `stuck_plan_review_limit` stays stopped.
+- **Why:** T-353 measured 4 of 19 tasks stopping at the plan-review cap with one or two findings
+  left, while plan rounds cost 2 to 5 minutes. A build round costs 12 to 37, so only plans get
+  the extension.
+- **Trade-offs accepted:** A slowly improving plan can run up to 4 more reviews. A count is not
+  quality: one blocker after three should_fix findings counts as falling. A reviewer that
+  under-reports to keep the loop going is a model failure that exists today; the limit of 8 and
+  the strict fall bound it, and the plan is reviewed until a review passes.
+- **Threat model:** The plan reviewer controls its verdict and so its counts. Only `sr` writes
+  the event and no worker command can. The decision reads stored rows, never settings, and the
+  flag cannot be changed after creation.
+- **Out of scope:** The build count, a configurable limit, a decider for doc or stack tasks, and
+  resuming automatic continuation after the user has allowed a round.
+
+## D-57: The design check runs alongside validation once code review passes
+
+- **Date:** 2026-12-24
+- **Decision:** Builds items 22 to 28, 40, 43 and 44 of design T-364. Supersedes D-36 and D-37
+  in part (see their `Superseded by` lines). On a task with `result_check`, one `sr task advance`
+  at `awaiting_validation` starts the validator and the design checker on the same HEAD.
+  - **Counting.** Gates count exactly as before, including D-26's "counts until a ruling says
+    otherwise". A design check counts only when a gate that settles ready judges it. A gate
+    *judges* a check when both ran on one HEAD after the same passing code review, and the
+    gate ran the check's revision or a VALIDATION amendment of it that none of the check's
+    `met` rows relies on: no cited rerun names a step that only one of the two revisions has,
+    by the forms `is_refused_command` compares. An unmet check that is judged counts in both
+    counts, once; before then it counts nothing, and with no judging gate it never counts. Its
+    findings reach the builder either way. Every input is an immutable stored row, so a check
+    that counts keeps counting.
+  - **Where it sorts.** A judged check takes the later of its own event and the event at which
+    the judging gate came to settle ready (its verdict, adjudication, or the user's
+    acceptance), not its own event alone. A check that reports before the gate, and counts
+    only after an amendment's gate passes, is the newest failure at that point: an earlier
+    failure's `retry` does not answer it, and the soft limit, the cap of 4 and a user-allowed
+    5th round stop it as they would in serial order.
+  - **Stages.** While a check of the cycle runs and the gate has its verdict, the stage is
+    `design_checking`, ahead of the round limits, so no decider or cap stage appears before
+    the check ends. A gate that does not settle ready, beside an unmet check, is the new stage
+    `gate_and_check_failed`, which sends both to the builder as one failed round. The round
+    lists the gate's failed steps, then the unmet items. A passed gate with no check at its
+    HEAD still goes to `awaiting_design_check`, so tasks already past `awaiting_validation`
+    finish serially.
+  - **Steps the checker may rerun.** The checker's reruns are not sandboxed (D-37), and the
+    validator refuses steps that push, post or use the network. So `sr check exec` waits for the
+    gate, up to `check::GATE_WAIT_SECS` (480 seconds, below a worker's shell limit), before it
+    runs a command that names a step of the plan in force. It reads the database each few
+    seconds and holds no transaction, so `sr validate submit` is never blocked. A step reported
+    `pass`, `fail` or `step_invalid` is run; a `refused` one is refused for good. A timeout is a
+    refusal that says the gate is still running, and no wait or refusal uses a rerun. Only a
+    validator of this cycle on the revision in force that ended without a verdict gets "the
+    gate ended without a verdict". Between a VALIDATION amendment and the start of its gate,
+    the steps of the new revision are pending, so the checker waits. The match is a text match
+    that stops mistakes; `design_checker.md` forbids a reworded run.
+  - **Amendments.** A check stays in force across a VALIDATION-only amendment at the same HEAD
+    when the rule above judges it, so it is not run again. One that relied on a changed step is
+    superseded and a new checker runs.
+- **Why:** T-353 measured that serial checks found gaps one cycle late. Running the two
+  together saves a round for a task whose gate and check both fail, and the wait keeps the
+  checker from running a step the validator has not judged.
+- **Differs from the approved plan, r6, in two points.**
+  - A late-counting check's failure id is the later of its own event and its judging gate's
+    settling event. Plan r6 kept the check's own event, so a check that reported before a
+    counted gate failure with a `retry` sorted before it: the newest failure was the gate's,
+    the old `retry` answered it, and the cap and soft limit let the next failure through
+    without the decider or the user. Serial order has the check last.
+  - The window between an amendment and the start of its gate is pending, not "the gate ended
+    without a verdict". Plan r6 refused a step of the amended revision for good in that window,
+    though the validator had not yet started; the checker could have run the step minutes later.
+    The user chose both fixes ("Build it, fix both").
+- **Changes the design:** Item 23 no longer says that neither count moves until both are in. A
+  failed gate counts at once (the user's answer: "Simplify the counting"), and an unmet check
+  counts only once a gate that settles ready judges it. No decider or cap stage appears until
+  both are in.
+- **Trade-offs accepted:** A checker run is wasted when the gate fails (4 of 29 gates in the
+  cohort). A failed gate's routing waits for the checker, up to one run. The two workers share
+  the worktree, so a validator step that changes a tracked file makes the checker's submit
+  refuse; the validator's constraints already forbid such steps.
+- **Threat model:** Worker text never counts or settles anything: only stored verdict, ruling,
+  decision and check rows do. The pending-step wait stops a checker from running, before the
+  validator judged it, a step the validator would refuse.
+- **Out of scope:** Stack gates, the whole-design check, `check` tasks and tasks without
+  `result_check`.
+
+## D-58: Close the gaps the whole-design check of T-364 found
+
+- **Date:** 2026-12-25
+- **Decision:** Builds task T-395, on the top of design T-364's stack (items 10, 17, 34 and 35).
+  No migration, stage or count change. Supersedes D-53, D-54 and D-55 in part (see their
+  `Superseded by` lines).
+  - **Advice on a kept decision.** The `FollowUp::KeptDecision` fix round passes its findings
+    through `with_advice`, as the other build follow-ups do. After an agent's `retry` on exactly
+    the kept failure, the decider's reason follows the kept rows, verbatim, inside the same
+    `SR-FINDINGS-<nonce>` block. After a user's decision there is none.
+  - **Both quotes.** `sr task show` and `sr plan show` (with and without `--summary`) print a
+    superseded row's old entry as `user:` beside `replacing:`, read from the reviewing
+    attempt's own decision snapshot. An entry the snapshot lacks prints "not found in the
+    review's decision snapshot".
+  - **Escaped at the print.** `design::escape_block` escapes control, bidi and zero-width
+    characters, keeps line breaks and indents each continuation line. It is applied to a
+    question's text, options and answer and to every event body in `sr task show`, to
+    `sr questions`, to the "already answered" refusal of `sr answer`, to the questions that
+    `sr role claim` and a feature claim list, to the in-force decision quotes, and to the
+    finding lines (location and summary) and decision rows that `sr task show`, `sr plan show`
+    and the plan review history print. That last group is the Director's addition to the plan.
+    Stored rows, `--json` and every text relayed to a worker stay byte for byte.
+- **Why:** The whole-design check of T-364 judged items 10 and 17 unmet and found that the rule
+  "escaped when printed" did not hold for question answers, event bodies and findings, which is
+  how the decider's reason and plan follow_ups reach the Director's terminal.
+- **Decision log:** D-52 to D-57 each record one landed task of the design, and the
+  `Superseded by` lines the design lists exist on D-16, D-24, D-33, D-36, D-37, D-38 and D-39.
+- **Threat model:** A worker writes escape or bidi sequences to hide or fake what the Director
+  reads. They are shown as `\u{...}`, and a multi-line answer cannot pass for a line of its own.
+  A fake closing marker in the decider's reason stays inside its nonced block.
+- **Not changed:** `design::escape` still passes U+061C, U+2028, U+2029 and U+2060 to U+2064,
+  plan bodies print as written, and interrupt answers are the user's own text. A later task
+  can widen the escape.
+- **Superseded by:** D-60 in part: the escape covers more invisible characters, and plan text,
+  suspect-step evidence and the other worker text sr prints is escaped.
+
+## D-59: A stack GitHub merged in one step closes
+
+- **Date:** 2026-12-26
+- **Decision:** Builds task T-397. No migration. Supersedes D-43 in part (see its `Superseded
+  by` line). In `push::sync_merged`, a PR that GitHub reports merged goes on to the landing
+  check when its base is the trunk, or exactly the layer branch directly below it in the latest
+  complete push of the same stack (`push::merged_base`). The landing check is unchanged: a
+  `stack_merged` row is written only after D-12, or D-50's and D-51's stack walk, passes for the
+  recorded sha against a freshly fetched `origin/<trunk>`. Any other base (an unrelated branch,
+  a layer branch that is not directly below, a layer of an older push, a name that matches only
+  by prefix or case, or the lowest layer on anything but the trunk) keeps the stop "merged into
+  X, not the trunk". A layer-below PR whose work is not on the trunk stops with a message that
+  names the layer below and says the work is not on `origin/<trunk>`.
+  - **Callers.** Every caller of `sync_merged` inherits this: `sr stack show`, `sr watch
+    --once`, the push, `sr task advance` on a pushed stack and `sr stack assemble`.
+  - **Other readers of a PR's base.** `check_bases`, `choose_pr` and `sr stack ready` read open
+    PRs. `done::merged_into` reads per-task PRs, never layer PRs. `stack_cleanup` never compares
+    a merged PR's base. None changes.
+- **Why:** `gh stack merge <n> --yes --squash` merged the seven PRs of design T-364 at once.
+  main got one squash commit per PR, but GitHub left every PR above the lowest based on the
+  layer branch below it, so each stopped on "not the trunk" and the stack stayed open for good.
+- **Threat model:** The base name is only a hint to look; it never counts as landed. A PR
+  merged into a layer branch whose work never reached the trunk records nothing and keeps the
+  stack open. Neither GitHub's merged flag nor `merge_commit_sha` is trusted beyond today's
+  use: a check at that commit would miss work reverted on the trunk after it.
+- **Not changed:** A conflicting trunk commit that lands before sr records the layers above the
+  highest recorded one keeps the stack open, as D-50 and D-51 already do for per-PR merges.
+  Non-design stacks, spr sets and PRs closed without merging are as before. sr still never
+  edits or retargets a PR.
+
+## D-60: Escape the rest of the worker text sr prints
+
+- **Date:** 2026-12-26
+- **Decision:** Builds task T-398. No migration. Supersedes D-58 in part (see its `Superseded
+  by` line). Nothing that sr prints to a person is raw worker text any more. The escape is at the
+  print: stored rows, sha256 values, `--json`, specs, hooks and Orca relays stay byte for byte.
+  - **The list.** `design::is_escaped` decides, with one character of look-behind. Escaped, on
+    top of the controls and U+200B to U+200F, U+202A to U+202E, U+2066 to U+2069 and U+FEFF of
+    D-58: U+061C, U+2028 and U+2029, U+2060 to U+206F (word joiner, invisible operators,
+    the unassigned U+2065 and the deprecated U+206A to U+206F), U+00AD, U+034F, U+180E,
+    U+FFF0 to U+FFFB, U+1BCA0 to U+1BCA3, U+1D173 to U+1D17A, the tag block U+E0000 to U+E007F
+    and the reserved default-ignorable code points U+E0080 to U+E00FF and U+E01F0 to U+E0FFF.
+    U+200D and U+200C stay escaped as before, so ZWJ emoji sequences and Persian ZWNJ print as
+    `\u{200d}` and `\u{200c}`; the England, Scotland and Wales flags print a black flag and
+    escapes.
+  - **Variation selectors.** U+FE0E and U+FE0F print raw after any character that is not a
+    selector. U+FE00 to U+FE0D and U+E0100 to U+E01EF print raw only after a Han ideograph, and
+    U+180B to U+180D and U+180F only after a Mongolian letter. Every other selector is escaped,
+    which also stops the interleaved `a<VS>b<VS>` encoding. What is left is about one byte per
+    Han ideograph and one bit per printed character.
+  - **Left raw.** Hangul fillers, Khmer inherent vowels, Arabic prepended marks and visible
+    spaces: real script, or layout only, and none can hide other text.
+  - **stderr.** `out::stderr_line`, so every `errln!`, escapes. The two hook prints that the
+    worker's Claude Code reads use `out::stderr_raw_line` and stay raw.
+  - **Prints.** `sr plan show` (with and without `--summary`), `sr plan status`, `sr plan
+    amend-validation`, the suspect, validation and adjudicator lines of `sr task show`, doc
+    bodies and diffs, decision context, quotes and reasons, task titles, the Orca fields and the
+    PR URL, the role and feature claims, `sr stats`, `sr overview`, `sr task sweep`, the feature
+    cleanup and cleanup reporter lines, `sr watch show`, `sr stack ready` and the push plan.
+    The amendment diff is escaped at its prints, never in `diff_text`.
+  - **Stored or relayed text that changes.** `assemble::escape` keeps its list, so the text
+    sr stores and sends back (`watch::clean`, send-back reports, git and gh errors) is as before.
+    `design::escape` output that is stored, hashed or relayed changes only for the newly listed
+    characters: `interrupt::history` in a worker spec, `sr check` and `sr check rerun` output,
+    and the design-check lines that `ready::plan_text` hashes. A `--sha` or needs-you pin taken
+    before the upgrade from a plan whose design-check lines held such a character is refused as
+    not matching and must be taken again; an unfinished `stack_ready` row with a changed hash
+    also loses its stored `--despite-design-check` words and a new row begins. Both fail safe.
+  - **Plans that are copied.** There is no switch on whether stdout is a terminal: the
+    coordinator and the Director read sr through a pipe. `sr plan show --json` and `sr doc show
+    --json` are the byte-exact paths, and a test pins that the plan body there hashes to the
+    printed sha256. The push plan and the ready plan print escaped, while the text posted and
+    hashed stays raw; the printed sha256 is the one `--sha` takes.
+- **Why:** D-58 left plan text, suspect-step evidence and several invisible characters raw, so
+  the rule that no worker text reaches the terminal unescaped did not hold.
+- **Threat model:** A worker hides, fakes or reorders what the user or the Director reads with
+  escape sequences, bidi controls, line-separator characters, invisible characters, tag
+  characters or variation selectors. Each is printed as `\u{...}`, and multi-line text stays one
+  indented block.
+- **Not changed:** `sr adjudicate rerun` output, which the adjudicator reads between nonce
+  markers; `--json`; specs, hooks and relays; the input refusal lists; the HTML UI, which askama
+  escapes; and rows that `watch::clean` already stored escaped. A literal `\u{202e}` in worker
+  text still looks like an escaped character, as before.
+
+## D-61: Clean up the extra worktrees a task's workers make
+
+- **Date:** 2026-12-27
+- **Decision:** Builds task T-412. Migration 0033 adds `task_extra_worktree` and
+  `worktree_probe`. Supersedes D-27 in part (see its `Superseded by` line). Every git worktree a
+  task's worker adds to the task's repo with `git worktree add`, outside the excluded places
+  below, is recorded against the task, and a new cleanup step `extra_worktree` removes each one
+  that holds no unsaved work when the task closes by any route and on every `sr task cleanup`
+  rerun. Worktrees made by the user, a chat, another task, a feature chat or Orca are never
+  recorded, and never removed if they are.
+  - **Recording.** `sr worker-hook pre-tool` and `post-tool` are registered in each task
+    worktree's `.claude/settings.local.json` for `PreToolUse` (`Bash`, `Agent|Task`),
+    `PostToolUse` and `PostToolUseFailure` (`Bash`). A Bash call is looked at only when a small
+    lexical shell splitter finds a simple command that is `git`, git's global options, then
+    `worktree add`; text in quotes, heredocs, comments, `$( )`, `bash -c`, `eval` and arguments
+    of other commands never counts. For such a call `pre-tool` stores the repo's worktrees (by
+    admin id), its branch tips and its directory in a `worktree_probe` row keyed by attempt and
+    `tool_use_id`; the result event (success or failure) lists them again, deletes the row and
+    takes each registration whose admin id is new. Everything else costs one `sr` exec. Rows
+    older than a day are dropped on the next probe.
+  - **Attribution.** A new registration is recorded only when all hold: the session is a
+    running attempt of a task (terminal handle, and the task worktree for `pre-tool`); the first
+    line of its `logs/HEAD`, git's creation entry, is dated inside the call's window; its path
+    is not the main checkout, any task's or feature chat's worktree, a repo or workspace
+    checkout, anything under `<main>/.claude/worktrees/`, anything under
+    `~/orca/workspaces/` or a path `orca worktree list --json` returns; and the count fits. If
+    more registrations qualify than the call has counted commands, none is recorded and an
+    `extra_worktree_unattributed` event names them. A literal path (resolved against the
+    call's starting directory, `-C` and earlier `cd`s in the same sequence) must equal the
+    registration's canonical path; a path with a variable or glob relies on the other rules and
+    on one free slot per such command.
+  - **Identity.** A row is the registration's admin directory name plus the creation entry
+    line, never read from the worker-writable `.git` file, so it survives `git worktree move`
+    (the row follows the new path) and a gone directory. A reused admin name has a different
+    entry and is kept, unless another row already holds the new registration. An entry the
+    reflog no longer has (`git gc`, `reflog expire`) keeps the worktree with that reason
+    instead of calling it removed; a registration with no admin directory is "already removed".
+  - **Removal.** The step runs after `worktree` and before `branch`, honours `--keep-worktree`,
+    a stale Orca read and a running terminal as the `worktree` step does, and makes one
+    `orca worktree list --json` call. For each recorded or kept row it keeps the worktree, with
+    the reason in `sr task show` and the cleanup output, when it is on the exclusion list, is
+    locked (the `git worktree unlock` command is printed), is not a registered, real,
+    top-of-tree directory, has a process in it (`Scan::probe`; a scan that cannot prove absence
+    keeps it), has an uncommitted or untracked path, a git operation in progress, a nested repo
+    or an ignored file that is not build output, a lean-owned file or a verified durable copy
+    (the same checks as the task's own worktree, shared with `cleanup::preflight`), or HEAD
+    commits that no other local branch or remote-tracking ref has. A detached checkout of a
+    commit on another ref loses nothing and is removed. Removal is `git worktree remove`, never
+    `--force`. A directory that is already gone has only its own registration dropped, by the
+    same command; no repo-wide `git worktree prune` runs, and the task's own `gone_worktree`
+    now does the same. A branch the worker made for the worktree (absent from the snapshot) is
+    deleted by the branch rule once its worktree is gone, whether sr or the worker removed it:
+    no other worktree has it, nothing rebases it, its tip is on another ref, and the delete is
+    the compare-and-swap `delete_if_at`.
+  - **Output.** One `cleanup_extra_worktree` event and line per row, `<path>: <state>:
+    <reason>`, through `design::escape_inline`, which also escapes newlines, carriage returns
+    and tabs so a worker-chosen path cannot start a line of its own. `sr task show` has an
+    "Extra worktrees" section and `--json` has `extra_worktrees`. `cleanup::leftovers` reports
+    `extra_worktree`, so `sr task cleanup --all` picks the task up again.
+  - **Subagent isolation.** A `PreToolUse` hook on `Agent` denies `isolation: "worktree"`, as
+    `EnterWorktree` is already denied, and tells the worker to use `git worktree add`, which is
+    recorded. The docs do not say whether the result names such a worktree.
+  - **Worker instructions.** Every worker template that dispatches into a task worktree says:
+    remove any worktree you create outside it with `git worktree remove <path>` and delete a
+    branch you made for it as soon as you no longer need it, and do not use subagent isolation.
+  - **When Orca cannot be read.** At record time the hook still records (a transient failure
+    must not lose the worktree) and relies on the other exclusions; at removal every row is
+    kept with "cannot read Orca's worktrees, so it may belong to Orca", and a truncated list or
+    one that omits a host counts as unreadable.
+- **Why:** About twenty tasks ran `git worktree add` themselves, mostly detached checkouts of a
+  base commit to compare behaviour. Nothing removed them, and a leftover stale registration also
+  blocked `gone_worktree` for other tasks.
+- **Threat model:** Paths, branch names, command text and hook JSON come from workers. The
+  command text is read, never run. Paths go to git as separate arguments after `--`, only when
+  git itself listed them (read with `-z`) and `reclaim::managed` accepts them. Every print is
+  escaped onto one line; rows keep the raw text. A worker cannot point sr at a worktree that
+  existed before its command: only a new admin id with a creation entry inside its window is
+  recorded. A pre-existing worktree the worker removes and recreates inside the window is
+  already lost to the worker. The residual false attribution needs another actor to make a
+  worktree in this repo outside the excluded places while the worker runs a counted command with
+  a variable path, or one naming that exact path, whose own add fails; removal still keeps
+  anything with unsaved work, unique commits or a process in it.
+- **Not recorded:** Worktrees added by a script, Makefile, `bash -c`, `eval` or alias; a call
+  that times out or is interrupted if neither result event fires; a `run_in_background` call if
+  its result event fires at launch; worktrees under `<main>/.claude/worktrees/`; repos that
+  write no worktree reflog (`core.logAllRefUpdates=false`, bare repos); Codex workers and tasks
+  with hooks off or a settings file sr did not write; sessions started before the upgrade; and
+  closed tasks, which are not backfilled. The first two exclusions narrow the design's "at any
+  path": they are the safe side of an unattributable worktree, and the worker instruction is the
+  only cover there.
+- **Not changed:** Worktrees of chats, the Director, feature chats and Orca; plain clones and
+  temp files; the task's own worktree rules; `--force` is never used.
+
+## D-62: Cleanup treats a forgotten reported worker like an unreported one
+
+- **Date:** 2026-12-28
+- **Decision:** Builds task T-414. No migration. When `orca orchestration worker-release` answers
+  `dispatch_not_found` for a worker that reported its result, `release_reported` judges it with
+  the rules `unreported` already applies to a dispatch `worker-show` no longer knows (D-27).
+  - **The arm.** `unreported` is split: it keeps the `worker-show` call and hands the rest to
+    `forgotten` (the evidence, then the `--worker-ended` rules, then the probe's reason in the
+    hold). `release_reported` calls `forgotten` with the recorded terminal handle only, because
+    the `worker-show` fallback of `handle_of` would get the same answer. A proven end becomes
+    `Release::Proven` (`worker_ended_proven`), a confirmed one `Release::Confirmed`
+    (`worker_ended_confirmed`); both are followed by `worker_released`, so reclaim and the
+    leftovers check see the attempt as released.
+  - **No second set of rules.** Proof is a terminal shown ended or stale plus a conclusive empty
+    probe. A live or detached terminal and a process the probe finds always block, with or
+    without `--worker-ended`. When the probe cannot decide, `--worker-ended` clears an ended or
+    stale terminal, or an attempt with no recorded handle.
+  - **A process in the worktree with no handle.** `evidence` now runs the probe by working
+    directory when no terminal handle is known, and blocks on a process it finds. With no
+    runtime id the probe still cannot prove absence, so proof needs a handle. This tightens
+    every caller of `evidence`: `unreported` (and `settle_orphan` through it), the new arm and
+    the `retained` / `release_unknown` arm, which cleared such an attempt with `--worker-ended`
+    before.
+  - **Other `worker-release` errors** still fail the terminals step. The message now names the
+    rerun that works, `sr task cleanup T-n` with `--worker-ended`, `--confirm-workspace` and
+    `--keep-remote` as given, and says to retry once Orca answers; it no longer says to close
+    the terminal or wait for auto-release, which cannot help. The text for `release_pending`
+    and unknown states is unchanged.
+- **Why:** T-221 could not be cleaned up: Orca had forgotten four dispatches, `worker-release`
+  failed with `dispatch_not_found` before the evidence checks and before `--worker-ended` was
+  read, and every run skipped worktree, build, branch and trust.
+- **Threat model:** Orca forgets a dispatch while its worker is alive (lost state, a restart, a
+  dispatch removed by hand). Orca's answer proves nothing about the processes, so it never
+  clears a worker by itself. `--worker-ended` stays the user's confirmation for an ended or
+  stale terminal or an unknown handle, not a bypass of a block.
+- **Callers checked:** `sr task done`, close, cancel and cleanup, `cleanup --all`, `sweep`,
+  stack cleanup, push and doc closes, and automatic done detection all reach
+  `release_terminals`, so the one change covers them. Sweep, `--all` and automatic close pass
+  `worker_ended: false`: they get the proof path and, failing it, a kept line naming the
+  per-task `--worker-ended` rerun. `sr gc` asks Orca nothing about a worker.
+- **Not changed:** other `worker-release` error codes; the plain release loop for `exited`
+  attempts and the failed-start release in `app.rs`, where a `dispatch_not_found` fails the
+  terminals step without blocking the rest of cleanup (a follow-up); `steps`, `gone_worktree`,
+  `preflight` and `delete_branch`; migrations.
+
+## D-63: Close a question nobody can answer any more
+
+- **Date:** 2026-12-28
+- **Decision:** Builds task T-415, migration `0034_question_closed.sql`. A question is open,
+  answered or closed, never two of them. Closing records who, when and why
+  (`question.closed_at`, `closed_by`, `closed_reason`) and never an answer. The trigger
+  `question_answer_once` is replaced by `question_settle_once`: a row is updated once, either to
+  answered or to closed with a non-empty reason; every other column stays immutable and DELETE
+  stays refused.
+  - **The one place a question closes.** `store::close_question` writes the close and a
+    `question_closed` event, closes the question's open waits through `close_wait`, and voids its
+    open or unacted needs-you items with the reason `Q-n closed: <reason>`. It returns any answer
+    the user gave the Chief of Staff that was never relayed.
+  - **Task close.** `store::add_event` inserts the event, then, for a `done` or `canceled` one,
+    closes each open question of the task with the event's actor and the reason `T-n <kind>`. It
+    is the only production writer of `task_event`, so `task done|cancel`, automatic close, sweep,
+    check, push, doc, stack and stack cleanup all close questions, and so does any later route.
+    An answer the user gave the Chief of Staff that was never relayed goes raw into the
+    question's `question_closed` event (also in the migration backfill), so `sr task show` has
+    it. Held answers wait in a per-process buffer that `add_event` fills; the command prints them
+    once it has committed: `sr task done|cancel` on stdout as `sr question close` does, escaped,
+    and automatic close or any other route on stderr, so `--json` output stays parseable.
+    `sr doc approve` writes its `done` event with `store::insert_event`, relays the approval as the
+    answer to the writer's open question, and then closes every other question of the task whatever
+    the relay returned. If the relay failed, that question closes with the task, unanswered, and
+    the warning says the writer was not told and prints the `orca orchestration reply` that tells
+    it; `sr answer` could no longer record it.
+  - **Late questions and replies.** A question or escalation that reaches ingest for a task that
+    already closed is stored, closed with `T-n was already <kind>` and opens no wait. An Orca
+    reply to a closed question is kept as an `answered_after_close` event; the question stays
+    closed.
+  - **Readers.** `store::OPEN_QUESTION` (`answer IS NULL AND closed_at IS NULL`) replaces each
+    bare `answer IS NULL`: `sr questions`, role claims and feature chats, status and the NEED
+    count, the needs-you base, relay, flow and the stop hook. With the waits closed too, the
+    task lists, overview, web page and `sr watch` drop the question.
+  - **Backfill.** The migration closes every open question on a task that already has a done or
+    canceled event, with actor `sr` and the reason `T-n was already <kind>`, and closes its open
+    waits. Nothing else changes, and only when sr is upgraded.
+  - **`sr question close Q-n --reason "<why>" [--confirm-workspace W]`.** Refused from a worker,
+    with the workspace and reply-run guards of `sr answer`. It refuses an answered or closed
+    question, an empty reason, a question on a closed task, a question with no attempt, a
+    question whose attempt `AttemptFacts::is_running()` still counts as running, and one with an
+    open wait. Nothing is sent to Orca. If the question's needs-you item holds an unrelayed answer
+    from the user, the close goes ahead and prints it, escaped.
+  - **`sr answer` after the worker ended.** When Orca refuses the reply with `dispatch_inactive`
+    or `dispatch_not_found`, no answer is recorded and sr syncs again. It names
+    `sr question close Q-n --reason "<why>"` only when its own facts then allow it. Otherwise the
+    error says Orca refused the reply, that sr still counts the worker as running, and that the
+    question closes with the task; for `dispatch_inactive` it also says it becomes closable once
+    Orca reports the worker ended. `sr answer` on a closed question names who closed it and why.
+- **Why:** Seventeen questions of finished tasks could not be answered (`dispatch_inactive`) and
+  could not be closed, so they stayed in every list. Recording an answer nobody gave would make
+  history lie.
+- **Threat model:** Question text, the reason and the user's answer are untrusted or hostile
+  and go through the existing escape on every print. A worker cannot close a question, its own or
+  another's. Orca's error code alone never shows the worker ended (D-62): only sr's attempt facts
+  do. Closing never answers, never clears a wait of a running worker and never touches
+  interrupts, plan decisions or needs-you items of other kinds.
+- **Landing order:** After T-412, rebased onto it, so `0034_question_closed` follows
+  `0033_extra_worktrees`. Once either lands, existing MIGRATIONS entries never move.
+  `migration_0034_follows_its_predecessor` pins the order on this branch.
+- **Not changed:** answering by any new route; when ingest closes the waits of ended attempts;
+  reopening a closed question; the cross-workspace scope of `sr questions`; the Chief of Staff
+  has no close command.

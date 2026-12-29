@@ -846,7 +846,7 @@ pub(crate) fn print_open_work(ctx: &Ctx, tasks: &[i64], director: bool) -> Resul
             r.id,
             r.status.as_str(),
             r.stage.map_or("-", |s| s.as_str()),
-            r.title
+            crate::design::escape(&r.title)
         );
         let id = store::parse_task_id(&r.id)?;
         let open = interrupt::open_of(&ctx.conn, id)?;
@@ -854,7 +854,13 @@ pub(crate) fn print_open_work(ctx: &Ctx, tasks: &[i64], director: bool) -> Resul
             outln!("         interrupt {}", interrupt::names(&open));
         }
         for q in view::questions(&ctx.conn, Some(id), None, true, None)? {
-            outln!("  {} {} ({}) {}", q.id, q.task, q.kind, q.text);
+            outln!(
+                "  {} {} ({}) {}",
+                q.id,
+                q.task,
+                q.kind,
+                crate::design::escape_block(&q.text, "      ")
+            );
         }
     }
     if director {
@@ -903,7 +909,10 @@ pub(crate) fn cleanup_worktrees(ctx: &mut Ctx, scope: &[i64]) -> Result<()> {
                 }
                 Err(e) if orca::failure_code(&e) == Some("run_not_found") => {}
                 Err(e) => {
-                    outln!("kept      {wt}: could not read the chat {name:?} from Orca: {e:#}");
+                    outln!(
+                        "kept      {wt}: could not read the chat {name:?} from Orca: {}",
+                        crate::design::escape(&format!("{e:#}"))
+                    );
                     continue;
                 }
             }
@@ -916,7 +925,10 @@ pub(crate) fn cleanup_worktrees(ctx: &mut Ctx, scope: &[i64]) -> Result<()> {
                 continue;
             }
             Err(e) => {
-                outln!("kept      {wt}: could not read its status: {e:#}");
+                outln!(
+                    "kept      {wt}: could not read its status: {}",
+                    crate::design::escape(&format!("{e:#}"))
+                );
                 continue;
             }
         }
@@ -925,7 +937,10 @@ pub(crate) fn cleanup_worktrees(ctx: &mut Ctx, scope: &[i64]) -> Result<()> {
         let head = match git::run(dir, &["rev-parse", "HEAD"]) {
             Ok(h) => h,
             Err(e) => {
-                outln!("kept      {wt}: could not read its HEAD: {e:#}");
+                outln!(
+                    "kept      {wt}: could not read its HEAD: {}",
+                    crate::design::escape(&format!("{e:#}"))
+                );
                 continue;
             }
         };
@@ -940,7 +955,10 @@ pub(crate) fn cleanup_worktrees(ctx: &mut Ctx, scope: &[i64]) -> Result<()> {
         let untrust = untrust_all(&ctx.conn, f.ws, &repo.path, &wt);
         match git::run(repo_dir, &["worktree", "remove", &wt]) {
             Ok(_) => outln!("removed   {wt} (feature chat {name:?}){untrust}"),
-            Err(e) => outln!("kept      {wt}: git would not remove it: {e:#}"),
+            Err(e) => outln!(
+                "kept      {wt}: git would not remove it: {}",
+                crate::design::escape(&format!("{e:#}"))
+            ),
         }
     }
     Ok(())

@@ -98,7 +98,7 @@ fn sweep_workspace(ctx: &mut Ctx, ws: i64, apply: bool, confirm: Option<&str>) -
                 "T-{:<4} {:<16} {}",
                 c.id,
                 c.status.as_str(),
-                found.describe()
+                crate::design::escape(&found.describe())
             );
             work.push((c, None, found));
             continue;
@@ -120,7 +120,10 @@ fn sweep_workspace(ctx: &mut Ctx, ws: i64, apply: bool, confirm: Option<&str>) -
         if let Some(why) = &gh_note
             && !gh_noted
         {
-            outln!("gh cannot be used for {repo_path}, so only landed work can be found: {why}");
+            outln!(
+                "gh cannot be used for {repo_path}, so only landed work can be found: {}",
+                crate::design::escape(why)
+            );
             gh_noted = true;
         }
         let found = match &tip {
@@ -134,12 +137,12 @@ fn sweep_workspace(ctx: &mut Ctx, ws: i64, apply: bool, confirm: Option<&str>) -
             "T-{:<4} {:<16} {}",
             c.id,
             c.status.as_str(),
-            found.describe()
+            crate::design::escape(&found.describe())
         );
         if let (Found::Merged { .. } | Found::Landed { .. }, Ok(tip)) = (&found, &tip)
             && let Some(why) = unbuilt(&ctx.conn, repo, &trunk, &c, tip)?
         {
-            outln!("       not closed: {why}");
+            outln!("       not closed: {}", crate::design::escape(&why));
             continue;
         }
         match &found {
@@ -207,7 +210,9 @@ fn sweep_workspace(ctx: &mut Ctx, ws: i64, apply: bool, confirm: Option<&str>) -
                     close_failed += 1;
                 }
             }
-            Ok(Marked::Skipped(why)) => outln!("T-{}   skipped: {why}", c.id),
+            Ok(Marked::Skipped(why)) => {
+                outln!("T-{}   skipped: {}", c.id, crate::design::escape(&why))
+            }
             Err(e) => {
                 errln!("sr: warning: could not mark T-{} done: {e:#}", c.id);
                 close_failed += 1;

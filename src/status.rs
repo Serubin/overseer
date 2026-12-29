@@ -194,6 +194,10 @@ pub fn derive(f: &TaskFacts) -> Status {
     if f.stage == Some(Stage::Ready) && f.design.as_ref().is_some_and(|d| !d.unjoined.is_empty()) {
         return Status::Waiting;
     }
+    // The Director confirms a superseded decision before the work is ready.
+    if f.stage == Some(Stage::AwaitingDecisionConfirm) {
+        return Status::Waiting;
+    }
     if !f.open_wait_kinds.is_empty()
         || (f.assembled && f.stage == Some(Stage::Assembling))
         || f.stage == Some(Stage::Pushed)
@@ -235,7 +239,8 @@ pub fn derive(f: &TaskFacts) -> Status {
             | Stage::AwaitingDesignCheck
             | Stage::DesignChecking
             | Stage::DesignCheckFailed
-            | Stage::DesignCheckIncomplete,
+            | Stage::DesignCheckIncomplete
+            | Stage::GateAndCheckFailed,
         ) => return Status::Review,
         _ => {}
     }
@@ -271,7 +276,10 @@ pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
         .query_map(params![task_id], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<String>>>()?;
     let open_escalations: i64 = conn.query_row(
-        "SELECT count(*) FROM question WHERE task_id = ?1 AND kind = 'escalation' AND answer IS NULL",
+        &format!(
+            "SELECT count(*) FROM question WHERE task_id = ?1 AND kind = 'escalation' AND {}",
+            crate::store::OPEN_QUESTION
+        ),
         params![task_id],
         |r| r.get(0),
     )?;

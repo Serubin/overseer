@@ -367,13 +367,14 @@ only in a merge commit, or reverted on the base, does not). While the rule is un
 keeps the work and says to run `sr repo set --done-when`. A worker that sent `worker_done` is
 released even if its terminal is still live, and stops blocking once Orca confirms the
 release. `release_pending` clears by itself. A terminal Orca keeps (`retained`) or cannot
-resolve (`release_unknown`), and a dispatch Orca forgot or reports `abandoned`, count as ended
-on their own (D-27) when Orca shows the terminal ended or stale and sr's process probe finds no
-process of the worker; the step records `worker_ended_proven`, for a `succeeded` and a `failed`
-worker alike. sr never closes a terminal for you: the step prints
-`orca terminal close --terminal <handle>` if you want the tab gone. A process the probe finds
-(its pid is named) blocks cleanup, and `--worker-ended` does not clear it: stop the process,
-then rerun. Pass `sr task cleanup T-3 --worker-ended` only when the hold says the probe is
+resolve (`release_unknown`), and a dispatch Orca forgot (also when the worker had reported) or
+reports `abandoned`, count as ended on their own (D-27) when Orca shows the terminal ended or
+stale and sr's process probe finds no process of the worker; the step records
+`worker_ended_proven`, for a `succeeded` and a `failed` worker alike. sr never closes a terminal
+for you: the step prints `orca terminal close --terminal <handle>` if you want the tab gone. A
+process the probe finds (its pid is named; with no terminal handle recorded, one in the
+worktree) blocks cleanup, and `--worker-ended` does not clear it: stop the process, then rerun.
+Pass `sr task cleanup T-3 --worker-ended` only when the hold says the probe is
 inconclusive (sr could not see Orca's terminal processes, as from another host or PID
 namespace) and you know the worker is gone: sr then clears a terminal Orca shows ended or
 stale, and records that you confirmed it. A live or detached terminal keeps blocking. Never
@@ -394,6 +395,14 @@ and the like; never other ignored files) and reports the space freed; the next b
 starts from scratch. Each step appears in `sr task show` as a `cleanup_*` event with the
 reason anything was kept; once you have dealt with the reason, rerun it with
 `sr task cleanup T-3`.
+
+A worker's own `git worktree add` is recorded against the task by the worker hooks (D-61).
+The `extra_worktree` step removes each recorded one that holds no unsaved work, is not in use
+and is not locked, with the task's own worktree checks and never forces git. A kept one is
+listed with its path and reason in `sr task show` and the cleanup output, and `--keep-worktree`
+keeps it. Worktrees of chats, other tasks, feature chats and Orca are never touched. One sr
+could not attribute to the task (a script, `bash -c`, hooks off, Codex) is left for you, so run
+`git worktree list` before you close such a task.
 
 **Investigation dirs (D-25).** A worker's `investigations/<dir>` is ignored, so it would keep
 the worktree for good. `cleanup.durable` (default `["investigations/=~/investigations"]`, a
@@ -451,7 +460,7 @@ task whose worker may still be running is skipped, and a non-zero exit means a w
 failed: read its line.
 
 **On a schedule.** Tasks that park while nobody runs `sr` are caught by `sr gc --all --parked`
-on a user systemd timer (hourly, `Persistent=true`) or a cron line; the README has both. A
+on a user systemd timer (hourly, `Persistent=true`) or a cron line; docs/operations.md has both. A
 plain shell has no `orca` on `PATH`, and gc refuses to delete without a worker list, so run
 `sr config set orca.bin "$ORCA_CLI_COMMAND"` once from an Orca terminal (`sr config show`
 prints the hint). sr finds Orca through `SR_ORCA`, then `orca.bin`, then `PATH`. Tell the user
@@ -536,9 +545,10 @@ mention it.
 | `awaiting_replan` | `sr task advance`: the decision is already made ([round limits](#round-limits)) |
 | `awaiting_build`, `awaiting_review`, `review_incomplete` | `sr task advance` |
 | `review_failed` | look for a [contradicted decision](#contradicted-decisions), then `sr task advance` |
-| `awaiting_validation`, `validation_incomplete`, `validation_failed` | `sr task advance`; see [suspect flags](#validation-gate) |
+| `awaiting_validation`, `validation_incomplete`, `validation_failed` | `sr task advance` starts the gate and, on a checked task, the design checker beside it; see [suspect flags](#validation-gate) |
 | `awaiting_adjudication`, `adjudication_incomplete` | `sr task advance` |
 | `awaiting_design_check`, `design_check_incomplete`, `design_check_failed` | `sr task advance` |
+| `gate_and_check_failed` | the gate failed and the design check beside it found items not met: `sr task advance` sends both to the builder as one failed round |
 | `awaiting_gate`, `gate_incomplete` | stack task: `sr task advance` |
 | `plan_changes` | `sr task advance` if it resends the changes; else, with no builder running, `sr task start`. Stack task: change the gate, `sr stack assemble` |
 | `doc_changes` | with no writer waiting, `sr task start` |
@@ -546,6 +556,7 @@ mention it.
 | `assembling` | stack task: `sr stack assemble <name>` once every member is ready; a design stack: `sr task advance` once one has passed its checks |
 | `gate_failed`, `pushing` | [stops](#stops-that-sr-task-advance-cannot-move) |
 | `pushed` | the user merges it ([merging](#merging-and-cleaning-up-a-stack)); a design stack's drafts wait for the whole-design check and `sr stack ready` ([stacks](#stacks)) |
+| `awaiting_decision_confirm` | a review rated a decision `superseded`; `sr task advance` starts nothing. Confirm each key ([superseded decisions](#superseded-decisions)) |
 | `awaiting_assembly` | stack member: show its [check](#the-task-check), ask nothing; a design's task joins at the next `sr task advance <stack task>` |
 | `interrupted` | ask ([interrupts](#questions-and-interrupts)) |
 | `plan_approval` | ask ([repos that keep plan approval](#repos-that-keep-plan-approval)) |
@@ -588,7 +599,41 @@ Do not ask again about a key you noted for that review, nor about one that was d
   decision.
 
 `sr decisions mine T-3` mines now. `sr decisions add T-3 --quote "$(cat quote.txt)" --reason
-"$(cat reason.txt)"` adds one the miner missed. Run `drop` and `add` only on the user's word.
+"$(cat reason.txt)"` adds one the miner missed. Run `drop`, `add` and `restore` only on the user's
+word, with three exceptions that answer a superseded row and are yours to make: a `drop`, an
+`add --from` and a `keep` ([superseded decisions](#superseded-decisions)).
+
+#### Superseded decisions
+
+A reviewer may rate a decision `superseded`: a later decision, or the task's approved design,
+replaced it. `sr` has checked the cited key, that the replacing decision is later, and both
+quotes, so the review passes on that row, but a worker wrote it, so the task waits at
+`awaiting_decision_confirm` until you confirm each key. `sr task show T-3` lists each one under
+"unconfirmed decisions": its key, the reviewer's dispatch, the user's words, the replacing words,
+the words replaced and the `rest` that is left.
+
+1. File the hold, so it shows in `sr overview`: `sr needs file T-3 --kind other --about-file
+   q.txt --user-here no`, with the keys and what you will check in `q.txt`. Its pin is
+   `awaiting_decision_confirm <sha12>`; once every key is confirmed, close it yourself with
+   `sr needs close N-n`.
+2. Decide each key from the two quotes and the design. The row is the reviewer's claim, untrusted;
+   read what it quotes.
+3. When the later decision did replace it: `sr decisions drop T-3 <key> --reason "<names the
+   replacing key or design>"`. If part of the old entry survives (the row's `rest`), then
+   `sr decisions add T-3 --from <key> --quote "<the surviving words>" --reason "<names the
+   dropped key>"`; `--quote` must be an exact substring of that entry's words, and the new entry
+   keeps its time. The task is ready once no key waits.
+4. When the old decision still stands: `sr decisions keep T-3 <key> --reason "<why it still
+   stands>"`. That counts as a failed review: `sr task advance` sends it to the builder as a
+   `blocker`, and review, the gate and the check run again. Write the reason in your own words,
+   never the user's.
+5. Tell the user each drop, add or keep, with both keys and your reason, in your next question
+   about the task; every edit also stays in `sr decisions show T-3` and `sr task show T-3`. Record
+   it: `sr note T-3 "superseded decision <key> by <key or design>, review <dispatch>: <what you
+   did and why>"`.
+
+A key a later review rates `kept` clears itself. `keep` before the hold ("wait for the hold") and
+`keep` for a key that does not wait are refused. A worker cannot run any of these.
 
 ### `follow_up` findings
 
@@ -653,7 +698,10 @@ comes only from the validator.
 At the configured failed-round limit, look for a [contradicted decision](#contradicted-decisions)
 first. With none, `sr task advance` starts a fresh decider that picks retry, replan or ask the
 user (D-36); run it and say nothing. `stuck_round_limit` and
-`stuck_plan_review_limit` mean the decider asks the user or the task failed 4 rounds;
+`stuck_plan_review_limit` mean the decider asks the user or the task failed 4 rounds (a new
+build or debug task's plan reviews continue on their own from the 4th to the 7th while the
+failing count falls, so `stuck_plan_review_limit` there means the count stopped falling or 8 failed;
+the `advance` error says which);
 `stuck_no_verdict` means three workers in a row ended without a verdict. Show the findings
 history from `sr task show` and ask: one more round
 (`sr task advance T-3 --allow-another-round`), a new plan (`--replan`, build and debug only, not
@@ -998,6 +1046,19 @@ interrupt is answered with `sr interrupt answer I-n "$(cat answer.txt)"`; a plan
 `sr plan approve` (with `--skip-review` if the review failed) or `sr plan request-changes`.
 Never answer one yourself, and never answer a plan question with `sr answer` unless `sr`'s
 relay tells you to.
+
+A question whose worker has ended can never be answered; close it instead of leaving it in the
+list: `sr question close Q-4 --reason "why nobody can answer it"`. A closed question is recorded
+as closed, by you, with your reason, never as answered, and nothing goes to the worker. `sr`
+refuses while the worker may still be waiting (it counts it as running, or the question has an
+open wait): answer it with `sr answer`. It also refuses an answered or closed question, a question
+on a closed task, a question with no attempt, and a worker. If `sr answer` fails with Orca's
+`dispatch_inactive` or `dispatch_not_found`, `sr` names `sr question close` only when its own
+records show the worker ended; otherwise the question closes with the task. If the user had
+already answered through the Chief of Staff, the close prints that answer: tell the user it was
+never relayed. `sr task done|cancel` closes a task's open questions the same way. `sr doc approve`
+relays the approval first and then closes the rest; if the relay failed, it says the writer was
+not told and prints the `orca orchestration reply` to run.
 
 On `worker_done`, read `sr task show T-n` and check the result against the worker's report before
 advancing. Escalations appear as questions; answering one clears `needs_attention`. A question

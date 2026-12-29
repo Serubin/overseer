@@ -1034,10 +1034,11 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
         matches!(kind, "build" | "debug") && (plan.link.is_some() || plan.request.is_some());
     tx.execute(
         "INSERT INTO task(workspace_id, title, kind, brief, review, plan_approval, design_doc,
-                          revises_task_id, round_rules, result_check)
+                          revises_task_id, round_rules, result_check, plan_converging)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                  CASE WHEN ?3 IN ('build', 'debug') THEN 'agent'
-                      WHEN ?3 = 'doc' THEN 'cap' ELSE 'legacy' END, ?9)",
+                      WHEN ?3 = 'doc' THEN 'cap' ELSE 'legacy' END, ?9,
+                 CASE WHEN ?3 IN ('build', 'debug') THEN 1 ELSE 0 END)",
         params![
             ws,
             title.trim(),
@@ -1240,7 +1241,7 @@ pub fn task_list(
             r.kind,
             r.stage.map_or("-", |s| s.as_str()),
             need,
-            r.title,
+            crate::design::escape(&r.title),
             waits
         );
     }
@@ -1280,6 +1281,20 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     let mut decided = crate::interrupt::decided(&ctx.conn, id)?;
     let check = crate::check::recorded_for(&ctx.conn, id)?;
     let usage_total = view::usage_total(&attempts);
+    let extras = crate::extras::rows(&ctx.conn, id)?;
+    let hooks_state: Option<String> = ctx
+        .conn
+        .query_row(
+            "SELECT body FROM task_event WHERE task_id = ?1 AND kind = 'worker_hooks'
+             ORDER BY id DESC LIMIT 1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let recording_off = hooks_state
+        .as_deref()
+        .is_some_and(|b| b != "on" && !b.starts_with("on; applies"));
     let (_, target) = task_title_and_workspace(&ctx.conn, id)?;
     let current = current_workspace(&ctx.conn).unwrap_or_else(|e| {
         errln!("sr: warning: {e:#}");
@@ -1312,6 +1327,8 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             "decided": decided,
             "design_check": check.as_ref().map(|c| c.view(&ctx.conn)).transpose()?,
             "attempts": attempts, "usage_total": usage_total,
+            "extra_worktrees": extras,
+            "worker_hooks": hooks_state,
             "workspace": {"path": target.path, "orca_id": target.orca_id},
             "current_workspace": current.as_ref().map(|c| &c.path),
             "other_workspace": elsewhere,
@@ -1327,7 +1344,13 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             target.path
         );
     }
-    outln!("{}  {}  [{}] {}", row.id, row.status, row.kind, row.title);
+    outln!(
+        "{}  {}  [{}] {}",
+        row.id,
+        row.status,
+        row.kind,
+        crate::design::escape(&row.title)
+    );
     outln!("workspace  {target}");
     if let (Some(run), Some(chat)) = (&row.run, run_chat) {
         outln!("run       {run} (bound with --local-bind; chat {chat})");
@@ -1357,7 +1380,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
         outln!("base       {b} ({base_kind}{after})");
     }
     if let Some(u) = &row.pr_url {
-        outln!("pr         {u}");
+        outln!("pr         {}", crate::design::escape(u));
     }
     if !row.waits.is_empty() {
         outln!("waiting on {}", row.waits.join(", "));
@@ -1365,11 +1388,11 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     if let Some(w) = &row.last_worker {
         outln!(
             "worker     {} {} state={} liveness={} outcome={}",
-            w.dispatch_id,
-            w.agent.as_deref().unwrap_or("-"),
-            w.state.as_deref().unwrap_or("-"),
-            w.liveness.as_deref().unwrap_or("-"),
-            w.outcome.as_deref().unwrap_or("-")
+            crate::design::escape(&w.dispatch_id),
+            crate::design::escape(w.agent.as_deref().unwrap_or("-")),
+            crate::design::escape(w.state.as_deref().unwrap_or("-")),
+            crate::design::escape(w.liveness.as_deref().unwrap_or("-")),
+            crate::design::escape(w.outcome.as_deref().unwrap_or("-"))
         );
     }
     if let Some(p) = &pipeline {
@@ -1431,9 +1454,9 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
                 "  {:<14} {:<9} {} effort {} {}  {}",
                 a.dispatch_id,
                 a.role,
-                a.model.as_deref().unwrap_or("-"),
-                a.effort.as_deref().unwrap_or("-"),
-                a.outcome.as_deref().unwrap_or("-"),
+                crate::design::escape(a.model.as_deref().unwrap_or("-")),
+                crate::design::escape(a.effort.as_deref().unwrap_or("-")),
+                crate::design::escape(a.outcome.as_deref().unwrap_or("-")),
                 a.usage.describe()
             );
         }
@@ -1446,17 +1469,32 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             usage::tokens_line(&usage_total.tokens)
         );
     }
+    if !extras.is_empty() || recording_off {
+        outln!("\nextra worktrees (recorded by the worker hooks):");
+        if recording_off {
+            outln!(
+                "  the worker hooks were not on for this task ({}), so a worktree a worker made is not recorded or cleaned up",
+                crate::design::escape_inline(hooks_state.as_deref().unwrap_or(""))
+            );
+        }
+        for line in crate::extras::show_lines(&extras) {
+            outln!("  {line}");
+        }
+    }
     if !brief.trim().is_empty() {
         outln!("\nbrief:\n{}", crate::design::escape(brief.trim_end()));
     }
     if !questions.is_empty() {
         outln!("\nquestions:");
         for q in &questions {
-            let state = q
-                .answer
-                .as_deref()
-                .map_or("OPEN".to_owned(), |a| format!("answered: {a}"));
-            outln!("  {} ({}) {} -- {}", q.id, q.kind, q.text, state);
+            let state = question_state_words(q, "      ").unwrap_or_else(|| "OPEN".to_owned());
+            outln!(
+                "  {} ({}) {} -- {}",
+                q.id,
+                q.kind,
+                crate::design::escape_block(&q.text, "      "),
+                state
+            );
         }
     }
     outln!("\nevents:");
@@ -1466,7 +1504,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             e.at,
             e.kind,
             e.actor,
-            e.body.as_deref().unwrap_or("")
+            crate::design::escape_block(e.body.as_deref().unwrap_or(""), "      ")
         );
     }
     Ok(())
@@ -1614,6 +1652,7 @@ pub fn task_finish(
         }
     }
     outln!("T-{id} {kind}");
+    store::print_held(&store::take_held());
     if let Some(w) = &waived {
         outln!("{w}");
     }
@@ -1892,7 +1931,7 @@ fn why_kept(report: &cleanup::Report, id: i64) -> String {
         .find(|s| s.step == "terminals" && s.outcome != "taken" && report.terminals_held)
         .or_else(|| {
             // The stack task's layer refs and origin branches come after what the worktree kept.
-            ["worktree|branch|trust", "layers", "remote"]
+            ["worktree|extra_worktree|branch|trust", "layers", "remote"]
                 .iter()
                 .find_map(|group| {
                     report.steps.iter().find(|s| {
@@ -2970,6 +3009,15 @@ pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started
         "attempt_started"
     };
     store::add_event(&tx, d.task_id, Some(aid), kind, "sr", Some(&detail), None)?;
+    store::add_event(
+        &tx,
+        d.task_id,
+        Some(aid),
+        "worker_hooks",
+        "sr",
+        Some(&hooks_line),
+        None,
+    )?;
     tx.commit()?;
 
     if failed {
@@ -3376,7 +3424,13 @@ pub fn answer(
         text,
     )?;
     if let Some(a) = existing {
-        bail!("Q-{qid} is already answered: {a}");
+        bail!(
+            "Q-{qid} is already answered: {}",
+            crate::design::escape_block(&a, "  ")
+        );
+    }
+    if let Some(closed) = question_closed_words(&ctx.conn, qid)? {
+        bail!("Q-{qid} is closed, not answerable: {closed}");
     }
     if msg_id.is_empty() {
         bail!("Q-{qid} has no Orca message to reply to");
@@ -3403,7 +3457,15 @@ pub fn answer(
     }
     record_cross(&ctx.conn, task_id, "coordinator", cross)?;
     crate::decisions::record_chat(&ctx.conn, task_id, "answer");
-    ctx.orca.run(&cmd)?;
+    if let Err(e) = ctx.orca.run(&cmd) {
+        return Err(match orca::failure_code(&e) {
+            Some(code @ ("dispatch_inactive" | "dispatch_not_found")) => {
+                let code = code.to_owned();
+                ended_worker_error(ctx, qid, &code)
+            }
+            _ => e,
+        });
+    }
     store::record_answer(&ctx.conn, qid, text, "coordinator")?;
     let tx = ctx
         .conn
@@ -3420,6 +3482,228 @@ pub fn answer(
     tx.commit()?;
     crate::relay::answered_by_hand(&ctx.conn, task_id, qid)?;
     outln!("Q-{qid} answered");
+    Ok(())
+}
+
+/// How a settled question ended, escaped for printing; `None` while it is open.
+fn question_state_words(q: &view::QuestionRow, indent: &str) -> Option<String> {
+    if let Some(c) = &q.closed {
+        return Some(format!(
+            "closed by {} at {}: {}",
+            crate::design::escape(c.by.as_deref().unwrap_or("?")),
+            crate::design::escape(&c.at),
+            crate::design::escape_block(c.reason.as_deref().unwrap_or(""), indent)
+        ));
+    }
+    q.answer
+        .as_deref()
+        .map(|a| format!("answered: {}", crate::design::escape_block(a, indent)))
+}
+
+/// Who closed question `qid` and why, escaped for printing; `None` while it is not closed.
+fn question_closed_words(conn: &Connection, qid: i64) -> Result<Option<String>> {
+    let row: Option<(String, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT closed_at, closed_by, closed_reason FROM question
+             WHERE id = ?1 AND closed_at IS NOT NULL",
+            params![qid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(at, by, why)| {
+        format!(
+            "closed by {} at {at}: {}",
+            crate::design::escape(by.as_deref().unwrap_or("?")),
+            crate::design::escape_block(why.as_deref().unwrap_or(""), "  ")
+        )
+    }))
+}
+
+/// Why `sr question close` refuses a question.
+struct CloseRefusal {
+    why: String,
+    /// The worker may still be waiting for the answer, so `sr answer` is the route.
+    worker_may_wait: bool,
+}
+
+/// Why `sr question close` would refuse Q-`qid` now, from sr's own facts; `None` when it would
+/// close. A question closes only once its worker has ended and nothing waits on it.
+fn question_close_refusal(conn: &Connection, qid: i64) -> Result<Option<CloseRefusal>> {
+    type Row = (i64, Option<String>, Option<String>, Option<i64>);
+    let row: Option<Row> = conn
+        .query_row(
+            "SELECT task_id, answer, closed_at, attempt_id FROM question WHERE id = ?1",
+            params![qid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((task, answer, closed, attempt)) = row else {
+        bail!("no such question Q-{qid}")
+    };
+    let fixed = |why: String| {
+        Ok(Some(CloseRefusal {
+            why,
+            worker_may_wait: false,
+        }))
+    };
+    if let Some(a) = answer {
+        return fixed(format!(
+            "Q-{qid} is already answered: {}",
+            crate::design::escape_block(&a, "  ")
+        ));
+    }
+    if closed.is_some() {
+        let words = question_closed_words(conn, qid)?.unwrap_or_default();
+        return fixed(format!("Q-{qid} is already {words}"));
+    }
+    if let Some(kind) = store::closed_kind(conn, task)? {
+        return fixed(format!(
+            "T-{task} is already {kind}, so Q-{qid} was already closed with it; a question \
+             left open on a closed task is not closed by hand"
+        ));
+    }
+    let Some(attempt) = attempt else {
+        return fixed(format!(
+            "Q-{qid} has no attempt, so sr cannot tell that its worker ended"
+        ));
+    };
+    let facts = conn.query_row(
+        "SELECT outcome, orca_state, liveness FROM attempt WHERE id = ?1",
+        params![attempt],
+        |r| status::AttemptFacts::from_columns(r, 0),
+    )?;
+    let waiting: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM wait WHERE question_id = ?1 AND closed_at IS NULL)",
+        params![qid],
+        |r| r.get(0),
+    )?;
+    let why = if facts.is_running() {
+        format!("sr counts the worker of Q-{qid} as running, so it may still be waiting")
+    } else if waiting {
+        format!("Q-{qid} still has an open wait, so its worker may still be waiting")
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(CloseRefusal {
+        why,
+        worker_may_wait: true,
+    }))
+}
+
+/// The error for a reply Orca refused because the dispatch is gone. It names `sr question
+/// close` only when sr's own facts, after syncing again, would let it; Orca's code alone does
+/// not show the worker ended (D-62).
+fn ended_worker_error(ctx: &mut Ctx, qid: i64, code: &str) -> anyhow::Error {
+    ctx.sync(None);
+    let refusal = match question_close_refusal(&ctx.conn, qid) {
+        Ok(r) => r,
+        Err(e) => {
+            return anyhow::anyhow!(
+                "Orca refused the reply ({code}), and sr could not check whether Q-{qid} can be \
+                 closed: {e:#}"
+            );
+        }
+    };
+    let task = ctx
+        .conn
+        .query_row(
+            "SELECT task_id FROM question WHERE id = ?1",
+            params![qid],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0);
+    match refusal {
+        None => anyhow::anyhow!(
+            "Orca refused the reply ({code}) and sr's records show the worker ended; no answer was \
+             recorded. Close the question instead: `sr question close Q-{qid} --reason \"<why>\"`"
+        ),
+        Some(r) if !r.worker_may_wait => anyhow::anyhow!(
+            "Orca refused the reply ({code}) and no answer was recorded: {}",
+            r.why
+        ),
+        Some(r) => {
+            let clears = if code == "dispatch_inactive" {
+                "it becomes closable once Orca reports the worker ended, and it closes with its \
+                 task"
+            } else {
+                "it closes with its task"
+            };
+            anyhow::anyhow!(
+                "Orca refused the reply ({code}), but sr cannot close Q-{qid} yet: {}. No answer was \
+                 recorded; {clears} (`sr task done T-{task}` or `sr task cancel T-{task}`)",
+                r.why
+            )
+        }
+    }
+}
+
+/// `sr question close`: the Director closes a question whose worker has ended.
+pub fn question_close(
+    ctx: &mut Ctx,
+    question: &str,
+    reason: &str,
+    confirm: Option<&str>,
+) -> Result<()> {
+    if let Some(why) = crate::flow::worker_context(&ctx.conn)? {
+        bail!(
+            "refusing `question close`: {why}. Closing a question is the Director's call; a \
+             worker never closes one, its own or another's"
+        );
+    }
+    ctx.sync(None);
+    let qid = store::parse_question_id(question)?;
+    let reason = reason.trim();
+    if reason.is_empty() {
+        bail!("--reason is empty: say why Q-{qid} can no longer be answered");
+    }
+    let row: Option<(i64, String, Option<String>, Option<i64>)> = ctx
+        .conn
+        .query_row(
+            "SELECT q.task_id, coalesce(q.orca_message_id, ''), w.orca_run_id, q.attempt_id
+             FROM question q
+             JOIN task t ON t.id = q.task_id JOIN workspace w ON w.id = t.workspace_id
+             WHERE q.id = ?1",
+            params![qid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((task_id, msg_id, ws_run, attempt)) = row else {
+        bail!("no such question Q-{qid}")
+    };
+    let action = format!("close Q-{qid}");
+    let cross = check_workspace(
+        ctx,
+        task_id,
+        &CrossWorkspace {
+            action: &action,
+            confirm,
+            implicit: false,
+            owner: Owner::Skip("closing applies the reply rule below"),
+        },
+    )?;
+    let run = bind::reply_run(&ctx.conn, &msg_id, attempt, ws_run.as_deref())?;
+    if let Some(r) = run.as_deref() {
+        bind::guard_reply(ctx, &format!("T-{task_id}"), r, ws_run.as_deref())?;
+    }
+    if run.is_none() || run.as_deref() == ws_run.as_deref() {
+        crate::feature::guard_with(ctx, task_id, &action, run.as_deref())?;
+    }
+    let tx = ctx
+        .conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(r) = question_close_refusal(&tx, qid)? {
+        let route = if r.worker_may_wait {
+            format!(". While it runs, answer it with `sr answer Q-{qid} <answer>`")
+        } else {
+            String::new()
+        };
+        bail!("refusing to close Q-{qid}: {}{route}", r.why);
+    }
+    record_cross(&tx, task_id, "coordinator", cross)?;
+    let held = store::close_question(&tx, qid, "coordinator", reason)?;
+    tx.commit()?;
+    outln!("Q-{qid} closed");
+    store::print_held(&held);
     Ok(())
 }
 
@@ -3478,14 +3762,26 @@ pub fn questions(
     for q in qs {
         let opts = q
             .options
-            .map(|o| format!("  options: {o}"))
+            .as_ref()
+            .map(|o| format!("  options: {}", crate::design::escape_block(o, "    ")))
             .unwrap_or_default();
         let place = if all_workspaces || mine {
             format!(" [{}]", q.workspace)
         } else {
             String::new()
         };
-        outln!("{} {}{place} ({}) {}{}", q.id, q.task, q.kind, q.text, opts);
+        let state = question_state_words(&q, "    ")
+            .filter(|_| all && q.closed.is_some())
+            .map(|s| format!(" -- {s}"))
+            .unwrap_or_default();
+        outln!(
+            "{} {}{place} ({}) {}{}{state}",
+            q.id,
+            q.task,
+            q.kind,
+            crate::design::escape_block(&q.text, "    "),
+            opts
+        );
     }
     Ok(())
 }

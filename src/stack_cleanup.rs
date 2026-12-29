@@ -411,7 +411,8 @@ pub(crate) fn close_if_landed(ctx: &mut Ctx, repo: &Path, st: &Stack) -> Result<
     let merged = stack::merged_tasks(&ctx.conn, st.id)?;
     let ordered = push::recorded_stack_layers(&ctx.conn, st)?;
     let tracking = format!("refs/remotes/origin/{}", st.trunk);
-    let verdicts = stack_verdicts(repo, &tracking, &ordered)?;
+    let anchors = push::merged_layer_anchors(&ctx.conn, st)?;
+    let verdicts = stack_verdicts(repo, &tracking, &ordered, &anchors)?;
     for m in members.iter().filter(|m| !merged.contains(m)) {
         let Some(layer) = assemble::layers_of(&ctx.conn, st.id, last.assembly)?
             .into_iter()
@@ -498,14 +499,16 @@ pub(crate) fn close_if_landed(ctx: &mut Ctx, repo: &Path, st: &Stack) -> Result<
     Ok(Closing::Closed)
 }
 
-/// `cleanup::unlanded_stack` over the `(branch, sha)` layers, bottom to top.
+/// `cleanup::unlanded_stack` over the `(branch, sha)` layers, bottom to top; `anchors` marks
+/// the layers sr recorded merged.
 fn stack_verdicts(
     repo: &Path,
     tracking: &str,
     ordered: &[(String, String)],
+    anchors: &[bool],
 ) -> Result<Vec<Option<String>>> {
     let shas: Vec<String> = ordered.iter().map(|(_, s)| s.clone()).collect();
-    cleanup::unlanded_stack(repo, tracking, &shas)
+    cleanup::unlanded_stack(repo, tracking, &shas, anchors)
 }
 
 /// For `sr task list`, offline: an open pushed design stack whose members' pushed work is all on
@@ -529,7 +532,8 @@ pub(crate) fn landed_note(conn: &Connection, carrier: i64, repo: &Path) -> Resul
     let layers = assemble::layers_of(conn, st.id, last.assembly)?;
     let ordered = push::recorded_stack_layers(conn, &st)?;
     let tracking = format!("refs/heads/{}", st.trunk);
-    let verdicts = stack_verdicts(repo, &tracking, &ordered)?;
+    let anchors = push::merged_layer_anchors(conn, &st)?;
+    let verdicts = stack_verdicts(repo, &tracking, &ordered, &anchors)?;
     for m in members.iter().filter(|m| !merged.contains(m)) {
         let Some(l) = layers.iter().find(|l| l.task == *m) else {
             return Ok(None);
@@ -746,6 +750,7 @@ mod tests {
             branch: format!("sr/stack/s1-s/{position}-t-{position}"),
             sha: sha.to_owned(),
             pr,
+            merged: false,
         };
         StackPushed {
             name: "s".to_owned(),

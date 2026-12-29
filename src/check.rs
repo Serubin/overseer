@@ -18,6 +18,9 @@ use crate::pipeline::{self, Role, Stage};
 use crate::status::{self, AttemptFacts, Status};
 use crate::{git, lean, rerun, sha256, spec, store};
 
+/// How long `sr check exec` waits for the gate to report on a plan step; a worker's shell
+/// limit is 10 minutes.
+pub const GATE_WAIT_SECS: u64 = 480;
 const MAX_EXECS_PER_ITEM: i64 = 4;
 const MAX_EXECS: i64 = 30;
 const MAX_REASON_CHARS: usize = 2000;
@@ -420,7 +423,7 @@ fn check_left_to(conn: &Connection, me: i64, to: i64, design_head: i64, text: &s
         .attempts
         .iter()
         .rfind(|a| a.role == Role::DesignChecker)
-        .is_some_and(|a| a.facts.is_running() && a.check.is_some_and(|c| c.met));
+        .is_some_and(|a| a.facts.is_running() && a.check.as_ref().is_some_and(|c| c.met));
     if reported || pipeline::derive_stage(&facts).is_some_and(Stage::passed_gate) {
         bail!("T-{to} already passed its design check, so it cannot take the rest of {item}");
     }
@@ -773,31 +776,6 @@ fn refused_steps(conn: &Connection, tasks: &[i64]) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// What a step may name as a command: the whole step, its code spans and its fenced lines.
-fn step_commands(step: &str) -> Vec<String> {
-    let mut out = vec![step.to_owned()];
-    let mut fence: Option<Vec<&str>> = None;
-    for line in step.lines() {
-        let line = line.trim();
-        if line.starts_with("```") {
-            match fence.take() {
-                Some(block) => out.push(block.join("\n")),
-                None => fence = Some(Vec::new()),
-            }
-        } else if let Some(block) = &mut fence {
-            let line = line.strip_prefix("$ ").unwrap_or(line);
-            block.push(line);
-            out.push(line.to_owned());
-        } else {
-            out.extend(line.split('`').skip(1).step_by(2).map(str::to_owned));
-        }
-    }
-    out.iter()
-        .map(|c| pipeline::collapse_ws(c))
-        .filter(|c| !c.is_empty())
-        .collect()
-}
-
 /// Whether the command names one a refused step names. A text match: it stops mistakes only.
 fn is_refused_command(args: &[String], text: &str, refused: &[String]) -> bool {
     let mut forms = vec![
@@ -812,7 +790,7 @@ fn is_refused_command(args: &[String], text: &str, refused: &[String]) -> bool {
     }
     refused
         .iter()
-        .flat_map(|s| step_commands(s))
+        .flat_map(|s| pipeline::step_commands(s))
         .any(|c| forms.contains(&c))
 }
 
@@ -1238,11 +1216,19 @@ pub fn exec(ctx: &mut Ctx, a: ExecArgs<'_>) -> Result<()> {
         None => ceiling,
     };
     let cmd = rerun::command_text(a.command)?;
-    if is_refused_command(a.command, &cmd, &refused_steps(&ctx.conn, &scope.tasks)?) {
-        bail!(
-            "the validator refused a step that names this command: its constraints forbid running \
-             it, and so do yours. Judge the item from the refusal; never rerun it in any form"
-        );
+    let refused = |conn: &Connection| -> Result<()> {
+        if is_refused_command(a.command, &cmd, &refused_steps(conn, &scope.tasks)?) {
+            bail!(
+                "the validator refused a step that names this command: its constraints forbid \
+                 running it, and so do yours. Judge the item from the refusal; never rerun it in \
+                 any form"
+            );
+        }
+        Ok(())
+    };
+    refused(&ctx.conn)?;
+    if scope.target.is_none() {
+        wait_for_gate(ctx, &c, a.dispatch, a.command, &cmd, &refused)?;
     }
     let worktree = t.worktree()?.to_owned();
     let dir = rerun::checkout(
@@ -1302,6 +1288,150 @@ pub fn exec(ctx: &mut Ctx, a: ExecArgs<'_>) -> Result<()> {
     outln!("{}", escape(&shown));
     outln!("SR-RERUN-{nonce}>>>");
     Ok(())
+}
+
+/// How long to wait for the gate: `$SR_GATE_WAIT_SECS` overrides, for tests.
+fn gate_wait() -> Duration {
+    let secs = std::env::var("SR_GATE_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(GATE_WAIT_SECS);
+    Duration::from_secs(secs)
+}
+
+/// What the gate says about a rerun of a plan step.
+enum GateSays {
+    Run,
+    Refuse(String),
+    /// The gate has not reported on the step; `running` says whether a validator is on it.
+    Wait {
+        running: bool,
+    },
+}
+
+/// Whether `cmd` may be rerun yet: a command that names a step of the plan in force waits for
+/// the validator of this cycle to report on that step, which is what refuses it.
+fn gate_says(conn: &Connection, c: &Checker, args: &[String], cmd: &str) -> Result<GateSays> {
+    let facts = pipeline::load(conn, c.task_id)?;
+    // The newest approved revision: an amendment awaiting approval is not in force yet.
+    let Some(plan) = facts
+        .plans
+        .iter()
+        .rfind(|p| matches!(p.decision, Some((true, _))))
+    else {
+        return Ok(GateSays::Run);
+    };
+    let named: Vec<usize> = plan
+        .steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| is_refused_command(args, cmd, std::slice::from_ref(s)))
+        .map(|(i, _)| i + 1)
+        .collect();
+    if named.is_empty() {
+        return Ok(GateSays::Run);
+    }
+    let started = facts
+        .attempts
+        .iter()
+        .find(|a| a.id == c.attempt_id)
+        .map_or(i64::MAX, |a| a.start_event);
+    let reviewed = facts
+        .attempts
+        .iter()
+        .rfind(|a| {
+            a.role == Role::Reviewer
+                && a.start_event < started
+                && a.verdict.as_ref().is_some_and(|v| v.pass)
+        })
+        .map_or(0, |a| a.start_event);
+    // Gates of this cycle on the revision in force, oldest first.
+    let gates: Vec<&pipeline::RoleAttempt> = facts
+        .attempts
+        .iter()
+        .filter(|a| {
+            a.role == Role::Validator
+                && a.plan_id == Some(plan.id)
+                && a.head_sha.as_deref() == Some(c.head_sha.as_str())
+                && a.start_event > reviewed
+        })
+        .collect();
+    let Some(newest) = gates.last() else {
+        return Ok(GateSays::Wait { running: false });
+    };
+    let Some(reported) = gates.iter().rev().find_map(|g| g.verdict.as_ref()) else {
+        return Ok(if newest.facts.is_running() {
+            GateSays::Wait { running: true }
+        } else {
+            GateSays::Refuse(
+                "the gate ended without a verdict; judge the item without this rerun".to_owned(),
+            )
+        });
+    };
+    let body: String = conn.query_row(
+        "SELECT body FROM verdict WHERE event_id = ?1",
+        params![reported.event_id],
+        |r| r.get(0),
+    )?;
+    let report: pipeline::ValidationReport = serde_json::from_str(&body)?;
+    for n in named {
+        match report.steps.iter().find(|s| s.step == n) {
+            Some(s) if !s.is_refused() => {}
+            Some(_) => {
+                return Ok(GateSays::Refuse(
+                    "the validator refused a step that names this command: its constraints \
+                     forbid running it, and so do yours. Judge the item from the refusal; never \
+                     rerun it in any form"
+                        .to_owned(),
+                ));
+            }
+            None => {
+                return Ok(GateSays::Refuse(
+                    "the gate's verdict does not report on a step that names this command; \
+                     judge the item without this rerun"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(GateSays::Run)
+}
+
+/// Waits, holding no transaction, until the gate has reported on every plan step `cmd` names.
+/// Neither a wait nor a refusal is a rerun: nothing is recorded.
+fn wait_for_gate(
+    ctx: &mut Ctx,
+    c: &Checker,
+    dispatch: &str,
+    args: &[String],
+    cmd: &str,
+    refused: &dyn Fn(&Connection) -> Result<()>,
+) -> Result<()> {
+    let wait = gate_wait();
+    let poll = (wait / 20).clamp(Duration::from_millis(50), Duration::from_secs(3));
+    let deadline = Instant::now() + wait;
+    loop {
+        match gate_says(&ctx.conn, c, args, cmd)? {
+            GateSays::Run => return Ok(()),
+            GateSays::Refuse(why) => bail!("{why}"),
+            GateSays::Wait { running } => {
+                if Instant::now() + poll > deadline {
+                    bail!(
+                        "{}; run the same command again",
+                        if running {
+                            "the gate is still running on this step"
+                        } else {
+                            "the gate has not started on this step yet"
+                        }
+                    );
+                }
+                std::thread::sleep(poll);
+                ctx.ingest();
+                running_checker(&ctx.conn, dispatch)?;
+                refused(&ctx.conn)?;
+            }
+        }
+    }
 }
 
 /// The text of line `n` of the tracked file `path` at `sha`.
@@ -1916,6 +2046,8 @@ pub(crate) struct Recorded {
     pub design_id: i64,
     pub met: bool,
     pub head_sha: String,
+    /// The verdict event of the check.
+    pub event_id: i64,
     body: Stored,
 }
 
@@ -1933,10 +2065,10 @@ fn query_check(
     clause: &str,
     args: impl rusqlite::Params,
 ) -> Result<Option<Recorded>> {
-    let row: Option<(i64, i64, i64, String, String, String)> = conn
+    let row: Option<(i64, i64, i64, String, String, String, i64)> = conn
         .query_row(
             &format!(
-                "SELECT id, task_id, design_id, result, head_sha, body FROM design_check
+                "SELECT id, task_id, design_id, result, head_sha, body, event_id FROM design_check
                  WHERE {clause} ORDER BY id DESC LIMIT 1"
             ),
             args,
@@ -1948,20 +2080,24 @@ fn query_check(
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )
         .optional()?;
-    row.map(|(id, task_id, design_id, result, head_sha, body)| {
-        Ok(Recorded {
-            id,
-            task_id,
-            design_id,
-            met: result == "met",
-            head_sha,
-            body: serde_json::from_str(&body)?,
-        })
-    })
+    row.map(
+        |(id, task_id, design_id, result, head_sha, body, event_id)| {
+            Ok(Recorded {
+                id,
+                task_id,
+                design_id,
+                met: result == "met",
+                head_sha,
+                event_id,
+                body: serde_json::from_str(&body)?,
+            })
+        },
+    )
     .transpose()
 }
 
@@ -3354,5 +3490,37 @@ mod tests {
         assert!(quote_matches("let total = 1;", "total = 1"));
         assert!(!quote_matches("let total = 1;", "total"));
         assert!(!quote_matches("x", ""));
+    }
+
+    #[test]
+    fn records_list_plan_review_converging() {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');
+             INSERT INTO task(workspace_id, title, kind, plan_approval, round_rules, plan_converging)
+               VALUES (1, 't', 'build', 'auto', 'agent', 1);",
+        )
+        .unwrap();
+        let text = "failed plan review 5: 1 failing finding, down from 3; stops at 8";
+        store::add_event(
+            &conn,
+            1,
+            None,
+            "plan_review_converging",
+            "sr",
+            Some(text),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            records(&conn, &[1]).unwrap(),
+            [format!("T-1 round by sr: {text}")]
+        );
+        assert!(
+            recorded_text(&conn, &[1])
+                .unwrap()
+                .contains(&format!("round by sr: {text}"))
+        );
     }
 }

@@ -272,7 +272,17 @@ fn apply_message(conn: &Connection, m: &Msg) -> Result<bool> {
             )
             .optional()?;
         if let Some(qid) = q {
-            store::record_answer(conn, qid, m.body.as_deref().unwrap_or(""), "orca-reply")?;
+            let reply = m.body.as_deref().unwrap_or("");
+            if !store::record_answer(conn, qid, reply, "orca-reply")?
+                && conn.query_row(
+                    "SELECT closed_at IS NOT NULL FROM question WHERE id = ?1",
+                    params![qid],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                // The reply really went out, so keep it; the question stays closed.
+                ev("answered_after_close", Some(&format!("Q-{qid}: {reply}")))?;
+            }
             return Ok(true);
         }
     }
@@ -316,7 +326,14 @@ fn apply_message(conn: &Connection, m: &Msg) -> Result<bool> {
             )?;
             let qid = conn.last_insert_rowid();
             ev(&m.kind, Some(&format!("Q-{qid}: {text}")))?;
-            if m.kind == "question" {
+            if let Some(closed) = store::closed_kind(conn, task_id)? {
+                store::close_question(
+                    conn,
+                    qid,
+                    ACTOR,
+                    &format!("T-{task_id} was already {closed}"),
+                )?;
+            } else if m.kind == "question" {
                 store::open_wait(
                     conn,
                     task_id,
@@ -589,6 +606,60 @@ mod tests {
             )
             .unwrap();
         assert_eq!((answer.as_str(), by.as_str()), ("use sqlite", "orca-reply"));
+    }
+
+    #[test]
+    fn question_asked_after_task_closed_is_closed_without_a_wait() {
+        let mut conn = setup();
+        store::add_event(&conn, 1, None, "canceled", "coordinator", None, None).unwrap();
+        apply(&mut conn, &question_inbox(), &live_worker(), &runs()).unwrap();
+        let (answer, closed_by, why): (Option<String>, String, String) = conn
+            .query_row(
+                "SELECT answer, closed_by, closed_reason FROM question WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(answer.is_none(), "closing is not answering");
+        assert_eq!(
+            (closed_by.as_str(), why.as_str()),
+            (ACTOR, "T-1 was already canceled")
+        );
+        let waits: i64 = conn
+            .query_row("SELECT count(*) FROM wait", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(waits, 0, "no wait opens for a closed task's question");
+        let events: Vec<String> = conn
+            .prepare("SELECT kind FROM task_event WHERE kind LIKE 'question%' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(events, ["question", "question_closed"]);
+
+        // A reply Orca still delivered is kept, and the question stays closed.
+        let mut inbox = question_inbox();
+        inbox["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+            "id": "msg_r", "run_id": "run_1", "type": "status", "from_handle": "run:run_1",
+            "to_handle": "dispatch:ctx_a", "body": "use sqlite", "thread_id": "msg_q",
+            "created_at": "2026-11-20T10:01:00Z", "payload": null}));
+        apply(&mut conn, &inbox, &live_worker(), &runs()).unwrap();
+        let answer: Option<String> = conn
+            .query_row("SELECT answer FROM question WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert!(answer.is_none());
+        let kept: String = conn
+            .query_row(
+                "SELECT body FROM task_event WHERE kind = 'answered_after_close'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, "Q-1: use sqlite");
     }
 
     #[test]

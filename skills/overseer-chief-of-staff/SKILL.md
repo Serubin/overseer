@@ -85,7 +85,8 @@ is held ("Not yet"), do not ask again unless the user raises it.
 Run `sr overview` and show it as `sr` prints it: what needs the user first, with the chat that
 asks it, then work in progress, then which chats are closed. Label any Director recommendation as
 the Director's. For a closed chat, name the chat so the user can reopen it from Orca's sidebar.
-A question waiting in a closed chat stays there: say which chat asked it.
+A question waiting in a closed chat stays there: say which chat asked it. A question whose worker
+ended leaves the overview once closed; a stale one is the Director's to close.
 
 ## When this chat is closed
 

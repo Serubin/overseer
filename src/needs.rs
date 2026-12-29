@@ -350,7 +350,10 @@ fn base(conn: &Connection, task: i64, kind: Kind, ref_id: i64) -> Result<Option<
         Kind::Question => {
             let open: Option<i64> = conn
                 .query_row(
-                    "SELECT id FROM question WHERE id = ?1 AND task_id = ?2 AND answer IS NULL",
+                    &format!(
+                        "SELECT id FROM question WHERE id = ?1 AND task_id = ?2 AND {}",
+                        crate::store::OPEN_QUESTION
+                    ),
                     params![ref_id, task],
                     |r| r.get(0),
                 )
@@ -1539,6 +1542,34 @@ pub fn settle_answer(
 ) -> Result<()> {
     guard_answer(tx, task, kind, ref_id, pin, text)?;
     settle(tx, task, kind, ref_id, pin, "answer", Some(text))
+}
+
+/// Voids the items about question `qid` that still wait: open or held ones, and answers the
+/// user gave the Chief of Staff that no one has acted on. Returns those answers.
+pub fn void_question(
+    conn: &Connection,
+    task: i64,
+    qid: i64,
+    why: &str,
+) -> Result<Vec<store::HeldAnswer>> {
+    let mut held = Vec::new();
+    for it in same_stop(conn, task, Kind::Question, qid)? {
+        let unacted_answer = it.state() == State::Decided
+            && it.decision_via.as_deref() == Some("chief")
+            && it.decision.as_deref() == Some("answer")
+            && it.acted_at.is_none();
+        if !(it.is_open() || unacted_answer) {
+            continue;
+        }
+        if unacted_answer {
+            held.push(store::HeldAnswer {
+                item: it.name(),
+                text: it.decision_text.clone().unwrap_or_default(),
+            });
+        }
+        void(conn, &it, why, None)?;
+    }
+    Ok(held)
 }
 
 /// Voids the open items of a task that closed.

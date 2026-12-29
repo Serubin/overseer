@@ -1,0 +1,136 @@
+# Operations
+
+Setup that no skill or `--help` covers. Back to the [README](../README.md).
+
+## Releases
+
+Every merge to `main` ships a release. The [release workflow](../.github/workflows/release.yml)
+checks the commit (fmt, clippy, tests) on GitHub's Linux runner, builds both Mac architectures on
+a self-hosted runner labelled `local-release`, publishes a GitHub release and bumps the formula in
+[Serubin/homebrew-tap](https://github.com/Serubin/homebrew-tap). You can also run it by hand on
+`main`: `gh workflow run release.yml --ref main`.
+
+- **Where it runs:** the tests run on `ubuntu-latest`. The build waits for them, then runs on
+  `local-release`, a Mac that starts a fresh VM for each job. Only the release workflow, on
+  `main`, may use that label. No pull-request workflow may.
+- **Runner down or refusing:** releases need that runner up and its policy allowing this
+  repository. If it is down, the build stays queued and holds the release slot, so later merges
+  wait behind it. After 24 hours GitHub fails the queued job; see Recovery. If its policy refuses
+  the job, the runner cancels the run.
+- **Rust install:** the VM image has no Rust, so the build downloads a pinned `rustup-init`
+  (`RUSTUP_INIT_VERSION` in the workflow) and checks its pinned SHA-256 before running it. To bump
+  it, take the hash from the `.sha256` file beside the binary on `static.rust-lang.org`
+  (`/rustup/archive/<version>/aarch64-apple-darwin/`), check it against a hash of your own
+  download, and change both values together.
+- **Version:** `YYYY.M.RUN`, such as `2026.12.57`. That is the UTC year and month, then the
+  workflow run number. A build made elsewhere reports `0.0.0-dev`.
+- **Order:** one release runs at a time. If several merges land during one, a run waiting in
+  between is cancelled. Its commit ships with the next release, and its number is skipped.
+- **Recovery:** use **Re-run failed jobs** on the failed run. It keeps the version, resumes a
+  leftover draft, leaves a published release alone, and never moves the tap to an older version.
+  GitHub allows re-runs for 30 days. After that, ship the next release.
+- **Tap token:** `TAP_GITHUB_TOKEN` is a fine-grained token with `contents:write` on the tap. It
+  is a secret of the `tap` environment, which is limited to `main`.
+
+## Orca
+
+`sr init` runs `orca repo set --repo path:<repo root> --external-worktree-visibility show`,
+because Orca hides worktrees it did not create, and `sr` makes each task worktree itself. Orca's
+setup hooks do not run for task worktrees.
+
+## Claude trust
+
+A worker stops at Claude's trust prompt in any directory its account does not trust. `sr init`
+trusts the repo root in every `~/.claude-*/.claude.json` by default. Pass `--claude-config <path>`
+once per config to choose them instead. If `sr task start` says no config trusts the root, rerun
+`sr init`.
+
+## Timers
+
+Two jobs need a timer, because ordinary `sr` commands never run them:
+
+- `sr watch --once` checks watches, syncs bases, closes landed design stacks and reports PRs
+  marked ready by hand. Run it every 2 minutes. `sr task list` warns when it last ran over 10
+  minutes ago.
+- `sr gc --all --parked` deletes build output of parked tasks. Run it hourly.
+
+A plain shell has no `orca` on `PATH`, and `sr gc` deletes nothing without Orca's worker list.
+Once, from inside an Orca terminal, run `sr config set orca.bin "$ORCA_CLI_COMMAND"`.
+`sr config show` prints the hint. `git` must be on the job's `PATH`.
+
+Systemd user units, in `~/.config/systemd/user/`. `%h` is your home directory. For the gc job,
+use the same files with `gc --all --parked` and `OnCalendar=hourly`.
+
+```ini
+# sr-watch.service
+[Unit]
+Description=Evaluate sr watches and sync repo bases
+
+[Service]
+Type=oneshot
+ExecStart=%h/.cargo/bin/sr watch --once
+```
+
+```ini
+# sr-watch.timer
+[Unit]
+Description=Run sr watch every two minutes
+
+[Timer]
+OnCalendar=*:0/2
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```sh
+systemctl --user daemon-reload && systemctl --user enable --now sr-watch.timer
+```
+
+Or use cron:
+
+```text
+*/2 * * * * $HOME/.cargo/bin/sr watch --once >> $HOME/.local/state/sr-watch.log 2>&1
+17 * * * * $HOME/.cargo/bin/sr gc --all --parked >> $HOME/.local/state/sr-gc.log 2>&1
+```
+
+Each network or Orca call of the watcher is killed after `SR_WATCH_CALL_MS`, and each action after
+`SR_WATCH_ACTION_MS`. Set `SR_DB` or `SR_CONFIG` in the job only for a non-default path.
+
+## Build caches
+
+To keep Rust build output on another disk, set a target root and an sccache directory:
+
+```sh
+mkdir /path/to/cache/sr-target
+sr config set build.target_root /path/to/cache/sr-target
+sr config set build.sccache_dir /path/to/cache/sccache
+sr config show
+```
+
+Each build or debug task then gets its own `CARGO_TARGET_DIR` under the root, so parallel workers
+never wait on cargo's build lock. With sccache on your `PATH`, workers also get it as
+`RUSTC_WRAPPER`. `sr config show` lists every `build.*` key and says whether each is on. sr
+deletes only the directory it recorded for a task, and never clears the sccache cache.
+
+## Environment
+
+`SR_DB`, `SR_ORCA`, `SR_CONFIG` and `SR_WORKSPACE` are in the
+[Director skill](../skills/overseer-coordinator/SKILL.md#environment). The rest:
+
+| Variable | Effect |
+|---|---|
+| `SR_ORCA_WAIT_MS` | How long `sr init` and `sr task start` wait for Orca to see a new worktree. Default 15000. |
+| `SR_GH` | The `gh` binary to run. Default `gh`. |
+| `SR_GIT_SPR` | The `git-spr` binary a watch runs. Default `git spr`. |
+| `SR_CLAUDE` | The `claude` binary that mines your decisions. Default `claude`. |
+| `CLAUDE_CODE_SESSION_ID` | Set by Claude Code in a chat. Commands record it so reviews can read that chat's decisions. |
+| `SR_USAGE_GRACE_MS` | How long after a worker settles `sr` waits before reading its transcripts. Default 60000. |
+| `SR_DETECT_MAX` | Tasks checked for automatic done, per command. Default 2. 0 turns it off. |
+| `SR_DETECT_BUDGET_MS` | Network and Orca time for those checks, per command. Default 4000. |
+| `SR_DETECT_TTL_SECS` | How long a check result is reused. Default 120, or 300 after a failure. |
+| `SR_HINT_BUDGET_MS` | Time `sr task list` spends re-checking closed tasks. Default 1000. |
+| `SR_WATCH_CALL_MS` | Limit for one network or Orca call of `sr watch`. Default 30000. |
+| `SR_WATCH_ACTION_MS` | Limit for one watch action. Default 300000. |
+| `SR_PANIC_LOG` | A file that also gets each panic message, for when stderr is closed. |
