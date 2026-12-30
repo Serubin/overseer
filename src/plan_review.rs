@@ -344,18 +344,17 @@ pub(crate) fn start_author(
     let worktree = t.worktree()?.to_owned();
     let run_id = t.run_id()?.to_owned();
     let cfg = config::load()?;
-    let planner = ov.apply(cfg.role(ConfigRole::Planner))?;
-    let (setting, plan_only) = if planner.same_as(&cfg.role(ConfigRole::Builder)) {
-        (ov.apply(cfg.role(ConfigRole::Builder))?, false)
-    } else {
-        (planner, true)
-    };
+    let crate::prompt_test::Author {
+        setting,
+        plan_only,
+        change,
+    } = crate::prompt_test::author(&ctx.conn, t.id, &cfg, ov)?;
     let rules = lean::rules(&cfg.lean)?;
     let info = t.info(&worktree, rules.as_deref());
     let text = if plan_only {
-        spec::render_planner(&info, Some(&block))?
+        spec::render_planner_for(&info, Some(&block), change)?
     } else {
-        spec::render_builder_plan(&info, Some(&block))?
+        spec::render_builder_plan_for(&info, Some(&block), change)?
     };
     let text = spec::with_interrupts(&ctx.conn, t.id, text, spec::Audience::Maker, true, None)?;
     let path = app::write_spec(&ctx.data_dir(), &t.task_ref, &text)?;

@@ -158,6 +158,34 @@ In `workers` mode:
   worktree or an open stack. Leaving also needs jj to answer `jj workspace list` with no workspace
   of a task in it.
 
+## Prompt tests
+
+A prompt test tries one planner change on half of new build and debug tasks, chosen at random
+(D-65). The Director runs it; a worker cannot propose, approve, start, stop or read one.
+
+```sh
+sr test propose --change prove-claims --measure all-findings --size 40 \
+  --if-better "Make it the default." --if-no-difference "Keep today's prompt." \
+  --if-worse "Drop the change." [--project NAME]...   # stores PT-1, prints a digest
+sr test approve PT-1 --digest <digest>                # after the user says yes
+sr test start PT-1
+sr test status [PT-1]
+sr test stop PT-1 --reason "..."
+```
+
+- **Changes:** `prove-claims`, `tests-can-fail` (a block added to the planner prompt) and
+  `effort-high` (the planner runs at effort high).
+- **One at a time.** `start` refuses without the user's approval and while another test is
+  open. For `effort-high` it also refuses a planner effort that is already high, and a planner
+  setting equal to the builder's.
+- **The split.** A new build or debug task in a covered repo joins a group when it is added.
+  Tasks of a repo come in pairs; a coin decides which of the pair gets the change. The group
+  never changes and no command shows it to a worker. `--model` and `--effort` are refused on
+  the planner runs of a task in a test.
+- **The first test.** `start` refuses if failing findings per first review moved by more than 1
+  between the reviews before the marks (D-67) and the first 30 after.
+- With no test open, every prompt is what it was.
+
 ## Environment
 
 `SR_DB`, `SR_ORCA`, `SR_CONFIG` and `SR_WORKSPACE` are in the

@@ -230,5 +230,6 @@ that work is waiting and the timer last ran over 10 minutes ago.
 - The [Chief of Staff skill](skills/overseer-chief-of-staff/SKILL.md) for routing and asking you.
 - [docs/decisions.md](docs/decisions.md) for why things work as they do.
 - [docs/operations.md](docs/operations.md) for releases, timers, build caches, repos you drive
-  with jj (`sr repo set --jj checkout|workers`, experimental) and environment variables.
+  with jj (`sr repo set --jj checkout|workers`, experimental), [prompt tests](docs/operations.md#prompt-tests)
+  and environment variables.
 - `sr config show` for the model each worker role runs on.

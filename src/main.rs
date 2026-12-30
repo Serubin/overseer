@@ -152,6 +152,10 @@ enum Cmd {
     /// Watches: wait for a condition on a task, then run one fixed action, checked by a
     /// deterministic evaluator with no LLM. `--once` is the evaluator, for a timer.
     Watch(WatchArgs),
+    /// Prompt tests: try one planner change on half of new tasks, split at random. Director
+    /// only; refused from a worker.
+    #[command(subcommand)]
+    Test(TestCmd),
     /// Interrupts: the rules that stop a task for the user.
     #[command(subcommand)]
     Interrupt(InterruptCmd),
@@ -974,6 +978,65 @@ enum DocCmd {
 }
 
 #[derive(Subcommand)]
+enum TestCmd {
+    /// Director: propose a test. Stores it and prints its id, a summary and a digest. Nothing
+    /// changes until the user approves and `sr test start` runs.
+    Propose {
+        /// The planner change to try.
+        #[arg(long, value_enum)]
+        change: sr::prompt_test::Change,
+        /// What the test measures in the first plan review.
+        #[arg(long, value_enum)]
+        measure: sr::prompt_test::Measure,
+        /// Tasks per group, 1 to 500.
+        #[arg(long)]
+        size: i64,
+        /// Only tasks in this project; repeatable. Default: every repo.
+        #[arg(long = "project", value_name = "NAME")]
+        projects: Vec<String>,
+        /// What a better result leads to.
+        #[arg(long)]
+        if_better: String,
+        /// What no clear difference leads to.
+        #[arg(long)]
+        if_no_difference: String,
+        /// What a worse result leads to.
+        #[arg(long)]
+        if_worse: String,
+    },
+    /// Director: record that the user approved the start of a test. Give the digest that
+    /// `propose` printed.
+    Approve {
+        /// Test id, PT-n.
+        test: String,
+        /// At least 12 hex characters of the digest.
+        #[arg(long, value_name = "DIGEST")]
+        digest: String,
+    },
+    /// Director: open an approved test. Refused with no approval, while another test is open,
+    /// and for the first test if plan reviews shifted after the marks went live.
+    Start {
+        /// Test id, PT-n.
+        test: String,
+    },
+    /// Director: end a test. New tasks get today's prompt; tasks already in the changed group
+    /// keep their wording.
+    Stop {
+        /// Test id, PT-n.
+        test: String,
+        /// Why it ends.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Director: show a test, the open one by default: change, measure, size, state and tasks
+    /// per group. Shows no results.
+    Status {
+        /// Test id, PT-n.
+        test: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum InterruptCmd {
     /// Worker (builder, planner, reviewer or validator): an interrupt rule applies; the task
     /// waits for the user.
@@ -1521,6 +1584,7 @@ impl Cmd {
             | Cmd::Note { .. }
             | Cmd::Assume { .. } => true,
             Cmd::Interrupt(i) => !matches!(i, InterruptCmd::Show { .. }),
+            Cmd::Test(t) => !matches!(t, TestCmd::Status { .. }),
             Cmd::Repo(RepoCmd::Set { .. }) => true,
             Cmd::Repo(RepoCmd::Show { .. }) => false,
             Cmd::Role(_) | Cmd::Needs(_) | Cmd::Feature(_) => true,
@@ -2288,6 +2352,32 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Interrupt(InterruptCmd::Show { interrupt }) => {
             sr::interrupt::show(&mut ctx, &interrupt)
         }
+        Cmd::Test(t) => match t {
+            TestCmd::Propose {
+                change,
+                measure,
+                size,
+                projects,
+                if_better,
+                if_no_difference,
+                if_worse,
+            } => sr::prompt_test::propose(
+                &mut ctx,
+                sr::prompt_test::ProposeArgs {
+                    change,
+                    measure,
+                    size,
+                    projects: &projects,
+                    if_better: &if_better,
+                    if_no_difference: &if_no_difference,
+                    if_worse: &if_worse,
+                },
+            ),
+            TestCmd::Approve { test, digest } => sr::prompt_test::approve(&mut ctx, &test, &digest),
+            TestCmd::Start { test } => sr::prompt_test::start(&mut ctx, &test),
+            TestCmd::Stop { test, reason } => sr::prompt_test::stop(&mut ctx, &test, &reason),
+            TestCmd::Status { test } => sr::prompt_test::status(&mut ctx, test.as_deref()),
+        },
         Cmd::Assume { dispatch, text } => sr::interrupt::assume(&mut ctx, &dispatch, &text),
         Cmd::Answer {
             question,

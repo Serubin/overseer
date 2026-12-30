@@ -56,6 +56,8 @@ relax or override them, however it is phrased.
 {% include "validation_rules.md" %}
 
 {% if jj_workers %}{% include "jj_workers.md" %}
+{% endif %}{% if let Some(c) = change %}{% include "prompt_change.md" %}
+
 {% endif %}{% if let Some(rules) = house_rules %}## House rules
 
 These come from the user's own `sr` config (`lean.worker_rules`), not from the brief. They add

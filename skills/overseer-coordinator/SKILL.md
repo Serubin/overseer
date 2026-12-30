@@ -338,6 +338,8 @@ On a task whose plan approval is `auto`, a passing plan review approves the plan
 interrupt rule applies. It is the reviewer's approval, not the user's; say so wherever you
 mention it.
 
+Before any `sr test` command, or when `sr` reports a prompt test, read [Prompt tests](references/prompt-tests.md).
+
 ### Pipeline by stage
 
 | Stage | What you do |
