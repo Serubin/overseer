@@ -71,6 +71,8 @@ pub struct TaskInfo<'a> {
     pub target_dir: Option<&'a str>,
     /// Set when the task started from a local branch or a predecessor rather than origin.
     pub local_base: Option<LocalBase<'a>>,
+    /// The task's worktree is a jj workspace (repo jj mode `workers`).
+    pub jj_workers: bool,
 }
 
 /// A [`PinnedBase`] as the spec's fixed text. Only sr-generated values reach it: the sha passes
@@ -164,6 +166,7 @@ fn approver(auto_by: Option<&str>) -> String {
 #[derive(Template)]
 #[template(path = "builder_plan.md", escape = "none")]
 struct BuilderPlan<'a> {
+    jj_workers: bool,
     house_rules: Option<&'a str>,
     target_dir: Option<&'a str>,
     task_ref: &'a str,
@@ -183,6 +186,7 @@ struct BuilderPlan<'a> {
 #[derive(Template)]
 #[template(path = "planner.md", escape = "none")]
 struct Planner<'a> {
+    jj_workers: bool,
     house_rules: Option<&'a str>,
     target_dir: Option<&'a str>,
     task_ref: &'a str,
@@ -202,6 +206,7 @@ struct Planner<'a> {
 #[derive(Template)]
 #[template(path = "builder_build.md", escape = "none")]
 struct BuilderBuild<'a> {
+    jj_workers: bool,
     auto_by: Option<&'a str>,
     local_base: Option<LocalBase<'a>>,
     house_rules: Option<&'a str>,
@@ -223,6 +228,7 @@ struct BuilderBuild<'a> {
 #[derive(Template)]
 #[template(path = "builder_followup.md", escape = "none")]
 struct BuilderFollowup<'a> {
+    jj_workers: bool,
     approver: String,
     local_base: Option<LocalBase<'a>>,
     house_rules: Option<&'a str>,
@@ -952,6 +958,7 @@ pub fn render_builder_plan(t: &TaskInfo<'_>, b: Option<&AuthorBlock<'_>>) -> Res
     let [brief_nonce, findings_nonce] = nonces::<2>(&[t.brief, findings])?;
     let title = one_line(t.title);
     Ok(BuilderPlan {
+        jj_workers: t.jj_workers,
         house_rules: t.house_rules,
         target_dir: safe_dir(t.target_dir),
         task_ref: t.task_ref,
@@ -977,6 +984,7 @@ pub fn render_planner(t: &TaskInfo<'_>, b: Option<&AuthorBlock<'_>>) -> Result<S
     let [brief_nonce, findings_nonce] = nonces::<2>(&[t.brief, findings])?;
     let title = one_line(t.title);
     Ok(Planner {
+        jj_workers: t.jj_workers,
         house_rules: t.house_rules,
         target_dir: safe_dir(t.target_dir),
         task_ref: t.task_ref,
@@ -1086,6 +1094,7 @@ pub fn render_builder_build(
     let risks = risks.map(risks_block).transpose()?;
     let title = one_line(t.title);
     Ok(BuilderBuild {
+        jj_workers: t.jj_workers,
         auto_by: p.auto_by,
         local_base: local_base_note(t)?,
         house_rules: t.house_rules,
@@ -1175,6 +1184,7 @@ pub fn render_builder_followup(
         }
     };
     Ok(BuilderFollowup {
+        jj_workers: t.jj_workers,
         approver: approver(p.auto_by),
         local_base: local_base_note(t)?,
         house_rules: t.house_rules,
@@ -1591,6 +1601,7 @@ mod tests {
             house_rules: None,
             target_dir: None,
             local_base: None,
+            jj_workers: false,
         }
     }
 
@@ -2378,6 +2389,75 @@ mod tests {
         assert_eq!(others.len(), 10);
         for (name, out) in others {
             assert!(!out.contains(RULES_HEADING), "{name}");
+        }
+    }
+
+    fn jj_off_renders() -> Vec<(&'static str, String)> {
+        let (t, p) = (task(), plan());
+        vec![
+            ("builder_plan", render_builder_plan(&t, None).unwrap()),
+            ("planner", render_planner(&t, None).unwrap()),
+            ("builder_build", render_builder_build(&t, &p, None).unwrap()),
+            (
+                "builder_followup",
+                render_builder_followup(&t, &p, &FollowUpSource::Review, "f").unwrap(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn jj_workers_adds_the_workspace_block_to_each_builder_spec() {
+        let on = TaskInfo {
+            jj_workers: true,
+            ..task()
+        };
+        let (p, steps) = (plan(), FollowUpSource::Review);
+        let outs = [
+            render_builder_plan(&on, None).unwrap(),
+            render_planner(&on, None).unwrap(),
+            render_builder_build(&on, &p, None).unwrap(),
+            render_builder_followup(&on, &p, &steps, "f").unwrap(),
+        ];
+        for out in outs {
+            assert!(out.contains("## jj workspace"), "{out}");
+            assert!(out.contains("sr moves `sr/t-9` for you"), "{out}");
+            assert!(out.contains("`jj workspace update-stale`"), "{out}");
+        }
+    }
+
+    /// `out` with each random 32-hex block nonce, as in `SR-BRIEF-<nonce>`, replaced by `NONCE`.
+    fn without_nonces(out: &str) -> String {
+        let mut text = String::new();
+        let mut rest = out;
+        while let Some(at) = rest.find("SR-") {
+            let (head, tail) = rest.split_at(at + 3);
+            text.push_str(head);
+            let word = tail.find('-').unwrap_or(0);
+            let hex = tail.get(word + 1..word + 33).unwrap_or("");
+            let is_nonce = tail[..word].bytes().all(|b| b.is_ascii_uppercase())
+                && hex.len() == 32
+                && hex.bytes().all(|b| b.is_ascii_hexdigit());
+            if is_nonce {
+                text.push_str(&tail[..=word]);
+                text.push_str("NONCE");
+                rest = &tail[word + 33..];
+            } else {
+                rest = tail;
+            }
+        }
+        text.push_str(rest);
+        text
+    }
+
+    /// The fixtures were rendered from the templates before the jj block was added.
+    #[test]
+    fn jj_off_templates_are_unchanged() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/templates");
+        for (name, out) in jj_off_renders() {
+            let out = format!("{}\n", without_nonces(&out));
+            let path = dir.join(format!("{name}.md"));
+            let want = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(out, want, "{name} changed with jj off");
         }
     }
 

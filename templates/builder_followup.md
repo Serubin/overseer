@@ -59,7 +59,8 @@ Neither edit the plan nor work around the step: the coordinator sees the flag be
 runs and can amend the step. A plan revision marked `amends rN` replaces only the VALIDATION
 section; it does not change what to build.
 
-{% if let Some(b) = local_base %}## Base branch
+{% if jj_workers %}{% include "jj_workers.md" %}
+{% endif %}{% if let Some(b) = local_base %}## Base branch
 
 This task started from the local branch `{{ b.branch }}`{% if let Some(n) = b.after %} (the branch of T-{{ n }}){% endif %}, not from origin, and that branch may have gained commits since. To pick them up, run `git merge {{ b.branch }}`. Never rebase onto it: rebasing rewrites commits that were already reviewed and voids their review.
 

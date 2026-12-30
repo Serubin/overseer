@@ -508,6 +508,196 @@ pub fn add_workspace(
     );
 }
 
+/// Stacks and design stacks need git worktrees and assembly, which jj worker mode does not do.
+const STACKS_REFUSED: &str =
+    "jj worker mode does not support stacks yet; set `--jj checkout` or `--jj off` for this repo.";
+
+/// Refuses stack work in a repo in `workers` mode. Writes nothing.
+pub fn refuse_stacks_in_workers(conn: &Connection, repo: i64) -> Result<()> {
+    if mode_of_repo(conn, repo)? == Mode::Workers {
+        bail!("{STACKS_REFUSED}");
+    }
+    Ok(())
+}
+
+/// [`refuse_stacks_in_workers`] for the repo of workspace `ws`.
+pub fn refuse_stacks_in_workspace(conn: &Connection, ws: i64) -> Result<()> {
+    let repo: i64 = conn.query_row(
+        "SELECT repo_id FROM workspace WHERE id = ?1",
+        params![ws],
+        |r| r.get(0),
+    )?;
+    refuse_stacks_in_workers(conn, repo)
+}
+
+/// Refuses a worker that is not Claude for `task` in `workers` mode: only Claude runs sr's hooks,
+/// which are what deny the forbidden commands and pin the work.
+pub fn refuse_agent_in_workers(conn: &Connection, task: i64, agent: &str) -> Result<()> {
+    if agent != "claude" && mode_of_task(conn, task)? == Mode::Workers {
+        bail!(
+            "jj worker mode does not support `{}` workers yet; set `--jj checkout` or `--jj off` \
+             for this repo.",
+            escape(agent)
+        );
+    }
+    Ok(())
+}
+
+/// The name of task `id`'s jj workspace.
+pub fn workspace_name(id: i64) -> String {
+    format!("t-{id}")
+}
+
+/// One jj call from the repo root that never snapshots or updates a working copy, so cleanup
+/// cannot touch the user's own checkout. Nothing is written to jj config.
+fn run_unsnapshotted(repo: &Path, args: &[&str]) -> Result<String> {
+    let mut cmd = Command::new(bin());
+    cmd.current_dir(repo)
+        .args([
+            "--ignore-working-copy",
+            "--config",
+            "snapshot.auto-track=none()",
+            "--color",
+            "never",
+        ])
+        .args(args);
+    let out = git::output_by(&mut cmd, Some(Instant::now() + JJ_TIMEOUT)).map_err(|e| {
+        if timed_out(&e) {
+            anyhow!("jj did not answer within {} seconds", JJ_TIMEOUT.as_secs())
+        } else {
+            anyhow!("could not run jj: {e:#}")
+        }
+    })?;
+    if !out.status.success() {
+        bail!("{}", escape(String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Why the jj workspace `name` holds work that only jj has: its working-copy commit is not empty
+/// or has a description. `Err` when jj cannot say, which also keeps the workspace.
+pub fn workspace_unsaved(repo: &Path, name: &str) -> Result<Option<String>> {
+    let out = run_unsnapshotted(
+        repo,
+        &[
+            "log",
+            "--no-graph",
+            "-r",
+            &format!("{name}@"),
+            "-T",
+            r#"empty ++ " " ++ description.len() ++ "\n""#,
+        ],
+    )?;
+    let (empty, described) = out
+        .trim()
+        .split_once(' ')
+        .with_context(|| format!("could not read jj's answer: {}", escape(out.trim())))?;
+    Ok(match (empty, described) {
+        ("true", "0") => None,
+        ("true", _) => Some(format!(
+            "the jj workspace {name} has unsaved work: its working-copy commit has a description"
+        )),
+        ("false", _) => Some(format!(
+            "the jj workspace {name} has unsaved work: its working-copy commit is not empty"
+        )),
+        _ => bail!("could not read jj's answer: {}", escape(out.trim())),
+    })
+}
+
+/// The names jj's workspace list holds.
+fn workspace_names(repo: &Path) -> Result<Vec<String>> {
+    let out = run_unsnapshotted(repo, &["workspace", "list", "-T", r#"name ++ "\n""#])?;
+    Ok(out.lines().map(str::to_owned).collect())
+}
+
+/// Whether jj's workspace list still names `name`.
+pub fn workspace_listed(repo: &Path, name: &str) -> Result<bool> {
+    Ok(workspace_names(repo)?.iter().any(|n| n == name))
+}
+
+/// Refuses to switch a repo into or out of `workers` mode while tasks still hold what the other
+/// mode would misread: a worktree on disk, an open stack, and, on the way out, a workspace jj
+/// still lists. A list sr cannot read also refuses.
+pub fn refuse_switch(conn: &Connection, repo: i64, repo_path: &str, leaving: bool) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT t.id, t.worktree FROM task t JOIN workspace w ON w.id = t.workspace_id
+         WHERE w.repo_id = ?1 AND t.worktree IS NOT NULL ORDER BY t.id",
+    )?;
+    let tasks: Vec<(i64, String)> = stmt
+        .query_map(params![repo], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let names = |ids: &[i64]| {
+        ids.iter()
+            .map(|t| format!("T-{t}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut holding = Vec::new();
+    for (id, worktree) in &tasks {
+        if std::fs::symlink_metadata(worktree).is_ok() {
+            holding.push(*id);
+        }
+    }
+    let mut stacked = Vec::new();
+    let mut all = conn.prepare(
+        "SELECT t.id FROM task t JOIN workspace w ON w.id = t.workspace_id
+         WHERE w.repo_id = ?1 ORDER BY t.id",
+    )?;
+    for id in all.query_map(params![repo], |r| r.get::<_, i64>(0))? {
+        let id = id?;
+        if crate::stack::open_membership(conn, id)?.is_some() {
+            stacked.push(id);
+        }
+    }
+    if !holding.is_empty() || !stacked.is_empty() {
+        let mut parts = Vec::new();
+        if !holding.is_empty() {
+            parts.push(format!(
+                "these tasks still have a worktree: {}",
+                names(&holding)
+            ));
+        }
+        if !stacked.is_empty() {
+            parts.push(format!(
+                "these tasks are in an open stack: {}",
+                names(&stacked)
+            ));
+        }
+        bail!(
+            "sr cannot switch jj worker mode yet: {}. Finish these tasks and run \
+             `sr task cleanup` on them, then try again.",
+            parts.join("; ")
+        );
+    }
+    if !leaving || tasks.is_empty() {
+        return Ok(());
+    }
+    let listed = workspace_names(Path::new(repo_path)).map_err(|e| {
+        anyhow!(
+            "sr cannot switch jj worker mode: it cannot read jj's workspace list, so it cannot \
+             tell whether tasks still have jj workspaces. {e:#}. Fix jj, then try again."
+        )
+    })?;
+    let left: Vec<i64> = tasks
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| listed.contains(&workspace_name(*id)))
+        .collect();
+    if !left.is_empty() {
+        bail!(
+            "sr cannot leave jj worker mode yet: jj still lists a workspace for {}. Run `sr task \
+             cleanup` on them, then try again.",
+            names(&left)
+        );
+    }
+    Ok(())
+}
+
+/// Drops jj's entry for the workspace `name`. The folder is not touched.
+pub fn forget_workspace(repo: &Path, name: &str) -> Result<()> {
+    run_unsnapshotted(repo, &["workspace", "forget", name]).map(drop)
+}
+
 /// In `workers` mode, checks the work done since the last pin and moves the task branch to the
 /// commit jj has the workspace at; returns that commit. Other modes return `None` and run
 /// nothing. A stale workspace, a merge commit, a secret-named file or a message the repo's hook
@@ -683,8 +873,13 @@ mod tests {
     /// A check task's plain git worktree sits under the repo; jj would answer for the user's own
     /// workspace there. Skips when there is no jj.
     #[test]
-    fn a_check_task_reads_its_plain_worktree_in_workers_mode() {
+    fn jj_check_task_reads_its_plain_worktree_in_workers_mode() {
         if Command::new(bin()).arg("--version").output().is_err() {
+            assert!(
+                std::env::var("SR_JJ_TESTS").as_deref() != Ok("require"),
+                "SR_JJ_TESTS=require, but there is no jj at {:?}",
+                bin()
+            );
             crate::errln!("skipped: no jj at {:?}", bin());
             return;
         }

@@ -117,7 +117,7 @@ deletes only the directory it recorded for a task, and never clears the sccache 
 ## Repos you drive with jj
 
 `sr repo set --jj off|checkout|workers` is experimental and off by default. With `off`, sr never
-runs jj. `workers` is refused until jj workspaces for workers are built. A worker cannot set it.
+runs jj. A worker cannot set it.
 
 `checkout` is for a repo whose own checkout you drive with jj. It needs jj 0.48 or newer and a
 colocated repo (a `.jj` folder beside `.git`). `sr repo set` and `sr init` refuse and name the
@@ -135,15 +135,28 @@ sr never re-attaches the branch itself. A task counts as ready, and `sr task swe
 close it, only when the branch tip is the commit that passed. A rebase or bisect in progress, and
 stack and check tasks (detached by design), are not reported.
 
-`workers` is still refused by `sr repo set`. When it opens up, `sr task start` makes each task a
-colocated jj workspace named after the task, with the branch `sr/t-N` at the start commit. The
-worker commits with jj. sr moves the branch, not the worker, each time it pins the work: when a
-review, validation or the gate starts, and at `worker_done`. A pin refuses:
+`workers` is experimental too. `sr task start` makes each task a colocated jj workspace named
+after the task, with the branch `sr/t-N` at the start commit. The worker commits with jj. sr moves
+the branch, not the worker, each time it pins the work: when a review, validation or the gate
+starts, and at `worker_done`. A pin refuses:
 
 - a stale workspace (run `jj workspace update-stale`);
 - a merge commit;
 - a new commit that adds a file named like a secret, such as `.env*` or `*.pem`;
 - a message that the repo's own commit-msg hook rejects.
+
+In `workers` mode:
+
+- The pre-tool hook denies `jj op revert|restore|abandon`, `jj workspace add|remove|forget|rename`,
+  `jj git push` and `jj undo --allow-cross-workspace`. The hook is best effort. The sha pins are
+  the real guard.
+- Stacks, `--after`, design stacks, assembly and workers other than Claude are refused.
+- Cleanup keeps a workspace whose working-copy commit is not empty or has a description. After a
+  clean `git worktree remove` it runs `jj workspace forget t-N`. A failed forget shows as a
+  leftover, and `sr task cleanup` retries it.
+- `sr repo set --jj` cannot switch into or out of `workers` while a task of the repo still has a
+  worktree or an open stack. Leaving also needs jj to answer `jj workspace list` with no workspace
+  of a task in it.
 
 ## Environment
 
@@ -154,7 +167,7 @@ review, validation or the gate starts, and at `worker_done`. A pin refuses:
 |---|---|
 | `SR_ORCA_WAIT_MS` | How long `sr init` and `sr task start` wait for Orca to see a new worktree. Default 15000. |
 | `SR_GH` | The `gh` binary to run. Default `gh`. |
-| `SR_JJ` | The `jj` binary that `--jj checkout` checks. Default `jj`. |
+| `SR_JJ` | The `jj` binary that `--jj checkout` and `--jj workers` use. Default `jj`. |
 | `SR_GIT_SPR` | The `git-spr` binary a watch runs. Default `git spr`. |
 | `SR_CLAUDE` | The `claude` binary that mines your decisions. Default `claude`. |
 | `CLAUDE_CODE_SESSION_ID` | Set by Claude Code in a chat. Commands record it so reviews can read that chat's decisions. |

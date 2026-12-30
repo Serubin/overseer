@@ -698,6 +698,7 @@ pub struct AddArgs<'a> {
 pub fn add(ctx: &mut Ctx, a: AddArgs) -> Result<()> {
     refuse_worker(ctx, "sr stack add")?;
     let w = locate(ctx, a.workspace)?;
+    crate::jj::refuse_stacks_in_workspace(&ctx.conn, w.ws)?;
     validate_name(a.name)?;
     let mut tasks = Vec::new();
     for t in a.tasks {
@@ -908,6 +909,7 @@ fn insert_members(
 /// What `sr task add --stack` checks before it writes anything.
 pub fn prepare_task_add(ctx: &Ctx, ws: i64, name: &str, kind: &str) -> Result<Stack> {
     refuse_worker(ctx, "sr task add --stack")?;
+    crate::jj::refuse_stacks_in_workspace(&ctx.conn, ws)?;
     if kind == "doc" {
         bail!("a doc task has no branch and cannot join a stack");
     }
@@ -1005,13 +1007,14 @@ pub fn plan_design_join(
     design_task: i64,
     named: Option<&str>,
 ) -> Result<DesignJoin> {
-    let chain = crate::design::chain(conn, design_task)?;
-    let root = *chain.first().context("a design has a doc task")?;
     let repo: i64 = conn.query_row(
         "SELECT repo_id FROM workspace WHERE id = ?1",
         params![ws],
         |r| r.get(0),
     )?;
+    crate::jj::refuse_stacks_in_workers(conn, repo)?;
+    let chain = crate::design::chain(conn, design_task)?;
+    let root = *chain.first().context("a design has a doc task")?;
     let open = open_stack_of_design(conn, root, repo)?;
     if let Some(name) = named {
         let wanted = require_stack(conn, ws, name)?;
@@ -1189,6 +1192,7 @@ pub fn move_to(
 ) -> Result<()> {
     refuse_worker(ctx, "sr stack move")?;
     let w = locate(ctx, workspace)?;
+    crate::jj::refuse_stacks_in_workspace(&ctx.conn, w.ws)?;
     let id = store::parse_task_id(task)?;
     let stack = require_stack(&ctx.conn, w.ws, name)?;
     crate::feature::guard_owner(ctx, stack.carrier, "sr stack move")?;
@@ -1634,6 +1638,7 @@ pub fn send_back_cmd(
 ) -> Result<()> {
     refuse_worker(ctx, "sr stack send-back")?;
     let w = locate(ctx, workspace)?;
+    crate::jj::refuse_stacks_in_workspace(&ctx.conn, w.ws)?;
     let id = store::parse_task_id(task)?;
     let stack = require_stack(&ctx.conn, w.ws, name)?;
     require_changeable(&ctx.conn, &stack, false, "sr stack send-back")?;

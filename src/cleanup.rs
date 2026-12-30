@@ -210,6 +210,22 @@ impl Step<'_> {
     }
 }
 
+/// A task's jj workspace, which only exists in jj mode `workers`.
+struct Jj<'a> {
+    repo: &'a Path,
+    name: String,
+}
+
+/// Names of the entries jj itself puts in a workspace's `.jj` folder, as `git status` lists them.
+const JJ_OWN: [&str; 3] = [".jj/.gitignore", ".jj/repo", ".jj/working_copy/"];
+
+fn jj_of<'a>(conn: &Connection, id: i64, repo: &'a Path) -> Option<Jj<'a>> {
+    matches!(crate::jj::tip_mode(conn, id), Ok(crate::jj::Mode::Workers)).then(|| Jj {
+        repo,
+        name: crate::jj::workspace_name(id),
+    })
+}
+
 struct TaskRow {
     kind: String,
     start_sha: Option<String>,
@@ -441,6 +457,7 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
         return;
     };
     let repo = Path::new(&t.repo_path);
+    let jj = jj_of(conn, id, repo);
     let gate = match gate {
         _ if opts.keep_worktree => Err(Hold::Keep("--keep-worktree".to_owned())),
         _ if build_only.is_some() => Err(Hold::Keep(build_only.clone().unwrap_or_default())),
@@ -477,6 +494,7 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
                 gate,
                 opts.expect_tip.as_deref(),
                 claim.as_ref(),
+                jj.as_ref(),
                 &crate::config::load()
                     .map(|c| c.cleanup.durable)
                     .map_err(|e| format!("{e:#}")),
@@ -505,6 +523,17 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
         Ok(exists) => (!exists, None),
         Err(e) => (false, Some(unknown(&e))),
     };
+
+    if let Some(jj) = &jj {
+        let (outcome, detail) = if let Some(why) = &gone_err {
+            (Outcome::Skipped, why.clone())
+        } else if !worktree_gone {
+            (Outcome::Skipped, "the worktree remains".to_owned())
+        } else {
+            forget_jj_workspace(jj)
+        };
+        step.record(JJ_STEP, outcome, &detail);
+    }
 
     let tree = if let Some(why) = &gone_err {
         (Outcome::Skipped, why.clone())
@@ -613,6 +642,31 @@ fn steps(conn: &Connection, orca: &Orca, id: i64, opts: &Options, gate: Option<G
 }
 
 const EXTRA_STEP: &str = "extra_worktree";
+const JJ_STEP: &str = "jj_workspace";
+
+/// Drops jj's entry for a workspace whose folder is gone, if it is still listed.
+fn forget_jj_workspace(jj: &Jj) -> (Outcome, String) {
+    match crate::jj::workspace_listed(jj.repo, &jj.name) {
+        Ok(false) => (Outcome::Skipped, format!("jj has no workspace {}", jj.name)),
+        Ok(true) => match crate::jj::forget_workspace(jj.repo, &jj.name) {
+            Ok(()) => (
+                Outcome::Taken,
+                format!("forgot the jj workspace {}", jj.name),
+            ),
+            Err(e) => (
+                Outcome::Failed,
+                format!(
+                    "could not forget the jj workspace {}: {e:#}. Run `sr task cleanup` again.",
+                    jj.name
+                ),
+            ),
+        },
+        Err(e) => (
+            Outcome::Failed,
+            format!("could not read jj's workspace list: {e:#}"),
+        ),
+    }
+}
 
 /// Settles the worktrees the task's workers made besides its own (D-61), one line each. A task
 /// with none records nothing.
@@ -676,7 +730,8 @@ fn extra_worktrees(
 /// What cleanup of a closed task would still have to deal with: `worktree` while its directory
 /// exists, `branch` while its ref does, `terminals` while an attempt's terminal is unreleased,
 /// `extra_worktree` while one of its workers' extra worktrees, or a branch made for one, is
-/// unsettled, `layers` while a stack task's layer refs exist.
+/// unsettled, `jj_workspace` while jj still lists the task's workspace, `layers` while a stack
+/// task's layer refs exist.
 pub fn leftovers(conn: &Connection, id: i64) -> Result<Vec<&'static str>> {
     let (worktree, branch, repo): (Option<String>, Option<String>, String) = conn.query_row(
         "SELECT t.worktree, t.branch, r.path
@@ -686,6 +741,7 @@ pub fn leftovers(conn: &Connection, id: i64) -> Result<Vec<&'static str>> {
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     let mut left = Vec::new();
+    let had_worktree = worktree.is_some();
     if worktree.is_some_and(|w| std::fs::symlink_metadata(w).is_ok()) {
         left.push("worktree");
     }
@@ -700,6 +756,13 @@ pub fn leftovers(conn: &Connection, id: i64) -> Result<Vec<&'static str>> {
     }
     if crate::extras::has_open(conn, id)? {
         left.push(EXTRA_STEP);
+    }
+    // An unreadable list counts as listed: cleanup reports why when it reruns.
+    if had_worktree
+        && let Some(jj) = jj_of(conn, id, Path::new(&repo))
+        && crate::jj::workspace_listed(jj.repo, &jj.name).unwrap_or(true)
+    {
+        left.push(JJ_STEP);
     }
     if crate::stack_cleanup::layers_remain(conn, id, Path::new(&repo))? {
         left.push("layers");
@@ -783,7 +846,8 @@ pub fn offline_verdict(conn: &Connection, id: i64, scan: &ScanCell) -> Result<(b
         let durable = crate::config::load()
             .map(|c| c.cleanup.durable)
             .map_err(|e| format!("{e:#}"));
-        match preflight(w, &gate, None, claim.as_ref(), &durable) {
+        let jj = jj_of(conn, id, repo);
+        match preflight(w, &gate, None, claim.as_ref(), jj.as_ref(), &durable) {
             Ok(Ok(_)) => {}
             Ok(Err(h)) => return no(h.why().to_owned()),
             Err(e) => return no(format!("{e:#}")),
@@ -2364,8 +2428,19 @@ fn preflight(
     gate: &Gate,
     expect: Option<&str>,
     lean: Option<&lean::Claim>,
+    jj: Option<&Jj>,
     durable: &Result<Vec<crate::config::Durable>, String>,
 ) -> Result<Result<Preflight, Hold>> {
+    if let Some(jj) = jj {
+        match crate::jj::workspace_unsaved(jj.repo, &jj.name) {
+            Ok(None) => {}
+            Ok(Some(why)) => return Ok(Err(Hold::Keep(why))),
+            Err(e) => {
+                let why = format!("could not read the jj workspace {}: {e:#}", jj.name);
+                return Ok(Err(Hold::Keep(why)));
+            }
+        }
+    }
     if let Err(h) = clean_tree(wt)? {
         return Ok(Err(h));
     }
@@ -2377,10 +2452,12 @@ fn preflight(
         Ok(d) => d,
         Err(why) => return Ok(Err(why)),
     };
-    Ok(ignored_files(wt, lean, durable)?.map(|mut p| {
-        p.met = met;
-        p
-    }))
+    Ok(
+        ignored_files(wt, lean, jj.is_some(), durable)?.map(|mut p| {
+            p.met = met;
+            p
+        }),
+    )
 }
 
 /// The tree-safety half of [`preflight`], for a worktree with no done-when gate: clean tree, no
@@ -2392,7 +2469,7 @@ pub(crate) fn tree_checks(
     if let Err(h) = clean_tree(wt)? {
         return Ok(Err(h));
     }
-    Ok(ignored_files(wt, None, durable)?.map(drop))
+    Ok(ignored_files(wt, None, false, durable)?.map(drop))
 }
 
 /// No uncommitted or untracked path, and no git operation in progress.
@@ -2438,10 +2515,15 @@ fn clean_tree(wt: &Path) -> Result<Result<(), Hold>> {
 fn ignored_files(
     wt: &Path,
     lean: Option<&lean::Claim>,
+    jj_workspace: bool,
     durable: &Result<Vec<crate::config::Durable>, String>,
 ) -> Result<Result<Preflight, Hold>> {
     let status = reclaim::ignored(wt)?;
-    let ignored: Vec<&str> = status.iter().map(String::as_str).collect();
+    let ignored: Vec<&str> = status
+        .iter()
+        .map(String::as_str)
+        .filter(|e| !(jj_workspace && JJ_OWN.contains(e)))
+        .collect();
     match nested_repos(wt, &ignored) {
         Ok(repos) if repos.is_empty() => {}
         Ok(repos) => {
@@ -2514,9 +2596,10 @@ fn remove_worktree(
     gate: &Gate,
     expect: Option<&str>,
     lean: Option<&lean::Claim>,
+    jj: Option<&Jj>,
     durable: &Result<Vec<crate::config::Durable>, String>,
 ) -> Result<Result<String, Hold>> {
-    let pre = match preflight(Path::new(worktree), gate, expect, lean, durable)? {
+    let pre = match preflight(Path::new(worktree), gate, expect, lean, jj, durable)? {
         Ok(p) => p,
         Err(h) => return Ok(Err(h)),
     };
@@ -3622,6 +3705,7 @@ mod tests {
             &gate,
             None,
             claim.as_ref(),
+            None,
             &Ok(Vec::new()),
         )
     }

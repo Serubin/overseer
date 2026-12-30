@@ -603,3 +603,136 @@ fn extra_worktree_the_new_hooks_register_in_the_settings() {
     }
     let _ = &Fx::new().dir;
 }
+
+#[test]
+fn jj_forbidden_commands_are_read_lexically() {
+    for cmd in [
+        "jj op revert abc",
+        "jj op restore abc",
+        "jj op abandon ..abc",
+        "jj operation revert abc",
+        "jj workspace add ../x",
+        "jj workspace remove t-2",
+        "jj workspace forget t-2",
+        "jj workspace rename t-9",
+        "jj git push",
+        "jj undo --allow-cross-workspace",
+        "jj -R /r op revert abc",
+        "jj --repository /r workspace forget t-2",
+        "jj --at-op @- --color never git push",
+        "jj --config x=y workspace add ../x",
+        "jj op --color=never revert abc",
+        "jj workspace --repository /r forget t-2",
+        "jj op -R /r restore abc",
+        "/usr/local/bin/jj op revert abc",
+        "$JJ op revert abc",
+        "FOO=1 jj workspace add ../x",
+        "cd /r && jj git push",
+        "ls; jj op abandon x",
+        "echo hi | jj workspace forget t-2",
+        "if true; then jj git push; fi",
+        "jj git push 2>&1",
+        "jj 2>&1 workspace add ../x",
+    ] {
+        assert!(forbidden_jj(cmd).is_some(), "{cmd:?} was allowed");
+    }
+    for cmd in [
+        "jj undo",
+        "jj op log",
+        "jj operation log",
+        "jj commit -m x",
+        "jj git fetch",
+        "jj workspace list",
+        "jj workspace update-stale",
+        "jj describe -m 'workspace add'",
+        "echo jj op revert",
+        "git push",
+        "grep -rn 'jj git push' docs",
+        "cargo test jj_workspace_add",
+        "ls jj",
+        "jj log -r 'x'",
+        "jj",
+        "# jj git push\nls",
+        "echo 'unterminated jj git push",
+    ] {
+        assert!(forbidden_jj(cmd).is_none(), "{cmd:?} was denied");
+    }
+}
+
+fn set_jj(fx: &Fx, mode: &str) {
+    fx.conn()
+        .execute("UPDATE repo SET jj = ?1", params![mode])
+        .unwrap();
+}
+
+const JJ_DENIED: [&str; 5] = [
+    "jj op revert abc",
+    "cd /r && jj workspace forget t-2",
+    "jj git push",
+    "jj undo --allow-cross-workspace",
+    "$JJ workspace rename t-9",
+];
+
+#[test]
+fn jj_hook_denies_forbidden_commands_in_workers_mode() {
+    let fx = Fx::new();
+    set_jj(&fx, "workers");
+    for (n, cmd) in JJ_DENIED.iter().enumerate() {
+        let out = fx.pre(&format!("d{n}"), cmd).unwrap_or_default();
+        assert!(out.contains("\"deny\""), "{cmd:?}: {out}");
+        assert!(out.contains("forbids this command"), "{cmd:?}: {out}");
+    }
+    for cmd in [
+        "jj undo",
+        "jj op log",
+        "jj commit -m x",
+        "jj workspace list",
+    ] {
+        assert!(fx.pre("ok", cmd).is_none(), "{cmd:?} was denied");
+    }
+    let hooks_off = {
+        let raw = fx.input("PreToolUse", "Bash", "x", "jj git push");
+        fx.deps_run(|d| {
+            let base = Deps {
+                hooks_enabled: &|| Ok(false),
+                open: d.base.open,
+                refresh: d.base.refresh,
+                toplevel: d.base.toplevel,
+            };
+            let off = ToolDeps {
+                base: &base,
+                orca: d.orca,
+                home: d.home.clone(),
+                now: d.now,
+            };
+            pre_with(&raw, &fx.env(), &off).unwrap()
+        })
+    };
+    assert!(hooks_off.is_none(), "denied with hooks off");
+    // A session that is not a task's worktree session is not held back.
+    let raw = fx.input("PreToolUse", "Bash", "y", "jj git push");
+    let other = Env {
+        handle: Some("term_other".to_owned()),
+        worktree_id: None,
+    };
+    assert!(
+        fx.deps_run(|d| pre_with(&raw, &other, d))
+            .unwrap()
+            .is_none(),
+        "denied for an unknown terminal"
+    );
+}
+
+#[test]
+fn jj_hook_allows_jj_commands_outside_workers_mode() {
+    let fx = Fx::new();
+    for mode in ["off", "checkout"] {
+        set_jj(&fx, mode);
+        for (n, cmd) in JJ_DENIED.iter().enumerate() {
+            assert!(
+                fx.pre(&format!("{mode}{n}"), cmd).is_none(),
+                "{mode}: {cmd:?}"
+            );
+        }
+    }
+}

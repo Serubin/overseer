@@ -140,6 +140,9 @@ pub fn pre_with(raw: &[u8], env: &Env, deps: &ToolDeps<'_>) -> Result<Option<Str
         }
         return Ok(None);
     }
+    if let Some(reason) = forbidden_jj_call(&input, env, deps)? {
+        return Ok(Some(deny(&reason)));
+    }
     if let Some(reason) = rewritten_worker_done(&input, env, deps)? {
         return Ok(Some(deny(&reason)));
     }
@@ -329,6 +332,48 @@ pub fn post_with(raw: &[u8], env: &Env, deps: &ToolDeps<'_>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Why a Bash call may not run: it is a jj command that can change other tasks' work, and the
+/// session's task is in jj mode `workers`. Every other call, and every other mode, passes.
+fn forbidden_jj_call(input: &ToolInput, env: &Env, deps: &ToolDeps<'_>) -> Result<Option<String>> {
+    let Some(command) = input.command.as_deref() else {
+        return Ok(None);
+    };
+    if input.tool != "Bash" {
+        return Ok(None);
+    }
+    let Some(named) = forbidden_jj(command) else {
+        return Ok(None);
+    };
+    if !(deps.base.hooks_enabled)()? {
+        return Ok(None);
+    }
+    let Some(handle) = env.handle.as_deref() else {
+        return Ok(None);
+    };
+    let Some(conn) = (deps.base.open)()? else {
+        return Ok(None);
+    };
+    let any_workers: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM repo WHERE jj = 'workers')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !any_workers {
+        return Ok(None);
+    }
+    let worktrees = session_worktrees(input.cwd.as_deref(), env, deps.base);
+    let Some(tied) = session_attempt(&conn, handle, &worktrees)? else {
+        return Ok(None);
+    };
+    if crate::jj::mode_of_task(&conn, tied.a.task_id)? != crate::jj::Mode::Workers {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "sr denies `{named}`. In jj worker mode sr forbids this command. It can change other \
+         tasks' work."
+    )))
 }
 
 /// Why a builder or planner may not send `worker_done`: its branch was rewritten from another
@@ -948,6 +993,93 @@ fn runs_worker_done(command: &str) -> bool {
         }
     }
     sends(&words)
+}
+
+/// jj's global options that take a value as the next word.
+const JJ_VALUE_OPTIONS: [&str; 7] = [
+    "-R",
+    "--repository",
+    "--at-op",
+    "--at-operation",
+    "--config",
+    "--config-file",
+    "--color",
+];
+
+/// The first two words of a jj command that sr forbids in `workers` mode, and what to call it.
+const JJ_FORBIDDEN: [(&str, &str, &str); 8] = [
+    ("op", "revert", "jj op revert"),
+    ("op", "restore", "jj op restore"),
+    ("op", "abandon", "jj op abandon"),
+    ("workspace", "add", "jj workspace add"),
+    ("workspace", "remove", "jj workspace remove"),
+    ("workspace", "forget", "jj workspace forget"),
+    ("workspace", "rename", "jj workspace rename"),
+    ("git", "push", "jj git push"),
+];
+
+/// The forbidden jj command `command` runs, if any. Read lexically, never run. The first word of
+/// a simple command must be `jj` (or a path to it, or a word that expands, such as `$JJ`).
+fn forbidden_jj(command: &str) -> Option<&'static str> {
+    if !command.contains("jj") && !command.contains(['$', '`']) {
+        return None;
+    }
+    let toks = tokenize(command)?;
+    let found = |words: &[&Word]| -> Option<&'static str> {
+        let skip = words
+            .iter()
+            .take_while(|w| {
+                matches!(w.text.as_str(), "then" | "do" | "else" | "{" | "!") || is_assignment(w)
+            })
+            .count();
+        let (first, rest) = words[skip..].split_first()?;
+        let base = first.text.rsplit('/').next().unwrap_or_default();
+        if first.literal && base != "jj" {
+            return None;
+        }
+        let mut positional: Vec<&str> = Vec::new();
+        let mut cross_workspace = false;
+        let mut args = rest.iter();
+        while let Some(w) = args.next() {
+            let t = w.text.as_str();
+            if let Some(takes_target) = redirect(t) {
+                if takes_target {
+                    args.next();
+                }
+            } else if JJ_VALUE_OPTIONS.contains(&t) {
+                args.next();
+            } else if t == "--allow-cross-workspace" {
+                cross_workspace = true;
+            } else if !t.starts_with('-') || t == "-" {
+                positional.push(t);
+            }
+        }
+        if cross_workspace && positional.first() == Some(&"undo") {
+            return Some("jj undo --allow-cross-workspace");
+        }
+        let a = match *positional.first()? {
+            "operation" => "op",
+            other => other,
+        };
+        let b = positional.get(1).copied().unwrap_or("");
+        JJ_FORBIDDEN
+            .iter()
+            .find(|(x, y, _)| *x == a && *y == b)
+            .map(|(.., name)| *name)
+    };
+    let mut words: Vec<&Word> = Vec::new();
+    for t in &toks {
+        match t {
+            Tok::Word(w) => words.push(w),
+            Tok::Sep(_) => {
+                if let Some(name) = found(&words) {
+                    return Some(name);
+                }
+                words.clear();
+            }
+        }
+    }
+    found(&words)
 }
 
 /// The directory a `cd` command moves to, `None` when it cannot be known.

@@ -42073,26 +42073,32 @@ fn jj_repo_set_refuses_missing_old_or_not_colocated() {
 }
 
 #[test]
-fn jj_workers_mode_refuses_until_built() {
+fn jj_repo_set_workers_is_accepted() {
     let env = setup(false);
     env.init();
     let jj = fake_jj(&env, "0.48.0");
-    let err = refused(&sr_jj(
-        &env,
-        &jj,
-        &["repo", "set", "--jj", "workers", "--done-when", "pushed"],
-    ));
+    let out = ok(&sr_jj(&env, &jj, &["repo", "set", "--jj", "workers"]));
     assert!(
-        err.contains("jj worker mode is not built yet. Use --jj checkout or --jj off."),
-        "{err}"
+        out.contains("experimental: sr now gives workers jj workspaces"),
+        "{out}"
     );
     let shown = env.sr(&["repo", "show"]);
-    assert!(shown.contains("\njj         off\n"), "{shown}");
-    assert!(shown.contains("done when  merged"), "{shown}");
+    assert!(
+        shown.contains("\njj         workers (experimental)\n"),
+        "{shown}"
+    );
     // The checks still come first.
     let gone = env.root.join("no-such-jj");
     let err = refused(&sr_jj(&env, &gone, &["repo", "set", "--jj", "workers"]));
     assert!(err.contains("jj is not on the PATH"), "{err}");
+    // No task holds a worktree, so the mode can be left again.
+    ok(&sr_jj(&env, &jj, &["repo", "set", "--jj", "off"]));
+    assert!(env.sr(&["repo", "show"]).contains("\njj         off\n"));
+    let help = env.sr(&["repo", "set", "--help"]);
+    assert!(
+        help.contains("Experimental") && !help.contains("not built"),
+        "{help}"
+    );
 }
 
 #[test]
@@ -42768,4 +42774,254 @@ fn jj_workers_verdict_on_a_stale_workspace_is_rejected() {
     assert!(!err.contains("update-stale"), "{err}");
     assert!(err.contains("could not be confirmed"), "{err}");
     assert!(!events_of(&env, "T-1", "verdict_rejected").is_empty());
+}
+
+// ---- jj workers: cleanup, the mode switch and the refusals ---------------------------------
+
+/// What `jj workspace list` names, without snapshotting anything.
+fn jj_workspaces(env: &Env, jj: &Path) -> String {
+    jj_run(
+        env,
+        jj,
+        &env.repo,
+        &["--ignore-working-copy", "workspace", "list"],
+    )
+}
+
+/// T-1 started in its jj workspace with nothing committed, its worker ended, and the repo's
+/// done-when `merged`, which a task with no work meets.
+fn workers_ended<'a>(env: &'a Env) -> Pipe<'a> {
+    db(env)
+        .execute("UPDATE repo SET done_when = 'merged'", [])
+        .unwrap();
+    let mut p = Pipe::new(env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_b");
+    p.done("ctx_fake1", "succeeded", false);
+    p
+}
+
+#[test]
+fn jj_workers_cleanup_removes_a_clean_workspace() {
+    let Some((env, jj)) = workers_env() else {
+        return;
+    };
+    let p = workers_ended(&env);
+    assert!(jj_workspaces(&env, &jj).contains("t-1:"));
+    let out = env.sr(&["task", "done", "T-1"]);
+    assert!(!p.wt.exists(), "{out}");
+    assert!(
+        !git(&env.repo, &["worktree", "list", "--porcelain"]).contains("worktrees/t-1"),
+        "git still lists the worktree"
+    );
+    assert!(
+        !jj_workspaces(&env, &jj).contains("t-1:"),
+        "{}",
+        jj_workspaces(&env, &jj)
+    );
+    assert!(
+        out.contains("jj_workspace taken: forgot the jj workspace t-1"),
+        "{out}"
+    );
+    assert!(!out.contains("--force"), "{out}");
+}
+
+#[test]
+fn jj_workers_cleanup_keeps_unsaved_work() {
+    let Some((env, jj)) = workers_env() else {
+        return;
+    };
+    let p = workers_ended(&env);
+    // Files jj has snapshotted into the working-copy commit.
+    fs::write(p.wt.join("wip.txt"), "unsaved\n").unwrap();
+    jj_run(&env, &jj, &p.wt, &["st"]);
+    let out = refused_or_ok(&env.sr_in(&env.repo, &["task", "done", "T-1"], &[]));
+    assert!(
+        out.contains("the jj workspace t-1 has unsaved work")
+            && out.contains("working-copy commit is not empty"),
+        "{out}"
+    );
+    assert!(p.wt.join("wip.txt").is_file(), "{out}");
+    assert!(jj_workspaces(&env, &jj).contains("t-1:"));
+
+    // An empty working-copy commit that has a description.
+    jj_run(&env, &jj, &p.wt, &["restore"]);
+    jj_run(&env, &jj, &p.wt, &["describe", "-m", "notes for later"]);
+    let out = refused_or_ok(&env.sr_in(&env.repo, &["task", "cleanup", "T-1"], &[]));
+    assert!(
+        out.contains("has unsaved work") && out.contains("has a description"),
+        "{out}"
+    );
+    assert!(p.wt.is_dir(), "{out}");
+
+    // With the description gone, cleanup goes through.
+    jj_run(&env, &jj, &p.wt, &["describe", "-m", ""]);
+    let out = env.sr(&["task", "cleanup", "T-1"]);
+    assert!(!p.wt.exists(), "{out}");
+    assert!(!jj_workspaces(&env, &jj).contains("t-1:"));
+}
+
+#[test]
+fn jj_workers_cleanup_retries_a_failed_forget() {
+    let Some((env, jj)) = workers_env() else {
+        return;
+    };
+    let p = workers_ended(&env);
+    let flaky = script(
+        &env,
+        "flaky-jj",
+        &format!(
+            "case \"$*\" in *\"workspace forget\"*) echo 'forget is broken' >&2; exit 1;; esac\n\
+             exec '{}' \"$@\"",
+            jj.display()
+        ),
+    );
+    let out = refused_or_ok(&env.sr_in(
+        &env.repo,
+        &["task", "done", "T-1"],
+        &[("SR_JJ", flaky.to_str().unwrap())],
+    ));
+    assert!(!p.wt.exists(), "{out}");
+    assert!(
+        out.contains("could not forget the jj workspace t-1") && out.contains("forget is broken"),
+        "{out}"
+    );
+    assert!(jj_workspaces(&env, &jj).contains("t-1:"), "still listed");
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(shown.contains("jj_workspace"), "{shown}");
+
+    let out = env.sr(&["task", "cleanup", "T-1"]);
+    assert!(out.contains("forgot the jj workspace t-1"), "{out}");
+    assert!(!jj_workspaces(&env, &jj).contains("t-1:"));
+}
+
+const NO_STACKS: &str =
+    "jj worker mode does not support stacks yet; set `--jj checkout` or `--jj off` for this repo.";
+
+#[test]
+fn jj_workers_refuses_stacks_after_assembly_and_codex() {
+    let Some((env, _jj)) = workers_env() else {
+        return;
+    };
+    env.sr(&[
+        "task", "add", "Second", "--kind", "build", "--brief", "More.",
+    ]);
+    let design = approved_design(&env, DESIGN_MD, &[]);
+    let tasks_before = all_tasks(&env);
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["stack", "add", "s1", "T-1"],
+        vec!["stack", "move", "s1", "T-1", "--to", "1"],
+        vec!["stack", "send-back", "s1", "T-1", "--file", "note.md"],
+        vec!["stack", "assemble", "s1"],
+        vec!["stack", "push", "s1"],
+        vec!["stack", "ready", "s1"],
+        vec![
+            "task", "add", "Third", "--kind", "build", "--brief", "x", "--stack", "s1",
+        ],
+        vec![
+            "task", "add", "Part", "--kind", "build", "--design", &design, "--covers", "1",
+            "--brief", "x",
+        ],
+        vec!["task", "start", "T-2", "--after", "T-1"],
+    ];
+    for args in cases {
+        let err = env.sr_err(&args);
+        assert!(err.contains(NO_STACKS), "{args:?}: {err}");
+    }
+    assert_eq!(all_tasks(&env), tasks_before, "a refusal added a task");
+    assert_eq!(count_rows(&env, "stack"), 0);
+    assert!(!wt_of(&env, 2).exists());
+
+    let err = env.sr_err(&["task", "start", "T-2", "--agent", "codex"]);
+    assert!(
+        err.contains(
+            "jj worker mode does not support `codex` workers yet; set `--jj checkout` or \
+             `--jj off` for this repo."
+        ),
+        "{err}"
+    );
+    assert!(!wt_of(&env, 2).exists());
+    assert!(git(&env.repo, &["for-each-ref", "refs/heads/sr/t-2"]).is_empty());
+
+    // Reading and tidying stay open.
+    env.sr(&["stack", "list"]);
+}
+
+#[test]
+fn jj_repo_set_refuses_switching_workers_with_open_tasks() {
+    let Some((env, jj)) = workers_env() else {
+        return;
+    };
+    let p = workers_ended(&env);
+    let set = |mode: &str| refused(&env.sr_in(&env.repo, &["repo", "set", "--jj", mode], &[]));
+    for mode in ["off", "checkout"] {
+        let err = set(mode);
+        assert!(
+            err.contains("these tasks still have a worktree: T-1"),
+            "{mode}: {err}"
+        );
+    }
+    let mode = |m: &str| {
+        db(&env).execute("UPDATE repo SET jj = ?1", [m]).unwrap();
+    };
+    mode("checkout");
+    let err = set("workers");
+    assert!(
+        err.contains("these tasks still have a worktree: T-1"),
+        "{err}"
+    );
+    mode("workers");
+
+    // A done task whose cleanup kept its worktree.
+    fs::write(p.wt.join("wip.txt"), "unsaved\n").unwrap();
+    jj_run(&env, &jj, &p.wt, &["st"]);
+    let out = refused_or_ok(&env.sr_in(&env.repo, &["task", "done", "T-1"], &[]));
+    assert!(out.contains("has unsaved work"), "{out}");
+    assert!(set("off").contains("T-1"));
+    mode("checkout");
+    assert!(set("workers").contains("T-1"));
+    mode("workers");
+    jj_run(&env, &jj, &p.wt, &["restore"]);
+
+    // The folder is gone but jj still lists the workspace.
+    let flaky = script(
+        &env,
+        "flaky-jj",
+        &format!(
+            "case \"$*\" in *\"workspace forget\"*) echo 'forget is broken' >&2; exit 1;; esac\n\
+             exec '{}' \"$@\"",
+            jj.display()
+        ),
+    );
+    env.sr_in(
+        &env.repo,
+        &["task", "cleanup", "T-1"],
+        &[("SR_JJ", flaky.to_str().unwrap())],
+    );
+    assert!(!p.wt.exists());
+    let err = set("off");
+    assert!(err.contains("jj still lists a workspace for T-1"), "{err}");
+
+    // A jj that cannot list refuses too, and says why.
+    let blind = script(
+        &env,
+        "blind-jj",
+        "case \"$*\" in *\"workspace list\"*) echo 'list is broken' >&2; exit 1;; esac\nexit 0",
+    );
+    let out = env.sr_in(
+        &env.repo,
+        &["repo", "set", "--jj", "off"],
+        &[("SR_JJ", blind.to_str().unwrap())],
+    );
+    let err = refused(&out);
+    assert!(
+        err.contains("cannot read jj's workspace list") && err.contains("list is broken"),
+        "{err}"
+    );
+    assert!(env.sr(&["repo", "show"]).contains("workers"));
+
+    // With the entry forgotten, the switch goes through.
+    env.sr(&["task", "cleanup", "T-1"]);
+    let out = env.sr(&["repo", "set", "--jj", "off"]);
+    assert!(out.contains("workers -> off"), "{out}");
 }
