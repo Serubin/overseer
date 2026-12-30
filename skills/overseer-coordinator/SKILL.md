@@ -781,11 +781,18 @@ HEAD moved after its gate, run `sr task advance` first.
 
 **The gate.** Assembly needs one: the repo's (`sr repo set --gate "$(cat gate.txt)"`, set only on
 the user's word) or `--gate-file PATH` for that stack. It writes a gate plan for the stack task.
-The gate runs repo commands with the user's permissions, so show `sr plan show T-<c>` verbatim,
-ask, and only on a yes run `sr plan approve T-<c> --rev <n> --sha <12>`; a changed gate is a new
-revision and a new question. Then `sr task advance T-<c>` runs it on the top layer. A proposed
-fix is never applied to a stack gate: to adopt one, show it, change the gate, reassemble and ask
-again.
+The gate runs repo commands with the user's permissions. When assembly writes a plan whose
+commands are the repo's saved gate and are exactly the text the user last approved for this
+repo, sr approves it itself, names that approval and its date, and asks nothing: run
+`sr task advance T-<c>`. Anything else still asks: a repo's first gate, commands that differ from
+the newest approved text (an older approved text too), a `--gate-file` (its approval reaches no
+other stack), a stack already waiting for its answer, and a text the user asked to change or
+revised. Show `sr plan show T-<c>` verbatim, say that approving a saved gate also lets sr approve
+the same commands on the repo's next new stacks, ask, and only on a yes run
+`sr plan approve T-<c> --rev <n> --sha <12>`. You cannot approve for sr, and `sr repo set --gate`
+is not approval: changing the gate, including back to an earlier text, needs the user's word,
+because sr may not ask. Then `sr task advance T-<c>` runs it on the top layer. A proposed fix is
+never applied to a stack gate: to adopt one, show it, change the gate, reassemble and ask again.
 
 ### A design's stack
 
@@ -794,7 +801,7 @@ creates them; `sr stack remove`, `move` and `sr task done` are refused for them.
 `sr task advance <stack task>`, not `sr stack assemble`, at each of these:
 
 1. **Joining.** It assembles every task that has passed its checks, one commit each, while others
-   run, and starts the gate (asked once per stack, as above). A conflict goes back to the later
+   run, and starts the gate (asked only when the repo's gate text is new, as above). A conflict goes back to the later
    task with the assembled work merged in; its review, gate and check run again. A `done` watch
    on the task fires at the join ([Watches](#watches)).
 2. **Drafts.** Once the gate passed, `sr task advance <stack task>` pushes one draft PR per

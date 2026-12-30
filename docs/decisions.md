@@ -3415,3 +3415,68 @@ except to add a `Superseded by` line.
 - **Not changed:** answering by any new route; when ingest closes the waits of ended attempts;
   reopening a closed question; the cross-workspace scope of `sr questions`; the Chief of Staff
   has no close command.
+
+## D-64: Ask about a stack's tests only when the commands are new
+
+- **Date:** 2026-12-29
+- **Decision:** Builds task T-439. No migration. When `sr stack assemble` or `sr task advance`
+  writes a new gate plan revision for a stack on the repo's saved gate, sr approves that revision
+  itself if its commands are byte-identical to the repo's newest gate text the user approved,
+  which has not been withdrawn since. The decision is a `plan_decision` with actor `sr` and a
+  note naming the approval it rests on (`T-n rN sha256 <12> on <date>`), plus a `plan_approved`
+  event with actor `sr` and the close of the `plan_approval` wait that writing the revision
+  opened. `sr task advance` then starts the gate with no question.
+  - **The basis.** The newest `plan_decision` with `decision = 'approved'` and actor
+    `coordinator`, among non-amendment plans of the repo's stacks that used the repo's saved gate
+    (`stack_gate.source = 'repo'`). Only `flow::decide`, which refuses a worker, writes that
+    actor. A carried decision (`sr`), a plan review's and an adjudicator's are never a basis, so
+    a carried approval cannot found another. Setting the gate back to an older approved text asks
+    again: only the newest approved text counts.
+  - **Only the repo's saved gate.** A stack on its own `--gate-file` always asks. Its approval is
+    not a basis and never changes what the repo gate's stacks do: approving file text F, then
+    setting the repo gate to F, asks.
+  - **The record must hold together.** The plan's sha256 equals the sha of its body, and the body
+    is the current rendering or the previous one (`plan_body_v1`) of the stack's name and stored
+    commands. A record that fails is ignored.
+  - **Withdrawal.** After the basis, a `changes_requested` on a plan of the repo with the same
+    commands, or a `revise` on a gate verdict of such a plan, stops further carries. It does not
+    undo plans already approved: those stay approved until their own text changes or their own
+    verdict is revised. A fresh user approval of a text starts carrying again.
+  - **Only on a revision written in the same transaction.** The carry runs inside `ensure_plan`'s
+    write path, never on its keep path. A stack already waiting at an undecided revision keeps
+    waiting, so stacks waiting when this ships ask once more.
+  - **Deferring to the user's answer to the Chief of Staff.** The carry writes nothing while the
+    task holds an unacted gate decision the user gave the Chief of Staff (`needs::unacted`,
+    kind `gate`), on any pin. The new revision has no needs-you item yet, so such an item sits on
+    an older pin and is still visible in the transaction.
+  - **Wording.** The gate plan now says that approving it also lets sr approve the same commands
+    on the repo's next new stacks that use the saved gate, while it is the newest text the user
+    approved and until they ask for changes or revise it. A revision in the previous wording
+    stays as it is: `ensure_plan` treats it as the same text and writes no new revision, so
+    approved stacks stay approved and waiting stacks keep their pin and any decision on it. The
+    Director skill says to tell the user how far approving a gate plan reaches.
+  - **Earlier approvals count.** A user approval given before this ships, in the previous wording,
+    or later on a revision still waiting in it, is a basis. The user approved those exact
+    commands, and the records are checked as above.
+- **Why:** On 2026-12-29 the user was asked how often to ask about a stack's tests and chose
+  "Only new commands": "You approve a repo's saved test commands once. sr asks again only if the
+  commands change. Scripts they call could still change without asking, but those changes go
+  through code review." Never asking and always asking were turned down. The user later decided
+  that only the newest approved text counts, and that a `--gate-file` approval stays with its
+  stack.
+- **Threat model:** Gate commands run with the user's permissions, so only an explicit user
+  decision authorizes them. A worker cannot approve (`flow::decide`), cannot trigger a carry
+  (both callers and the helper refuse worker context), and cannot widen an approval. A Director
+  running `sr repo set --gate` is not approval: a new text, or an older approved one, asks.
+  Stale approvals: a weaker older text would otherwise run with no question, which the newest-only
+  rule closes. What remains is a Director setting the gate to the newest approved text without
+  the user's word. That is what the user last approved, so it is accepted, and the carry note's
+  date keeps the basis visible. An adjudicator's fix never reaches a stack gate. Scripts that the
+  commands call can change without a new question; the user accepted this because those changes
+  go through code review. Direct writes to the database by a process with the user's permissions
+  are out of scope. Approvals are tied to the repo row, which is keyed by path: a different
+  project cloned at a registered repo's path would inherit its approvals.
+- **Not changed:** push, PR, ready and merge approvals; `flow::decide` and its worker refusal;
+  `sr repo set --gate`, which writes only `repo.gate`; needs-you filing, `refresh_all`, `guard`
+  and `settle`; adjudicator handling; pipeline stage derivation. `sr plan status` and `sr plan
+  show` print the carried decision with its note.
