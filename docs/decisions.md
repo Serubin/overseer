@@ -3544,4 +3544,42 @@ except to add a `Superseded by` line.
 - **Not changed:** every prompt with no test, and for the today group, byte for byte
   (`tests/planner_golden.rs`); the plan reviewer prompts and the pass rule.
 - **Not built here:** the permutation test, harm warnings, dropout counts and the final report
-  (done items 7 and 8). A skipped planner run is not yet counted as a dropout.
+  (done items 7 and 8; see D-66). A skipped planner run is not yet counted as a dropout.
+
+## D-66: A prompt test is worked out exactly and reported once
+
+- **Date:** 2026-12-29
+- **Decision:** Builds task T-457, done items 7 and 8 of the prompt test design, with no
+  migration. `prompt_test::permutation` is exact, not sampled. For each repo a dynamic program
+  gives the distribution of the changed-group total over every way to pick that many tasks:
+  `p[i][k][s] = (k/i) p[i-1][k-1][s-x_i] + ((i-k)/i) p[i-1][k][s]`. The repos are convolved. A repo
+  with one group adds a constant. The chance of better is P(total at or under the observed one),
+  of worse P(at or over it), so ties count in both. A chance of 5% or less counts, with a 1e-9
+  slack for floats. The measure is the test's own (all failing findings, or failing findings
+  with a mark).
+  - **What counts.** A task's first review is the first verdict on its revision 1 plan. A stopped
+    test is cut at `stopped_at`: reviews by `submitted_at`, cancels by event time, planner runs by
+    `started_at`. A task cancelled before its first review is a dropout and counts for neither
+    group. A task cancelled after it still counts.
+  - **While it runs.** `sr test status` prints progress, dropouts and harm warnings, and no
+    average, chance or verdict. It closes the test with "size reached" once both groups have the
+    size, so the report need not wait for the next new task.
+  - **Harm rules.** After every 10 changed reviews (by verdict id), the test runs on those and
+    the today reviews before the last; it fires at a chance of worse of 1% or less. Dropouts plus
+    failed planner runs (`config_role = 'planner'`, `outcome = 'failed'`) 3 or more above the
+    today group fire. Planner tokens per task (output tokens over every planner run, tasks with
+    usage for each run) more than twice the today group's fire. `sr overview` shows the Director
+    one line while a rule has fired, and nothing to a worker.
+  - **Report.** The verdict, both chances, both measures, plan words, planner tokens per task
+    and for the first plan, dropouts, failed runs and skipped runs. A test stopped by hand before
+    the size has no verdict: the design fixes the size and allows no early stop.
+- **Why:** Exact gives the same answer on every run and needs no seed. Hiding results while the
+  test is open keeps the stop decision from following a good run.
+- **Threat model:** Every `sr test` command still refuses a worker first. The overview line is
+  printed only when `flow::worker_context` is `None`. No group, chance or average goes into an
+  event, a spec or a worker-readable command.
+- **Known limits:** Token usage is filled after a grace period, so token figures can grow after
+  the stop; the verdict and the dropout count cannot move. Reviews that land between reaching
+  the size and the close count too, so a group can pass the size by a few. An author run that
+  also builds (planner and builder settings match) has `config_role = 'builder'` and adds no
+  planner tokens.

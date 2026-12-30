@@ -184,6 +184,19 @@ sr test stop PT-1 --reason "..."
   the planner runs of a task in a test.
 - **The first test.** `start` refuses if failing findings per first review moved by more than 1
   between the reviews before the marks (D-67) and the first 30 after.
+- **While it runs.** `sr test status` shows progress: first reviews per group, dropouts, tasks
+  with no review yet and skipped runs. It shows no average, chance or verdict, so nobody stops
+  early on a good run. It also prints a harm warning when a rule fires (D-66): the changed group
+  has clearly more findings (checked after every 10 changed reviews, at 1%), 3 or more extra
+  dropouts and failed planner runs, or more than twice the planner tokens per task.
+  `sr overview` shows one line for it to the Director. If a review cannot be read, the line says
+  the harm check could not run, and why.
+- **The report.** When both groups have the size in first reviews, `sr test status` closes the
+  test and prints the report. It has the verdict (better, worse or no clear difference), the
+  chance of each tail, both measures, plan words and planner tokens per group, and what the
+  verdict leads to. The chance comes from an exact test that shuffles groups only inside each
+  repo. "Better" and "worse" need a chance of 5% or less. A test stopped by hand gets numbers
+  and no verdict.
 - With no test open, every prompt is what it was.
 
 ## Environment
