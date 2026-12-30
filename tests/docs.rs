@@ -393,6 +393,66 @@ fn link_targets(text: &str) -> Vec<&str> {
         .collect()
 }
 
+/// `path` with `.` and `..` resolved by name, so a link to a file that is missing still resolves.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// How many links into `skill_dir` the files hold, and each that has no file or no heading.
+fn skill_link_problems(
+    skill_dir: &Path,
+    root: &Path,
+    files: &[(PathBuf, String)],
+) -> (usize, Vec<String>) {
+    let skill_dir = lexical(skill_dir);
+    let mut checked = 0;
+    let mut bad = Vec::new();
+    for (path, text) in files {
+        let in_skill = path.starts_with(root.join("skills"));
+        for target in link_targets(text) {
+            if target.contains("://") || target.starts_with("mailto:") {
+                continue;
+            }
+            let (file, anchor) = target.split_once('#').unwrap_or((target, ""));
+            let resolved = if file.is_empty() {
+                if !in_skill {
+                    continue;
+                }
+                path.clone()
+            } else {
+                let p = lexical(&path.parent().unwrap().join(file));
+                if !p.starts_with(&skill_dir) {
+                    continue;
+                }
+                if !p.is_file() {
+                    bad.push(format!("{}: {target} does not exist", path.display()));
+                    continue;
+                }
+                p
+            };
+            checked += 1;
+            if anchor.is_empty() {
+                continue;
+            }
+            let body = fs::read_to_string(&resolved).unwrap();
+            if !heading_anchors(&body).iter().any(|a| a == anchor) {
+                bad.push(format!("{}: no heading for {target}", path.display()));
+            }
+        }
+    }
+    (checked, bad)
+}
+
 #[test]
 fn director_skill_links_every_reference() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -432,42 +492,30 @@ fn director_skill_links_every_reference() {
             fs::read_to_string(root.join(outside)).unwrap(),
         ));
     }
-    let skill_dir = skill_dir.canonicalize().unwrap();
-    let mut checked = 0;
-    let mut bad = Vec::new();
-    for (path, text) in &files {
-        let in_skill = path.starts_with(root.join("skills"));
-        for target in link_targets(text) {
-            if target.contains("://") || target.starts_with("mailto:") {
-                continue;
-            }
-            let (file, anchor) = target.split_once('#').unwrap_or((target, ""));
-            let resolved = if file.is_empty() {
-                if !in_skill {
-                    continue;
-                }
-                path.clone()
-            } else {
-                match path.parent().unwrap().join(file).canonicalize() {
-                    Ok(p) if p.starts_with(&skill_dir) => p,
-                    Ok(_) => continue,
-                    Err(_) if in_skill => {
-                        bad.push(format!("{}: {target} does not exist", path.display()));
-                        continue;
-                    }
-                    Err(_) => continue,
-                }
-            };
-            checked += 1;
-            if anchor.is_empty() {
-                continue;
-            }
-            let body = fs::read_to_string(&resolved).unwrap();
-            if !heading_anchors(&body).iter().any(|a| a == anchor) {
-                bad.push(format!("{}: no heading for {target}", path.display()));
-            }
-        }
-    }
+    let (checked, bad) = skill_link_problems(&skill_dir, root, &files);
     assert!(bad.is_empty(), "{}", bad.join("\n"));
     assert!(checked > 40, "only {checked} links checked");
+}
+
+#[test]
+fn skill_link_check_reports_a_missing_file_from_outside_the_skill() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let skill_dir = root.join("skills/overseer-coordinator");
+    let from = |path: &str, link: &str| vec![(root.join(path), format!("[x]({link})"))];
+    let check = |path: &str, link: &str| skill_link_problems(&skill_dir, root, &from(path, link));
+    let dir = "skills/overseer-coordinator/references";
+
+    let (n, bad) = check("README.md", &format!("{dir}/setup.md#environment"));
+    assert_eq!((n, bad.len()), (1, 0), "{bad:?}");
+    let (_, bad) = check("README.md", &format!("{dir}/setp.md#environment"));
+    assert!(bad.iter().any(|b| b.contains("does not exist")), "{bad:?}");
+    let (_, bad) = check(
+        "docs/operations.md",
+        &format!("../{dir}/setp.md#environment"),
+    );
+    assert!(bad.iter().any(|b| b.contains("does not exist")), "{bad:?}");
+    let (_, bad) = check("README.md", &format!("{dir}/setup.md#enviroment"));
+    assert!(bad.iter().any(|b| b.contains("no heading")), "{bad:?}");
+    let (n, bad) = check("README.md", "docs/operations.md#environment");
+    assert_eq!((n, bad.len()), (0, 0), "{bad:?}");
 }
