@@ -380,9 +380,10 @@ enum RepoCmd {
         #[arg(long, value_enum, value_name = "auto|user")]
         plan_approval: Option<PlanApprovalArg>,
         /// Experimental. `checkout` notices when jj rewrites a task's branch from your own
-        /// checkout, and never counts a pass for a rewritten commit. `workers` is not built
-        /// yet. Needs jj 0.48 or newer and a colocated repo. Off by default. Refused from a
-        /// worker.
+        /// checkout, and never counts a pass for a rewritten commit. `workers` also gives each
+        /// worker a jj workspace; it refuses stacks and non-Claude workers, and cannot be
+        /// switched while tasks still hold worktrees. Needs jj 0.48 or newer and a colocated
+        /// repo. Off by default. Refused from a worker.
         #[arg(long, value_enum, value_name = "off|checkout|workers")]
         jj: Option<JjArg>,
         /// Workspace path or Orca id [env: SR_WORKSPACE]
@@ -421,7 +422,7 @@ enum JjArg {
     Off,
     /// Notice when jj rewrites a task's branch.
     Checkout,
-    /// jj workspaces for workers. Not built yet.
+    /// Experimental: jj workspaces for workers.
     Workers,
 }
 

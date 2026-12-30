@@ -2186,6 +2186,7 @@ pub fn push_cmd(
 ) -> Result<()> {
     stack::refuse_worker(ctx, "sr stack push")?;
     let w = stack::locate(ctx, workspace)?;
+    crate::jj::refuse_stacks_in_workspace(&ctx.conn, w.ws)?;
     let st = stack::require_stack(&ctx.conn, w.ws, name)?;
     crate::feature::guard_owner(ctx, st.carrier, "sr stack push")?;
     ctx.ingest();

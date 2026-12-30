@@ -522,9 +522,11 @@ pub fn repo_set(ctx: &mut Ctx, workspace: Option<&str>, set: RepoSet) -> Result<
         && m != crate::jj::Mode::Off
     {
         crate::jj::check(&r.path)?;
-        if m == crate::jj::Mode::Workers {
-            bail!("jj worker mode is not built yet. Use --jj checkout or --jj off.");
-        }
+    }
+    if let Some(m) = set.jj
+        && (m == crate::jj::Mode::Workers) != (r.jj == crate::jj::Mode::Workers.as_str())
+    {
+        crate::jj::refuse_switch(&ctx.conn, r.id, &r.path, m != crate::jj::Mode::Workers)?;
     }
     if let Some(d) = set.done_when {
         done::check_remote(d, &r.path, r.remote.as_deref())?;
@@ -584,8 +586,14 @@ pub fn repo_set(ctx: &mut Ctx, workspace: Option<&str>, set: RepoSet) -> Result<
     tx.commit()?;
     if let Some(m) = set.jj {
         outln!("{}: jj {} -> {}", r.path, r.jj, m.as_str());
-        if m == crate::jj::Mode::Checkout {
-            outln!("experimental: sr now notices when jj rewrites a task's branch");
+        match m {
+            crate::jj::Mode::Checkout => {
+                outln!("experimental: sr now notices when jj rewrites a task's branch");
+            }
+            crate::jj::Mode::Workers => {
+                outln!("experimental: sr now gives workers jj workspaces");
+            }
+            crate::jj::Mode::Off => {}
         }
     }
     if let Some(p) = set.plan_approval {
@@ -2157,6 +2165,9 @@ fn resolve_base(
     repo: &Path,
     default_base: &str,
 ) -> Result<(BaseChoice, Option<String>, Option<String>)> {
+    if args.after.is_some() || crate::stack::start_default(&ctx.conn, id)?.is_some() {
+        crate::jj::refuse_stacks_in_workers(&ctx.conn, workspace_and_repo(&ctx.conn, id)?.1)?;
+    }
     if (args.base.is_some() || args.base_local.is_some())
         && let Some(st) = crate::stack::open_design_stack_of(&ctx.conn, id)?
     {
@@ -2361,6 +2372,7 @@ fn start_task(ctx: &mut Ctx, task: &str, args: StartArgs, acting: Option<i64>) -
         bail!("T-{id} is {st}");
     }
     args.overrides.validate()?;
+    crate::jj::refuse_agent_in_workers(&ctx.conn, id, &args.agent)?;
     match flow::load_task(&ctx.conn, id)?.kind.as_str() {
         "stack" => bail!("T-{id} is a stack task; it gets a worktree at assembly"),
         "check" => bail!("T-{id} is a design check; `sr task advance T-{id}` starts its checker"),
@@ -2625,6 +2637,7 @@ fn start_steps(
         None => builder,
     };
     let plan_only = setting.role == ConfigRole::Planner;
+    let jj_workers = crate::jj::tip_mode(&ctx.conn, id)? == crate::jj::Mode::Workers;
     let rules = lean::rules(&cfg.lean)?;
 
     let spec = match &retry {
@@ -2657,6 +2670,7 @@ fn start_steps(
                         brief: &t.brief,
                         target_dir: None,
                         local_base: None,
+                        jj_workers: false,
                     },
                     "",
                     design
@@ -2678,6 +2692,7 @@ fn start_steps(
                         brief: &t.brief,
                         target_dir,
                         local_base: None,
+                        jj_workers,
                     },
                     author.as_ref(),
                 )?
@@ -2693,6 +2708,7 @@ fn start_steps(
                         brief: &t.brief,
                         target_dir,
                         local_base: None,
+                        jj_workers,
                     },
                     author.as_ref(),
                 )?
@@ -2872,6 +2888,9 @@ pub(crate) struct Started {
 /// Runs `worker-start` and records the attempt. A start Orca reports failed is recorded,
 /// its terminal released, and returned as an error.
 pub(crate) fn dispatch_worker(ctx: &mut Ctx, d: &Dispatch<'_>) -> Result<Started> {
+    if let Placement::Agent { agent, .. } = &d.placement {
+        crate::jj::refuse_agent_in_workers(&ctx.conn, d.task_id, agent)?;
+    }
     let task_ref = format!("T-{}", d.task_id);
     let cfg = config::load()?;
     lean::rules(&cfg.lean)?;
@@ -3164,7 +3183,7 @@ fn create_worktree(
     choice: &BaseChoice,
     stack_note: Option<&str>,
 ) -> Result<(String, String)> {
-    let slug = format!("t-{id}");
+    let slug = crate::jj::workspace_name(id);
     let branch = format!("sr/{slug}");
     let worktree = repo.join(".claude/worktrees").join(&slug);
     if worktree.exists() {

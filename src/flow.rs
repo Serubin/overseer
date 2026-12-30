@@ -61,6 +61,9 @@ pub(crate) struct TaskRow {
     pub target_dir: Option<String>,
     /// The result is checked against the design before `ready` (D-37).
     pub result_check: bool,
+    /// The worktree is a jj workspace: the repo's jj mode is `workers`, and the task is neither
+    /// a stack nor a check task, whose worktrees are plain git.
+    pub jj_workers: bool,
 }
 
 pub(crate) fn load_task(conn: &Connection, id: i64) -> Result<TaskRow> {
@@ -68,7 +71,8 @@ pub(crate) fn load_task(conn: &Connection, id: i64) -> Result<TaskRow> {
         "SELECT t.title, t.kind, t.brief, t.worktree, t.branch,
                 coalesce(t.orca_run_id, w.orca_run_id), r.remote,
                 t.legacy, t.review, coalesce(t.base, r.default_base), w.orca_run_id,
-                t.target_dir, t.base_kind, t.base_task_id, t.start_sha, t.result_check
+                t.target_dir, t.base_kind, t.base_task_id, t.start_sha, t.result_check,
+                (r.jj = 'workers' AND t.kind NOT IN ('stack', 'check'))
          FROM task t JOIN workspace w ON w.id = t.workspace_id JOIN repo r ON r.id = w.repo_id
          WHERE t.id = ?1",
         params![id],
@@ -92,6 +96,7 @@ pub(crate) fn load_task(conn: &Connection, id: i64) -> Result<TaskRow> {
                 base_task_id: r.get(13)?,
                 start_sha: r.get(14)?,
                 result_check: r.get(15)?,
+                jj_workers: r.get(16)?,
             })
         },
     )?)
@@ -137,6 +142,7 @@ impl TaskRow {
                 branch: &self.base,
                 after: self.base_task_id,
             }),
+            jj_workers: self.jj_workers,
         }
     }
 }

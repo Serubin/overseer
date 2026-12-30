@@ -1458,6 +1458,7 @@ pub fn assemble_cmd(
 ) -> Result<()> {
     stack::refuse_worker(ctx, "sr stack assemble")?;
     let w = stack::locate(ctx, workspace)?;
+    crate::jj::refuse_stacks_in_workspace(&ctx.conn, w.ws)?;
     let st = stack::require_stack(&ctx.conn, w.ws, name)?;
     crate::feature::guard_owner(ctx, st.carrier, "sr stack assemble")?;
     ctx.ingest();

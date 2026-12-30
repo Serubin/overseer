@@ -983,6 +983,7 @@ pub fn ready_cmd(
         bail!("--despite-design-check takes the user's words, 1 to {WORDS_MAX} characters");
     }
     let w = stack::locate(ctx, workspace)?;
+    crate::jj::refuse_stacks_in_workspace(&ctx.conn, w.ws)?;
     let st = stack::require_stack(&ctx.conn, w.ws, name)?;
     crate::feature::guard_owner(ctx, st.carrier, "sr stack ready")?;
     ctx.ingest();
