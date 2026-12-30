@@ -14,6 +14,10 @@ use serde_json::{Value, json};
 mod watchdog;
 use watchdog::start as start_watchdog;
 
+#[path = "support/director_skill.rs"]
+mod director_skill;
+use director_skill::director_skill;
+
 /// The directory of a git that is not the Xcode shim, or `None` when `git` already is one. The
 /// shim at `/usr/bin/git` runs `xcodebuild -license check` on its first call in each fresh
 /// `HOME`, which every test has.
@@ -28077,7 +28081,7 @@ fn sr_flags(path: &[&str], out: &mut std::collections::BTreeSet<String>) {
 
 #[test]
 fn skill_commands_exist() {
-    commands_of_skill_exist(include_str!("../skills/overseer-coordinator/SKILL.md"), 60);
+    commands_of_skill_exist(&director_skill(), 60);
     commands_of_skill_exist(
         include_str!("../skills/overseer-chief-of-staff/SKILL.md"),
         8,
@@ -28396,7 +28400,7 @@ fn round_ruling_wait_ends_when_head_leaves_the_gate_commit() {
 
 #[test]
 fn skill_covers_the_decision_hold() {
-    let skill = include_str!("../skills/overseer-coordinator/SKILL.md");
+    let skill = director_skill();
     assert!(
         skill
             .lines()
@@ -28416,7 +28420,7 @@ fn skill_covers_the_decision_hold() {
 
 #[test]
 fn skill_asks_once_about_a_contradicted_decision() {
-    let skill = include_str!("../skills/overseer-coordinator/SKILL.md");
+    let skill = director_skill();
     let replan = skill
         .lines()
         .find(|l| l.starts_with('|') && l.contains("`awaiting_replan`"))

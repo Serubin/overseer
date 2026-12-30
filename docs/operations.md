@@ -117,7 +117,7 @@ deletes only the directory it recorded for a task, and never clears the sccache 
 ## Environment
 
 `SR_DB`, `SR_ORCA`, `SR_CONFIG` and `SR_WORKSPACE` are in the
-[Director skill](../skills/overseer-coordinator/SKILL.md#environment). The rest:
+[Director skill](../skills/overseer-coordinator/references/setup.md#environment). The rest:
 
 | Variable | Effect |
 |---|---|
