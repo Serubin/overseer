@@ -415,6 +415,15 @@ fn decide(conn: &Connection, handle: &str, worktrees: &[PathBuf]) -> Result<Opti
     {
         return Ok(None);
     }
+    if matches!(kind, Kind::Builder | Kind::Planner)
+        && let Some(rw) = crate::jj::rewritten(conn, a.task_id)?
+    {
+        return Ok(Some(Block {
+            task_id: a.task_id,
+            attempt_id: a.id,
+            reason: rw.worker_text(),
+        }));
+    }
     let exists = |sql: &str| -> Result<bool> {
         Ok(conn.query_row(
             &format!("SELECT EXISTS({sql})"),

@@ -114,6 +114,27 @@ never wait on cargo's build lock. With sccache on your `PATH`, workers also get 
 `RUSTC_WRAPPER`. `sr config show` lists every `build.*` key and says whether each is on. sr
 deletes only the directory it recorded for a task, and never clears the sccache cache.
 
+## Repos you drive with jj
+
+`sr repo set --jj off|checkout|workers` is experimental and off by default. With `off`, sr never
+runs jj. `workers` is refused until jj workspaces for workers are built. A worker cannot set it.
+
+`checkout` is for a repo whose own checkout you drive with jj. It needs jj 0.48 or newer and a
+colocated repo (a `.jj` folder beside `.git`). `sr repo set` and `sr init` refuse and name the
+check that fails.
+
+When jj rewrites a task's branch from your checkout, git leaves the task worktree on a detached
+HEAD at the old commit. sr then:
+
+- blocks the worker's stop and its `worker_done`;
+- refuses to start a review or validation;
+- reports it in `sr task show` and `sr watch --once`, naming the
+  `git -C <worktree> checkout <branch>` that fixes it.
+
+sr never re-attaches the branch itself. A task counts as ready, and `sr task sweep` and auto-done
+close it, only when the branch tip is the commit that passed. A rebase or bisect in progress, and
+stack and check tasks (detached by design), are not reported.
+
 ## Environment
 
 `SR_DB`, `SR_ORCA`, `SR_CONFIG` and `SR_WORKSPACE` are in the
@@ -123,6 +144,7 @@ deletes only the directory it recorded for a task, and never clears the sccache 
 |---|---|
 | `SR_ORCA_WAIT_MS` | How long `sr init` and `sr task start` wait for Orca to see a new worktree. Default 15000. |
 | `SR_GH` | The `gh` binary to run. Default `gh`. |
+| `SR_JJ` | The `jj` binary that `--jj checkout` checks. Default `jj`. |
 | `SR_GIT_SPR` | The `git-spr` binary a watch runs. Default `git spr`. |
 | `SR_CLAUDE` | The `claude` binary that mines your decisions. Default `claude`. |
 | `CLAUDE_CODE_SESSION_ID` | Set by Claude Code in a chat. Commands record it so reviews can read that chat's decisions. |

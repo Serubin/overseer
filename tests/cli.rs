@@ -320,6 +320,22 @@ const GH_ORIGIN: &str = "https://github.example/acme/widgets.git";
 /// Where git fetches [`GH_ORIGIN`] from: an `insteadOf` rewrite to ssh, served by `git-ssh`.
 const GH_FETCH: &str = "git@github.example:acme/widgets.git";
 
+/// The jj every `sr` run uses: `SR_TEST_JJ`, else `jj` on the PATH, else a bare `jj` that is
+/// not found.
+fn jj_bin() -> &'static Path {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        if let Some(p) = std::env::var_os("SR_TEST_JJ") {
+            return PathBuf::from(p);
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        std::env::split_paths(&path)
+            .map(|d| d.join("jj"))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("jj"))
+    })
+}
+
 /// `PATH` less any directory holding an `sccache`, so a real install never reaches a test.
 fn path_without_sccache() -> std::ffi::OsString {
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -533,6 +549,7 @@ impl Env {
             .env("SR_GH", self.root.join("gh"))
             .env("SR_SSH", self.root.join("ssh"))
             .env("SR_GIT_SPR", self.root.join("git-spr"))
+            .env("SR_JJ", jj_bin())
             .env("GIT_SSH_COMMAND", git_ssh_command(&self.root))
             .env("SR_DETECT_MAX", "0")
             // The default second can run out on a busy machine, leaving a task unchecked.
@@ -41825,4 +41842,594 @@ fn a_refused_reply_for_a_question_with_no_attempt_does_not_promise_it_will_close
     assert!(!err.contains("becomes closable"), "{err}");
     assert!(!err.contains("sr task done"), "{err}");
     assert_eq!(settled(&env, 2), (None, None, None));
+}
+
+// ---- optional jj mode (experimental) ------------------------------------------------------
+
+/// The real jj, or `None` with a printed reason. `SR_JJ_TESTS=require` fails instead.
+fn real_jj() -> Option<PathBuf> {
+    let jj = jj_bin();
+    if jj.is_file() {
+        return Some(jj.to_path_buf());
+    }
+    assert!(
+        std::env::var("SR_JJ_TESTS").as_deref() != Ok("require"),
+        "SR_JJ_TESTS=require, but there is no jj at {}",
+        jj.display()
+    );
+    sr::outln!("skipped: no jj at {}", jj.display());
+    None
+}
+
+fn script(env: &Env, name: &str, body: &str) -> PathBuf {
+    let bin = env.root.join(name);
+    fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+/// A jj that only reports `version`, with a `.jj` folder in the repo to make it look colocated.
+fn fake_jj(env: &Env, version: &str) -> PathBuf {
+    let dir = env.repo.join(".jj");
+    if !dir.exists() {
+        fs::create_dir(&dir).unwrap();
+        let exclude = env.repo.join(".git/info/exclude");
+        let old = fs::read_to_string(&exclude).unwrap_or_default();
+        fs::write(exclude, format!("{old}/.jj\n")).unwrap();
+    }
+    script(env, "fake-jj", &format!("echo 'jj {version}'"))
+}
+
+/// `sr` in the repo with `jj` as its jj.
+fn sr_jj(env: &Env, jj: &Path, args: &[&str]) -> Output {
+    env.sr_in(&env.repo, args, &[("SR_JJ", jj.to_str().unwrap())])
+}
+
+/// Real jj in a throwaway home, with its user config in a temp file: nothing of the user's.
+fn jj_run(env: &Env, jj: &Path, dir: &Path, args: &[&str]) -> String {
+    let config = env.root.join("jj-config.toml");
+    if !config.exists() {
+        fs::write(
+            &config,
+            "[user]\nname = \"T\"\nemail = \"t@example.invalid\"\n",
+        )
+        .unwrap();
+    }
+    let out = Command::new(jj)
+        .current_dir(dir)
+        .args(args)
+        .env("JJ_CONFIG", &config)
+        .env("HOME", env.root.join("home"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("PATH", path_with_real_git(path_without_sccache()))
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "jj {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// What jj does to a task's branch from another checkout, without jj: the branch moves to a new
+/// commit with the same tree, and the task worktree is left detached at the old commit.
+fn rewrite_like_jj(env: &Env, wt: &Path, branch: &str) -> (String, String) {
+    let old = git(wt, &["rev-parse", "HEAD"]);
+    let new = git(
+        &env.repo,
+        &[
+            "commit-tree",
+            &format!("{old}^{{tree}}"),
+            "-p",
+            &format!("{old}^"),
+            "-m",
+            "reworded",
+        ],
+    );
+    git(wt, &["checkout", "-q", "--detach"]);
+    git(
+        &env.repo,
+        &["update-ref", &format!("refs/heads/{branch}"), &new, &old],
+    );
+    (old, new)
+}
+
+fn head_is_detached(dir: &Path) -> bool {
+    !git_cmd()
+        .arg("-C")
+        .arg(dir)
+        .args(["symbolic-ref", "-q", "HEAD"])
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+fn pretool(env: &Env, wt: &Path, command: &str) -> String {
+    pretool_as(env, wt, "term_hook", command)
+}
+
+fn pretool_as(env: &Env, wt: &Path, terminal: &str, command: &str) -> String {
+    let input = json!({
+        "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "tu1",
+        "cwd": wt, "tool_input": {"command": command},
+    })
+    .to_string();
+    let out = run_hook(
+        env,
+        "pre-tool",
+        wt,
+        &input,
+        &[("ORCA_TERMINAL_HANDLE", terminal)],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stop_reason(env: &Env, wt: &Path) -> String {
+    let input = json!({"session_id": "s", "cwd": wt}).to_string();
+    let out = stop_hook(env, wt, &input, &[("ORCA_TERMINAL_HANDLE", "term_hook")]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    v["reason"].as_str().unwrap().to_owned()
+}
+
+const WORKER_DONE: &str = "orca orchestration send --from term_hook --type worker_done \
+    --subject done --body ok --task-id task_fake1 --dispatch-id ctx_fake1 --outcome succeeded";
+
+#[test]
+fn jj_repo_set_accepts_modes_and_shows_them() {
+    let env = setup(false);
+    env.init();
+    let jj = fake_jj(&env, "0.48.0");
+    let help = env.sr(&["repo", "set", "--help"]);
+    assert!(
+        help.contains("--jj") && help.contains("xperimental"),
+        "{help}"
+    );
+
+    assert!(env.sr(&["repo", "show"]).contains("\njj         off\n"));
+    let v: Value = serde_json::from_str(&env.sr(&["repo", "show", "--json"])).unwrap();
+    assert_eq!(v["jj"], "off");
+
+    let out = ok(&sr_jj(&env, &jj, &["repo", "set", "--jj", "checkout"]));
+    assert!(out.contains("jj off -> checkout"), "{out}");
+    assert!(
+        env.sr(&["repo", "show"])
+            .contains("\njj         checkout (experimental)\n")
+    );
+    let v: Value = serde_json::from_str(&env.sr(&["repo", "show", "--json"])).unwrap();
+    assert_eq!(v["jj"], "checkout");
+
+    // Off needs no jj at all.
+    let none = env.root.join("no-such-jj");
+    let out = ok(&sr_jj(&env, &none, &["repo", "set", "--jj", "off"]));
+    assert!(out.contains("jj checkout -> off"), "{out}");
+    assert!(env.sr(&["repo", "show"]).contains("\njj         off\n"));
+    let bad = refused(&env.sr_in(&env.repo, &["repo", "set", "--jj", "sideways"], &[]));
+    assert!(bad.contains("sideways"), "{bad}");
+}
+
+#[test]
+fn jj_repo_set_refuses_missing_old_or_not_colocated() {
+    let env = setup(false);
+    env.init();
+    let gone = env.root.join("no-such-jj");
+    let err = refused(&sr_jj(&env, &gone, &["repo", "set", "--jj", "checkout"]));
+    assert!(err.contains("jj is not on the PATH"), "{err}");
+
+    // Present and new enough, but the repo has no .jj folder.
+    let new = script(&env, "new-jj", "echo 'jj 0.48.0'");
+    let err = refused(&sr_jj(&env, &new, &["repo", "set", "--jj", "checkout"]));
+    assert!(err.contains("not colocated"), "{err}");
+
+    let old = fake_jj(&env, "0.47.2");
+    let err = refused(&sr_jj(&env, &old, &["repo", "set", "--jj", "checkout"]));
+    assert!(
+        err.contains("too old") && err.contains("jj 0.47.2"),
+        "{err}"
+    );
+    let junk = script(&env, "junk-jj", "echo 'hello'");
+    let err = refused(&sr_jj(&env, &junk, &["repo", "set", "--jj", "checkout"]));
+    assert!(err.contains("could not read the jj version"), "{err}");
+
+    // A refusal writes nothing, not even the other settings in the same command.
+    let err = refused(&sr_jj(
+        &env,
+        &old,
+        &["repo", "set", "--jj", "checkout", "--done-when", "pushed"],
+    ));
+    assert!(err.contains("too old"), "{err}");
+    let shown = env.sr(&["repo", "show"]);
+    assert!(shown.contains("\njj         off\n"), "{shown}");
+    assert!(shown.contains("done when  merged"), "{shown}");
+
+    // A stored mode is checked again by `sr init`.
+    ok(&sr_jj(&env, &new, &["repo", "set", "--jj", "checkout"]));
+    let init = [
+        "init",
+        "--done-when",
+        "merged",
+        "--claude-config",
+        env.cfg_trusted.to_str().unwrap(),
+    ];
+    let err = refused(&sr_jj(&env, &gone, &init));
+    assert!(err.contains("jj is not on the PATH"), "{err}");
+    ok(&sr_jj(&env, &new, &init));
+
+    // A worker never sets it.
+    env.sr(&["task", "add", "Work"]);
+    env.sr(&["task", "start", "T-1"]);
+    let wt = wt_of(&env, 1);
+    let err = refused(&env.sr_in(&wt, &["repo", "set", "--jj", "off"], &[]));
+    assert!(err.contains("refusing `sr repo set --jj`"), "{err}");
+    assert!(
+        env.sr(&["repo", "show"])
+            .contains("checkout (experimental)")
+    );
+}
+
+#[test]
+fn jj_workers_mode_refuses_until_built() {
+    let env = setup(false);
+    env.init();
+    let jj = fake_jj(&env, "0.48.0");
+    let err = refused(&sr_jj(
+        &env,
+        &jj,
+        &["repo", "set", "--jj", "workers", "--done-when", "pushed"],
+    ));
+    assert!(
+        err.contains("jj worker mode is not built yet. Use --jj checkout or --jj off."),
+        "{err}"
+    );
+    let shown = env.sr(&["repo", "show"]);
+    assert!(shown.contains("\njj         off\n"), "{shown}");
+    assert!(shown.contains("done when  merged"), "{shown}");
+    // The checks still come first.
+    let gone = env.root.join("no-such-jj");
+    let err = refused(&sr_jj(&env, &gone, &["repo", "set", "--jj", "workers"]));
+    assert!(err.contains("jj is not on the PATH"), "{err}");
+}
+
+#[test]
+fn jj_off_never_runs_jj() {
+    let env = setup(false);
+    let marker = env.root.join("jj-ran");
+    let spy = script(
+        &env,
+        "spy-jj",
+        &format!("echo ran >> '{}'\necho 'jj 0.48.0'", marker.display()),
+    );
+    let run = |args: &[&str]| sr_jj(&env, &spy, args);
+    ok(&run(&[
+        "init",
+        "--done-when",
+        "merged",
+        "--claude-config",
+        env.cfg_trusted.to_str().unwrap(),
+        "--claude-config",
+        env.cfg_untrusted.to_str().unwrap(),
+    ]));
+    env.old_flow();
+    ok(&run(&["task", "add", "Hooks"]));
+    ok(&run(&["task", "start", "T-1"]));
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "running", "liveness": "live", "terminal": "term_hook"}]));
+    let wt = wt_of(&env, 1);
+    // A detached worktree is no sign of jj when the mode is off.
+    git(&wt, &["checkout", "-q", "--detach"]);
+    let vars = [
+        ("ORCA_TERMINAL_HANDLE", "term_hook"),
+        ("SR_JJ", spy.to_str().unwrap()),
+    ];
+    let stop = json!({"session_id": "s", "cwd": wt}).to_string();
+    let out = run_hook(&env, "stop", &wt, &stop, &vars);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!v["reason"].as_str().unwrap().contains("rewritten"), "{v}");
+    let tool = json!({
+        "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "tu1",
+        "cwd": wt, "tool_input": {"command": WORKER_DONE},
+    })
+    .to_string();
+    let calls = env.log();
+    let out = run_hook(&env, "pre-tool", &wt, &tool, &vars);
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert_eq!(
+        env.log(),
+        calls,
+        "the worker_done hook called Orca in off mode"
+    );
+    let watched = run(&["watch", "--once"]);
+    let text = String::from_utf8_lossy(&watched.stderr).into_owned();
+    assert!(!text.contains("rewritten"), "{text}");
+    let shown = ok(&run(&["task", "show", "T-1"]));
+    assert!(!shown.contains("!! branch"), "{shown}");
+    let json = ok(&run(&["task", "show", "T-1", "--json"]));
+    assert!(!json.contains("branch_rewritten"), "{json}");
+    ok(&run(&["repo", "show"]));
+    ok(&run(&["repo", "show", "--json"]));
+    assert!(!marker.exists(), "jj ran while the mode was off");
+}
+
+#[test]
+fn jj_checkout_guard_reports_a_rewritten_branch() {
+    let Some(jj) = real_jj() else { return };
+    let env = setup(false);
+    let wt = hooked_worker(&env);
+    jj_run(&env, &jj, &env.repo, &["git", "init", "--colocate"]);
+    ok(&env.sr_in(&env.repo, &["repo", "set", "--jj", "checkout"], &[]));
+    commit_in(&wt, "one.txt");
+
+    // Before any rewrite, jj mode adds nothing.
+    assert!(!stop_reason(&env, &wt).contains("rewritten"));
+    assert!(pretool(&env, &wt, WORKER_DONE).is_empty());
+    ok(&env.sr_in(&env.repo, &["watch", "--once"], &[]));
+    assert!(!env.sr(&["task", "show", "T-1"]).contains("!! branch"));
+
+    jj_run(
+        &env,
+        &jj,
+        &env.repo,
+        &[
+            "describe",
+            "-r",
+            "bookmarks(exact:\"sr/t-1\")",
+            "-m",
+            "reworded",
+        ],
+    );
+    let old = git(&wt, &["rev-parse", "HEAD"]);
+    let tip = git(&env.repo, &["rev-parse", "refs/heads/sr/t-1"]);
+    assert_ne!(old, tip, "jj moved the branch");
+    assert!(head_is_detached(&wt));
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+
+    let fix = "Your branch was rewritten from another checkout. Check `git log`, then run \
+               `git checkout sr/t-1`.";
+    assert_eq!(stop_reason(&env, &wt), fix);
+    let denied = pretool(&env, &wt, WORKER_DONE);
+    assert!(
+        denied.contains("\"permissionDecision\":\"deny\""),
+        "{denied}"
+    );
+    assert!(denied.contains(fix), "{denied}");
+    assert!(pretool(&env, &wt, "ls").is_empty());
+    assert!(pretool(&env, &wt, "echo orchestration send --type worker_done").is_empty());
+
+    let fix = format!("git -C {} checkout sr/t-1", wt.display());
+    for _ in 0..2 {
+        let out = env.sr_in(&env.repo, &["watch", "--once"], &[]);
+        let err = refused(&out);
+        assert!(
+            err.contains("sr/t-1 was rewritten") && err.contains(&fix),
+            "{err}"
+        );
+        assert!(err.contains(&old[..7]) && err.contains(&tip[..7]), "{err}");
+    }
+    assert_eq!(events_of(&env, "T-1", "branch_rewritten").len(), 1);
+    let shown = env.sr(&["task", "show", "T-1"]);
+    let line = shown.lines().find(|l| l.starts_with("!! branch")).unwrap();
+    assert!(
+        line.contains(&fix) && line.contains(&format!("git -C {} log", wt.display())),
+        "{line}"
+    );
+    let v = env.task("T-1");
+    assert_eq!(v["branch_rewritten"]["branch"], "sr/t-1");
+    assert_eq!(v["branch_rewritten"]["tip"], tip);
+
+    // sr never re-attaches the branch; the fix is the worker's.
+    assert!(head_is_detached(&wt));
+    git(&wt, &["checkout", "-q", "sr/t-1"]);
+    assert!(!stop_reason(&env, &wt).contains("rewritten"));
+    assert!(pretool(&env, &wt, WORKER_DONE).is_empty());
+    ok(&env.sr_in(&env.repo, &["watch", "--once"], &[]));
+    assert!(env.task("T-1")["branch_rewritten"].is_null());
+}
+
+#[test]
+fn jj_checkout_guard_leaves_other_detached_worktrees_alone() {
+    let env = setup(false);
+    let wt = hooked_worker(&env);
+    let jj = fake_jj(&env, "0.48.0");
+    ok(&sr_jj(&env, &jj, &["repo", "set", "--jj", "checkout"]));
+    // A rebase in progress detaches HEAD and is not a rewrite.
+    let git_dir = git(&wt, &["rev-parse", "--absolute-git-dir"]);
+    git(&wt, &["checkout", "-q", "--detach"]);
+    fs::create_dir(Path::new(&git_dir).join("rebase-merge")).unwrap();
+    assert!(!stop_reason(&env, &wt).contains("rewritten"));
+    assert!(!env.sr(&["task", "show", "T-1"]).contains("!! branch"));
+    fs::remove_dir(Path::new(&git_dir).join("rebase-merge")).unwrap();
+    assert!(stop_reason(&env, &wt).contains("rewritten"));
+    // A task that is done is not reported.
+    env.sr(&["task", "done", "T-1"]);
+    assert!(!env.sr(&["task", "show", "T-1"]).contains("!! branch"));
+}
+
+#[test]
+fn jj_checkout_refuses_review_of_a_rewritten_branch() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    planned_and_approved_as(&env, &mut p, "pushed");
+    let jj = fake_jj(&env, "0.48.0");
+    ok(&sr_jj(&env, &jj, &["repo", "set", "--jj", "checkout"]));
+    p.commit("one.rs");
+    p.done("ctx_fake1", "succeeded", true);
+    rewrite_like_jj(&env, &p.wt, "sr/t-1");
+    let err = refused(&sr_jj(&env, &jj, &["task", "advance", "T-1"]));
+    assert!(
+        err.contains("T-1 cannot go to review. sr/t-1 was rewritten")
+            && err.contains(&format!("git -C {} checkout sr/t-1", p.wt.display())),
+        "{err}"
+    );
+    assert!(
+        !env.log().contains("--role reviewer"),
+        "no reviewer started"
+    );
+
+    // Back on the branch, the review starts. Its worker is never held back by the hook, so a
+    // reviewer that has its verdict is not trapped.
+    git(&p.wt, &["checkout", "-q", "sr/t-1"]);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_r1");
+    rewrite_like_jj(&env, &p.wt, "sr/t-1");
+    let done = WORKER_DONE.replace("term_hook", "term_r1");
+    assert!(pretool_as(&env, &p.wt, "term_r1", &done).is_empty());
+}
+
+/// T-1 validated and ready under done-when `pr`, pushed, with jj mode `mode`. Returns the
+/// validated sha and the fake jj.
+fn jj_ready(env: &Env, p: &mut Pipe, mode: &str) -> (String, PathBuf) {
+    let a = validated_and_ready(env, p);
+    let jj = fake_jj(env, "0.48.0");
+    if mode == "checkout" {
+        ok(&sr_jj(env, &jj, &["repo", "set", "--jj", "checkout"]));
+    }
+    env.sr(&["repo", "set", "--done-when", "pr"]);
+    env.push_branch(&p.wt);
+    (a, jj)
+}
+
+fn merged_at(env: &Env, head: &str) {
+    fs::write(
+        env.root.join("prs_sr_t-1.json"),
+        json!([pr_json(30, "MERGED", head)]).to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn jj_checkout_pass_counts_only_at_branch_tip() {
+    // The tip is still the validated commit: sweep closes it.
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let (a, jj) = jj_ready(&env, &mut p, "checkout");
+    merged_at(&env, &a);
+    let out = ok(&sr_jj(&env, &jj, &["task", "sweep", "--apply"]));
+    assert!(out.contains("T-1 done"), "{out}");
+    assert!(!p.wt.exists());
+
+    // Control: with jj off, a rewritten pipeline task is swept as before.
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let (_, jj) = jj_ready(&env, &mut p, "off");
+    let (_, new) = rewrite_like_jj(&env, &p.wt, "sr/t-1");
+    merged_at(&env, &new);
+    let out = ok(&sr_jj(&env, &jj, &["task", "sweep", "--apply"]));
+    assert!(out.contains("T-1 done"), "{out}");
+
+    // The branch moved while the worktree stayed on the validated commit.
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let (a, jj) = jj_ready(&env, &mut p, "checkout");
+    let (_, new) = rewrite_like_jj(&env, &p.wt, "sr/t-1");
+    merged_at(&env, &new);
+    let out = ok(&sr_jj(&env, &jj, &["task", "sweep", "--apply"]));
+    assert!(
+        out.contains("skipped: sr/t-1 is at ")
+            && out.contains(&format!("the commit that passed is {}", &a[..7])),
+        "{out}"
+    );
+    assert!(events_of(&env, "T-1", "done").is_empty());
+    assert!(p.wt.exists());
+
+    // Once nothing is validated any more, sweep still skips it.
+    let out = ok(&sr_jj(&env, &jj, &["task", "sweep", "--apply"]));
+    assert!(
+        out.contains("skipped: no commit of it is validated now"),
+        "{out}"
+    );
+    assert!(events_of(&env, "T-1", "done").is_empty());
+    assert!(p.wt.exists());
+
+    // Advance does not call it ready.
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let (_, jj) = jj_ready(&env, &mut p, "checkout");
+    rewrite_like_jj(&env, &p.wt, "sr/t-1");
+    let out = ok(&sr_jj(&env, &jj, &["task", "advance", "T-1"]));
+    assert!(
+        out.contains("sr/t-1 tip moved from the validated") && !out.contains("is ready"),
+        "{out}"
+    );
+    assert_eq!(db_events(&env, "head_moved").len(), 1);
+    assert_ne!(p.stage(), "ready");
+}
+
+#[test]
+fn jj_checkout_ready_check_names_a_missing_branch() {
+    let env = setup(true);
+    let mut p = Pipe::new(&env, "T-1");
+    let (_, jj) = jj_ready(&env, &mut p, "checkout");
+    git(&p.wt, &["checkout", "-q", "--detach"]);
+    git(&env.repo, &["update-ref", "-d", "refs/heads/sr/t-1"]);
+    let out = sr_jj(&env, &jj, &["task", "advance", "T-1"]);
+    assert!(!out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        err.contains("T-1 cannot be checked: its branch sr/t-1 is gone"),
+        "{err}"
+    );
+}
+
+#[test]
+fn jj_user_checkout_detached() {
+    let Some(jj) = real_jj() else { return };
+    let env = setup(true);
+    // jj leaves the user's own checkout detached after its first `jj new`.
+    jj_run(&env, &jj, &env.repo, &["git", "init", "--colocate"]);
+    jj_run(&env, &jj, &env.repo, &["new", "-m", "scratch"]);
+    assert!(head_is_detached(&env.repo));
+    env.init();
+    ok(&env.sr_in(&env.repo, &["repo", "set", "--jj", "checkout"], &[]));
+    ok(&env.sr_in(&env.repo, &["repo", "set", "--sync-base", "on"], &[]));
+    env.sr(&["task", "add", "Work"]);
+    let out = env.sr(&["task", "start", "T-1"]);
+    let wt = wt_of(&env, 1);
+    assert!(!head_is_detached(&wt), "{out}");
+    assert_eq!(
+        git(&wt, &["rev-parse", "HEAD"]),
+        git(&env.repo, &["rev-parse", "main"]),
+        "the task starts at the base branch, not at the checkout's HEAD"
+    );
+
+    // Nothing is reported about the main checkout.
+    let shown = env.sr(&["task", "show", "T-1"]);
+    assert!(!shown.contains("!! branch"), "{shown}");
+    let watched = env.sr_in(&env.repo, &["watch", "--once"], &[]);
+    let text = String::from_utf8_lossy(&watched.stderr).into_owned();
+    assert!(!text.contains("rewritten"), "{text}");
+    assert!(watched.status.success(), "{text}");
+    assert!(head_is_detached(&env.repo), "sr never re-attaches HEAD");
+
+    // Base sync moves `main` while the checkout stays where jj left it.
+    let before = git(&env.repo, &["rev-parse", "main"]);
+    let other = env.root.join("other");
+    git(
+        &env.root,
+        &[
+            "clone",
+            "-q",
+            env.root.join("origin.git").to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    commit_in(&other, "upstream.txt");
+    git(&other, &["push", "-q", "origin", "HEAD:main"]);
+    let out = env.sr_in(&env.repo, &["watch", "--once"], &[]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(head_is_detached(&env.repo));
+    assert!(!text.contains("rewritten"), "{text}");
+    assert_ne!(before, git(&env.repo, &["rev-parse", "main"]));
+    assert_eq!(
+        git(&env.repo, &["rev-parse", "main"]),
+        git(&other, &["rev-parse", "HEAD"]),
+        "main fast-forwarded to origin's, with no checkout to update: {text}"
+    );
 }

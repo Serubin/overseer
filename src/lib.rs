@@ -29,6 +29,7 @@ pub mod hint;
 pub mod hook;
 pub mod ingest;
 pub mod interrupt;
+pub mod jj;
 pub mod lean;
 pub mod needs;
 pub mod orca;

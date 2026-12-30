@@ -356,7 +356,7 @@ enum RepoCmd {
         clap::ArgGroup::new("setting")
             .required(true)
             .multiple(true)
-            .args(["done_when", "gate", "clear_gate", "sync_base", "plan_approval"])
+            .args(["done_when", "gate", "clear_gate", "sync_base", "plan_approval", "jj"])
     ))]
     Set {
         /// When a task's work is done; pushed and pr need an origin remote.
@@ -379,11 +379,17 @@ enum RepoCmd {
         /// Refused from a worker.
         #[arg(long, value_enum, value_name = "auto|user")]
         plan_approval: Option<PlanApprovalArg>,
+        /// Experimental. `checkout` notices when jj rewrites a task's branch from your own
+        /// checkout, and never counts a pass for a rewritten commit. `workers` is not built
+        /// yet. Needs jj 0.48 or newer and a colocated repo. Off by default. Refused from a
+        /// worker.
+        #[arg(long, value_enum, value_name = "off|checkout|workers")]
+        jj: Option<JjArg>,
         /// Workspace path or Orca id [env: SR_WORKSPACE]
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
     },
-    /// Show the repo's path, origin, base, done-when, gate and base sync settings.
+    /// Show the repo's path, origin, base, done-when, gate, base sync and jj settings.
     Show {
         #[arg(long)]
         json: bool,
@@ -405,6 +411,26 @@ impl PlanApprovalArg {
         match self {
             PlanApprovalArg::Auto => "auto",
             PlanApprovalArg::User => "user",
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum JjArg {
+    /// No jj code runs. The default.
+    Off,
+    /// Notice when jj rewrites a task's branch.
+    Checkout,
+    /// jj workspaces for workers. Not built yet.
+    Workers,
+}
+
+impl JjArg {
+    fn mode(self) -> sr::jj::Mode {
+        match self {
+            JjArg::Off => sr::jj::Mode::Off,
+            JjArg::Checkout => sr::jj::Mode::Checkout,
+            JjArg::Workers => sr::jj::Mode::Workers,
         }
     }
 }
@@ -1676,6 +1702,7 @@ fn run(cli: Cli) -> Result<()> {
                 clear_gate,
                 sync_base,
                 plan_approval,
+                jj,
                 workspace,
             } => app::repo_set(
                 &mut ctx,
@@ -1686,6 +1713,7 @@ fn run(cli: Cli) -> Result<()> {
                     clear_gate,
                     sync_base: sync_base.map(|s| matches!(s, OnOff::On)),
                     plan_approval: plan_approval.map(PlanApprovalArg::as_str),
+                    jj: jj.map(JjArg::mode),
                 },
             ),
             RepoCmd::Show { json, workspace } => {

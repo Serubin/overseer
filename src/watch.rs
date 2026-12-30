@@ -2264,6 +2264,7 @@ pub fn once(ctx: &mut Ctx, workspace: Option<&str>) -> Result<()> {
             Step::Idle => {}
         }
     }
+    attention += report_rewritten(ctx, ws);
     attention += report_hand_marked(ctx, ws, &lim);
     attention += close_landed_stacks(ctx, ws);
     let synced = crate::basesync::run(ctx, ws, &lim);
@@ -2283,6 +2284,58 @@ pub fn once(ctx: &mut Ctx, workspace: Option<&str>) -> Result<()> {
         bail!("{attention} watch(es) need attention; `sr watch list`");
     }
     Ok(())
+}
+
+/// Reports each open task of a jj `checkout` repo whose branch jj rewrote from another checkout
+/// (see [`crate::jj::rewritten`]). Each distinct HEAD and tip pair is recorded once.
+fn report_rewritten(ctx: &mut Ctx, ws: Option<i64>) -> usize {
+    let tasks: Vec<i64> = ctx
+        .conn
+        .prepare(
+            "SELECT t.id FROM task t JOIN workspace w ON w.id = t.workspace_id
+             JOIN repo r ON r.id = w.repo_id
+             WHERE r.jj = 'checkout' AND (?1 IS NULL OR t.workspace_id = ?1)
+               AND t.worktree IS NOT NULL AND t.branch IS NOT NULL
+               AND t.kind NOT IN ('stack', 'check')
+               AND NOT EXISTS (SELECT 1 FROM task_event e WHERE e.task_id = t.id
+                               AND e.kind IN ('done', 'canceled'))
+             ORDER BY t.id",
+        )
+        .and_then(|mut q| {
+            q.query_map(params![ws], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()
+        })
+        .unwrap_or_default();
+    let mut attention = 0;
+    for id in tasks {
+        let rw = match crate::jj::rewritten(&ctx.conn, id) {
+            Ok(Some(rw)) => rw,
+            Ok(None) => continue,
+            Err(e) => {
+                errln!("sr: warning: could not check whether T-{id}'s branch was rewritten: {e:#}");
+                continue;
+            }
+        };
+        errln!("sr: T-{id}: {}", rw.director_text());
+        attention += 1;
+        let body = format!(
+            "{} HEAD {} but the branch is at {}",
+            rw.branch, rw.head, rw.tip
+        );
+        let seen: bool = ctx
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_event
+                               WHERE task_id = ?1 AND kind = 'branch_rewritten' AND body = ?2)",
+                params![id, body],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
+        if !seen {
+            let _ = task_event(&ctx.conn, id, "branch_rewritten", &body);
+        }
+    }
+    attention
 }
 
 /// Reports each open pushed design stack whose PRs a person marked ready, or whose turn-back to

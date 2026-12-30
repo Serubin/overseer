@@ -460,7 +460,19 @@ pub(crate) fn loose_snapshot(conn: &Connection, task_id: i64, worktree: &str) ->
     )?)?)
 }
 
-pub(crate) fn require_clean(t: &TaskRow, worktree: &str, before: &str) -> Result<()> {
+pub(crate) fn require_clean(
+    conn: &Connection,
+    t: &TaskRow,
+    worktree: &str,
+    before: &str,
+) -> Result<()> {
+    if let Some(rw) = crate::jj::rewritten(conn, t.id)? {
+        bail!(
+            "{} cannot go to {before}. {}",
+            t.task_ref,
+            rw.director_text()
+        );
+    }
     let (tracked, untracked) = changes(worktree)?;
     if !tracked.is_empty() || !untracked.is_empty() {
         let all: Vec<_> = tracked.into_iter().chain(untracked).collect();
@@ -2964,7 +2976,7 @@ fn start_reviewer(
 ) -> Result<()> {
     let worktree = t.worktree()?.to_owned();
     let run_id = t.run_id()?.to_owned();
-    require_clean(t, &worktree, "review")?;
+    require_clean(&ctx.conn, t, &worktree, "review")?;
     let pin = pin_base(&ctx.conn, t, &worktree, "review")?;
     let loose = loose_snapshot(&ctx.conn, t.id, &worktree)?;
     let plan = approved_plan(&ctx.conn, t.id)?;
@@ -3112,7 +3124,7 @@ fn start_validator(
     let rules = lean::rules(&cfg.lean)?;
     let worktree = t.worktree()?.to_owned();
     let run_id = t.run_id()?.to_owned();
-    require_clean(t, &worktree, "validation")?;
+    require_clean(&ctx.conn, t, &worktree, "validation")?;
     let plan = approved_plan(&ctx.conn, t.id)?;
     let reviewed = facts
         .attempts
@@ -3321,7 +3333,8 @@ pub(crate) fn ser<T: Serialize>(v: &T) -> String {
         .unwrap_or_default()
 }
 
-/// At `ready` or `awaiting_assembly`, records `head_moved` when the worktree's HEAD is no longer the validated commit.
+/// At `ready` or `awaiting_assembly`, records `head_moved` when the worktree's HEAD is no longer the
+/// validated commit, or, in jj `checkout` mode, when the task branch is no longer at it.
 pub(crate) fn check_ready_head(conn: &Connection, id: i64) -> Result<Option<String>> {
     let Some(validated) = validated_head(conn, id)? else {
         return Ok(None);
@@ -3330,7 +3343,24 @@ pub(crate) fn check_ready_head(conn: &Connection, id: i64) -> Result<Option<Stri
     let Ok(worktree) = t.worktree() else {
         return Ok(None);
     };
-    record_head_moved(conn, id, &validated, &head(worktree)?, "HEAD")
+    if let Some(moved) = record_head_moved(conn, id, &validated, &head(worktree)?, "HEAD")? {
+        return Ok(Some(moved));
+    }
+    if crate::jj::mode_of_task(conn, id)? == crate::jj::Mode::Checkout
+        && let Some(branch) = &t.branch
+    {
+        // jj can move the branch while HEAD stays on the validated commit.
+        let Ok(tip) =
+            crate::cleanup::raw_commit(Path::new(worktree), &format!("refs/heads/{branch}"))
+        else {
+            bail!(
+                "{} cannot be checked: its branch {branch} is gone. Recreate it, or cancel the task.",
+                t.task_ref
+            );
+        };
+        return record_head_moved(conn, id, &validated, &tip, &format!("{branch} tip"));
+    }
+    Ok(None)
 }
 
 /// The commit the passing validation ran against, while the task is at stage `ready` or

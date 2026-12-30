@@ -328,6 +328,9 @@ fn mark_done(
             c.branch
         )));
     }
+    if let Some(why) = off_validated_tip(&tx, id, &c.branch, tip)? {
+        return Ok(Marked::Skipped(why));
+    }
     app::record_cross(&tx, id, "coordinator", cross.clone())?;
     store::add_event(&tx, id, None, "done", "sr", Some(body), None)?;
     if let Some(url) = url {
@@ -338,6 +341,38 @@ fn mark_done(
     }
     tx.commit()?;
     Ok(Marked::Closed(cross))
+}
+
+/// In jj `checkout` mode, why a pipeline task at `tip` is not closed: jj can rewrite a passed
+/// commit, so the task closes only when `tip` is the commit that passed validation.
+fn off_validated_tip(
+    conn: &Connection,
+    id: i64,
+    branch: &str,
+    tip: &str,
+) -> Result<Option<String>> {
+    if crate::jj::mode_of_task(conn, id)? != crate::jj::Mode::Checkout {
+        return Ok(None);
+    }
+    let (kind, legacy): (String, bool) = conn.query_row(
+        "SELECT kind, legacy FROM task WHERE id = ?1",
+        params![id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if !crate::pipeline::uses_pipeline(&kind, legacy) {
+        return Ok(None);
+    }
+    Ok(match crate::flow::validated_head(conn, id)? {
+        None => Some(
+            "no commit of it is validated now. Run `sr task advance` to check it again.".to_owned(),
+        ),
+        Some(v) if v != tip => Some(format!(
+            "{branch} is at {}, but the commit that passed is {}",
+            short(tip),
+            short(&v)
+        )),
+        Some(_) => None,
+    })
 }
 
 /// Why `c`, at `tip`, is an approved task still waiting for its build.
