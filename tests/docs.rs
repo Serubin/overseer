@@ -4,6 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "support/director_skill.rs"]
+mod director_skill;
+use director_skill::{REFERENCES, SKILL, director_skill};
+
 fn sr_help(path: &[&str]) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_sr"))
         .args(path)
@@ -327,14 +331,11 @@ fn skill_descriptions_split_the_chats() {
 #[test]
 fn docs_say_director() {
     let docs = [
-        ("README.md", include_str!("../README.md")),
-        (
-            "the Director skill",
-            include_str!("../skills/overseer-coordinator/SKILL.md"),
-        ),
+        ("README.md", include_str!("../README.md").to_owned()),
+        ("the Director skill", director_skill()),
     ];
     for (name, text) in docs {
-        let text = without_setting_names(text);
+        let text = without_setting_names(&text);
         let left = leftovers(
             &text,
             &[
@@ -350,4 +351,171 @@ fn docs_say_director() {
             left.join("\n")
         );
     }
+}
+
+/// The GitHub anchors of a Markdown file's headings, skipping fenced code.
+fn heading_anchors(text: &str) -> Vec<String> {
+    let mut fenced = false;
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        let Some((hashes, title)) = line.split_once(' ') else {
+            continue;
+        };
+        if fenced || hashes.is_empty() || !hashes.chars().all(|c| c == '#') {
+            continue;
+        }
+        let slug: String = title
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+            .map(|c| if c == ' ' { '-' } else { c })
+            .collect();
+        let n = seen.entry(slug.clone()).or_insert(0);
+        out.push(if *n == 0 {
+            slug.clone()
+        } else {
+            format!("{slug}-{n}")
+        });
+        *n += 1;
+    }
+    out
+}
+
+/// The targets of the Markdown links `[text](target)` in `text`.
+fn link_targets(text: &str) -> Vec<&str> {
+    text.split("](")
+        .skip(1)
+        .filter_map(|rest| rest.split_once(')').map(|(target, _)| target))
+        .collect()
+}
+
+/// `path` with `.` and `..` resolved by name, so a link to a file that is missing still resolves.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// How many links into `skill_dir` the files hold, and each that has no file or no heading.
+fn skill_link_problems(
+    skill_dir: &Path,
+    root: &Path,
+    files: &[(PathBuf, String)],
+) -> (usize, Vec<String>) {
+    let skill_dir = lexical(skill_dir);
+    let mut checked = 0;
+    let mut bad = Vec::new();
+    for (path, text) in files {
+        let in_skill = path.starts_with(root.join("skills"));
+        for target in link_targets(text) {
+            if target.contains("://") || target.starts_with("mailto:") {
+                continue;
+            }
+            let (file, anchor) = target.split_once('#').unwrap_or((target, ""));
+            let resolved = if file.is_empty() {
+                if !in_skill {
+                    continue;
+                }
+                path.clone()
+            } else {
+                let p = lexical(&path.parent().unwrap().join(file));
+                if !p.starts_with(&skill_dir) {
+                    continue;
+                }
+                if !p.is_file() {
+                    bad.push(format!("{}: {target} does not exist", path.display()));
+                    continue;
+                }
+                p
+            };
+            checked += 1;
+            if anchor.is_empty() {
+                continue;
+            }
+            let body = fs::read_to_string(&resolved).unwrap();
+            if !heading_anchors(&body).iter().any(|a| a == anchor) {
+                bad.push(format!("{}: no heading for {target}", path.display()));
+            }
+        }
+    }
+    (checked, bad)
+}
+
+#[test]
+fn director_skill_links_every_reference() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let skill_dir = root.join("skills/overseer-coordinator");
+
+    let mut on_disk: Vec<String> = fs::read_dir(skill_dir.join("references"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.ends_with(".md"))
+        .collect();
+    on_disk.sort();
+    let listed: Vec<String> = REFERENCES.iter().map(|(n, _)| (*n).to_owned()).collect();
+    assert_eq!(
+        on_disk, listed,
+        "tests/support/director_skill.rs lists them all"
+    );
+
+    let lines = SKILL.lines().count();
+    assert!(lines < 500, "SKILL.md has {lines} lines");
+    for (name, text) in REFERENCES {
+        assert!(
+            SKILL.contains(&format!("](references/{name}")),
+            "SKILL.md does not link {name}"
+        );
+        assert!(!text.starts_with("---"), "{name} has frontmatter");
+        let title = text.lines().next().unwrap();
+        assert!(title.starts_with("# "), "{name} opens with {title:?}");
+    }
+
+    let mut files: Vec<(PathBuf, String)> = vec![(skill_dir.join("SKILL.md"), SKILL.to_owned())];
+    for (name, text) in REFERENCES {
+        files.push((skill_dir.join("references").join(name), (*text).to_owned()));
+    }
+    for outside in ["README.md", "docs/operations.md"] {
+        files.push((
+            root.join(outside),
+            fs::read_to_string(root.join(outside)).unwrap(),
+        ));
+    }
+    let (checked, bad) = skill_link_problems(&skill_dir, root, &files);
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    assert!(checked > 40, "only {checked} links checked");
+}
+
+#[test]
+fn skill_link_check_reports_a_missing_file_from_outside_the_skill() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let skill_dir = root.join("skills/overseer-coordinator");
+    let from = |path: &str, link: &str| vec![(root.join(path), format!("[x]({link})"))];
+    let check = |path: &str, link: &str| skill_link_problems(&skill_dir, root, &from(path, link));
+    let dir = "skills/overseer-coordinator/references";
+
+    let (n, bad) = check("README.md", &format!("{dir}/setup.md#environment"));
+    assert_eq!((n, bad.len()), (1, 0), "{bad:?}");
+    let (_, bad) = check("README.md", &format!("{dir}/setp.md#environment"));
+    assert!(bad.iter().any(|b| b.contains("does not exist")), "{bad:?}");
+    let (_, bad) = check(
+        "docs/operations.md",
+        &format!("../{dir}/setp.md#environment"),
+    );
+    assert!(bad.iter().any(|b| b.contains("does not exist")), "{bad:?}");
+    let (_, bad) = check("README.md", &format!("{dir}/setup.md#enviroment"));
+    assert!(bad.iter().any(|b| b.contains("no heading")), "{bad:?}");
+    let (n, bad) = check("README.md", "docs/operations.md#environment");
+    assert_eq!((n, bad.len()), (0, 0), "{bad:?}");
 }
