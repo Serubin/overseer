@@ -11340,7 +11340,7 @@ fn user_decisions_review_round_trip() {
         format!(r#"{{"result":"{result}","findings":[{findings}],"decisions":{decisions}}}"#)
     };
     let blocker = format!(
-        r#"{{"severity":"blocker","area":"plan","location":"plan","summary":"the plan polls","decision":"{}"}}"#,
+        r#"{{"severity":"blocker","area":"plan","location":"plan","summary":"the plan polls","decision":"{}","false_claim":false,"test_proves_nothing":false}}"#,
         keys[0]
     );
     let e = refused(&p.submit("review", "ctx_fake2", CLEAN));
@@ -22417,7 +22417,7 @@ const REVIEW_SPLIT: &str = "[build]\nsccache = false\n[adjudicate]\nenabled = fa
 /// Plan review on, with one setting for planning, building and plan review alike.
 const REVIEW_COMBINED: &str = "[planner]\nmodel = \"claude-opus-5-5\"\neffort = \"high\"\n[builder]\nmodel = \"claude-opus-5-5\"\neffort = \"high\"\n[build]\nsccache = false\n[adjudicate]\nenabled = false\n";
 
-const PLAN_FAIL: &str = r#"{"result":"fail","findings":[{"severity":"blocker","area":"plan","location":"Design","summary":"PLAN-BLOCKER wrong assumption","detail":"it rests on a table that does not exist"},{"severity":"should_fix","area":"plan","location":"Scope","summary":"PLAN-SHOULD-FIX missing edge case"},{"severity":"minor","area":"plan","location":"-","summary":"PLAN-MINOR wording"},{"severity":"follow_up","area":"brief","location":"-","summary":"PLAN-FOLLOW-UP later"}]}"#;
+const PLAN_FAIL: &str = r#"{"result":"fail","findings":[{"severity":"blocker","area":"plan","location":"Design","summary":"PLAN-BLOCKER wrong assumption","detail":"it rests on a table that does not exist","false_claim":false,"test_proves_nothing":false},{"severity":"should_fix","area":"plan","location":"Scope","summary":"PLAN-SHOULD-FIX missing edge case","false_claim":false,"test_proves_nothing":false},{"severity":"minor","area":"plan","location":"-","summary":"PLAN-MINOR wording","false_claim":false,"test_proves_nothing":false},{"severity":"follow_up","area":"brief","location":"-","summary":"PLAN-FOLLOW-UP later","false_claim":false,"test_proves_nothing":false}]}"#;
 const PLAN_MD_R2: &str = "# Plan\n\nDo the thing, revised.\n\n## Scope\n\nIn: the thing and its edge case. Out: everything else.\n\n## VALIDATION\n\n1. `cargo test` passes.\n2. The CLI prints help.\n";
 
 fn review_env(config: &str) -> Env {
@@ -22467,6 +22467,85 @@ fn review_round(env: &Env, p: &mut Pipe, dispatch: &str, report: &str) {
     assert_eq!(p.stage(), "plan_reviewing");
     ok(&p.submit("review", dispatch, report));
     p.done(dispatch, "succeeded", false);
+}
+
+/// A plan reviewer (ctx_fake2) is up on r1 of T-1.
+fn plan_reviewer_up(env: &Env) -> Pipe<'_> {
+    let mut p = Pipe::new(env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_p");
+    submit_plan(env, &p, PLAN_MD);
+    p.ask("ctx_fake1", "Plan r1 ready");
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_pr");
+    p
+}
+
+const UNMARKED_MINOR: &str = r#"{"result":"pass","findings":[{"severity":"minor","area":"plan","location":"-","summary":"wording","detail":"d"}]}"#;
+
+#[test]
+fn plan_review_verdict_without_marks_is_refused() {
+    let env = review_env(REVIEW_SPLIT);
+    let p = plan_reviewer_up(&env);
+    let e = refused(&p.submit("review", "ctx_fake2", UNMARKED_MINOR));
+    assert!(
+        e.contains("finding 1") && e.contains("false_claim") && e.contains("test_proves_nothing"),
+        "{e}"
+    );
+    assert_eq!(plan_verdict_count(&env), 0);
+    let half = UNMARKED_MINOR.replace(r#""detail":"d""#, r#""detail":"d","false_claim":true"#);
+    refused(&p.submit("review", "ctx_fake2", &half));
+    assert_eq!(plan_verdict_count(&env), 0);
+}
+
+#[test]
+fn plan_review_marks_are_stored_with_the_verdict() {
+    let env = review_env(REVIEW_SPLIT);
+    let p = plan_reviewer_up(&env);
+    let marked = UNMARKED_MINOR.replace(
+        r#""detail":"d""#,
+        r#""detail":"d","false_claim":true,"test_proves_nothing":false"#,
+    );
+    ok(&p.submit("review", "ctx_fake2", &marked));
+    let (body, marked): (String, i64) = db(&env)
+        .query_row("SELECT body, marked FROM plan_verdict", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(marked, 1);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["result"], "pass");
+    assert_eq!(v["findings"][0]["false_claim"], true);
+    assert_eq!(v["findings"][0]["test_proves_nothing"], false);
+}
+
+#[test]
+fn plan_verdicts_from_before_marks_read_as_unmarked() {
+    let env = review_env(REVIEW_SPLIT);
+    let mut p = Pipe::new(&env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_p");
+    submit_plan(&env, &p, PLAN_MD);
+    p.ask("ctx_fake1", "Plan r1 ready");
+    let conn = db(&env);
+    conn.execute_batch(
+        "INSERT INTO attempt(task_id, orca_dispatch_id, role, config_role, plan_id, outcome)
+           VALUES (1, 'ctx_old', 'plan_reviewer', 'plan-reviewer', 1, 'succeeded');",
+    )
+    .unwrap();
+    let body = r#"{"result":"fail","findings":[{"severity":"should_fix","area":"plan","location":"Scope","summary":"OLD-FINDING gap","detail":"d"}]}"#;
+    conn.execute(
+        "INSERT INTO plan_verdict(task_id, attempt_id, plan_id, result, body, event_id)
+         VALUES (1, last_insert_rowid(), 1, 'fail', ?1, 1)",
+        [body],
+    )
+    .unwrap();
+    let marked: i64 = conn
+        .query_row("SELECT marked FROM plan_verdict", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(marked, 0);
+    assert_eq!(p.stage(), "plan_review_failed");
+    assert!(env.sr(&["task", "show", "T-1"]).contains("T-1"));
 }
 
 #[test]
@@ -24230,7 +24309,8 @@ fn auto_fail(applies: &[&str]) -> Value {
     let mut r = auto_report(applies);
     r["result"] = json!("fail");
     r["findings"] = json!([{"severity": "blocker", "area": "plan", "location": "Design",
-        "summary": "PLAN-BLOCKER contradicts the design"}]);
+        "summary": "PLAN-BLOCKER contradicts the design",
+        "false_claim": false, "test_proves_nothing": false}]);
     r
 }
 
@@ -25297,8 +25377,9 @@ fn retry_with(closed: &str, quote: &str, reason: &str) -> String {
 /// A failed plan review with one blocker.
 fn plan_fail_of(summary: &str) -> String {
     json!({"result":"fail","findings":[{"severity":"blocker","area":"plan","location":"Design",
-        "summary":summary,"detail":"it is wrong"},
-        {"severity":"follow_up","area":"brief","location":"-","summary":"PLAN-LATER"}]})
+        "summary":summary,"detail":"it is wrong","false_claim":false,"test_proves_nothing":false},
+        {"severity":"follow_up","area":"brief","location":"-","summary":"PLAN-LATER",
+         "false_claim":false,"test_proves_nothing":false}]})
     .to_string()
 }
 
@@ -25881,7 +25962,8 @@ fn plan_fail_with(n: usize) -> String {
     let findings: Vec<Value> = (1..=n)
         .map(|i| {
             json!({"severity":"blocker","area":"plan","location":"Design",
-                   "summary":format!("PLAN-BLOCKER-{i} wrong assumption")})
+                   "summary":format!("PLAN-BLOCKER-{i} wrong assumption"),
+                   "false_claim":false,"test_proves_nothing":false})
         })
         .collect();
     json!({"result":"fail","findings":findings}).to_string()
@@ -37925,7 +38007,8 @@ fn feature_director_refused_on_watch_cancel_and_rearm() {
 fn superseded_report(keys: &[String]) -> String {
     json!({"result": "pass",
         "findings": [{"severity": "follow_up", "area": "brief", "location": "plan",
-            "summary": "a later decision replaced no polling", "decision": keys[0]}],
+            "summary": "a later decision replaced no polling", "decision": keys[0],
+            "false_claim": false, "test_proves_nothing": false}],
         "decisions": [
             {"id": keys[0], "status": "superseded", "evidence": "the plan loads at startup",
              "location": "plan", "superseded_by": keys[1], "quote": "Load at startup (no polling)",
@@ -38092,7 +38175,8 @@ fn decision_hold_cli_an_auto_plan_review_row_holds_and_plan_show_prints_it() {
     auto_submitted(&env, &mut p);
     let mut report = auto_report(&[]);
     report["findings"] = json!([{"severity": "follow_up", "area": "brief", "location": "Design",
-        "summary": "the later decision replaced polling", "decision": keys[0]}]);
+        "summary": "the later decision replaced polling", "decision": keys[0],
+        "false_claim": false, "test_proves_nothing": false}]);
     report["decisions"] = json!([
         {"id": keys[0], "status": "superseded", "evidence": "the plan loads once",
          "location": "plan", "superseded_by": keys[1],
@@ -38447,7 +38531,8 @@ fn decisions_add_from_reads_a_key_a_later_mining_dropped_from_the_review_snapsho
 fn design_citing_report(keys: &[String]) -> String {
     json!({"result": "pass",
         "findings": [{"severity": "follow_up", "area": "brief", "location": "plan",
-            "summary": "the design replaced no polling", "decision": keys[0]}],
+            "summary": "the design replaced no polling", "decision": keys[0],
+            "false_claim": false, "test_proves_nothing": false}],
         "decisions": [
             {"id": keys[0], "status": "superseded", "evidence": "the plan follows the design",
              "location": "plan", "superseded_by": "design", "quote": "ship the thing safely.",
@@ -38742,7 +38827,8 @@ fn hostile_superseded_report(result: &str, all: &[String], old: &str, new: &str)
     json!({"result": result,
         "findings": [{"severity": "follow_up", "area": "brief",
             "location": "Design\u{1b}[2J", "decision": old,
-            "summary": "a later decision \u{202e}replaced polling\nsecond line"}],
+            "summary": "a later decision \u{202e}replaced polling\nsecond line",
+            "false_claim": false, "test_proves_nothing": false}],
         "decisions": rows})
 }
 
@@ -38960,8 +39046,8 @@ fn feature_claim_escapes_open_question_text() {
 // ---- plan follow_ups as risks to test (D-54) ------------------------------------------------
 
 /// Fails with a blocker, and carries a follow_up and a minor that must not reach the builder.
-const RISK_FAIL: &str = r#"{"result":"fail","findings":[{"severity":"blocker","area":"plan","location":"Design","summary":"PLAN-BLOCKER wrong assumption"},{"severity":"follow_up","area":"code","location":"src/a.rs:9","summary":"RISK-ONE unbounded input","detail":"the parser has no length limit"},{"severity":"minor","area":"plan","location":"-","summary":"RISK-MINOR wording"}]}"#;
-const RISK_PASS: &str = r#"{"result":"pass","findings":[{"severity":"follow_up","area":"code","location":"src/b.rs:3","summary":"RISK-TWO slow path"}]}"#;
+const RISK_FAIL: &str = r#"{"result":"fail","findings":[{"severity":"blocker","area":"plan","location":"Design","summary":"PLAN-BLOCKER wrong assumption","false_claim":false,"test_proves_nothing":false},{"severity":"follow_up","area":"code","location":"src/a.rs:9","summary":"RISK-ONE unbounded input","detail":"the parser has no length limit","false_claim":false,"test_proves_nothing":false},{"severity":"minor","area":"plan","location":"-","summary":"RISK-MINOR wording","false_claim":false,"test_proves_nothing":false}]}"#;
+const RISK_PASS: &str = r#"{"result":"pass","findings":[{"severity":"follow_up","area":"code","location":"src/b.rs:3","summary":"RISK-TWO slow path","false_claim":false,"test_proves_nothing":false}]}"#;
 
 /// A planner author's plan fails once, passes on r2, and the user approves r2: a separate
 /// builder starts. Returns its spec.
@@ -39043,8 +39129,10 @@ fn plan_risks_reach_a_builder_author_on_automatic_approval() {
     let mut report = auto_report(&[]);
     report["findings"] = json!([
         {"severity": "follow_up", "area": "code", "location": "src/a.rs:9",
-         "summary": "RISK-AUTO unbounded input"},
-        {"severity": "minor", "area": "plan", "location": "-", "summary": "RISK-MINOR wording"}
+         "summary": "RISK-AUTO unbounded input",
+         "false_claim": false, "test_proves_nothing": false},
+        {"severity": "minor", "area": "plan", "location": "-", "summary": "RISK-MINOR wording",
+         "false_claim": false, "test_proves_nothing": false}
     ]);
     review_round(&env, &mut p, "ctx_fake2", &report.to_string());
     assert_eq!(p.stage(), "awaiting_build");

@@ -2381,6 +2381,40 @@ mod tests {
     }
 
     #[test]
+    fn plan_review_specs_ask_for_both_marks() {
+        let first = render_plan_reviewer(&task(), &plan(), 1).unwrap();
+        let again = render_plan_re_reviewer(&task(), 2, "findings", 1, &plan(), "diff").unwrap();
+        let auto = PlanReviewerAuto {
+            design: "A synthetic design.",
+            design_nonce: "n1",
+            items: "1. A synthetic item.",
+            items_nonce: "n2",
+            has_decisions: false,
+            decisions: "",
+            decisions_note: "",
+            decisions_nonce: "n3",
+            no_log: "none",
+        }
+        .render()
+        .unwrap();
+        for out in [&first, &again] {
+            let flat = out.split_whitespace().collect::<Vec<_>>().join(" ");
+            for want in [
+                "false_claim",
+                "test_proves_nothing",
+                "A mark never changes a severity",
+            ] {
+                assert!(flat.contains(want), "{want}");
+            }
+        }
+        for out in [&first, &again, &auto] {
+            for word in ["group", "experiment", "sr test"] {
+                assert!(!out.contains(word), "{word}");
+            }
+        }
+    }
+
+    #[test]
     fn only_plan_writing_specs_carry_the_validation_rules() {
         let others: Vec<_> = every_template(None)
             .into_iter()

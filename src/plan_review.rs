@@ -451,6 +451,7 @@ pub fn verdict_submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> 
     }
     let raw = read_input(file, pipeline::MAX_REPORT_BYTES, "report")?;
     let report = pipeline::parse_review(&raw)?;
+    pipeline::check_marks(&report)?;
     let log = crate::decisions::snapshot_for_attempt(&ctx.conn, aid)?;
     crate::supersede::check_report(&ctx.conn, task_id, aid, &report)?;
     let pinned = auto
@@ -524,8 +525,8 @@ pub fn verdict_submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> 
         None,
     )?;
     tx.execute(
-        "INSERT INTO plan_verdict(task_id, attempt_id, plan_id, result, body, event_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO plan_verdict(task_id, attempt_id, plan_id, result, body, event_id, marked)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
         params![
             task_id,
             aid,
