@@ -44298,3 +44298,250 @@ fn prompt_test_overview_survives_an_unreadable_review() {
         assert!(out.contains("does not parse"), "{args:?}: {out}");
     }
 }
+
+// ---- prompt test gaps (D-68) ----------------------------------------------------------------
+
+#[test]
+fn prompt_test_size_skips_a_review_after_cancel() {
+    let env = setup(true);
+    env.init();
+    open_sized_test(&env, "prove-claims", "all-findings", 1);
+    synth_task(&env, "today", &synth_review(1, 0));
+    let cancelled = synth_task(&env, "changed", &synth_review(1, 0));
+    synth_cancel(&env, cancelled, Some("2000-01-01T00:00:00.000Z"));
+    let out = synth_status(&env);
+    assert!(out.contains("PT-1 open"), "{out}");
+    assert!(out.contains("changed group 0 of 1"), "{out}");
+    assert!(!out.contains("size reached"), "{out}");
+
+    synth_task(&env, "changed", &synth_review(1, 0));
+    let out = synth_status(&env);
+    assert!(out.contains("reason    size reached"), "{out}");
+    assert!(out.contains("Verdict:"), "{out}");
+    assert!(!out.contains("No verdict"), "{out}");
+}
+
+#[test]
+fn prompt_test_projects_fixed_at_approval() {
+    let (env, _other) = project_env();
+    let digest = propose_test(&env, &["--project", "Mira"]);
+    let digest0 = propose_test(&env, &[]);
+    approve_test(&env, "PT-2", &digest0);
+    let err = db(&env)
+        .execute(
+            "INSERT INTO prompt_test_project(test_id, project_id) VALUES (2, 1)",
+            [],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("an approved prompt test keeps its projects"),
+        "{err}"
+    );
+    // Before approval a row can still join, and the test still approves.
+    approve_test(&env, "PT-1", &digest);
+    assert_eq!(
+        count_of(
+            &env,
+            "SELECT count(*) FROM prompt_test_project WHERE test_id = 1"
+        ),
+        1
+    );
+}
+
+#[test]
+fn prompt_test_approve_and_start_recheck_digest() {
+    let (env, _other) = project_env();
+    let digest = propose_test(&env, &[]);
+    db(&env)
+        .execute(
+            "INSERT INTO prompt_test_project(test_id, project_id) VALUES (1, 1)",
+            [],
+        )
+        .unwrap();
+    let err = env.sr_err(&["test", "approve", "PT-1", "--digest", &digest]);
+    assert!(err.contains("no longer matches"), "{err}");
+    assert_eq!(
+        count_of(
+            &env,
+            "SELECT count(*) FROM prompt_test WHERE approved_at IS NOT NULL"
+        ),
+        0
+    );
+
+    let digest = propose_test(&env, &[]);
+    approve_test(&env, "PT-2", &digest);
+    let conn = db(&env);
+    conn.execute("DROP TRIGGER prompt_test_project_before_approval", [])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO prompt_test_project(test_id, project_id) VALUES (2, 1)",
+        [],
+    )
+    .unwrap();
+    flat_reviews(&env);
+    let err = env.sr_err(&["test", "start", "PT-2"]);
+    assert!(err.contains("no longer matches"), "{err}");
+    assert_eq!(
+        count_of(
+            &env,
+            "SELECT count(*) FROM prompt_test WHERE started_at IS NOT NULL"
+        ),
+        0
+    );
+}
+
+const WATCH_START: [&str; 6] = ["--when", "done", "T-2", "--then", "start", "T-3"];
+
+/// T-1 build, T-2 a plain source task, T-3 a build task in group `arm` of an open test.
+fn watch_test_env(arm: &str) -> Env {
+    let env = review_env(REVIEW_SPLIT);
+    env.sr(&["task", "add", "Source"]);
+    env.sr(&[
+        "task", "add", "Target", "--kind", "build", "--brief", "Three.",
+    ]);
+    open_test_sql(&env, "prove-claims");
+    put_in_group(&env, 3, arm);
+    env
+}
+
+fn preview_watch(env: &Env, extra: &[&str]) -> String {
+    let mut a = vec!["watch", "add"];
+    a.extend(WATCH_START);
+    a.extend_from_slice(extra);
+    let out = env.sr_in(&env.repo, &a, &[]);
+    assert!(!out.status.success(), "a preview exits 1");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+const OVERRIDES: [&str; 4] = ["--model", "claude-haiku-5-5", "--effort", "low"];
+
+#[test]
+fn prompt_test_watch_start_drops_overrides() {
+    for arm in ["today", "changed"] {
+        let env = watch_test_env(arm);
+        let plain = preview_watch(&env, &[]);
+        let preview = preview_watch(&env, &OVERRIDES);
+        assert!(
+            preview.contains(
+                "T-3 is in prompt test PT-1. Its --model and --effort are not used: it starts \
+                 on the configured setting."
+            ),
+            "{preview}"
+        );
+        assert!(!plain.contains("prompt test"), "{plain}");
+        assert!(
+            preview.contains("model   the configured default"),
+            "{preview}"
+        );
+        assert!(
+            preview.contains("effort  the configured default"),
+            "{preview}"
+        );
+        assert_eq!(digest_in(&preview), digest_in(&plain), "{arm}");
+
+        let mut a = vec!["watch", "add"];
+        a.extend(WATCH_START);
+        a.extend(OVERRIDES);
+        // A confirm that does not match prints the notice again.
+        let mut bad = a.clone();
+        bad.extend(["--confirm", "0123456789ab"]);
+        let out = env.sr_in(&env.repo, &bad, &[]);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("T-3 is in prompt test PT-1."),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let confirm = digest_in(&preview);
+        a.extend(["--confirm", &confirm]);
+        let stored = env.sr(&a);
+        assert!(!stored.contains("prompt test"), "{stored}");
+
+        let before = starts(&env).len();
+        env.sr(&["task", "done", "T-2"]);
+        let after = starts(&env);
+        assert_eq!(after.len(), before + 1, "{after:?}");
+        let line = after.last().unwrap();
+        assert!(!line.contains("claude-haiku-5-5"), "{line}");
+        assert!(!line.contains("--effort low"), "{line}");
+        assert_eq!(wstate(&env, "W-1"), "fired");
+
+        let wt = wt_of(&env, 3);
+        for args in [
+            vec!["task", "show", "T-3"],
+            vec!["task", "show", "T-3", "--json"],
+            vec!["watch", "list"],
+            vec!["watch", "list", "--json"],
+            vec!["watch", "show", "W-1"],
+            vec!["watch", "show", "W-1", "--json"],
+        ] {
+            let text = ok(&env.sr_in(&wt, &args, &[]));
+            for word in ["prompt test", "PT-", "claude-haiku-5-5"] {
+                assert!(!text.contains(word), "{args:?} shows {word}: {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn prompt_test_watch_rearm_drops_overrides() {
+    let env = review_env(REVIEW_SPLIT);
+    env.sr(&["task", "add", "Source"]);
+    env.sr(&[
+        "task", "add", "Target", "--kind", "build", "--brief", "Three.",
+    ]);
+    let mut a = WATCH_START.to_vec();
+    a.extend(OVERRIDES);
+    add_watch(&env, &a);
+    assert!(
+        wshow(&env, "W-1")["approvals"]
+            .to_string()
+            .contains("claude-haiku-5-5")
+    );
+
+    // The task joins a test after the watch was stored, as for a watch from before this change.
+    open_test_sql(&env, "prove-claims");
+    put_in_group(&env, 3, "changed");
+    env.sr(&["task", "done", "T-2"]);
+    assert_eq!(wstate(&env, "W-1"), "needs_attention");
+    assert!(starts(&env).is_empty(), "{:?}", starts(&env));
+
+    let out = env.sr_in(&env.repo, &["watch", "re-arm", "W-1"], &[]);
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        text.contains("T-3 is in prompt test PT-1. Its --model and --effort are not used"),
+        "{text}"
+    );
+    assert!(text.contains("model   the configured default"), "{text}");
+    assert!(text.contains("effort  the configured default"), "{text}");
+    let digest = digest_in(&text);
+    env.sr(&["watch", "re-arm", "W-1", "--confirm", &digest]);
+    let w = wshow(&env, "W-1");
+    let pins = w["approvals"].as_array().unwrap();
+    assert_eq!(pins.len(), 2, "{w}");
+    let pin = &pins[1]["pin"];
+    assert!(pin["model"].is_null(), "{pin}");
+    assert!(pin["effort"].is_null(), "{pin}");
+}
+
+#[test]
+fn prompt_test_watch_start_without_test_keeps_overrides() {
+    let env = review_env(REVIEW_SPLIT);
+    env.sr(&["task", "add", "Source"]);
+    env.sr(&[
+        "task", "add", "Target", "--kind", "build", "--brief", "Three.",
+    ]);
+    let preview = preview_watch(&env, &OVERRIDES);
+    assert!(preview.contains("claude-haiku-5-5"), "{preview}");
+    assert!(preview.contains("low"), "{preview}");
+    assert!(!preview.contains("prompt test"), "{preview}");
+    let mut a = WATCH_START.to_vec();
+    a.extend(OVERRIDES);
+    add_watch(&env, &a);
+    env.sr(&["task", "done", "T-2"]);
+    let s = starts(&env);
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert!(s[0].contains("--model claude-haiku-5-5"), "{}", s[0]);
+}

@@ -182,6 +182,12 @@ sr test stop PT-1 --reason "..."
   Tasks of a repo come in pairs; a coin decides which of the pair gets the change. The group
   never changes and no command shows it to a worker. `--model` and `--effort` are refused on
   the planner runs of a task in a test.
+- **Fixed at approval.** No project can be added to a test once it is approved (a trigger
+  refuses the row), and `approve` and `start` rebuild the digest from what is stored and refuse
+  a test that no longer matches the proposal (D-68).
+- **Watches.** A start watch for a task in a test keeps no `--model` or `--effort` in its pin:
+  the task starts on the configured setting. The preview of `sr watch add` and `sr watch re-arm`
+  says so.
 - **The first test.** `start` refuses if failing findings per first review moved by more than 1
   between the reviews before the marks (D-67) and the first 30 after.
 - **While it runs.** `sr test status` shows progress: first reviews per group, dropouts, tasks
@@ -191,7 +197,8 @@ sr test stop PT-1 --reason "..."
   dropouts and failed planner runs, or more than twice the planner tokens per task.
   `sr overview` shows one line for it to the Director. If a review cannot be read, the line says
   the harm check could not run, and why.
-- **The report.** When both groups have the size in first reviews, `sr test status` closes the
+- **The report.** When both groups have the size in counted first reviews (the ones the report
+  uses: none stored after a cancel or after the stop), `sr test status` closes the
   test and prints the report. It has the verdict (better, worse or no clear difference), the
   chance of each tail, both measures, plan words and planner tokens per group, and what the
   verdict leads to. The chance comes from an exact test that shuffles groups only inside each

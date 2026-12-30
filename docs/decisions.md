@@ -3583,3 +3583,41 @@ except to add a `Superseded by` line.
   the size and the close count too, so a group can pass the size by a few. An author run that
   also builds (planner and builder settings match) has `config_role = 'builder'` and adds no
   planner tokens.
+
+## D-68: A prompt test closes with a verdict, runs what was approved, and lets a watch start
+
+- **Date:** 2026-12-30
+- **Decision:** Builds task T-460, migration `0039_prompt_test_projects_fixed.sql`. It fixes three
+  gaps in D-65 and D-66 found in the reviews of T-456 and T-457.
+  - **One count.** `counted_first_reviews` holds the rule for a counted first review: the first
+    verdict on the revision 1 plan, stored at or before the cut, with no cancel of the task
+    before it. `first_reviews_per_arm` (closing at size) and `read_rows` (the report) both use
+    it, so a test that closes at its size always has the reviews its verdict needs. Before, a
+    review stored after a cancel counted for the close and not for the report, which printed "No
+    verdict".
+  - **Projects fixed at approval.** The trigger that refused a project row once a test had
+    started now refuses it once the test is approved (`prompt_test_project_before_approval`).
+    `approve` and `start` rebuild the digest from the stored row and project ids
+    (`stored_digest`) and refuse when it differs from the proposal's, writing nothing.
+  - **A watch that starts a task in a test.** `start_pin` leaves `--model` and `--effort` out of
+    the pin when the target is in a test, in either group, open or stopped. The watch starts the
+    task on the configured setting, as a hand start without flags does. `sr watch add` and
+    `sr watch re-arm` print one line to the Director saying so, in the preview only.
+- **Why:** Keeping the watch's setting would give one task a different planner, which the
+  comparison cannot absorb. Refusing at `watch add` would not start the task the user asked to
+  start. Dropping the flags at fire time would leave a pin that names one model while the worker
+  runs another. Leaving them out of the pin keeps the stored pin, `sr watch show` and the
+  worker's preamble in agreement, so nothing a worker can read differs from a watch that never
+  had the flags. The firing path is unchanged.
+- **Threat model:** `sr watch add`, `sr watch re-arm` and `sr test` refuse a worker first, so the
+  notice reaches the Director only. No watch event, `reason` or `last_detail` names the test.
+  Hand starts (`sr task start`, `sr task advance`) with `--model` or `--effort` on a task in a
+  test still refuse, as D-65 says.
+- **Known limits:** A start watch stored before this change, with a model or effort, on a task
+  in a test, still goes to needs attention when it fires. Its old pin names the model and its
+  needs-attention text ("T-n is in a prompt test") lands in `watch.reason`, a watch event and a
+  task event of the target, where its worker can read it; `sr watch re-arm` stores a pin without
+  the flags, but those rows and the old approval stay. No real test has run, so no such watch
+  exists outside test databases. A workspace can still join a project after approval
+  (`UPDATE workspace SET project_id`), which changes the repos a test covers; the digest fixes
+  project ids, not their members. The limits listed in D-66 are unchanged.
