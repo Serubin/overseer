@@ -6,3 +6,9 @@ each result leads to), show the user its summary and digest, and ask. Only on th
 `sr test approve PT-n --digest <digest>`, then `sr test start PT-n`. `sr test stop PT-n --reason
 ...` ends it. Never tell a worker about a test or a group, and never pass `--model` or
 `--effort` for the planner of a task in one: `sr` refuses it.
+
+Check `sr test status` now and then. It shows progress and no results while the test runs. When
+it prints a harm warning (or `sr overview` shows the line for it), tell the user what it says
+and ask whether to stop: stop only on their yes. When both groups reach the size, `sr test
+status` closes the test and prints the report. Show the user the report as it is, then do what
+its "This leads to" line says only with their yes. A test you stop by hand gets no verdict.

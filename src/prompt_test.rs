@@ -2,6 +2,8 @@
 //! random in pairs per repo. The Director proposes, the user approves, a worker never sees any
 //! of it.
 
+use std::collections::HashMap;
+
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -589,7 +591,7 @@ fn close(conn: &Connection, id: i64, reason: &str) -> Result<()> {
 
 pub fn status(ctx: &mut Ctx, id: Option<&str>) -> Result<()> {
     refuse_worker(&ctx.conn)?;
-    let t = match id {
+    let mut t = match id {
         Some(id) => load(&ctx.conn, parse_id(id)?)?,
         None => {
             let newest: Option<i64> = ctx
@@ -607,6 +609,9 @@ pub fn status(ctx: &mut Ctx, id: Option<&str>) -> Result<()> {
             load(&ctx.conn, newest)?
         }
     };
+    if t.state() == "open" {
+        t = close_at_size(&mut ctx.conn, t)?;
+    }
     outln!("PT-{} {}", t.id, t.state());
     print_proposal(&t, &projects_line(&ctx.conn, t.id)?);
     if let Some(at) = &t.approved_at {
@@ -619,19 +624,54 @@ pub fn status(ctx: &mut Ctx, id: Option<&str>) -> Result<()> {
         outln!("stopped   {at}");
         outln!("reason    {}", crate::design::escape_inline(why));
     }
-    let counts = |arm: Arm| -> Result<i64> {
-        Ok(ctx.conn.query_row(
-            "SELECT count(*) FROM prompt_test_task WHERE test_id = ?1 AND arm = ?2",
-            params![t.id, arm.as_str()],
-            |r| r.get(0),
-        )?)
-    };
+    if t.started_at.is_none() {
+        return Ok(());
+    }
+    let rows = read_rows(&ctx.conn, &t)?;
+    let of = |arm: Arm| of_arm(&rows, arm).count();
     outln!(
         "tasks     today {}, changed {}",
-        counts(Arm::Today)?,
-        counts(Arm::Changed)?
+        of(Arm::Today),
+        of(Arm::Changed)
     );
+    outln!(
+        "First reviews: today group {} of {}, changed group {} of {}.",
+        reviews_of(&rows, Arm::Today),
+        t.size,
+        reviews_of(&rows, Arm::Changed),
+        t.size
+    );
+    let skipped: i64 = ctx.conn.query_row(
+        "SELECT count(*) FROM prompt_test_skip WHERE test_id = ?1 AND at <= ?2",
+        params![t.id, t.stopped_at.as_deref().unwrap_or("9")],
+        |r| r.get(0),
+    )?;
+    if t.stopped_at.is_some() {
+        print_report(&t, &rows);
+    } else {
+        print_counts(&rows);
+    }
+    outln!("Skipped runs: {skipped}.");
+    for w in harm_warnings(&t, &rows) {
+        outln!("{w}");
+    }
     Ok(())
+}
+
+/// Closes an open test whose groups both have `size` first reviews, as `assign_new_task` does,
+/// so the report does not wait for the next new task.
+fn close_at_size(conn: &mut Connection, t: Test) -> Result<Test> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = load(&tx, t.id)?;
+    if now.stopped_at.is_none() {
+        let (today, changed) = first_reviews_per_arm(&tx, now.id)?;
+        if today >= now.size && changed >= now.size {
+            close(&tx, now.id, "size reached")?;
+        }
+    }
+    let now = load(&tx, t.id)?;
+    tx.commit()?;
+    Ok(now)
 }
 
 // ---- assigning a group ---------------------------------------------------------------------
@@ -707,6 +747,475 @@ fn first_reviews_per_arm(conn: &Connection, test_id: i64) -> Result<(i64, i64)> 
         )?)
     };
     Ok((count(Arm::Today)?, count(Arm::Changed)?))
+}
+
+// ---- the result ----------------------------------------------------------------------------
+
+/// Chance at or under which a result counts, and the slack that keeps an exact 1/20 in.
+const ALPHA: f64 = 0.05;
+const HARM_ALPHA: f64 = 0.01;
+const EPS: f64 = 1e-9;
+/// Changed-group first reviews between two looks at the harm rule on findings.
+const HARM_STEP: usize = 10;
+/// Extra changed-group dropouts and failed planner runs that raise a harm warning.
+const HARM_DROPOUTS: i64 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Chances {
+    /// Chance of a changed-group total this low or lower with no real change.
+    pub better: f64,
+    /// Chance of a changed-group total this high or higher with no real change.
+    pub worse: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Better,
+    Worse,
+    NoClearDifference,
+}
+
+impl Verdict {
+    fn text(self) -> &'static str {
+        match self {
+            Verdict::Better => "better",
+            Verdict::Worse => "worse",
+            Verdict::NoClearDifference => "no clear difference",
+        }
+    }
+}
+
+/// Chance of each tail of the changed-group total when group labels are shuffled only inside
+/// each repo. `values` is (group, repo, measure) per task. Exact: the repos' distributions are
+/// worked out by a dynamic program and convolved, so there is no sampling and no seed.
+pub fn permutation(values: &[(Arm, i64, u64)]) -> Chances {
+    let mut repos: Vec<i64> = values.iter().map(|v| v.1).collect();
+    repos.sort_unstable();
+    repos.dedup();
+    let mut total = vec![1.0_f64];
+    let mut observed = 0usize;
+    for repo in repos {
+        let xs: Vec<usize> = values
+            .iter()
+            .filter(|v| v.1 == repo)
+            .map(|v| v.2 as usize)
+            .collect();
+        let k = values
+            .iter()
+            .filter(|v| v.1 == repo && v.0 == Arm::Changed)
+            .count();
+        observed += values
+            .iter()
+            .filter(|v| v.1 == repo && v.0 == Arm::Changed)
+            .map(|v| v.2 as usize)
+            .sum::<usize>();
+        total = convolve(&total, &subset_sums(&xs, k));
+    }
+    let sum = |keep: &dyn Fn(usize) -> bool| -> f64 {
+        total
+            .iter()
+            .enumerate()
+            .filter(|(t, _)| keep(*t))
+            .map(|(_, p)| p)
+            .sum::<f64>()
+            .min(1.0)
+    };
+    Chances {
+        better: sum(&|t| t <= observed),
+        worse: sum(&|t| t >= observed),
+    }
+}
+
+/// `out[s]` is the chance that `k` of `xs`, picked at random, add up to `s`:
+/// `p[i][k][s] = (k/i) p[i-1][k-1][s-x_i] + ((i-k)/i) p[i-1][k][s]`.
+fn subset_sums(xs: &[usize], k: usize) -> Vec<f64> {
+    let max: usize = xs.iter().sum();
+    let mut p = vec![vec![0.0_f64; max + 1]; k + 1];
+    p[0][0] = 1.0;
+    for (i, &x) in xs.iter().enumerate() {
+        let i = i + 1;
+        let mut next = vec![vec![0.0_f64; max + 1]; k + 1];
+        for j in 0..=k.min(i) {
+            for s in 0..=max {
+                let keep = if j < i {
+                    p[j][s] * (i - j) as f64 / i as f64
+                } else {
+                    0.0
+                };
+                let take = if j > 0 && s >= x {
+                    p[j - 1][s - x] * j as f64 / i as f64
+                } else {
+                    0.0
+                };
+                next[j][s] = keep + take;
+            }
+        }
+        p = next;
+    }
+    p.swap_remove(k)
+}
+
+fn convolve(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0; a.len() + b.len() - 1];
+    for (i, x) in a.iter().enumerate() {
+        for (j, y) in b.iter().enumerate() {
+            out[i + j] += x * y;
+        }
+    }
+    out
+}
+
+pub fn verdict(c: &Chances) -> Verdict {
+    if c.better <= ALPHA + EPS {
+        Verdict::Better
+    } else if c.worse <= ALPHA + EPS {
+        Verdict::Worse
+    } else {
+        Verdict::NoClearDifference
+    }
+}
+
+/// What the reader finds for one task of a test.
+struct TaskRow {
+    arm: Arm,
+    repo: i64,
+    /// First plan review that counts: verdict id, failing findings, marked failing findings.
+    review: Option<(i64, u64, u64)>,
+    dropout: bool,
+    plan_words: Option<u64>,
+    /// Output tokens of every planner run; `None` until each of them has usage.
+    tokens: Option<u64>,
+    /// Output tokens of the planner run that wrote the first plan.
+    first_tokens: Option<u64>,
+    failed_runs: i64,
+}
+
+impl TaskRow {
+    fn measure(&self, m: Measure) -> Option<u64> {
+        self.review.map(|r| match m {
+            Measure::AllFindings => r.1,
+            Measure::MarkedFindings => r.2,
+        })
+    }
+}
+
+/// Every task of the test with what counts for it. A stopped test is cut at `stopped_at`: a
+/// review, a cancel or a planner run after it is left out. One query per table.
+fn read_rows(conn: &Connection, t: &Test) -> Result<Vec<TaskRow>> {
+    let cut = t.stopped_at.clone().unwrap_or_else(|| "9".to_owned());
+    let mut rows: Vec<(i64, TaskRow)> = Vec::new();
+    let mut at: HashMap<i64, usize> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT task_id, arm, repo_id FROM prompt_test_task WHERE test_id = ?1 ORDER BY task_id",
+    )?;
+    for r in stmt.query_map(params![t.id], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })? {
+        let (task, arm, repo) = r?;
+        at.insert(task, rows.len());
+        rows.push((
+            task,
+            TaskRow {
+                arm: if arm == "changed" {
+                    Arm::Changed
+                } else {
+                    Arm::Today
+                },
+                repo,
+                review: None,
+                dropout: false,
+                plan_words: None,
+                tokens: None,
+                first_tokens: None,
+                failed_runs: 0,
+            },
+        ));
+    }
+
+    let mut canceled: HashMap<i64, String> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT e.task_id, min(e.created_at) FROM task_event e
+         JOIN prompt_test_task k ON k.task_id = e.task_id
+         WHERE k.test_id = ?1 AND e.kind = 'canceled' AND e.created_at <= ?2 GROUP BY e.task_id",
+    )?;
+    for r in stmt.query_map(params![t.id, cut], |r| Ok((r.get(0)?, r.get(1)?)))? {
+        let (task, when): (i64, String) = r?;
+        canceled.insert(task, when);
+    }
+
+    let mut first_attempt: HashMap<i64, Option<i64>> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT p.id, p.task_id, p.attempt_id, p.body,
+                (SELECT min(x.id) FROM plan_verdict x WHERE x.plan_id = p.id)
+         FROM plan p JOIN prompt_test_task k ON k.task_id = p.task_id
+         WHERE k.test_id = ?1 AND p.revision = 1 AND p.amends IS NULL",
+    )?;
+    let plans = stmt
+        .query_map(params![t.id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut verdicts: HashMap<i64, (String, String)> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT id, submitted_at, body FROM plan_verdict WHERE task_id IN
+           (SELECT task_id FROM prompt_test_task WHERE test_id = ?1)",
+    )?;
+    for r in stmt.query_map(params![t.id], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })? {
+        let (id, when, body) = r?;
+        verdicts.insert(id, (when, body));
+    }
+    for (_plan, task, attempt, body, verdict_id) in plans {
+        let Some(&i) = at.get(&task) else { continue };
+        let row = &mut rows[i].1;
+        first_attempt.insert(task, attempt);
+        row.plan_words = Some(body.split_whitespace().count() as u64);
+        let Some(vid) = verdict_id else { continue };
+        let (when, vbody) = &verdicts[&vid];
+        if *when > cut || canceled.get(&task).is_some_and(|c| c < when) {
+            continue;
+        }
+        let report = ReviewReport::from_stored(vbody)
+            .with_context(|| format!("plan review {vid} does not parse"))?;
+        let failing = report.findings.iter().filter(|f| f.severity.is_blocking());
+        let all = failing.clone().count() as u64;
+        let marked = failing
+            .filter(|f| f.false_claim == Some(true) || f.test_proves_nothing == Some(true))
+            .count() as u64;
+        row.review = Some((vid, all, marked));
+    }
+    for task in canceled.keys() {
+        let row = &mut rows[at[task]].1;
+        row.dropout = row.review.is_none();
+    }
+
+    let mut usage: HashMap<i64, i64> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT u.attempt_id, sum(u.output_tokens) FROM attempt_usage u
+         JOIN attempt a ON a.id = u.attempt_id JOIN prompt_test_task k ON k.task_id = a.task_id
+         WHERE k.test_id = ?1 GROUP BY u.attempt_id",
+    )?;
+    for r in stmt.query_map(params![t.id], |r| Ok((r.get(0)?, r.get(1)?)))? {
+        let (attempt, tokens): (i64, i64) = r?;
+        usage.insert(attempt, tokens);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT a.id, a.task_id, a.outcome FROM attempt a
+         JOIN prompt_test_task k ON k.task_id = a.task_id
+         WHERE k.test_id = ?1 AND a.config_role = 'planner' AND a.started_at <= ?2",
+    )?;
+    let attempts = stmt
+        .query_map(params![t.id, cut], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut sums: HashMap<i64, Option<u64>> = HashMap::new();
+    for (attempt, task, outcome) in attempts {
+        let row = &mut rows[at[&task]].1;
+        if outcome.as_deref() == Some("failed") {
+            row.failed_runs += 1;
+        }
+        let known = usage.get(&attempt).map(|n| *n as u64);
+        if first_attempt.get(&task) == Some(&Some(attempt)) {
+            row.first_tokens = known;
+        }
+        let entry = sums.entry(task).or_insert(Some(0));
+        *entry = match (*entry, known) {
+            (Some(a), Some(b)) => Some(a + b),
+            _ => None,
+        };
+    }
+    for (task, sum) in sums {
+        rows[at[&task]].1.tokens = sum;
+    }
+    Ok(rows.into_iter().map(|r| r.1).collect())
+}
+
+fn of_arm(rows: &[TaskRow], arm: Arm) -> impl Iterator<Item = &TaskRow> {
+    rows.iter().filter(move |r| r.arm == arm)
+}
+
+fn reviews_of(rows: &[TaskRow], arm: Arm) -> i64 {
+    of_arm(rows, arm).filter(|r| r.review.is_some()).count() as i64
+}
+
+fn mean(v: impl Iterator<Item = u64>) -> Option<(f64, usize)> {
+    let v: Vec<u64> = v.collect();
+    (!v.is_empty()).then(|| (v.iter().sum::<u64>() as f64 / v.len() as f64, v.len()))
+}
+
+fn percent(p: f64) -> String {
+    format!("{:.2}%", p * 100.0)
+}
+
+fn chances_of<'a>(rows: impl Iterator<Item = &'a TaskRow>, m: Measure) -> Chances {
+    let values: Vec<(Arm, i64, u64)> = rows
+        .filter_map(|r| r.measure(m).map(|v| (r.arm, r.repo, v)))
+        .collect();
+    permutation(&values)
+}
+
+/// One short sentence per harm rule that has fired.
+fn harm_warnings(t: &Test, rows: &[TaskRow]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut reviews: Vec<&TaskRow> = rows.iter().filter(|r| r.review.is_some()).collect();
+    reviews.sort_by_key(|r| r.review.map(|x| x.0));
+    let mut changed_seen = 0;
+    for (i, r) in reviews.iter().enumerate() {
+        changed_seen += usize::from(r.arm == Arm::Changed);
+        if r.arm != Arm::Changed || changed_seen % HARM_STEP != 0 {
+            continue;
+        }
+        let worse = chances_of(reviews[..=i].iter().copied(), t.measure).worse;
+        if worse <= HARM_ALPHA + EPS {
+            let what = match t.measure {
+                Measure::AllFindings => "failing findings",
+                Measure::MarkedFindings => "marked findings",
+            };
+            out.push(format!(
+                "Harm warning: after {changed_seen} changed reviews, the changed group has more \
+                 {what}. With no real change this happens {} of the time.",
+                percent(worse)
+            ));
+            break;
+        }
+    }
+    let lost = |arm: Arm| {
+        of_arm(rows, arm)
+            .map(|r| i64::from(r.dropout) + r.failed_runs)
+            .sum::<i64>()
+    };
+    let extra = lost(Arm::Changed) - lost(Arm::Today);
+    if extra >= HARM_DROPOUTS {
+        out.push(format!(
+            "Harm warning: the changed group has {extra} more dropouts and failed planner runs \
+             than the today group."
+        ));
+    }
+    let tokens = |arm: Arm| -> (u64, u64) {
+        of_arm(rows, arm)
+            .filter_map(|r| r.tokens)
+            .fold((0, 0), |(s, n), t| (s + t, n + 1))
+    };
+    let ((sc, nc), (st, nt)) = (tokens(Arm::Changed), tokens(Arm::Today));
+    if nc > 0 && nt > 0 && sc * nt > 2 * st * nc {
+        out.push(
+            "Harm warning: the changed group uses more than twice the planner tokens per task of \
+             the today group."
+                .to_owned(),
+        );
+    }
+    out
+}
+
+/// The harm line `sr overview` shows the Director, if the open test has a warning.
+pub(crate) fn overview_line(conn: &Connection) -> Result<Option<String>> {
+    if crate::flow::worker_context(conn)?.is_some() {
+        return Ok(None);
+    }
+    let Some(t) = open_test(conn)? else {
+        return Ok(None);
+    };
+    let rows = match read_rows(conn, &t) {
+        Ok(rows) => rows,
+        Err(e) => {
+            return Ok(Some(format!(
+                "Prompt test PT-{}: the harm check could not run. {e}.",
+                t.id
+            )));
+        }
+    };
+    if harm_warnings(&t, &rows).is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "Prompt test PT-{0} has a harm warning. Run `sr test status PT-{0}`.",
+        t.id
+    )))
+}
+
+fn print_report(t: &Test, rows: &[TaskRow]) {
+    let (rt, rc) = (reviews_of(rows, Arm::Today), reviews_of(rows, Arm::Changed));
+    outln!("");
+    if rt < t.size || rc < t.size {
+        outln!("No verdict. The test stopped before both groups reached the size.");
+    }
+    let main = chances_of(rows.iter(), t.measure);
+    if rt >= t.size && rc >= t.size {
+        let v = verdict(&main);
+        outln!("Verdict: {}.", v.text());
+        let leads = match v {
+            Verdict::Better => &t.if_better,
+            Verdict::Worse => &t.if_worse,
+            Verdict::NoClearDifference => &t.if_no_difference,
+        };
+        outln!("This leads to: {}", crate::design::escape_inline(leads));
+    }
+    outln!(
+        "Chance of a result this good with no real change: {}.",
+        percent(main.better)
+    );
+    outln!(
+        "Chance of a result this bad with no real change: {}.",
+        percent(main.worse)
+    );
+    let line = |name: &str, f: &dyn Fn(&TaskRow) -> Option<u64>| {
+        let part = |arm: Arm| match mean(of_arm(rows, arm).filter_map(f)) {
+            Some((m, n)) => format!("{m:.1} ({n} tasks)"),
+            None => "none yet".to_owned(),
+        };
+        outln!(
+            "{name}: today group {}, changed group {}.",
+            part(Arm::Today),
+            part(Arm::Changed)
+        );
+    };
+    line("Failing findings per review", &|r| {
+        r.measure(Measure::AllFindings)
+    });
+    line("Marked findings per review", &|r| {
+        r.measure(Measure::MarkedFindings)
+    });
+    line("Plan words per task", &|r| r.review.and(r.plan_words));
+    line("Planner tokens per task", &|r| r.tokens);
+    line("First plan planner tokens per task", &|r| r.first_tokens);
+    outln!("Token counts can still grow after the stop. The verdict cannot move.");
+    print_counts(rows);
+}
+
+fn print_counts(rows: &[TaskRow]) {
+    let both = |f: &dyn Fn(&TaskRow) -> i64| {
+        format!(
+            "today group {}, changed group {}",
+            of_arm(rows, Arm::Today).map(f).sum::<i64>(),
+            of_arm(rows, Arm::Changed).map(f).sum::<i64>()
+        )
+    };
+    outln!("Dropouts: {}.", both(&|r| i64::from(r.dropout)));
+    outln!("Failed planner runs: {}.", both(&|r| r.failed_runs));
+    outln!(
+        "Tasks with no review yet: {}.",
+        both(&|r| i64::from(r.review.is_none() && !r.dropout))
+    );
 }
 
 // ---- running a planner ---------------------------------------------------------------------
@@ -857,5 +1366,95 @@ mod tests {
                 .unwrap_err()
                 .contains("no first reviews")
         );
+    }
+
+    use Arm::{Changed, Today};
+
+    fn chances(rows: &[(Arm, i64, u64)]) -> Chances {
+        permutation(rows)
+    }
+
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn prompt_test_permutation_hand_worked() {
+        // Six ways to pick two of {0, 1, 2, 3}: totals 1, 2, 3, 3, 4, 5. The changed group has 1.
+        let c = chances(&[
+            (Changed, 1, 0),
+            (Changed, 1, 1),
+            (Today, 1, 2),
+            (Today, 1, 3),
+        ]);
+        assert!(near(c.better, 1.0 / 6.0), "{c:?}");
+        assert!(near(c.worse, 1.0), "{c:?}");
+        assert_eq!(verdict(&c), Verdict::NoClearDifference);
+    }
+
+    fn three_and_three(changed: u64, today: u64) -> Vec<(Arm, i64, u64)> {
+        let mut v = vec![(Changed, 1, changed); 3];
+        v.extend(vec![(Today, 1, today); 3]);
+        v
+    }
+
+    #[test]
+    fn prompt_test_permutation_better_at_five_percent() {
+        // 20 ways to pick three of six; only one gives a total of 0.
+        let c = chances(&three_and_three(0, 5));
+        assert!(near(c.better, 1.0 / 20.0), "{c:?}");
+        assert_eq!(verdict(&c), Verdict::Better);
+    }
+
+    #[test]
+    fn prompt_test_permutation_swap_turns_better_into_worse() {
+        let c = chances(&three_and_three(5, 0));
+        assert!(near(c.worse, 1.0 / 20.0), "{c:?}");
+        assert!(near(c.better, 1.0), "{c:?}");
+        assert_eq!(verdict(&c), Verdict::Worse);
+    }
+
+    #[test]
+    fn prompt_test_permutation_one_group_repo_adds_nothing() {
+        let base = three_and_three(0, 5);
+        let want = chances(&base);
+        for (arm, values) in [(Changed, [7, 9]), (Today, [7, 9])] {
+            let mut more = base.clone();
+            more.extend(values.map(|v| (arm, 2, v)));
+            let got = chances(&more);
+            assert!(
+                near(got.better, want.better) && near(got.worse, want.worse),
+                "{got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_test_permutation_shuffles_within_repo() {
+        // Each repo has one changed 0 and one today 1: four arrangements, not the six of a
+        // pooled shuffle. Only the observed one gives a total of 0.
+        let c = chances(&[
+            (Changed, 1, 0),
+            (Today, 1, 1),
+            (Changed, 2, 0),
+            (Today, 2, 1),
+        ]);
+        assert!(near(c.better, 1.0 / 4.0), "{c:?}");
+    }
+
+    #[test]
+    fn prompt_test_permutation_ties_and_empty() {
+        let all_same = chances(&[
+            (Changed, 1, 2),
+            (Changed, 1, 2),
+            (Today, 1, 2),
+            (Today, 1, 2),
+        ]);
+        assert!(near(all_same.better, 1.0) && near(all_same.worse, 1.0));
+        assert_eq!(verdict(&all_same), Verdict::NoClearDifference);
+        let no_changed = chances(&[(Today, 1, 4), (Today, 1, 0)]);
+        assert!(near(no_changed.better, 1.0) && near(no_changed.worse, 1.0));
+        let none = chances(&[]);
+        assert!(near(none.better, 1.0) && near(none.worse, 1.0));
     }
 }

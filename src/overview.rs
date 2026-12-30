@@ -45,6 +45,9 @@ struct Group {
 #[derive(Serialize)]
 struct Report {
     chief_of_staff: Chat,
+    /// Set while the open prompt test has a harm warning; never shown to a worker.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_test: Option<String>,
     groups: Vec<Group>,
 }
 
@@ -296,6 +299,7 @@ fn build(ctx: &Ctx) -> Result<Report> {
     }
     Ok(Report {
         chief_of_staff: chief,
+        prompt_test: crate::prompt_test::overview_line(conn)?,
         groups,
     })
 }
@@ -370,6 +374,9 @@ fn unmet_designs(conn: &Connection, members: &[i64]) -> Result<Vec<String>> {
 
 fn print_text(r: &Report) {
     outln!("Chief of Staff: {}", escape(&r.chief_of_staff.state));
+    if let Some(line) = &r.prompt_test {
+        outln!("{}", escape(line));
+    }
     if r.groups.is_empty() {
         outln!("no registered workspaces");
     }

@@ -42684,6 +42684,417 @@ fn prompt_test_group_hidden_from_worker() {
     }
 }
 
+// ---- prompt test results (D-66) -------------------------------------------------------------
+
+/// One synthetic build task in a group of the open test.
+#[derive(Default)]
+struct Synth {
+    /// First review: failing findings, and how many of them carry a mark.
+    review: Option<(usize, usize)>,
+    /// Output tokens of each planner run; `None` is a run with no usage yet.
+    planner: Vec<Option<i64>>,
+    /// A planner run that failed.
+    failed_run: bool,
+    cancel: bool,
+    /// The first review body is not JSON.
+    unreadable: bool,
+}
+
+const SYNTH_LATE: &str = "2999-01-01T00:00:00.000Z";
+
+/// A test that is open already, with a size that suits the case.
+fn open_sized_test(env: &Env, change: &str, measure: &str, size: i64) {
+    db(env)
+        .execute(
+            "INSERT INTO prompt_test(change, measure, size, if_better, if_no_difference, if_worse,
+                                     digest, approved_at, started_at)
+             VALUES (?1, ?2, ?3, 'Make it the default.', 'Keep today.', 'Drop it.', ?4, 'now', 'now')",
+            rusqlite::params![change, measure, size, "0".repeat(64)],
+        )
+        .unwrap();
+}
+
+fn synth_attempt(
+    env: &Env,
+    task: i64,
+    outcome: &str,
+    tokens: Option<i64>,
+    at: Option<&str>,
+) -> i64 {
+    let conn = db(env);
+    let n = count_of(env, "SELECT count(*) FROM attempt");
+    conn.execute(
+        "INSERT INTO attempt(task_id, orca_dispatch_id, config_role, outcome, started_at)
+         VALUES (?1, ?2, 'planner', ?3, COALESCE(?4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))",
+        rusqlite::params![task, format!("ctx_synth{n}"), outcome, at],
+    )
+    .unwrap();
+    let attempt = conn.last_insert_rowid();
+    if let Some(t) = tokens {
+        conn.execute(
+            "INSERT INTO attempt_usage(attempt_id, model, input_tokens, cache_write_tokens,
+                                       cache_read_tokens, output_tokens, messages)
+             VALUES (?1, 'synthetic', 0, 0, 0, ?2, 1)",
+            rusqlite::params![attempt, t],
+        )
+        .unwrap();
+    }
+    attempt
+}
+
+fn synth_cancel(env: &Env, task: i64, at: Option<&str>) {
+    db(env)
+        .execute(
+            "INSERT INTO task_event(task_id, kind, actor, created_at)
+             VALUES (?1, 'canceled', 'test', COALESCE(?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))",
+            rusqlite::params![task, at],
+        )
+        .unwrap();
+}
+
+/// Adds a build task to the open test in group `arm` and returns its id. Each task takes one
+/// pair number of its own, so any mix of groups is fine.
+fn synth_task(env: &Env, arm: &str, s: &Synth) -> i64 {
+    let conn = db(env);
+    conn.execute(
+        "INSERT INTO task(workspace_id, title, kind) VALUES (1, 'synthetic', 'build')",
+        [],
+    )
+    .unwrap();
+    let task = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO prompt_test_task(task_id, test_id, repo_id, pair_no, arm)
+         VALUES (?1, (SELECT max(id) FROM prompt_test), 1, ?1, ?2)",
+        rusqlite::params![task, arm],
+    )
+    .unwrap();
+    let mut runs: Vec<i64> = Vec::new();
+    for tokens in &s.planner {
+        runs.push(synth_attempt(env, task, "succeeded", *tokens, None));
+    }
+    if s.failed_run {
+        synth_attempt(env, task, "failed", None, None);
+    }
+    if let Some((n, marked)) = s.review {
+        conn.execute(
+            "INSERT INTO task_event(task_id, kind, actor) VALUES (?1, 'plan_submitted', 'w')",
+            [task],
+        )
+        .unwrap();
+        let event = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO plan(task_id, revision, body, sha256, steps, event_id, attempt_id)
+             VALUES (?1, 1, 'one two three four five', 's', '[]', ?2, ?3)",
+            rusqlite::params![task, event, runs.first()],
+        )
+        .unwrap();
+        let plan = conn.last_insert_rowid();
+        let mut findings: Vec<Value> = (0..n)
+            .map(|i| {
+                json!({"severity":"blocker","area":"plan","location":"-","summary":"s",
+                       "false_claim": i < marked, "test_proves_nothing": false})
+            })
+            .collect();
+        // A finding that does not fail the review is never counted, marks or not.
+        findings.push(
+            json!({"severity":"minor","area":"plan","location":"-","summary":"m",
+                             "false_claim": true, "test_proves_nothing": true}),
+        );
+        let body = json!({"result": if n > 0 { "fail" } else { "pass" }, "findings": findings});
+        let k = count_of(env, "SELECT count(*) FROM attempt");
+        conn.execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id, role, config_role, plan_id, outcome)
+             VALUES (?1, ?2, 'plan_reviewer', 'plan-reviewer', ?3, 'succeeded')",
+            rusqlite::params![task, format!("ctx_synrev{k}"), plan],
+        )
+        .unwrap();
+        let attempt = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO plan_verdict(task_id, attempt_id, plan_id, result, body, event_id, marked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
+            rusqlite::params![
+                task,
+                attempt,
+                plan,
+                if n > 0 { "fail" } else { "pass" },
+                if s.unreadable {
+                    "not json".to_owned()
+                } else {
+                    body.to_string()
+                },
+                event
+            ],
+        )
+        .unwrap();
+    }
+    if s.cancel {
+        synth_cancel(env, task, None);
+    }
+    task
+}
+
+fn synth_review(n: usize, marked: usize) -> Synth {
+    Synth {
+        review: Some((n, marked)),
+        ..Synth::default()
+    }
+}
+
+fn synth_many(env: &Env, arm: &str, count: usize, make: impl Fn() -> Synth) {
+    for _ in 0..count {
+        synth_task(env, arm, &make());
+    }
+}
+
+fn synth_status(env: &Env) -> String {
+    env.sr(&["test", "status"])
+}
+
+#[test]
+fn prompt_test_harm_findings_fire() {
+    let env = setup(true);
+    env.init();
+    open_sized_test(&env, "prove-claims", "all-findings", 50);
+    synth_many(&env, "today", 10, || synth_review(1, 0));
+    synth_many(&env, "changed", 9, || synth_review(6, 0));
+    let out = synth_status(&env);
+    assert!(!out.contains("Harm warning"), "{out}");
+    synth_task(&env, "changed", &synth_review(6, 0));
+    let out = synth_status(&env);
+    assert!(
+        out.contains(
+            "Harm warning: after 10 changed reviews, the changed group has more failing findings."
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn prompt_test_harm_dropouts_fire() {
+    let env = setup(true);
+    env.init();
+    open_sized_test(&env, "prove-claims", "all-findings", 50);
+    synth_many(&env, "today", 2, || synth_review(1, 0));
+    synth_many(&env, "changed", 2, || Synth {
+        cancel: true,
+        ..Synth::default()
+    });
+    let out = synth_status(&env);
+    assert!(!out.contains("Harm warning"), "{out}");
+    assert!(
+        out.contains("Dropouts: today group 0, changed group 2."),
+        "{out}"
+    );
+    synth_task(
+        &env,
+        "changed",
+        &Synth {
+            failed_run: true,
+            ..synth_review(1, 0)
+        },
+    );
+    let out = synth_status(&env);
+    assert!(
+        out.contains("Harm warning: the changed group has 3 more dropouts and failed planner runs"),
+        "{out}"
+    );
+}
+
+#[test]
+fn prompt_test_harm_tokens_fire() {
+    let env = setup(true);
+    env.init();
+    open_sized_test(&env, "prove-claims", "all-findings", 50);
+    let two = |a: i64, b: i64| Synth {
+        planner: vec![Some(a), Some(b)],
+        ..synth_review(1, 0)
+    };
+    synth_many(&env, "today", 3, || two(100, 100));
+    synth_many(&env, "changed", 3, || two(300, 100));
+    // A task with a run that has no usage yet is left out, however large the other run is.
+    synth_task(
+        &env,
+        "changed",
+        &Synth {
+            planner: vec![Some(100_000), None],
+            ..synth_review(1, 0)
+        },
+    );
+    // Exactly twice the today group's 200 tokens per task.
+    let out = synth_status(&env);
+    assert!(!out.contains("Harm warning"), "{out}");
+    synth_task(&env, "changed", &two(301, 100));
+    let out = synth_status(&env);
+    assert!(
+        out.contains("Harm warning: the changed group uses more than twice the planner tokens"),
+        "{out}"
+    );
+}
+
+#[test]
+fn prompt_test_status_open_shows_no_results() {
+    let env = setup(true);
+    env.init();
+    open_sized_test(&env, "prove-claims", "all-findings", 50);
+    synth_many(&env, "today", 3, || synth_review(2, 1));
+    synth_many(&env, "changed", 2, || synth_review(0, 0));
+    synth_task(
+        &env,
+        "changed",
+        &Synth {
+            cancel: true,
+            ..Synth::default()
+        },
+    );
+    let out = synth_status(&env);
+    assert!(
+        out.contains("First reviews: today group 3 of 50, changed group 2 of 50."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Dropouts: today group 0, changed group 1."),
+        "{out}"
+    );
+    let lower = out.to_lowercase();
+    for word in ["verdict", "chance", "average", "mean", "per review"] {
+        assert!(!lower.contains(word), "{word}: {out}");
+    }
+}
+
+/// Size 3 test where the changed group has no findings and today's has four each: better.
+fn better_test(env: &Env) {
+    open_sized_test(env, "prove-claims", "all-findings", 3);
+    for i in 0..3 {
+        synth_task(
+            env,
+            "today",
+            &Synth {
+                planner: vec![Some(100), Some(50)],
+                ..synth_review(4, 2)
+            },
+        );
+        synth_task(
+            env,
+            "changed",
+            &Synth {
+                planner: vec![Some(300), Some(50)],
+                ..synth_review(0, 0)
+            },
+        );
+        let _ = i;
+    }
+}
+
+#[test]
+fn prompt_test_report_after_size() {
+    let env = setup(true);
+    env.init();
+    better_test(&env);
+    let out = synth_status(&env);
+    for want in [
+        "PT-1 stopped",
+        "reason    size reached",
+        "Verdict: better.",
+        "This leads to: Make it the default.",
+        "Chance of a result this good with no real change: 5.00%.",
+        "Chance of a result this bad with no real change: 100.00%.",
+        "Failing findings per review: today group 4.0 (3 tasks), changed group 0.0 (3 tasks).",
+        "Marked findings per review: today group 2.0 (3 tasks), changed group 0.0 (3 tasks).",
+        "Plan words per task: today group 5.0 (3 tasks), changed group 5.0 (3 tasks).",
+        "Planner tokens per task: today group 150.0 (3 tasks), changed group 350.0 (3 tasks).",
+        "First plan planner tokens per task: today group 100.0 (3 tasks), changed group 300.0 (3 tasks).",
+        "Dropouts: today group 0, changed group 0.",
+    ] {
+        assert!(out.contains(want), "{want}\n{out}");
+    }
+    // A second look gives the same report.
+    assert_eq!(synth_status(&env), out);
+}
+
+#[test]
+fn prompt_test_report_stopped_early_has_no_verdict() {
+    let env = setup(true);
+    env.init();
+    open_sized_test(&env, "prove-claims", "all-findings", 3);
+    synth_many(&env, "today", 2, || synth_review(4, 0));
+    synth_many(&env, "changed", 2, || synth_review(0, 0));
+    env.sr(&["test", "stop", "PT-1", "--reason", "enough"]);
+    let out = synth_status(&env);
+    assert!(
+        out.contains("No verdict. The test stopped before both groups reached the size."),
+        "{out}"
+    );
+    assert!(!out.contains("Verdict:"), "{out}");
+    assert!(
+        out.contains("Failing findings per review: today group 4.0 (2 tasks)"),
+        "{out}"
+    );
+}
+
+#[test]
+fn prompt_test_report_ignores_events_after_stop() {
+    let env = setup(true);
+    env.init();
+    open_sized_test(&env, "prove-claims", "all-findings", 50);
+    synth_task(&env, "today", &synth_review(1, 0));
+    let quiet = synth_task(&env, "changed", &Synth::default());
+    let reviewed = synth_task(&env, "changed", &synth_review(1, 0));
+    env.sr(&["test", "stop", "PT-1", "--reason", "enough"]);
+    let before = synth_status(&env);
+    assert!(
+        before.contains("Dropouts: today group 0, changed group 0."),
+        "{before}"
+    );
+    assert!(
+        before.contains("Failed planner runs: today group 0, changed group 0."),
+        "{before}"
+    );
+    assert!(
+        before.contains("Tasks with no review yet: today group 0, changed group 1."),
+        "{before}"
+    );
+    synth_cancel(&env, quiet, Some(SYNTH_LATE));
+    synth_attempt(&env, reviewed, "failed", None, Some(SYNTH_LATE));
+    assert_eq!(synth_status(&env), before);
+}
+
+#[test]
+fn prompt_test_harm_line_in_overview() {
+    let env = setup(true);
+    env.init();
+    env.sr(&["task", "add", "Worker task"]);
+    env.sr(&["task", "start", "T-1"]);
+    db(&env)
+        .execute(
+            "UPDATE attempt SET terminal = 'term_w' WHERE task_id = 1",
+            [],
+        )
+        .unwrap();
+    open_sized_test(&env, "prove-claims", "all-findings", 50);
+    synth_many(&env, "today", 10, || synth_review(1, 0));
+    synth_many(&env, "changed", 9, || synth_review(6, 0));
+    let line = "Prompt test PT-1 has a harm warning. Run `sr test status PT-1`.";
+    assert!(!env.sr(&["overview"]).contains(line));
+    synth_task(&env, "changed", &synth_review(6, 0));
+    assert!(env.sr(&["overview"]).contains(line));
+    assert!(env.sr(&["overview", "--json"]).contains(line));
+    let wt = env.repo.join(".claude/worktrees/t-1");
+    for (dir, extra) in [
+        (&env.repo, vec![("SR_TASK", "T-1")]),
+        (&wt, vec![]),
+        (&env.repo, vec![("ORCA_TERMINAL_HANDLE", "term_w")]),
+    ] {
+        for args in [&["overview"][..], &["overview", "--json"][..]] {
+            let out = env.sr_in(dir, args, &extra);
+            let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+            assert!(
+                !text.contains("harm warning") && !text.contains("prompt test"),
+                "{extra:?}: {text}"
+            );
+        }
+    }
+}
+
 // ---- optional jj mode (experimental) ------------------------------------------------------
 
 /// The real jj, or `None` with a printed reason. `SR_JJ_TESTS=require` fails instead.
@@ -43863,4 +44274,27 @@ fn jj_repo_set_refuses_switching_workers_with_open_tasks() {
     env.sr(&["task", "cleanup", "T-1"]);
     let out = env.sr(&["repo", "set", "--jj", "off"]);
     assert!(out.contains("workers -> off"), "{out}");
+}
+
+#[test]
+fn prompt_test_overview_survives_an_unreadable_review() {
+    let env = setup(true);
+    env.init();
+    open_sized_test(&env, "prove-claims", "all-findings", 50);
+    synth_task(
+        &env,
+        "today",
+        &Synth {
+            unreadable: true,
+            ..synth_review(1, 0)
+        },
+    );
+    for args in [&["overview"][..], &["overview", "--json"][..]] {
+        let out = env.sr(args);
+        assert!(
+            out.contains("Prompt test PT-1: the harm check could not run. plan review"),
+            "{args:?}: {out}"
+        );
+        assert!(out.contains("does not parse"), "{args:?}: {out}");
+    }
 }
