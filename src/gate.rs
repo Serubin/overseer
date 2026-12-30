@@ -1565,7 +1565,7 @@ fn start(
 
     // 2. The stack task's worktree is at the top.
     let worktree = t.worktree()?.to_owned();
-    let head = flow::head(&worktree)?;
+    let head = flow::task_head(&ctx.conn, t.id, &worktree)?;
     if head != top
         && let Err(why) = assemble::try_move_worktree(ctx, stack, &worktree, &done)?
     {
@@ -1576,7 +1576,7 @@ fn start(
             short(&top)
         );
     }
-    let head = flow::head(&worktree)?;
+    let head = flow::task_head(&ctx.conn, t.id, &worktree)?;
     if head != top {
         bail!(
             "{}'s worktree is at {} but the top layer is {}; the gate did not start",

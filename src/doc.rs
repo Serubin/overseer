@@ -1267,7 +1267,7 @@ fn start_reviewer(
         );
     }
     let loose = flow::loose_snapshot(&ctx.conn, t.id, &worktree)?;
-    let head = flow::head(&worktree)?;
+    let head = flow::task_head(&ctx.conn, t.id, &worktree)?;
     let prior = last_verdict(&ctx.conn, t.id)?.filter(|(rev, _)| *rev < doc.revision);
     let role = if prior.is_some() {
         ConfigRole::ReReview
@@ -1571,7 +1571,7 @@ pub fn verdict_submit(ctx: &mut Ctx, role: Role, dispatch: &str, file: &Path) ->
             latest.revision
         );
     }
-    match flow::judged_state(&worktree, &head_sha)? {
+    match flow::judged_state(&tx, t.id, &worktree, &head_sha)? {
         flow::JudgedState::Same => {}
         flow::JudgedState::Moved(why) => {
             store::add_event(

@@ -332,7 +332,8 @@ pub fn post_with(raw: &[u8], env: &Env, deps: &ToolDeps<'_>) -> Result<()> {
 }
 
 /// Why a builder or planner may not send `worker_done`: its branch was rewritten from another
-/// checkout (jj mode `checkout`). A reviewer or validator is never held back here.
+/// checkout (jj mode `checkout`), or, for a builder in jj mode `workers`, sr could not pin its
+/// work. A reviewer or validator is never held back here.
 fn rewritten_worker_done(
     input: &ToolInput,
     env: &Env,
@@ -350,12 +351,12 @@ fn rewritten_worker_done(
     let Some(mut conn) = (deps.base.open)()? else {
         return Ok(None);
     };
-    let any_checkout: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM repo WHERE jj = 'checkout')",
+    let any_jj: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM repo WHERE jj IN ('checkout', 'workers'))",
         [],
         |r| r.get(0),
     )?;
-    if !any_checkout {
+    if !any_jj {
         return Ok(None);
     }
     (deps.base.refresh)(&mut conn)?;
@@ -366,7 +367,14 @@ fn rewritten_worker_done(
     if !matches!(tied.kind, Kind::Builder | Kind::Planner) {
         return Ok(None);
     }
-    Ok(crate::jj::rewritten(&conn, tied.a.task_id)?.map(|rw| rw.worker_text()))
+    let task = tied.a.task_id;
+    if crate::jj::mode_of_task(&conn, task)? == crate::jj::Mode::Workers {
+        if tied.kind != Kind::Builder {
+            return Ok(None);
+        }
+        return Ok(crate::jj::pin(&conn, task).err().map(|e| format!("{e:#}")));
+    }
+    Ok(crate::jj::rewritten(&conn, task)?.map(|rw| rw.worker_text()))
 }
 
 struct Session {

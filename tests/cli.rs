@@ -550,6 +550,7 @@ impl Env {
             .env("SR_SSH", self.root.join("ssh"))
             .env("SR_GIT_SPR", self.root.join("git-spr"))
             .env("SR_JJ", jj_bin())
+            .env("JJ_CONFIG", self.root.join("jj-config.toml"))
             .env("GIT_SSH_COMMAND", git_ssh_command(&self.root))
             .env("SR_DETECT_MAX", "0")
             // The default second can run out on a busy machine, leaving a task unchecked.
@@ -42432,4 +42433,339 @@ fn jj_user_checkout_detached() {
         git(&other, &["rev-parse", "HEAD"]),
         "main fast-forwarded to origin's, with no checkout to update: {text}"
     );
+}
+
+// ---- jj workers: the workspace, the pin and its refusals ----------------------------------
+
+/// A repo with a real colocated jj and the jj mode `workers` set in the DB, as `sr repo set`
+/// does not allow yet. Nothing of the user's jj config is read.
+fn workers_env() -> Option<(Env, PathBuf)> {
+    let jj = real_jj()?;
+    let env = setup(true);
+    jj_run(&env, &jj, &env.repo, &["git", "init", "--colocate"]);
+    let exclude = env.repo.join(".git/info/exclude");
+    let old = fs::read_to_string(&exclude).unwrap_or_default();
+    fs::write(exclude, format!("{old}/.claude\n")).unwrap();
+    env.init_as("pushed");
+    db(&env)
+        .execute("UPDATE repo SET jj = 'workers'", [])
+        .unwrap();
+    env.sr(&[
+        "task",
+        "add",
+        "Build it",
+        "--kind",
+        "build",
+        "--brief",
+        "Build the thing.",
+    ]);
+    Some((env, jj))
+}
+
+/// T-1 started in its jj workspace, planned and approved.
+fn workers_started<'a>(env: &'a Env) -> Pipe<'a> {
+    let mut p = Pipe::new(env, "T-1");
+    env.sr(&["task", "start", "T-1"]);
+    p.live("ctx_fake1", "term_b");
+    let plan = env.root.join("plan.md");
+    fs::write(&plan, PLAN_MD).unwrap();
+    let out = ok(&p.in_wt(&["plan", "submit", "--file", plan.to_str().unwrap()]));
+    let sha = out.split("sha256 ").nth(1).unwrap()[..64].to_owned();
+    p.ask("ctx_fake1", "Plan r1 ready");
+    env.sr(&["plan", "approve", "T-1", "--rev", "1", "--sha", &sha[..12]]);
+    p
+}
+
+/// A worker's `jj commit` of `file`, with its message; returns the commit.
+fn jj_commit(env: &Env, jj: &Path, wt: &Path, file: &str, message: &str) -> String {
+    fs::write(wt.join(file), format!("{file}\n")).unwrap();
+    jj_run(env, jj, wt, &["commit", "-m", message]);
+    git(wt, &["rev-parse", "HEAD"])
+}
+
+fn pinned_sha(env: &Env) -> Option<String> {
+    db(env)
+        .query_row("SELECT pinned_sha FROM task WHERE id = 1", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn branch_tip(env: &Env) -> String {
+    git(&env.repo, &["rev-parse", "refs/heads/sr/t-1"])
+}
+
+/// What jj has as the working-copy commit's files, without snapshotting anything.
+fn jj_files(env: &Env, jj: &Path, dir: &Path) -> String {
+    jj_run(env, jj, dir, &["--ignore-working-copy", "file", "list"])
+}
+
+#[test]
+fn jj_workers_start_makes_a_workspace() {
+    let Some((env, jj)) = workers_env() else {
+        return;
+    };
+    fs::write(env.repo.join("scratch.txt"), "mine\n").unwrap();
+    assert!(!env.repo.join(".claude/worktrees").exists());
+    let p = workers_started(&env);
+    let start = git(&env.repo, &["rev-parse", "main"]);
+    assert!(p.wt.is_dir());
+    let listed = jj_run(
+        &env,
+        &jj,
+        &env.repo,
+        &["--ignore-working-copy", "workspace", "list"],
+    );
+    assert!(listed.contains("t-1:"), "{listed}");
+    assert!(head_is_detached(&p.wt));
+    assert_eq!(git(&p.wt, &["rev-parse", "HEAD"]), start);
+    assert_eq!(branch_tip(&env), start);
+    assert_eq!(pinned_sha(&env).as_deref(), Some(start.as_str()));
+    assert!(
+        !jj_files(&env, &jj, &env.repo).contains("scratch.txt"),
+        "task start tracked the user's file"
+    );
+
+    let new = jj_commit(&env, &jj, &p.wt, "one.rs", "feat: one");
+    assert_ne!(new, start);
+    assert_eq!(branch_tip(&env), start, "nothing moves before a pin");
+    let mut p = p;
+    p.done("ctx_fake1", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    assert_eq!(branch_tip(&env), new);
+    assert_eq!(pinned_sha(&env).as_deref(), Some(new.as_str()));
+    assert_eq!(p.stage(), "reviewing");
+}
+
+#[test]
+fn jj_workers_start_cleans_up_a_failed_jj() {
+    let Some((env, _jj)) = workers_env() else {
+        return;
+    };
+    let broken = script(
+        &env,
+        "broken-jj",
+        "case \"$*\" in *\"workspace add\"*) echo 'boom from jj' >&2; exit 1;; esac\nexit 0",
+    );
+    let out = env.sr_in(
+        &env.repo,
+        &["task", "start", "T-1"],
+        &[("SR_JJ", broken.to_str().unwrap())],
+    );
+    let err = refused(&out);
+    assert!(err.contains("boom from jj"), "{err}");
+    assert!(!wt_of(&env, 1).exists());
+    assert!(
+        git(&env.repo, &["for-each-ref", "refs/heads/sr/"]).is_empty(),
+        "the branch was left behind"
+    );
+    // The same start works with the real jj.
+    env.sr(&["task", "start", "T-1"]);
+    assert!(wt_of(&env, 1).is_dir());
+}
+
+#[test]
+fn jj_workers_start_names_what_it_could_not_remove() {
+    let Some((env, _jj)) = workers_env() else {
+        return;
+    };
+    // A jj that leaves a folder git does not know, so the cleanup cannot remove it.
+    let broken = script(
+        &env,
+        "leaving-jj",
+        "for last; do :; done\ncase \"$*\" in *\"workspace add\"*) mkdir -p \"$last\"; echo boom >&2; \
+         exit 1;; esac\nexit 0",
+    );
+    let out = env.sr_in(
+        &env.repo,
+        &["task", "start", "T-1"],
+        &[("SR_JJ", broken.to_str().unwrap())],
+    );
+    let err = refused(&out);
+    assert!(
+        err.contains("the folder") && err.contains("the branch sr/t-1"),
+        "{err}"
+    );
+    assert!(wt_of(&env, 1).exists());
+    assert!(!git(&env.repo, &["for-each-ref", "refs/heads/sr/t-1"]).is_empty());
+}
+
+#[test]
+fn jj_workers_rewrite_voids_the_pass() {
+    let Some((env, jj)) = workers_env() else {
+        return;
+    };
+    let mut p = workers_started(&env);
+    let a = jj_commit(&env, &jj, &p.wt, "one.rs", "feat: one");
+    p.done("ctx_fake1", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_r1");
+    ok(&p.submit("review", "ctx_fake2", CLEAN));
+    p.done("ctx_fake2", "succeeded", false);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake3", "term_v1");
+    ok(&p.submit("validate", "ctx_fake3", PASS));
+    p.done("ctx_fake3", "succeeded", false);
+    assert_eq!(p.stage(), "ready");
+    env.sr(&["repo", "set", "--done-when", "pr"]);
+    env.push_branch(&p.wt);
+
+    // The user rewrites the passed commit from the main checkout.
+    jj_run(
+        &env,
+        &jj,
+        &env.repo,
+        &[
+            "describe",
+            "--ignore-immutable",
+            "-r",
+            "bookmarks(exact:\"sr/t-1\")",
+            "-m",
+            "reworded",
+        ],
+    );
+    let new = branch_tip(&env);
+    assert_ne!(new, a, "jj moved the branch");
+    assert_eq!(git(&p.wt, &["rev-parse", "HEAD"]), a, "the workspace lags");
+
+    let err = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(
+        err.contains("jj workspace update-stale") && err.contains("stale"),
+        "{err}"
+    );
+    merged_at(&env, &new);
+    let out = ok(&env.sr_in(&env.repo, &["task", "sweep", "--apply"], &[]));
+    assert!(
+        out.contains("skipped:") && out.contains(&format!("the commit that passed is {}", &a[..7])),
+        "{out}"
+    );
+    assert!(events_of(&env, "T-1", "done").is_empty());
+    assert!(p.wt.exists());
+
+    // Once the workspace catches up, the old pass is gone.
+    jj_run(&env, &jj, &p.wt, &["workspace", "update-stale"]);
+    env.sr(&["task", "advance", "T-1"]);
+    assert_ne!(p.stage(), "ready");
+}
+
+#[test]
+fn jj_workers_pin_refuses_secret_names() {
+    let Some((env, jj)) = workers_env() else {
+        return;
+    };
+    let mut p = workers_started(&env);
+    let start = branch_tip(&env);
+    fs::write(p.wt.join(".env.local"), "TOKEN=SECRET-VALUE-1234\n").unwrap();
+    jj_run(&env, &jj, &p.wt, &["commit", "-m", "feat: config"]);
+    p.done("ctx_fake1", "succeeded", true);
+    let err = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(err.contains(".env.local"), "{err}");
+    assert!(
+        err.contains("`jj squash`") && err.contains("later commit that deletes it"),
+        "{err}"
+    );
+    assert!(!err.contains("SECRET-VALUE-1234"), "{err}");
+    assert_eq!(branch_tip(&env), start);
+    assert_eq!(pinned_sha(&env).as_deref(), Some(start.as_str()));
+
+    // A worker that moves the bookmarks itself still gets the same refusal.
+    jj_run(&env, &jj, &p.wt, &["bookmark", "set", "sr/t-1", "-r", "@-"]);
+    let theirs = branch_tip(&env);
+    let err = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(err.contains(".env.local"), "{err}");
+    assert_eq!(branch_tip(&env), theirs, "sr moved nothing");
+    assert_eq!(pinned_sha(&env).as_deref(), Some(start.as_str()));
+    jj_run(&env, &jj, &p.wt, &["bookmark", "set", "main", "-r", "@-"]);
+    let err = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(err.contains(".env.local"), "{err}");
+    assert_eq!(branch_tip(&env), theirs, "sr moved nothing");
+    assert_eq!(pinned_sha(&env).as_deref(), Some(start.as_str()));
+}
+
+#[test]
+fn jj_workers_pin_refuses_merges() {
+    let Some((env, jj)) = workers_env() else {
+        return;
+    };
+    let mut p = workers_started(&env);
+    let start = branch_tip(&env);
+    commit_in(&env.repo, "upstream.txt");
+    jj_run(&env, &jj, &p.wt, &["new", "main", "sr/t-1"]);
+    fs::write(p.wt.join(".env.local"), "X=1\n").unwrap();
+    jj_run(&env, &jj, &p.wt, &["commit", "-m", "feat: merge"]);
+    p.done("ctx_fake1", "succeeded", true);
+    let err = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(
+        err.contains("is a merge commit") && !err.contains(".env.local"),
+        "{err}"
+    );
+    assert!(err.contains("rebase onto a newer base"), "{err}");
+    assert_eq!(branch_tip(&env), start);
+}
+
+#[test]
+fn jj_workers_pin_runs_commit_msg_hook() {
+    let Some((env, jj)) = workers_env() else {
+        return;
+    };
+    let hook = env.repo.join("hooks-dir/commit-msg");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(
+        &hook,
+        "#!/bin/sh\nif grep -q BAD \"$1\"; then echo 'hook says no'; exit 1; fi\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    git(&env.repo, &["add", "hooks-dir"]);
+    git(&env.repo, &["commit", "-q", "-m", "hooks"]);
+    git(&env.repo, &["push", "-q", "origin", "main"]);
+    git(&env.repo, &["config", "core.hooksPath", "hooks-dir"]);
+    let mut p = workers_started(&env);
+    let start = branch_tip(&env);
+
+    // The commit also rewrites the hook script; the script sr runs is still the repo's own.
+    fs::write(p.wt.join("hooks-dir/commit-msg"), "#!/bin/sh\nexit 0\n").unwrap();
+    let one = jj_commit(&env, &jj, &p.wt, "one.rs", "BAD message");
+    p.done("ctx_fake1", "succeeded", true);
+    let err = env.sr_err(&["task", "advance", "T-1"]);
+    assert!(err.contains("hook says no"), "{err}");
+    assert_eq!(branch_tip(&env), start);
+
+    // A message the hook accepts pins.
+    jj_run(
+        &env,
+        &jj,
+        &p.wt,
+        &["describe", "-r", "@-", "-m", "feat: one"],
+    );
+    env.sr(&["task", "advance", "T-1"]);
+    let pinned = git(&p.wt, &["rev-parse", "HEAD"]);
+    assert_ne!(pinned, one);
+    assert_eq!(branch_tip(&env), pinned);
+}
+
+#[test]
+fn jj_workers_verdict_on_a_stale_workspace_is_rejected() {
+    let Some((env, jj)) = workers_env() else {
+        return;
+    };
+    let mut p = workers_started(&env);
+    jj_commit(&env, &jj, &p.wt, "one.rs", "feat: one");
+    p.done("ctx_fake1", "succeeded", true);
+    env.sr(&["task", "advance", "T-1"]);
+    p.live("ctx_fake2", "term_r1");
+    jj_run(
+        &env,
+        &jj,
+        &env.repo,
+        &[
+            "describe",
+            "-r",
+            "bookmarks(exact:\"sr/t-1\")",
+            "-m",
+            "reworded",
+        ],
+    );
+    let err = refused(&p.submit("review", "ctx_fake2", CLEAN));
+    assert!(!err.contains("update-stale"), "{err}");
+    assert!(err.contains("could not be confirmed"), "{err}");
+    assert!(!events_of(&env, "T-1", "verdict_rejected").is_empty());
 }

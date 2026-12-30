@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::Value;
@@ -367,6 +367,11 @@ pub(crate) fn head(worktree: &str) -> Result<String> {
     git::run(Path::new(worktree), &["rev-parse", "HEAD"])
 }
 
+/// The commit the task's worktree is at: HEAD, or in jj `workers` mode the commit jj confirms.
+pub(crate) fn task_head(conn: &Connection, task: i64, worktree: &str) -> Result<String> {
+    git::task_tip(crate::jj::tip_mode(conn, task)?, worktree)
+}
+
 /// Porcelain lines for tracked changes, and for untracked files that no ignore rule covers.
 pub(crate) fn changes(worktree: &str) -> Result<(Vec<String>, Vec<String>)> {
     let out = git::run(Path::new(worktree), &["status", "--porcelain"])?;
@@ -483,6 +488,9 @@ pub(crate) fn require_clean(
             all.join("\n  ")
         );
     }
+    // After the dirty check, so nothing runs in a worktree with loose files.
+    crate::jj::pin(conn, t.id)
+        .map_err(|e| anyhow!("{} cannot go to {before}. {e:#}", t.task_ref))?;
     Ok(())
 }
 
@@ -2980,7 +2988,7 @@ fn start_reviewer(
     let pin = pin_base(&ctx.conn, t, &worktree, "review")?;
     let loose = loose_snapshot(&ctx.conn, t.id, &worktree)?;
     let plan = approved_plan(&ctx.conn, t.id)?;
-    let head = head(&worktree)?;
+    let head = task_head(&ctx.conn, t.id, &worktree)?;
     let chain = facts.chain_ids(
         facts
             .approved_plan()
@@ -3137,7 +3145,7 @@ fn start_validator(
         params![reviewed.id],
         |r| r.get(0),
     )?;
-    let head = head(&worktree)?;
+    let head = task_head(&ctx.conn, t.id, &worktree)?;
     if head != reviewed_head {
         store::add_event(
             &ctx.conn,
@@ -3334,7 +3342,7 @@ pub(crate) fn ser<T: Serialize>(v: &T) -> String {
 }
 
 /// At `ready` or `awaiting_assembly`, records `head_moved` when the worktree's HEAD is no longer the
-/// validated commit, or, in jj `checkout` mode, when the task branch is no longer at it.
+/// validated commit, or, in jj `checkout` and `workers` mode, when the task branch is no longer at it.
 pub(crate) fn check_ready_head(conn: &Connection, id: i64) -> Result<Option<String>> {
     let Some(validated) = validated_head(conn, id)? else {
         return Ok(None);
@@ -3343,10 +3351,12 @@ pub(crate) fn check_ready_head(conn: &Connection, id: i64) -> Result<Option<Stri
     let Ok(worktree) = t.worktree() else {
         return Ok(None);
     };
-    if let Some(moved) = record_head_moved(conn, id, &validated, &head(worktree)?, "HEAD")? {
+    let mode = crate::jj::tip_mode(conn, id)?;
+    let now = git::task_tip(mode, worktree)?;
+    if let Some(moved) = record_head_moved(conn, id, &validated, &now, "HEAD")? {
         return Ok(Some(moved));
     }
-    if crate::jj::mode_of_task(conn, id)? == crate::jj::Mode::Checkout
+    if matches!(mode, crate::jj::Mode::Checkout | crate::jj::Mode::Workers)
         && let Some(branch) = &t.branch
     {
         // jj can move the branch while HEAD stays on the validated commit.
@@ -3628,13 +3638,72 @@ struct Submission<'a> {
     steps: Option<(usize, usize, usize)>,
 }
 
+/// Where a judged worktree is now.
+enum JudgedAt {
+    Commit(String),
+    /// jj `workers` mode could not confirm the commit. The text says so, and nothing more: the
+    /// reviewer cannot fix a stale workspace.
+    Unconfirmed(String),
+}
+
+/// The commit a judged worktree is at. In jj `workers` mode the commit must also be the task
+/// branch's tip: a stale workspace, a merge, or a moved branch all count as unconfirmed.
+fn judged_at(conn: &Connection, task: i64, worktree: &str, head_sha: &str) -> Result<JudgedAt> {
+    let mode = crate::jj::tip_mode(conn, task)?;
+    let unconfirmed = || {
+        JudgedAt::Unconfirmed(format!(
+            "the judged commit {head_sha} could not be confirmed in the jj workspace"
+        ))
+    };
+    let now = match git::task_tip(mode, worktree) {
+        Ok(now) => now,
+        Err(e) if e.downcast_ref::<crate::jj::Unconfirmed>().is_some() => return Ok(unconfirmed()),
+        Err(e) => return Err(e),
+    };
+    if mode == crate::jj::Mode::Workers && now == head_sha {
+        let branch: Option<String> = conn.query_row(
+            "SELECT branch FROM task WHERE id = ?1",
+            params![task],
+            |r| r.get(0),
+        )?;
+        let tip = match branch {
+            Some(b) => {
+                git::run_status(
+                    Path::new(worktree),
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        &format!("refs/heads/{b}^{{commit}}"),
+                    ],
+                )?
+                .1
+            }
+            None => String::new(),
+        };
+        if tip != head_sha {
+            return Ok(unconfirmed());
+        }
+    }
+    Ok(JudgedAt::Commit(now))
+}
+
 /// Why the worktree no longer matches the judged commit: HEAD moved or a tracked file changed.
-pub(crate) fn judged_state_problem(worktree: &str, head_sha: &str) -> Result<Option<String>> {
-    let now = head(worktree)?;
+pub(crate) fn judged_state_problem(
+    conn: &Connection,
+    task: i64,
+    worktree: &str,
+    head_sha: &str,
+) -> Result<Option<String>> {
+    let at = judged_at(conn, task, worktree, head_sha)?;
     let (tracked, _) = changes(worktree)?;
     let mut why = Vec::new();
-    if now != head_sha {
-        why.push(format!("HEAD moved from {head_sha} to {now}"));
+    match at {
+        JudgedAt::Commit(now) if now != head_sha => {
+            why.push(format!("HEAD moved from {head_sha} to {now}"));
+        }
+        JudgedAt::Commit(_) => {}
+        JudgedAt::Unconfirmed(text) => why.push(text),
     }
     if !tracked.is_empty() {
         why.push(format!("tracked files changed: {}", tracked.join("; ")));
@@ -3660,11 +3729,22 @@ pub(crate) struct TrackedChanges {
     pub new: Vec<Vec<u8>>,
 }
 
-pub(crate) fn judged_state(worktree: &str, head_sha: &str) -> Result<JudgedState> {
-    let now = head(worktree)?;
+pub(crate) fn judged_state(
+    conn: &Connection,
+    task: i64,
+    worktree: &str,
+    head_sha: &str,
+) -> Result<JudgedState> {
+    let at = judged_at(conn, task, worktree, head_sha)?;
     let (tracked, _) = changes(worktree)?;
-    if now != head_sha {
-        let mut why = format!("HEAD moved from {head_sha} to {now}");
+    let moved = match at {
+        JudgedAt::Commit(now) if now != head_sha => {
+            Some(format!("HEAD moved from {head_sha} to {now}"))
+        }
+        JudgedAt::Commit(_) => None,
+        JudgedAt::Unconfirmed(text) => Some(text),
+    };
+    if let Some(mut why) = moved {
         if !tracked.is_empty() {
             why.push_str(&format!("; tracked files changed: {}", tracked.join("; ")));
         }
@@ -3950,7 +4030,7 @@ fn record_verdict(conn: &mut Connection, v: &Submission) -> Result<String> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     attempt_open_for_verdict(&tx, v.attempt_id, v.dispatch, v.role)?;
     verdict_plan(&tx, v.task_id, v.role, v.plan_id)?;
-    match judged_state(v.worktree, v.head_sha)? {
+    match judged_state(&tx, v.task_id, v.worktree, v.head_sha)? {
         JudgedState::Same => {}
         JudgedState::Moved(why) => {
             store::add_event(

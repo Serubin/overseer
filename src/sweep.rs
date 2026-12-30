@@ -343,7 +343,7 @@ fn mark_done(
     Ok(Marked::Closed(cross))
 }
 
-/// In jj `checkout` mode, why a pipeline task at `tip` is not closed: jj can rewrite a passed
+/// In jj `checkout` and `workers` mode, why a pipeline task at `tip` is not closed: jj can rewrite a passed
 /// commit, so the task closes only when `tip` is the commit that passed validation.
 fn off_validated_tip(
     conn: &Connection,
@@ -351,7 +351,10 @@ fn off_validated_tip(
     branch: &str,
     tip: &str,
 ) -> Result<Option<String>> {
-    if crate::jj::mode_of_task(conn, id)? != crate::jj::Mode::Checkout {
+    if !matches!(
+        crate::jj::mode_of_task(conn, id)?,
+        crate::jj::Mode::Checkout | crate::jj::Mode::Workers
+    ) {
         return Ok(None);
     }
     let (kind, legacy): (String, bool) = conn.query_row(

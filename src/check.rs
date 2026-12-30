@@ -810,7 +810,7 @@ pub(crate) fn start_checker(ctx: &mut Ctx, t: &TaskRow, agent: &str, ov: &Overri
             tracked.join("\n  ")
         );
     }
-    let head = flow::head(&worktree)?;
+    let head = flow::task_head(&ctx.conn, t.id, &worktree)?;
     let cfg = config::load()?;
     let setting = ov.apply(cfg.role(ConfigRole::DesignChecker))?;
     let rules = lean::rules(&cfg.lean)?;
@@ -1737,7 +1737,7 @@ pub fn submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
             t.task_ref
         );
     }
-    match flow::judged_state(&worktree, &c.head_sha)? {
+    match flow::judged_state(&ctx.conn, t.id, &worktree, &c.head_sha)? {
         JudgedState::Same => {}
         JudgedState::Moved(why) => {
             store::add_event(
@@ -1754,7 +1754,7 @@ pub fn submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
                     &ctx.conn,
                     t.id,
                     &c.head_sha,
-                    &flow::head(&worktree)?,
+                    &flow::task_head(&ctx.conn, t.id, &worktree)?,
                     "HEAD",
                 )?;
             }

@@ -3203,18 +3203,23 @@ fn create_worktree(
             &format!("{start_ref}^{{commit}}"),
         ],
     )?;
-    git::run(
-        repo,
-        &[
-            "worktree",
-            "add",
-            "--no-track",
-            "-b",
-            &branch,
-            &wt,
-            &start_sha,
-        ],
-    )?;
+    let mode = crate::jj::mode_of_task(&ctx.conn, id)?;
+    if mode == crate::jj::Mode::Workers {
+        crate::jj::add_workspace(repo, &slug, &branch, &worktree, &start_sha)?;
+    } else {
+        git::run(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "--no-track",
+                "-b",
+                &branch,
+                &wt,
+                &start_sha,
+            ],
+        )?;
+    }
     let (kind, base_task) = match choice {
         BaseChoice::After { task, .. } => ("local", Some(*task)),
         c if c.is_local() => ("local", None),
@@ -3233,9 +3238,18 @@ fn create_worktree(
     let tx = ctx.conn.unchecked_transaction()?;
     tx.execute(
         "UPDATE task SET worktree = ?2, branch = ?3, base = ?4, base_kind = ?5,
-                         base_task_id = ?6, start_sha = ?7
+                         base_task_id = ?6, start_sha = ?7, pinned_sha = ?8
          WHERE id = ?1",
-        params![id, wt, branch, base, kind, base_task, start_sha],
+        params![
+            id,
+            wt,
+            branch,
+            base,
+            kind,
+            base_task,
+            start_sha,
+            (mode == crate::jj::Mode::Workers).then_some(&start_sha)
+        ],
     )?;
     // A design stack's member remembers the assembled commit it started from, or the trunk's.
     if let Some(st) = crate::stack::open_design_stack_of(&tx, id)?

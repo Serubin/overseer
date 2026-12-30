@@ -339,6 +339,16 @@ pub fn commits_on_no_other_ref(repo: &Path, commit: &str, except: Option<&str>) 
         .with_context(|| format!("git rev-list --count said {n:?}"))
 }
 
+/// The commit a task's worktree is at. In jj `workers` mode it is the commit jj says the
+/// workspace is at, which must be git's HEAD; see [`crate::jj::workspace_commit`]. Moves nothing.
+pub fn task_tip(mode: crate::jj::Mode, worktree: &str) -> Result<String> {
+    let head = run(Path::new(worktree), &["rev-parse", "HEAD"])?;
+    if mode != crate::jj::Mode::Workers {
+        return Ok(head);
+    }
+    crate::jj::workspace_commit(worktree, &head)
+}
+
 pub fn ref_exists(dir: &Path, r: &str) -> bool {
     run(
         dir,
