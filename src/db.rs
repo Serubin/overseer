@@ -45,6 +45,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0034_question_closed.sql"),
     include_str!("migrations/0035_repo_jj.sql"),
     include_str!("migrations/0036_task_pinned.sql"),
+    include_str!("migrations/0037_plan_marks.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -2692,6 +2693,82 @@ mod tests {
             include_str!("migrations/0035_repo_jj.sql"),
             "0035 follows 0034"
         );
+    }
+
+    const MIGRATION_0036: &str = include_str!("migrations/0036_task_pinned.sql");
+    const MIGRATION_0037: &str = include_str!("migrations/0037_plan_marks.sql");
+
+    fn index_of_0037() -> usize {
+        MIGRATIONS
+            .iter()
+            .position(|m| *m == MIGRATION_0037)
+            .expect("0037 is registered")
+    }
+
+    #[test]
+    fn migration_0037_follows_0036_and_is_newest() {
+        let at = index_of_0037();
+        assert_eq!(MIGRATIONS[at - 1], MIGRATION_0036);
+        assert_eq!(at + 1, MIGRATIONS.len(), "0037 is the newest migration");
+    }
+
+    #[test]
+    fn migration_0037_marks_old_verdicts_unmarked() {
+        let at = index_of_0037();
+        let conn = open_memory_at(at).unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 't', 'build');
+             INSERT INTO task_event(task_id, kind, actor) VALUES (1, 'plan_submitted', 'w');
+             INSERT INTO plan(task_id, revision, body, sha256, steps, event_id, review_required)
+               VALUES (1, 1, 'b', 's', '[]', 1, 1);
+             INSERT INTO attempt(task_id, orca_dispatch_id, role, config_role, plan_id, outcome)
+               VALUES (1, 'ctx_old', 'plan_reviewer', 'plan-reviewer', 1, 'succeeded');
+             INSERT INTO attempt(task_id, orca_dispatch_id, role, config_role, plan_id, outcome)
+               VALUES (1, 'ctx_bad', 'plan_reviewer', 'plan-reviewer', 1, 'succeeded');
+             INSERT INTO attempt(task_id, orca_dispatch_id, role, config_role, plan_id, outcome)
+               VALUES (1, 'ctx_new', 'plan_reviewer', 'plan-reviewer', 1, 'succeeded');
+             INSERT INTO plan_verdict(task_id, attempt_id, plan_id, result, body, event_id)
+               VALUES (1, 1, 1, 'pass', '{}', 1);",
+        )
+        .unwrap();
+        apply(&conn, at + 1, MIGRATIONS[at]).unwrap();
+
+        let marked: i64 = conn
+            .query_row("SELECT marked FROM plan_verdict WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(marked, 0, "a verdict from before the marks reads unmarked");
+
+        // Each insert has its own attempt, so only the CHECK can refuse the bad value.
+        let insert = |attempt: i64, marked: i64| {
+            conn.execute(
+                "INSERT INTO plan_verdict(task_id, attempt_id, plan_id, result, body, event_id, marked)
+                 VALUES (1, ?1, 1, 'pass', '{}', 1, ?2)",
+                rusqlite::params![attempt, marked],
+            )
+        };
+        let err = insert(2, 2).unwrap_err().to_string();
+        assert!(err.contains("CHECK constraint failed"), "{err}");
+        insert(3, 1).unwrap();
+        let first: i64 = conn
+            .query_row(
+                "SELECT min(id) FROM plan_verdict WHERE marked = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(first, 2);
+
+        for sql in [
+            "UPDATE plan_verdict SET marked = 1 WHERE id = 1",
+            "DELETE FROM plan_verdict WHERE id = 1",
+        ] {
+            let err = conn.execute(sql, []).unwrap_err().to_string();
+            assert!(err.contains("append-only"), "{sql}: {err}");
+        }
     }
 
     #[test]

@@ -3480,3 +3480,29 @@ except to add a `Superseded by` line.
   `sr repo set --gate`, which writes only `repo.gate`; needs-you filing, `refresh_all`, `guard`
   and `settle`; adjudicator handling; pipeline stage derivation. `sr plan status` and `sr plan
   show` print the carried decision with its note.
+
+## D-67: Plan review findings carry two marks
+
+- **Date:** 2026-12-29
+- **Decision:** Builds task T-445, migration `0037_plan_marks.sql`, done item 5 of the prompt
+  test design. Every finding in a plan review verdict has two booleans: `false_claim` (a false
+  claim about the code) and `test_proves_nothing` (a test that proves nothing). The plan
+  reviewer and re-reviewer prompts ask for both on every finding, whether or not a prompt test
+  exists. `plan_review::verdict_submit` refuses a verdict where a finding lacks either mark, so
+  the counts are complete. The marks are stored in the verdict body.
+  - **Marks are labels.** `pipeline::check_marks` never reads or changes a severity, the
+    result or the findings list. The prompts say so. `pass()`, the counts line, convergence and
+    auto approval are as before.
+  - **From which review on.** `plan_verdict.marked` is 1 for a verdict written with marks and 0
+    for older rows. The first marked verdict is `SELECT min(id) FROM plan_verdict WHERE marked
+    = 1`; the later 30-review check starts there. Old bodies still read: both fields are
+    `Option<bool>` and read `None`.
+  - **Who sees them.** Nobody yet. `flow::review_findings` prints only fixed fields, so a mark
+    never reaches the planner or a later reviewer. Counting and printing them is a later task.
+- **Why:** The design compares failing findings before and after a planner change. Marks that
+  start late or cover only some reviews would bias that count, so they land first and are not
+  optional.
+- **Threat model:** Reviewer text is untrusted. The marks are typed booleans, so no new text
+  reaches a prompt or a terminal.
+- **Not changed:** code review and doc review verdicts, which neither ask for the marks nor
+  refuse them; `planner.md` and every other template; severities and the pass rule.

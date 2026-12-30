@@ -3299,6 +3299,12 @@ pub struct Finding {
     /// The "done" item this finding reports as missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<i64>,
+    /// A plan review's label: this finding is a false claim about the code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub false_claim: Option<bool>,
+    /// A plan review's label: this finding is a test that proves nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_proves_nothing: Option<bool>,
 }
 
 /// How the work stands against one of the user's decisions.
@@ -3617,6 +3623,21 @@ pub fn parse_review(raw: &str) -> Result<ReviewReport> {
         _ => {}
     }
     Ok(r)
+}
+
+/// Refuses a plan review where a finding lacks either mark. Reads no severity and changes
+/// nothing, so the marks never touch the verdict.
+pub fn check_marks(r: &ReviewReport) -> Result<()> {
+    for (i, f) in r.findings.iter().enumerate() {
+        if f.false_claim.is_none() || f.test_proves_nothing.is_none() {
+            bail!(
+                "finding {} lacks a mark. Every finding needs `false_claim` and \
+                 `test_proves_nothing`. Each is true or false. Add both and submit again.",
+                i + 1
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Checks a review's interrupt and "done" rows. `items` is `None` for every review but a plan
@@ -5264,6 +5285,70 @@ mod tests {
         let new = report("fail", &["should_fix"]);
         assert!(!ReviewReport::from_stored(&new).unwrap().pass());
         assert!(ReviewReport::from_stored("not json").is_err());
+    }
+
+    /// A one-finding report with the given marks left out or set.
+    fn marked_report(result: &str, severity: &str, marks: &str) -> String {
+        format!(
+            r#"{{"result":"{result}","findings":[{{"severity":"{severity}","area":"plan","location":"-","summary":"x","detail":"d"{marks}}}]}}"#
+        )
+    }
+
+    #[test]
+    fn marks_are_required_on_every_plan_finding() {
+        let both = r#","false_claim":false,"test_proves_nothing":false"#;
+        let ok = parse_review(&marked_report("pass", "minor", both)).unwrap();
+        check_marks(&ok).unwrap();
+        for marks in [
+            "",
+            r#","false_claim":true"#,
+            r#","test_proves_nothing":true"#,
+        ] {
+            let r = parse_review(&marked_report("pass", "minor", marks)).unwrap();
+            let e = check_marks(&r).unwrap_err().to_string();
+            assert!(
+                e.contains("finding 1")
+                    && e.contains("false_claim")
+                    && e.contains("test_proves_nothing"),
+                "{marks}: {e}"
+            );
+        }
+        let two = format!(
+            r#"{{"result":"pass","findings":[
+                {{"severity":"minor","area":"plan","location":"-","summary":"a","detail":""{both}}},
+                {{"severity":"minor","area":"plan","location":"-","summary":"b","detail":""}}]}}"#
+        );
+        let e = check_marks(&parse_review(&two).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("finding 2"), "{e}");
+    }
+
+    #[test]
+    fn marks_never_change_the_verdict() {
+        let none = marked_report("pass", "minor", "");
+        let yes = marked_report(
+            "pass",
+            "minor",
+            r#","false_claim":true,"test_proves_nothing":true"#,
+        );
+        let (a, b) = (parse_review(&none).unwrap(), parse_review(&yes).unwrap());
+        check_marks(&b).unwrap();
+        assert!(b.pass());
+        assert_eq!(a.counts_line(), b.counts_line());
+        assert_eq!(a.blocking(), b.blocking());
+        let empty = parse_review(r#"{"result":"pass","findings":[]}"#).unwrap();
+        check_marks(&empty).unwrap();
+    }
+
+    #[test]
+    fn stored_verdicts_without_marks_still_read() {
+        let old = report("fail", &["should_fix"]);
+        let r = ReviewReport::from_stored(&old).unwrap();
+        assert_eq!(r.findings[0].false_claim, None);
+        assert_eq!(r.findings[0].test_proves_nothing, None);
+        let again = serde_json::to_string(&r).unwrap();
+        assert!(!again.contains("false_claim") && !again.contains("test_proves_nothing"));
     }
 
     fn refused(step: &str) -> String {
