@@ -715,6 +715,8 @@ fn start_pin(conn: &Connection, h: &Home, spec: &Spec) -> Result<Pin> {
         effort: spec.opts.effort.clone(),
     }
     .validate()?;
+    // A task in a test starts on the configured setting, so its pin names no model or effort.
+    let in_test = crate::prompt_test::in_test(conn, t)?;
     let base = match crate::stack::start_default(conn, t)? {
         Some(crate::stack::StartDefault::Trunk { stack, trunk }) => {
             format!("trunk {trunk} (stack {stack})")
@@ -737,10 +739,34 @@ fn start_pin(conn: &Connection, h: &Home, spec: &Spec) -> Result<Pin> {
             .agent
             .clone()
             .unwrap_or_else(|| "claude".to_owned()),
-        model: spec.opts.model.clone(),
-        effort: spec.opts.effort.clone(),
+        model: if in_test {
+            None
+        } else {
+            spec.opts.model.clone()
+        },
+        effort: if in_test {
+            None
+        } else {
+            spec.opts.effort.clone()
+        },
         base,
     })
+}
+
+/// Director-only: says a start watch's `--model` and `--effort` go unused for a task in a test.
+fn test_notice(conn: &Connection, spec: &Spec) -> Result<()> {
+    if spec.act != Act::Start || (spec.opts.model.is_none() && spec.opts.effort.is_none()) {
+        return Ok(());
+    }
+    if let Some(t) = spec.target
+        && let Some(m) = crate::prompt_test::test_of(conn, t)?
+    {
+        outln!(
+            "T-{t} is in prompt test PT-{m}. Its --model and --effort are not used: it starts on \
+             the configured setting."
+        );
+    }
+    Ok(())
 }
 
 fn rebase_pin(
@@ -1030,12 +1056,14 @@ pub fn add(ctx: &mut Ctx, a: AddArgs) -> Result<()> {
         let Some(confirm) = a.confirm else {
             outln!("this watch is not stored yet; it would act on exactly this:");
             show_preview(&pin, &digest);
+            test_notice(&ctx.conn, &spec)?;
             outln!("to approve exactly this, run:\n  {}", spec.rerun(&digest));
             bail!("preview only: nothing was stored");
         };
         if let Err(e) = check_digest(confirm, &digest) {
             outln!("what resolves now:");
             show_preview(&pin, &digest);
+            test_notice(&ctx.conn, &spec)?;
             outln!("to approve exactly this, run:\n  {}", spec.rerun(&digest));
             return Err(
                 e.context("nothing was stored; something moved between preview and confirm")
@@ -1290,6 +1318,7 @@ pub fn rearm(
             );
             outln!("what would be approved now:");
             show_preview(&pin, &digest);
+            test_notice(&ctx.conn, &spec)?;
             let diff = pin_diff(&old, &pin);
             if diff.is_empty() {
                 outln!("unchanged from the approved pin");

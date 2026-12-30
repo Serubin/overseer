@@ -299,17 +299,7 @@ pub fn propose(ctx: &mut Ctx, a: ProposeArgs<'_>) -> Result<()> {
         }
     }
     ids.sort_unstable();
-    let canonical = serde_json::json!([
-        a.change.as_str(),
-        a.measure.as_str(),
-        a.size,
-        ids,
-        better,
-        none,
-        worse
-    ])
-    .to_string();
-    let digest = crate::sha256::hex(canonical.as_bytes());
+    let digest = digest_of(a.change, a.measure, a.size, &ids, [&better, &none, &worse]);
     let tx = ctx
         .conn
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -358,6 +348,54 @@ pub fn propose(ctx: &mut Ctx, a: ProposeArgs<'_>) -> Result<()> {
     Ok(())
 }
 
+/// The digest the user approves: what a test is, its projects (sorted ids) and its three answers.
+fn digest_of(
+    change: Change,
+    measure: Measure,
+    size: i64,
+    project_ids: &[i64],
+    texts: [&str; 3],
+) -> String {
+    let canonical = serde_json::json!([
+        change.as_str(),
+        measure.as_str(),
+        size,
+        project_ids,
+        texts[0],
+        texts[1],
+        texts[2]
+    ])
+    .to_string();
+    crate::sha256::hex(canonical.as_bytes())
+}
+
+/// The digest of the test as stored now, to compare with the one fixed at proposal.
+fn stored_digest(conn: &Connection, t: &Test) -> Result<String> {
+    let ids = conn
+        .prepare(
+            "SELECT project_id FROM prompt_test_project WHERE test_id = ?1 ORDER BY project_id",
+        )?
+        .query_map(params![t.id], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(digest_of(
+        t.change,
+        t.measure,
+        t.size,
+        &ids,
+        [&t.if_better, &t.if_no_difference, &t.if_worse],
+    ))
+}
+
+fn check_digest(conn: &Connection, t: &Test) -> Result<()> {
+    if stored_digest(conn, t)? != t.digest {
+        bail!(
+            "PT-{} no longer matches what was proposed. Propose a new test.",
+            t.id
+        );
+    }
+    Ok(())
+}
+
 fn print_proposal(t: &Test, projects: &str) {
     use crate::design::escape_inline as e;
     outln!("change    {}", t.change.as_str());
@@ -392,6 +430,7 @@ pub fn approve(ctx: &mut Ctx, id: &str, digest: &str) -> Result<()> {
             short(&t.digest)
         );
     }
+    check_digest(&tx, &t)?;
     let session = std::env::var("CLAUDE_CODE_SESSION_ID")
         .ok()
         .filter(|s| !s.is_empty());
@@ -427,6 +466,7 @@ pub fn start(ctx: &mut Ctx, id: &str) -> Result<()> {
             short(&t.digest)
         );
     }
+    check_digest(&tx, &t)?;
     if let Some(o) = open_test(&tx)? {
         bail!(
             "PT-{0} is open. One prompt test runs at a time. Stop it with `sr test stop PT-{0} \
@@ -734,19 +774,50 @@ pub(crate) fn assign_new_task(conn: &Connection, task_id: i64, ws: i64, kind: &s
     Ok(())
 }
 
-/// Tasks of the test, per group, that have a first plan review.
+/// Tasks of the test, per group, with a counted first plan review.
 fn first_reviews_per_arm(conn: &Connection, test_id: i64) -> Result<(i64, i64)> {
-    let count = |arm: Arm| -> Result<i64> {
-        Ok(conn.query_row(
-            "SELECT count(*) FROM prompt_test_task k
-             JOIN plan p ON p.task_id = k.task_id AND p.revision = 1 AND p.amends IS NULL
-             WHERE k.test_id = ?1 AND k.arm = ?2
-               AND EXISTS (SELECT 1 FROM plan_verdict v WHERE v.plan_id = p.id)",
-            params![test_id, arm.as_str()],
-            |r| r.get(0),
-        )?)
-    };
-    Ok((count(Arm::Today)?, count(Arm::Changed)?))
+    let (mut today, mut changed) = (0, 0);
+    for (_, arm, _) in counted_first_reviews(conn, test_id, "9")? {
+        match arm {
+            Arm::Today => today += 1,
+            Arm::Changed => changed += 1,
+        }
+    }
+    Ok((today, changed))
+}
+
+/// The first review of each task's first plan that counts, as (task, group, verdict id): stored
+/// at or before `cut`, and not after the task's first cancel. Closing and the report both use it.
+fn counted_first_reviews(
+    conn: &Connection,
+    test_id: i64,
+    cut: &str,
+) -> Result<Vec<(i64, Arm, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT k.task_id, k.arm, v.id
+         FROM prompt_test_task k
+         JOIN plan p ON p.task_id = k.task_id AND p.revision = 1 AND p.amends IS NULL
+         JOIN plan_verdict v ON v.id = (SELECT min(x.id) FROM plan_verdict x WHERE x.plan_id = p.id)
+         WHERE k.test_id = ?1 AND v.submitted_at <= ?2
+           AND NOT EXISTS (SELECT 1 FROM task_event e
+                           WHERE e.task_id = k.task_id AND e.kind = 'canceled'
+                             AND e.created_at <= ?2 AND e.created_at < v.submitted_at)",
+    )?;
+    let rows = stmt
+        .query_map(params![test_id, cut], |r| {
+            let arm: String = r.get(1)?;
+            Ok((
+                r.get::<_, i64>(0)?,
+                if arm == "changed" {
+                    Arm::Changed
+                } else {
+                    Arm::Today
+                },
+                r.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 // ---- the result ----------------------------------------------------------------------------
@@ -947,10 +1018,13 @@ fn read_rows(conn: &Connection, t: &Test) -> Result<Vec<TaskRow>> {
         canceled.insert(task, when);
     }
 
+    let counted: HashMap<i64, i64> = counted_first_reviews(conn, t.id, &cut)?
+        .into_iter()
+        .map(|(task, _, vid)| (task, vid))
+        .collect();
     let mut first_attempt: HashMap<i64, Option<i64>> = HashMap::new();
     let mut stmt = conn.prepare(
-        "SELECT p.id, p.task_id, p.attempt_id, p.body,
-                (SELECT min(x.id) FROM plan_verdict x WHERE x.plan_id = p.id)
+        "SELECT p.id, p.task_id, p.attempt_id, p.body
          FROM plan p JOIN prompt_test_task k ON k.task_id = p.task_id
          WHERE k.test_id = ?1 AND p.revision = 1 AND p.amends IS NULL",
     )?;
@@ -961,36 +1035,29 @@ fn read_rows(conn: &Connection, t: &Test) -> Result<Vec<TaskRow>> {
                 r.get::<_, i64>(1)?,
                 r.get::<_, Option<i64>>(2)?,
                 r.get::<_, String>(3)?,
-                r.get::<_, Option<i64>>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut verdicts: HashMap<i64, (String, String)> = HashMap::new();
+    let mut verdicts: HashMap<i64, String> = HashMap::new();
     let mut stmt = conn.prepare(
-        "SELECT id, submitted_at, body FROM plan_verdict WHERE task_id IN
+        "SELECT id, body FROM plan_verdict WHERE task_id IN
            (SELECT task_id FROM prompt_test_task WHERE test_id = ?1)",
     )?;
     for r in stmt.query_map(params![t.id], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
     })? {
-        let (id, when, body) = r?;
-        verdicts.insert(id, (when, body));
+        let (id, body) = r?;
+        verdicts.insert(id, body);
     }
-    for (_plan, task, attempt, body, verdict_id) in plans {
+    for (_plan, task, attempt, body) in plans {
         let Some(&i) = at.get(&task) else { continue };
         let row = &mut rows[i].1;
         first_attempt.insert(task, attempt);
         row.plan_words = Some(body.split_whitespace().count() as u64);
-        let Some(vid) = verdict_id else { continue };
-        let (when, vbody) = &verdicts[&vid];
-        if *when > cut || canceled.get(&task).is_some_and(|c| c < when) {
+        let Some(&vid) = counted.get(&task) else {
             continue;
-        }
-        let report = ReviewReport::from_stored(vbody)
+        };
+        let report = ReviewReport::from_stored(&verdicts[&vid])
             .with_context(|| format!("plan review {vid} does not parse"))?;
         let failing = report.findings.iter().filter(|f| f.severity.is_blocking());
         let all = failing.clone().count() as u64;
@@ -1234,12 +1301,23 @@ pub(crate) fn changed_group(conn: &Connection, task_id: i64) -> Result<Option<(i
     row.map(|(id, c)| Ok((id, Change::parse(&c)?))).transpose()
 }
 
-fn in_test(conn: &Connection, task_id: i64) -> Result<bool> {
+pub(crate) fn in_test(conn: &Connection, task_id: i64) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM prompt_test_task WHERE task_id = ?1)",
         params![task_id],
         |r| r.get(0),
     )?)
+}
+
+/// The test a task is in, in either group, open or stopped.
+pub(crate) fn test_of(conn: &Connection, task_id: i64) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT test_id FROM prompt_test_task WHERE task_id = ?1",
+            params![task_id],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 /// A task in a test, in either group, takes no `--model` or `--effort` on its planner runs.

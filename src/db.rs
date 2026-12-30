@@ -47,6 +47,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0036_task_pinned.sql"),
     include_str!("migrations/0037_plan_marks.sql"),
     include_str!("migrations/0038_prompt_test.sql"),
+    include_str!("migrations/0039_prompt_test_projects_fixed.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -2723,10 +2724,22 @@ mod tests {
     }
 
     #[test]
-    fn migration_0038_follows_0037_and_is_newest() {
+    fn migration_0038_follows_0037_and_precedes_0039() {
         let at = index_of_0038();
         assert_eq!(MIGRATIONS[at - 1], MIGRATION_0037);
-        assert_eq!(at + 1, MIGRATIONS.len(), "0038 is the newest migration");
+        assert_eq!(MIGRATIONS[at + 1], MIGRATION_0039);
+    }
+
+    const MIGRATION_0039: &str = include_str!("migrations/0039_prompt_test_projects_fixed.sql");
+
+    #[test]
+    fn migration_0039_follows_0038_and_is_newest() {
+        let at = MIGRATIONS
+            .iter()
+            .position(|m| *m == MIGRATION_0039)
+            .expect("0039 is registered");
+        assert_eq!(MIGRATIONS[at - 1], MIGRATION_0038);
+        assert_eq!(at + 1, MIGRATIONS.len(), "0039 is the newest migration");
     }
 
     #[test]
