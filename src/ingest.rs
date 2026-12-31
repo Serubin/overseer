@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
-use crate::orca::Orca;
+use crate::orca::{self, Orca};
 use crate::status::AttemptFacts;
 use crate::store;
 
@@ -19,6 +19,8 @@ pub struct Stats {
     pub applied: usize,
     pub worker_updates: usize,
     pub waits_closed: usize,
+    /// Listed runs Orca answered `run_not_found` for; their workers were not read.
+    pub forgotten: Vec<String>,
 }
 
 /// Reads Orca state for every run `sr` knows and applies it.
@@ -36,37 +38,52 @@ pub fn ingest(conn: &mut Connection, orca: &Orca) -> Result<Stats> {
         INBOX_LIMIT,
     ])?;
     let mut workers = Vec::new();
+    let mut forgotten = Vec::new();
     for run in &runs.listed {
-        let mut cursor: Option<String> = None;
-        loop {
-            let mut args = vec![
-                "orchestration".to_owned(),
-                "worker-list".into(),
-                "--json".into(),
-                "--run".into(),
-                run.clone(),
-                "--limit".into(),
-                "100".into(),
-            ];
-            if let Some(c) = &cursor {
-                args.push("--cursor".into());
-                args.push(c.clone());
+        match list_workers(orca, run) {
+            Ok(rows) => workers.extend(rows),
+            Err(e) if orca::failure_code(&e) == Some("run_not_found") => {
+                forgotten.push(run.clone());
             }
-            let page = orca.json(&args)?;
-            if let Some(rows) = page.get("workers").and_then(Value::as_array) {
-                workers.extend(rows.iter().cloned());
-            }
-            cursor = page
-                .get("nextCursor")
-                .and_then(Value::as_str)
-                .filter(|c| !c.is_empty())
-                .map(str::to_owned);
-            if cursor.is_none() {
-                break;
-            }
+            Err(e) => return Err(e),
         }
     }
-    apply(conn, &inbox, &workers, &runs.messages)
+    let mut stats = apply(conn, &inbox, &workers, &runs.messages)?;
+    stats.forgotten = forgotten;
+    Ok(stats)
+}
+
+/// Every worker of `run`, only when every page was read.
+fn list_workers(orca: &Orca, run: &str) -> Result<Vec<Value>> {
+    let mut workers = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut args = vec![
+            "orchestration".to_owned(),
+            "worker-list".into(),
+            "--json".into(),
+            "--run".into(),
+            run.to_owned(),
+            "--limit".into(),
+            "100".into(),
+        ];
+        if let Some(c) = &cursor {
+            args.push("--cursor".into());
+            args.push(c.clone());
+        }
+        let page = orca.json(&args)?;
+        if let Some(rows) = page.get("workers").and_then(Value::as_array) {
+            workers.extend(rows.iter().cloned());
+        }
+        cursor = page
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned);
+        if cursor.is_none() {
+            return Ok(workers);
+        }
+    }
 }
 
 /// The runs `sr` dispatched on, as two sets.

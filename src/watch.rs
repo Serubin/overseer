@@ -2262,6 +2262,7 @@ pub fn on_done(ctx: &mut Ctx, ids: &[i64]) {
 pub fn once(ctx: &mut Ctx, workspace: Option<&str>) -> Result<()> {
     refuse_worker(ctx, "watch --once")?;
     ctx.auto_reclaim = false;
+    ctx.tell_forgotten = false;
     let ws = workspace
         .map(|w| app::resolve_workspace(&ctx.conn, Some(w)))
         .transpose()?;
