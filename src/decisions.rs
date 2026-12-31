@@ -2462,6 +2462,8 @@ mod tests {
         ] {
             assert!(models(none).is_empty(), "{none}");
         }
+        let missing = br#"{"type":"result","structured_output":{"decisions":[]}}"#;
+        assert!(parse_miner_output(missing).unwrap().models.is_empty());
     }
 
     #[test]

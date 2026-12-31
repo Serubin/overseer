@@ -11536,6 +11536,32 @@ fn a_mining_records_the_exact_models_that_answered() {
     assert_eq!(db_text(&env, model), "claude-haiku-5-5");
     let argv = fs::read_to_string(env.root.join("claude_argv")).unwrap();
     assert!(argv.contains("--model\nhaiku\n"), "{argv}");
+
+    // A new task per case, so that none is a cached mining.
+    let unnamed = [
+        ("T-2", None),
+        ("T-3", Some("{}")),
+        ("T-4", Some(r#"["claude-haiku-5-5"]"#)),
+        ("T-5", Some(r#"{"-flag":{}}"#)),
+    ];
+    for (task, usage) in unnamed {
+        env.chat_sr(&["task", "add", "Load more", "--kind", "build"]);
+        let answer = match usage {
+            Some(u) => {
+                MINER_OUT.replace(r#""usage":{"#, &format!(r#""modelUsage":{u},"usage":{{"#))
+            }
+            None => MINER_OUT.to_owned(),
+        };
+        fs::write(env.root.join("claude_out.json"), answer).unwrap();
+        env.chat_sr(&["decisions", "mine", task]);
+        let row = "SELECT task_id || ' ' || status || ' ' || model FROM decision_mining
+                   ORDER BY id DESC LIMIT 1";
+        assert_eq!(
+            db_text(&env, row),
+            format!("{} ok haiku", &task[2..]),
+            "{usage:?}"
+        );
+    }
 }
 
 #[test]
