@@ -45440,3 +45440,881 @@ fn ingest_forgotten_run_keeps_its_worker_and_worktree() {
     assert!(wt.is_dir());
     assert!(branch_exists(&env, "sr/t-1"));
 }
+
+// ---- goals, short names and task links ----------------------------------------------------
+
+/// Every row these commands write, and the tasks, to show a refusal changed none of them.
+fn goal_rows(env: &Env) -> [i64; 5] {
+    [
+        "task",
+        "work_goal",
+        "task_label",
+        "task_link",
+        "work_map_log",
+    ]
+    .map(|t| count_rows(env, t))
+}
+
+fn goal_of_task(env: &Env, task: &str) -> Value {
+    env.task(task)["work_goal"]["id"].clone()
+}
+
+/// Adds a misc task in a new goal of that name; returns the task ref.
+fn add_in_new_goal(env: &Env, name: &str) -> String {
+    let out = env.sr(&[
+        "task",
+        "add",
+        "Task of a goal",
+        "--new-goal",
+        name,
+        "--summary",
+        "What the goal is for.",
+    ]);
+    out.lines().next().unwrap().to_owned()
+}
+
+#[test]
+fn goals_task_add_in_and_new_goal() {
+    let env = setup(false);
+    env.init();
+    let out = env.sr(&[
+        "task",
+        "add",
+        "First",
+        "--new-goal",
+        "Sign in",
+        "--summary",
+        "Users sign in once.",
+        "--short",
+        "Login",
+        "--about",
+        "Adds the login form.",
+    ]);
+    assert_eq!(out.lines().next().unwrap(), "T-1");
+    assert!(out.contains("in goal G-1 (new): Sign in"), "{out}");
+    let out = env.sr(&["task", "add", "Second", "--in", "G-1"]);
+    assert!(out.contains("in goal G-1: Sign in"), "{out}");
+
+    let t = env.task("T-1");
+    assert_eq!(t["work_goal"], json!({"id": "G-1", "name": "Sign in"}));
+    assert_eq!(t["short_name"], "Login");
+    assert_eq!(t["about"], "Adds the login form.");
+    assert_eq!(goal_of_task(&env, "T-2"), "G-1");
+    let shown = env.sr(&["task", "show", "T-1"]);
+    for want in [
+        "in goal    G-1 Sign in",
+        "short name Login",
+        "summary    Adds the login form.",
+    ] {
+        assert!(shown.contains(want), "{want}\n{shown}");
+    }
+
+    let before = goal_rows(&env);
+    env.sr_err(&["task", "add", "x", "--in", "G-9"]);
+    env.sr_err(&["task", "add", "x", "--new-goal", "No summary"]);
+    env.sr_err(&["task", "add", "x", "--summary", "No goal."]);
+    env.sr_err(&[
+        "task",
+        "add",
+        "x",
+        "--in",
+        "G-1",
+        "--summary",
+        "Both at once.",
+    ]);
+    env.sr_err(&[
+        "task",
+        "add",
+        "x",
+        "--in",
+        "G-1",
+        "--new-goal",
+        "n",
+        "--summary",
+        "s",
+    ]);
+    assert_eq!(goal_rows(&env), before);
+}
+
+#[test]
+fn goals_in_wins_over_design_and_stack() {
+    let env = setup(true);
+    env.init();
+    give_identity(&env);
+    approved_design(
+        &env,
+        DESIGN_MD,
+        &["--new-goal", "Design goal", "--summary", "s"],
+    );
+    add_in_new_goal(&env, "Other goal");
+    let build = |extra: &[&str]| {
+        let mut args = vec![
+            "task",
+            "add",
+            "Build it",
+            "--kind",
+            "build",
+            "--design",
+            "T-1",
+            "--covers",
+            "1",
+            "--brief",
+            "Build it.",
+        ];
+        args.extend_from_slice(extra);
+        env.sr(&args).lines().next().unwrap().to_owned()
+    };
+    let flagged = build(&["--in", "G-2"]);
+    assert_eq!(goal_of_task(&env, &flagged), "G-2");
+    // The design's new stack task keeps the design's goal.
+    let carrier: i64 = db(&env)
+        .query_row("SELECT carrier_task_id FROM stack", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(goal_of_task(&env, &format!("T-{carrier}")), "G-1");
+
+    add_misc(&env, "Member");
+    let member = format!("T-{}", all_tasks(&env));
+    env.sr(&["goal", "set", "G-2", &member]);
+    env.sr(&["stack", "add", "hand", &member]);
+    let out = env.sr(&["task", "add", "Joins", "--stack", "hand", "--in", "G-1"]);
+    assert_eq!(goal_of_task(&env, out.lines().next().unwrap()), "G-1");
+}
+
+#[test]
+fn goals_are_inherited_from_design_revision_and_stack() {
+    let env = setup(true);
+    env.design_checks();
+    env.init();
+    give_identity(&env);
+    approved_design(
+        &env,
+        DESIGN_MD,
+        &["--new-goal", "Design goal", "--summary", "s"],
+    );
+    let built = build_on(&env, "T-1", "1,2,3");
+    assert_eq!(goal_of_task(&env, &built), "G-1");
+    assert_eq!(goal_of_task(&env, "T-3"), "G-1", "the stack task");
+
+    free_design_tasks(&env);
+    let mut p = Pipe::new(&env, "T-2");
+    built_and_checked(&env, &mut p, "T-2", &[1, 2, 3]);
+    land(&env, "T-2");
+    let out = env.sr(&["design", "check", "T-1"]);
+    let line = out.lines().find(|l| l.contains("checks design")).unwrap();
+    let check = line.split_whitespace().next().unwrap();
+    assert_eq!(goal_of_task(&env, check), "G-1", "the whole-design check");
+
+    let out = env.sr(&[
+        "task",
+        "add",
+        "Next design",
+        "--kind",
+        "doc",
+        "--design-doc",
+        "--revises",
+        "T-1",
+        "--brief",
+        "Revise it.",
+    ]);
+    let revision = out.lines().next().unwrap().to_owned();
+    assert_eq!(goal_of_task(&env, &revision), "G-1");
+
+    // A design whose own doc task has no goal takes a later revision's.
+    env.sr(&["goal", "set", "none", "T-1"]);
+    let from_revision = build_on(&env, "T-1", "1");
+    assert_eq!(goal_of_task(&env, &from_revision), "G-1");
+
+    // A hand-made stack's task takes the goal its members share.
+    add_in_new_goal(&env, "Stack goal");
+    let a = format!("T-{}", all_tasks(&env));
+    env.sr(&["task", "add", "Second member", "--in", "G-2"]);
+    let b = format!("T-{}", all_tasks(&env));
+    env.sr(&["stack", "add", "hand", &a, &b]);
+    let carrier = format!("T-{}", all_tasks(&env));
+    assert_eq!(goal_of_task(&env, &carrier), "G-2");
+    let out = env.sr(&["task", "add", "Joins", "--stack", "hand"]);
+    assert_eq!(goal_of_task(&env, out.lines().next().unwrap()), "G-2");
+}
+
+#[test]
+fn goals_missing_goal_adds_the_task_and_reminds() {
+    let env = setup(true);
+    env.init();
+    give_identity(&env);
+    let reminded = |args: &[&str]| {
+        let out = env.sr_in(&env.repo, args, &[]);
+        let text = ok(&out);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("is in no goal"), "{args:?}: {err}");
+        assert!(err.contains("sr goal set"), "{err}");
+        let id = text.lines().next().unwrap().to_owned();
+        assert!(goal_of_task(&env, &id).is_null());
+        id
+    };
+    let plain = reminded(&["task", "add", "Plain"]);
+    approved_design(&env, DESIGN_MD, &[]);
+    reminded(&[
+        "task",
+        "add",
+        "Of a design",
+        "--kind",
+        "build",
+        "--design",
+        "T-2",
+        "--covers",
+        "1",
+        "--brief",
+        "Build it.",
+    ]);
+    env.sr(&["stack", "add", "hand", &plain]);
+    reminded(&["task", "add", "Joins", "--stack", "hand"]);
+}
+
+#[test]
+fn goals_set_rename_list_show_and_log() {
+    let env = setup(false);
+    env.init();
+    add_in_new_goal(&env, "First goal");
+    add_in_new_goal(&env, "Second goal");
+    add_misc(&env, "Loose task");
+
+    let out = env.sr(&["goal", "set", "G-1", "T-2", "T-3"]);
+    assert!(
+        out.contains("T-2 in G-1") && out.contains("T-3 in G-1"),
+        "{out}"
+    );
+    env.sr(&["goal", "set", "none", "T-3"]);
+    assert!(goal_of_task(&env, "T-3").is_null());
+    env.sr(&[
+        "goal",
+        "rename",
+        "G-1",
+        "--name",
+        "Renamed",
+        "--summary",
+        "New words.",
+    ]);
+    env.sr(&[
+        "task",
+        "name",
+        "T-1",
+        "--short",
+        "Short",
+        "--about",
+        "About it.",
+    ]);
+    env.sr(&["task", "name", "T-1", "--short", ""]);
+    assert!(env.task("T-1")["short_name"].is_null());
+    assert_eq!(env.task("T-1")["about"], "About it.");
+
+    // Repeating a command changes nothing, so it logs nothing.
+    let before = goal_rows(&env);
+    env.sr(&["goal", "set", "G-1", "T-2"]);
+    env.sr(&["goal", "set", "none", "T-3"]);
+    env.sr(&["goal", "rename", "G-1", "--name", "Renamed"]);
+    env.sr(&["task", "name", "T-1", "--about", "About it."]);
+    env.sr_err(&["goal", "rename", "G-1"]);
+    env.sr_err(&["task", "name", "T-1"]);
+    // One unknown task refuses the whole list.
+    env.sr_err(&["goal", "set", "G-2", "T-1", "T-99"]);
+    env.sr_err(&["goal", "set", "G-99", "T-1"]);
+    assert_eq!(goal_rows(&env), before);
+
+    let list: Value = serde_json::from_str(&env.sr(&["goal", "list", "--json"])).unwrap();
+    assert_eq!(list[0]["name"], "Renamed");
+    assert_eq!(list[0]["tasks"], 2);
+    assert_eq!(list[1]["tasks"], 0);
+    assert!(env.sr(&["goal", "list"]).contains("G-2  Second goal"));
+
+    let shown = env.sr(&["goal", "show", "G-1"]);
+    for want in [
+        "G-1  Renamed",
+        "New words.",
+        "repo ",
+        "goal_created",
+        "goal_name",
+        "goal_summary",
+        "task_short_name",
+    ] {
+        assert!(shown.contains(want), "{want}\n{shown}");
+    }
+    let v: Value = serde_json::from_str(&env.sr(&["goal", "show", "G-1", "--json"])).unwrap();
+    assert_eq!(v["tasks"][0]["id"], "T-1");
+    // The goal a task left still shows that it left.
+    let left = env.sr(&["goal", "show", "G-2"]);
+    assert!(left.contains("task_goal T-2: G-2 -> G-1"), "{left}");
+
+    let conn = db(&env);
+    for sql in [
+        "UPDATE work_map_log SET new = 'x'",
+        "DELETE FROM work_map_log",
+    ] {
+        assert!(conn.execute(sql, []).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn goals_from_another_project_are_refused() {
+    let env = setup(false);
+    ok(&env.sr_in(&env.repo, &init_args(&env, &["--new-project", "Mira"]), &[]));
+    env.old_flow();
+    add_in_new_goal(&env, "Mira goal");
+    let lone = lone_other(&env);
+    ok(&sr_at(
+        &env,
+        &lone,
+        "repo2",
+        &[
+            "task",
+            "add",
+            "Lone",
+            "--new-goal",
+            "Lone goal",
+            "--summary",
+            "s",
+        ],
+    ));
+
+    let before = goal_rows(&env);
+    for (dir, repo, args) in [
+        (
+            &lone,
+            "repo2",
+            &["task", "add", "x", "--in", "G-1"] as &[&str],
+        ),
+        (&lone, "repo2", &["goal", "set", "G-1", "T-2"]),
+        (&lone, "repo2", &["goal", "rename", "G-1", "--name", "n"]),
+        (&env.repo, "repo1", &["goal", "set", "G-2", "T-1"]),
+        (&env.repo, "repo1", &["goal", "set", "G-1", "T-1", "T-2"]),
+        (&env.repo, "repo1", &["goal", "set", "none", "T-2"]),
+        (
+            &env.repo,
+            "repo1",
+            &["goal", "rename", "G-2", "--name", "n"],
+        ),
+        (&env.root, "repo1", &["goal", "set", "G-1", "T-1"]),
+        (
+            &env.root,
+            "repo1",
+            &["goal", "rename", "G-1", "--name", "n"],
+        ),
+    ] {
+        refused(&sr_at(&env, dir, repo, args));
+    }
+    assert_eq!(goal_rows(&env), before);
+
+    // A link refused across workspaces leaves no record on the task.
+    ok(&sr_at(&env, &lone, "repo2", &["task", "add", "Lone two"]));
+    ok(&sr_at(
+        &env,
+        &lone,
+        "repo2",
+        &["task", "link", "T-3", "--after", "T-2"],
+    ));
+    let events = count_rows(&env, "task_event");
+    let at = lone.to_str().unwrap();
+    let e = env.sr_err(&[
+        "task",
+        "link",
+        "T-2",
+        "--after",
+        "T-3",
+        "--confirm-workspace",
+        at,
+    ]);
+    assert!(e.contains("loop"), "{e}");
+    assert_eq!(count_rows(&env, "task_event"), events);
+    env.sr(&[
+        "task",
+        "name",
+        "T-2",
+        "--short",
+        "Named",
+        "--confirm-workspace",
+        at,
+    ]);
+    assert_eq!(events_of(&env, "T-2", "cross_workspace").len(), 1);
+
+    let shown = env.sr(&["goal", "show", "G-2"]);
+    assert!(
+        shown.contains(&format!("repo {}", lone.display())),
+        "{shown}"
+    );
+    assert!(!env.sr(&["goal", "list"]).contains("Lone goal"));
+}
+
+#[test]
+fn goals_cover_every_workspace_of_one_repo() {
+    let env = setup(true);
+    env.init();
+    give_identity(&env);
+    approved_design(
+        &env,
+        DESIGN_MD,
+        &["--new-goal", "Repo goal", "--summary", "s"],
+    );
+    let (ws2, vars) = second_workspace(&env);
+    env.old_flow();
+    let vars: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let there = |args: &[&str]| ok(&env.sr_in(&ws2, args, &vars));
+
+    let out = there(&["task", "add", "Flagged", "--in", "G-1"]);
+    let flagged = out.lines().next().unwrap().to_owned();
+    let out = there(&["task", "add", "Loose"]);
+    let loose = out.lines().next().unwrap().to_owned();
+    there(&["goal", "set", "G-1", &loose]);
+    assert!(there(&["goal", "list"]).contains("Repo goal"));
+    let out = there(&[
+        "task",
+        "add",
+        "Of the design",
+        "--kind",
+        "build",
+        "--design",
+        "T-1",
+        "--covers",
+        "1",
+        "--brief",
+        "Build it.",
+    ]);
+    for id in [flagged.as_str(), &loose, out.lines().next().unwrap()] {
+        assert_eq!(goal_of_task(&env, id), "G-1", "{id}");
+    }
+}
+
+#[test]
+fn goals_move_when_a_repo_joins_or_starts_a_project() {
+    let env = setup(false);
+    env.init();
+    add_in_new_goal(&env, "Started");
+    ok(&env.sr_in(&env.repo, &init_args(&env, &["--new-project", "Mira"]), &[]));
+    let shown = env.sr(&["goal", "show", "G-1"]);
+    assert!(shown.contains("project Mira"), "{shown}");
+    assert!(shown.contains("goal_moved"), "{shown}");
+
+    // A repo of two workspaces, of which only one joins.
+    let other = lone_other(&env);
+    env.old_flow();
+    let other_ws2 = env.root.join("other-ws2");
+    git(
+        &other,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "ws2",
+            other_ws2.to_str().unwrap(),
+        ],
+    );
+    let cfg = env.cfg_trusted.to_str().unwrap();
+    ok(&sr_at(
+        &env,
+        &other_ws2,
+        "repo2",
+        &["init", "--done-when", "merged", "--claude-config", cfg],
+    ));
+    caller(&env, "run_fake");
+    let out = ok(&sr_at(
+        &env,
+        &other_ws2,
+        "repo2",
+        &[
+            "task",
+            "add",
+            "Before",
+            "--new-goal",
+            "Joined",
+            "--summary",
+            "s",
+        ],
+    ));
+    let before = out.lines().next().unwrap().to_owned();
+    ok(&sr_at(
+        &env,
+        &other,
+        "repo2",
+        &init_args(&env, &["--project", "Mira"]),
+    ));
+    assert!(
+        env.sr(&["goal", "show", "G-2"]).contains("project Mira"),
+        "the repo's goal moved"
+    );
+    assert_eq!(goal_of_task(&env, &before), "G-2");
+    let out = ok(&sr_at(
+        &env,
+        &other_ws2,
+        "repo2",
+        &[
+            "task",
+            "add",
+            "After",
+            "--new-goal",
+            "Later",
+            "--summary",
+            "s",
+        ],
+    ));
+    let after = out.lines().next().unwrap().to_owned();
+    assert!(env.sr(&["goal", "show", "G-3"]).contains("project Mira"));
+    ok(&sr_at(
+        &env,
+        &other_ws2,
+        "repo2",
+        &["goal", "set", "G-1", &before, &after],
+    ));
+}
+
+#[test]
+fn goals_director_may_label_feature_tasks_and_feature_chat_only_its_own() {
+    let env = feature_claimed(&["1"]);
+    let out = ok(&boss(
+        &env,
+        &[
+            "task",
+            "add",
+            "Outside",
+            "--new-goal",
+            "Shared",
+            "--summary",
+            "s",
+        ],
+    ));
+    let outside = first_line(&out);
+
+    ok(&boss(&env, &["goal", "set", "G-1", "T-2"]));
+    ok(&boss(&env, &["task", "name", "T-2", "--short", "By boss"]));
+    ok(&boss(&env, &["task", "link", "T-2", "--after", &outside]));
+    ok(&boss(
+        &env,
+        &["task", "link", "T-2", "--after", &outside, "--remove"],
+    ));
+    ok(&lead(&env, &["goal", "set", "G-1", "T-2"]));
+    ok(&lead(&env, &["task", "name", "T-2", "--short", "By lead"]));
+    ok(&lead(&env, &["task", "link", "T-2", "--after", &outside]));
+
+    let before = goal_rows(&env);
+    for args in [
+        &["goal", "set", "G-1", "T-2", outside.as_str()] as &[&str],
+        &["goal", "set", "none", &outside],
+        &["task", "name", &outside, "--short", "no"],
+        &["task", "link", &outside, "--after", "T-2"],
+        &["goal", "rename", "G-1", "--name", "no"],
+    ] {
+        let e = refused(&lead(&env, args));
+        assert!(e.contains("feature chat"), "{args:?}: {e}");
+    }
+    assert_eq!(goal_rows(&env), before);
+    // From a second workspace of the repo it is still the feature chat.
+    let (ws2, _) = second_workspace(&env);
+    let e = refused(&chat_in(
+        &env,
+        LEAD_RUN,
+        &ws2,
+        &["goal", "rename", "G-1", "--name", "no"],
+    ));
+    assert!(e.contains("feature chat"), "{e}");
+    assert_eq!(goal_rows(&env), before);
+    let there = first_line(&ok(&chat_in(
+        &env,
+        "run_fake",
+        &ws2,
+        &["task", "add", "There"],
+    )));
+    let refused_there = |args: &[&str]| {
+        let before = goal_rows(&env);
+        let e = refused(&chat_in(&env, LEAD_RUN, &ws2, args));
+        assert!(e.contains("feature chat"), "{args:?}: {e}");
+        assert_eq!(goal_rows(&env), before, "{args:?}");
+    };
+    refused_there(&["goal", "set", "G-1", &there]);
+    ok(&chat_in(
+        &env,
+        "run_fake",
+        &ws2,
+        &["goal", "set", "G-1", &there],
+    ));
+    for args in [
+        &["goal", "set", "none", there.as_str()] as &[&str],
+        &["task", "name", &there, "--short", "no"],
+        &["task", "link", &there, "--after", "T-2"],
+        &["task", "cancel", &there, "--replaced-by", "T-2"],
+    ] {
+        refused_there(args);
+    }
+    ok(&chat_in(
+        &env,
+        LEAD_RUN,
+        &ws2,
+        &[
+            "task",
+            "name",
+            "T-2",
+            "--short",
+            "From ws2",
+            "--confirm-workspace",
+            env.repo.to_str().unwrap(),
+        ],
+    ));
+    let last: String = db(&env)
+        .query_row(
+            "SELECT actor FROM work_map_log ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(last, "feature");
+    ok(&chat_in(
+        &env,
+        "run_fake",
+        &ws2,
+        &["goal", "set", "none", &there],
+    ));
+    caller(&env, "run_fake");
+    let e = refused(&boss(&env, &["task", "cancel", "T-2"]));
+    assert!(e.contains("belongs to the feature chat"), "{e}");
+
+    // Once the goal holds only the design's tasks, the feature chat may rename it.
+    ok(&boss(&env, &["goal", "set", "none", &outside]));
+    ok(&lead(&env, &["goal", "rename", "G-1", "--name", "Ours"]));
+    ok(&lead(&env, &["goal", "set", "none", "T-2"]));
+    let e = refused(&lead(&env, &["goal", "rename", "G-1", "--name", "Empty"]));
+    assert!(e.contains("feature chat"), "{e}");
+    let actors: i64 = db(&env)
+        .query_row(
+            "SELECT count(*) FROM work_map_log WHERE actor = 'feature'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(actors > 0);
+}
+
+#[test]
+fn goals_limits_are_refused_not_cut() {
+    let env = setup(false);
+    env.init();
+    // Multi-byte, so a limit counted in bytes would refuse these.
+    let name = "é".repeat(60);
+    let short = "é".repeat(48);
+    let line = "é".repeat(160);
+    env.sr(&[
+        "task",
+        "add",
+        "Fits",
+        "--new-goal",
+        &name,
+        "--summary",
+        &line,
+        "--short",
+        &short,
+        "--about",
+        &line,
+    ]);
+    env.sr(&["goal", "rename", "G-1", "--name", &name, "--summary", &line]);
+    env.sr(&["task", "name", "T-1", "--short", &short, "--about", &line]);
+    assert_eq!(env.task("T-1")["short_name"], short.as_str());
+
+    let name = "é".repeat(61);
+    let short = "é".repeat(49);
+    let line = "é".repeat(161);
+    let before = goal_rows(&env);
+    let add = |flag: &str, value: &str| {
+        let mut args = vec!["task", "add", "x"];
+        if flag == "--new-goal" {
+            args.extend([flag, value, "--summary", "s"]);
+        } else if flag == "--summary" {
+            args.extend(["--new-goal", "n", flag, value]);
+        } else {
+            args.extend([flag, value]);
+        }
+        env.sr_err(&args)
+    };
+    for (e, limit) in [
+        (add("--new-goal", &name), "1 to 60 characters"),
+        (add("--summary", &line), "1 to 160 characters"),
+        (add("--short", &short), "1 to 48 characters"),
+        (add("--about", &line), "1 to 160 characters"),
+        (add("--short", ""), "1 to 48 characters"),
+        (add("--short", "two\nlines"), "control or invisible"),
+        (add("--new-goal", "a\u{202e}b"), "control or invisible"),
+        (
+            env.sr_err(&["goal", "rename", "G-1", "--name", &name]),
+            "1 to 60 characters",
+        ),
+        (
+            env.sr_err(&["goal", "rename", "G-1", "--summary", &line]),
+            "1 to 160 characters",
+        ),
+        (
+            env.sr_err(&["goal", "rename", "G-1", "--summary", "a\nb"]),
+            "control or invisible",
+        ),
+        (
+            env.sr_err(&["task", "name", "T-1", "--short", &short]),
+            "1 to 48 characters",
+        ),
+        (
+            env.sr_err(&["task", "name", "T-1", "--about", &line]),
+            "1 to 160 characters",
+        ),
+    ] {
+        assert!(e.contains(limit), "{limit}: {e}");
+    }
+    assert_eq!(goal_rows(&env), before);
+}
+
+#[test]
+fn goals_links_refuse_self_and_loops() {
+    let env = setup(false);
+    env.init();
+    add_tasks(&env, 3);
+    env.sr(&["task", "link", "T-1", "--after", "T-2"]);
+    env.sr(&["task", "link", "T-1", "--after", "T-2"]);
+    env.sr(&["task", "link", "T-2", "--after", "T-3"]);
+    assert_eq!(count_rows(&env, "task_link"), 2);
+    assert_eq!(env.task("T-1")["links"]["after"], json!(["T-2"]));
+    assert_eq!(env.task("T-2")["links"]["before"], json!(["T-1"]));
+    assert!(
+        env.sr(&["task", "show", "T-1"])
+            .contains("starts after T-2")
+    );
+
+    let before = goal_rows(&env);
+    for (task, after) in [
+        ("T-1", "T-1"),
+        ("T-2", "T-1"),
+        ("T-3", "T-1"),
+        ("T-1", "T-9"),
+    ] {
+        env.sr_err(&["task", "link", task, "--after", after]);
+    }
+    assert_eq!(goal_rows(&env), before);
+    // Removing the wrong link lets the right one in.
+    env.sr(&["task", "link", "T-1", "--after", "T-2", "--remove"]);
+    env.sr(&["task", "link", "T-1", "--after", "T-2", "--remove"]);
+    env.sr(&["task", "link", "T-2", "--after", "T-1"]);
+
+    add_tasks(&env, 1);
+    env.sr_err(&["task", "cancel", "T-4", "--replaced-by", "T-4"]);
+    env.sr_err(&["task", "cancel", "T-4", "--replaced-by", "T-9"]);
+    env.sr(&["task", "cancel", "T-1", "--replaced-by", "T-2"]);
+    let e = env.sr_err(&["task", "cancel", "T-2", "--replaced-by", "T-1"]);
+    assert!(e.contains("loop"), "{e}");
+    env.sr(&["task", "cancel", "T-2", "--replaced-by", "T-3"]);
+    let e = env.sr_err(&["task", "cancel", "T-3", "--replaced-by", "T-1"]);
+    assert!(e.contains("loop"), "{e}");
+    for open in ["T-3", "T-4"] {
+        assert_eq!(status_of(&env, open), "todo", "{open}");
+    }
+    env.sr_err(&["task", "cancel", "T-1", "--replaced-by", "T-4"]);
+    assert_eq!(env.task("T-2")["links"]["replaces"], json!(["T-1"]));
+    assert_eq!(env.task("T-1")["links"]["replaced_by"], json!(["T-2"]));
+}
+
+#[test]
+fn goals_replaced_by_is_stored_on_every_cancel_path() {
+    let env = setup(true);
+    let _p = pushed_design(&env);
+    let before = layer_branches(&env);
+    github_merges(&env, 101, &before[0].1);
+    env.sr(&["stack", "show", DS]);
+    add_misc(&env, "Replacement");
+    let by = format!("T-{}", all_tasks(&env));
+    let replaced_by = |task: &str| {
+        assert_eq!(status_of(&env, task), "canceled", "{task}");
+        assert_eq!(
+            env.task(task)["links"]["replaced_by"],
+            json!([by]),
+            "{task}"
+        );
+    };
+
+    // The stack task of a pushed design stack.
+    env.sr(&["task", "cancel", "T-3", "--replaced-by", &by]);
+    replaced_by("T-3");
+
+    // A task on its own.
+    add_misc(&env, "Alone");
+    let alone = format!("T-{}", all_tasks(&env));
+    env.sr(&["task", "cancel", &alone, "--replaced-by", &by]);
+    replaced_by(&alone);
+
+    // A member of a stack.
+    add_tasks(&env, 1);
+    let a = format!("T-{}", all_tasks(&env));
+    add_tasks(&env, 1);
+    let b = format!("T-{}", all_tasks(&env));
+    env.sr(&["stack", "add", "hand", &a, &b]);
+    env.sr(&["task", "cancel", &a, "--replaced-by", &by]);
+    replaced_by(&a);
+}
+
+#[test]
+fn goals_changes_are_refused_from_a_worker() {
+    let env = setup(false);
+    env.init();
+    add_in_new_goal(&env, "Goal");
+    add_misc(&env, "Second");
+    env.sr(&["task", "start", "T-1"]);
+    let wt = wt_of(&env, 1);
+    let before = goal_rows(&env);
+    for args in [
+        &["goal", "set", "G-1", "T-2"] as &[&str],
+        &["goal", "set", "none", "T-1"],
+        &["goal", "rename", "G-1", "--name", "n"],
+        &["task", "name", "T-1", "--short", "n"],
+        &["task", "name", "T-1", "--about", "n"],
+        &["task", "link", "T-1", "--after", "T-2"],
+        &["task", "link", "T-1", "--after", "T-2", "--remove"],
+        &["task", "add", "x", "--in", "G-1"],
+        &["task", "add", "x", "--new-goal", "n", "--summary", "s"],
+        &["task", "add", "x", "--short", "n"],
+        &["task", "add", "x", "--about", "n"],
+        &["task", "cancel", "T-2", "--replaced-by", "T-1"],
+    ] {
+        for (dir, vars) in [
+            (&wt, &[] as &[(&str, &str)]),
+            (&env.repo, &[("SR_TASK", "T-1")]),
+        ] {
+            let e = refused(&env.sr_in(dir, args, vars));
+            assert!(e.contains("Director's"), "{args:?}: {e}");
+        }
+    }
+    assert_eq!(goal_rows(&env), before);
+    assert_eq!(status_of(&env, "T-2"), "todo");
+}
+
+#[test]
+fn goals_do_not_change_stage_or_order() {
+    let env = setup(false);
+    env.init();
+    env.sr(&[
+        "task", "add", "Build", "--kind", "build", "--brief", "Build.",
+    ]);
+    add_tasks(&env, 2);
+    env.sr(&["stack", "add", "s", "T-2", "T-3"]);
+    let facts = || {
+        let tasks: Vec<(Value, Value)> = (1..=4)
+            .map(|i| {
+                let t = env.task(&format!("T-{i}"));
+                (t["task"]["status"].clone(), t["pipeline"]["stage"].clone())
+            })
+            .collect();
+        (
+            tasks,
+            stack_order(&env, "s"),
+            count_rows(&env, "task_event"),
+        )
+    };
+    let before = facts();
+    add_in_new_goal(&env, "Goal");
+    env.sr(&["goal", "set", "G-1", "T-1", "T-2", "T-3", "T-4"]);
+    env.sr(&["task", "name", "T-1", "--short", "n", "--about", "a"]);
+    env.sr(&["task", "link", "T-2", "--after", "T-3"]);
+    let after = facts();
+    assert_eq!(after.0, before.0);
+    assert_eq!(after.1, before.1);
+    // The one added task brought its own `created` event and nothing else did.
+    assert_eq!(after.2, before.2 + 1);
+}

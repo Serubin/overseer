@@ -570,3 +570,32 @@ fn models_reference_names_the_built_in_defaults() {
         assert!(text.contains(&want), "models.md lacks {want:?}");
     }
 }
+
+#[test]
+fn director_skill_explains_goals_and_short_names() {
+    let goals = REFERENCES
+        .iter()
+        .find(|(name, _)| *name == "goals.md")
+        .expect("goals.md is a reference")
+        .1;
+    assert!(SKILL.contains("](references/goals.md)"));
+    for want in [
+        "sr goal set",
+        "sr goal rename",
+        "sr goal list",
+        "sr goal show",
+        "sr task name",
+        "sr task link",
+        "--replaced-by",
+        "--in",
+        "--new-goal",
+        "--summary",
+        "--short",
+        "--about",
+        "60 characters",
+        "48 characters",
+        "160 characters",
+    ] {
+        assert!(goals.contains(want), "goals.md does not say {want:?}");
+    }
+}

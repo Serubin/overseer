@@ -24,6 +24,7 @@ pub mod flow;
 pub mod gate;
 pub mod gc;
 pub mod git;
+pub mod goal;
 pub mod handoff;
 pub mod hint;
 pub mod hook;

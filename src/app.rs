@@ -16,8 +16,8 @@ use crate::pipeline::{self, Role};
 use crate::project::{self, Scope};
 use crate::status::{self, Status};
 use crate::{
-    adjudicate, bind, cleanup, db, decisions, detect, doc, flow, git, hint, ingest, spec, store,
-    trust, usage, view, wake,
+    adjudicate, bind, cleanup, db, decisions, detect, doc, flow, git, goal, hint, ingest, spec,
+    store, trust, usage, view, wake,
 };
 
 pub struct Ctx {
@@ -367,9 +367,11 @@ pub fn init(ctx: &mut Ctx, args: InitArgs) -> Result<()> {
                 "UPDATE workspace SET project_id = ?2 WHERE id = ?1",
                 params![ws_id, pid],
             )?;
+            goal::move_repo_goals(&tx, repo_id, pid)?;
         }
         Some(project::InitPlan::Join { project, run }) => {
             project::join(&tx, ws_id, project, run)?;
+            goal::move_repo_goals(&tx, repo_id, project.id)?;
         }
         None => {}
     }
@@ -915,8 +917,10 @@ pub(crate) fn check_workspace(
     x: &CrossWorkspace,
 ) -> Result<Option<String>> {
     let cross = workspace_check(&ctx.conn, task_id, x)?;
-    if matches!(x.owner, Owner::Guard) {
-        crate::feature::guard_owner(ctx, task_id, x.action)?;
+    match x.owner {
+        Owner::Guard => crate::feature::guard_owner(ctx, task_id, x.action)?,
+        Owner::Display => crate::feature::guard_display(ctx, task_id, x.action)?,
+        Owner::Skip(_) => {}
     }
     Ok(cross)
 }
@@ -1049,6 +1053,8 @@ pub struct TaskAdd<'a> {
     pub design: crate::design::AddDesign<'a>,
     /// The handoff (H-n) whose words the task carries (D-47).
     pub handoff: Option<&'a str>,
+    /// Its goal and names, for display.
+    pub labels: goal::AddFlags<'a>,
 }
 
 pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
@@ -1062,7 +1068,11 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
         stack,
         design,
         handoff,
+        labels,
     } = a;
+    if labels.is_set() {
+        goal::refuse_worker(&ctx.conn, "sr task add with a goal or a name")?;
+    }
     ctx.sync(None);
     if title.trim().is_empty() {
         bail!("title is empty");
@@ -1083,6 +1093,7 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
         );
     }
     let ws = resolve_workspace(&ctx.conn, workspace)?;
+    let labels = goal::prepare_add(ctx, ws, &labels)?;
     let from_handoff = match handoff {
         Some(h) => {
             if let Some(why) = crate::flow::worker_context(&ctx.conn)? {
@@ -1193,6 +1204,16 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
     {
         crate::feature::bind_new(&tx, id, root)?;
     }
+    let design_task = resolved
+        .link
+        .as_ref()
+        .map(|(d, _)| d.task_id)
+        .or(resolved.revises);
+    let stack_task = match stack {
+        Some(name) => crate::stack::find(&tx, ws, name)?.map(|s| s.carrier),
+        None => None,
+    };
+    let labelled = goal::apply_add(&tx, labels, id, design_task, stack_task)?;
     let position = joining
         .as_ref()
         .map(|s| crate::stack::append_new_task(&tx, s, id))
@@ -1205,6 +1226,7 @@ pub fn task_add(ctx: &mut Ctx, a: TaskAdd) -> Result<()> {
     decisions::record_chat(&ctx.conn, id, "task add");
     outln!("T-{id}");
     crate::design::print_added(&ctx.conn, id)?;
+    labelled.print(&ctx.conn, id)?;
     if let (Some(s), Some(p)) = (&joining, position) {
         outln!("stack {} (s{}), position {p}", s.name, s.id);
     }
@@ -1401,6 +1423,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     let attempts = view::attempts(&ctx.conn, id)?;
     let mut decided = crate::interrupt::decided(&ctx.conn, id)?;
     let check = crate::check::recorded_for(&ctx.conn, id)?;
+    let work_map = goal::task_view(&ctx.conn, id)?;
     let usage_total = view::usage_total(&attempts);
     let extras = crate::extras::rows(&ctx.conn, id)?;
     let hooks_state: Option<String> = ctx
@@ -1469,6 +1492,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
             });
             o.insert("branch_rewritten".into(), rw.into());
         }
+        work_map.add_json(&mut v);
         outln!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
@@ -1488,6 +1512,7 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
         crate::design::escape(&row.title)
     );
     outln!("workspace  {target}");
+    work_map.print();
     if let (Some(run), Some(chat)) = (&row.run, run_chat) {
         outln!("run       {run} (bound with --local-bind; chat {chat})");
     }
@@ -1665,16 +1690,28 @@ pub(crate) fn rerun_workspace(
     Ok(Some(task_title_and_workspace(conn, id)?.1.path))
 }
 
+/// What `sr task done` and `sr task cancel` pass to [`task_finish`].
+pub struct FinishArgs<'a> {
+    pub reason: Option<&'a str>,
+    pub keep_worktree: bool,
+    pub worker_ended: bool,
+    pub confirm: Option<&'a str>,
+    /// Cancel only: the task that replaces this one.
+    pub replaced_by: Option<&'a str>,
+}
+
 /// Closes a task, then cleans up after it (`cleanup::run`); cleanup never blocks the close.
-pub fn task_finish(
-    ctx: &mut Ctx,
-    task: &str,
-    kind: &str,
-    reason: Option<&str>,
-    keep_worktree: bool,
-    worker_ended: bool,
-    confirm: Option<&str>,
-) -> Result<()> {
+pub fn task_finish(ctx: &mut Ctx, task: &str, kind: &str, args: FinishArgs<'_>) -> Result<()> {
+    let FinishArgs {
+        reason,
+        keep_worktree,
+        worker_ended,
+        confirm,
+        replaced_by,
+    } = args;
+    if replaced_by.is_some() {
+        goal::refuse_worker(&ctx.conn, "sr task cancel --replaced-by")?;
+    }
     let id = store::parse_task_id(task)?;
     let fresh = ctx.sync(Some(id));
     require_task(&ctx.conn, id)?;
@@ -1735,6 +1772,9 @@ pub fn task_finish(
         Some(_) => crate::stack::plan_cancel(&ctx.conn, id)?,
         None => None,
     };
+    let replacement = replaced_by
+        .map(|by| goal::plan_replacement(ctx, id, by))
+        .transpose()?;
     let rerun_workspace = rerun_workspace(&ctx.conn, id, &cross)?;
     record_cross(&ctx.conn, id, "coordinator", cross)?;
     let waived = if kind == "done" {
@@ -1757,10 +1797,21 @@ pub fn task_finish(
         .filter(|s| crate::stack::is_pushed(&ctx.conn, s.id).unwrap_or(false));
     let mut merged_done: Vec<i64> = Vec::new();
     match &cancel_plan {
-        Some(plan) => crate::stack::cancel_member(&mut ctx.conn, plan, id, detail.as_deref())?,
+        Some(plan) => crate::stack::cancel_member(
+            &mut ctx.conn,
+            plan,
+            id,
+            detail.as_deref(),
+            replacement.as_ref(),
+        )?,
         None if after_push.is_some() => {
             let st = after_push.as_ref().expect("checked");
-            let r = crate::stack::cancel_design_after_push(&mut ctx.conn, st, detail.as_deref())?;
+            let r = crate::stack::cancel_design_after_push(
+                &mut ctx.conn,
+                st,
+                detail.as_deref(),
+                replacement.as_ref(),
+            )?;
             merged_done.clone_from(&r.done);
             for t in &r.done {
                 outln!("T-{t} done (its PR merged and its work is on the trunk)");
@@ -1783,15 +1834,15 @@ pub fn task_finish(
             }
         }
         None => {
-            store::add_event(
+            let tx = rusqlite::Transaction::new_unchecked(
                 &ctx.conn,
-                id,
-                None,
-                kind,
-                "coordinator",
-                detail.as_deref(),
-                None,
+                rusqlite::TransactionBehavior::Immediate,
             )?;
+            store::add_event(&tx, id, None, kind, "coordinator", detail.as_deref(), None)?;
+            if let Some(r) = &replacement {
+                goal::write_replacement(&tx, r)?;
+            }
+            tx.commit()?;
         }
     }
     outln!("T-{id} {kind}");

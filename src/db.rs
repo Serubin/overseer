@@ -50,6 +50,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0038_prompt_test.sql"),
     include_str!("migrations/0039_prompt_test_projects_fixed.sql"),
     include_str!("migrations/0040_page_indexes.sql"),
+    include_str!("migrations/0041_work_goals.sql"),
 ];
 
 /// `ids` as the `?1` of `IN (SELECT value FROM json_each(?1))`.
@@ -2830,13 +2831,13 @@ mod tests {
     const MIGRATION_0040: &str = include_str!("migrations/0040_page_indexes.sql");
 
     #[test]
-    fn migration_0040_follows_0039_and_is_newest() {
+    fn migration_0040_follows_0039_and_precedes_0041() {
         let at = MIGRATIONS
             .iter()
             .position(|m| *m == MIGRATION_0040)
             .expect("0040 is registered");
         assert_eq!(MIGRATIONS[at - 1], MIGRATION_0039);
-        assert_eq!(at + 1, MIGRATIONS.len(), "0040 is the newest migration");
+        assert_eq!(MIGRATIONS[at + 1], MIGRATION_0041);
     }
 
     #[test]
@@ -2846,6 +2847,73 @@ mod tests {
             .position(|m| *m == MIGRATION_0039)
             .expect("0039 is registered");
         assert_eq!(MIGRATIONS[at - 1], MIGRATION_0038);
+    }
+
+    const MIGRATION_0041: &str = include_str!("migrations/0041_work_goals.sql");
+
+    #[test]
+    fn migration_0041_keeps_tasks_and_guards_its_tables() {
+        let at = MIGRATIONS
+            .iter()
+            .position(|m| *m == MIGRATION_0041)
+            .expect("0041 is registered");
+        assert_eq!(MIGRATIONS[at - 1], MIGRATION_0040);
+        assert_eq!(at + 1, MIGRATIONS.len(), "0041 is the newest migration");
+        let conn = open_memory_at(at).unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(id, path, default_base) VALUES (1, '/a', 'main'), (2, '/b', 'main');
+             INSERT INTO workspace(id, orca_id, repo_id, path)
+               VALUES (1, 'a', 1, '/a'), (2, 'b', 2, '/b');
+             INSERT INTO project(id, name, director_workspace_id) VALUES (1, 'Mira', 2);
+             UPDATE workspace SET project_id = 1 WHERE id = 2;
+             INSERT INTO task(id, workspace_id, title, kind)
+               VALUES (1, 1, 'a', 'misc'), (2, 1, 'b', 'build'), (3, 2, 'c', 'misc');",
+        )
+        .unwrap();
+        let tasks = |conn: &Connection| -> Vec<(i64, String, String)> {
+            conn.prepare("SELECT id, title, kind FROM task ORDER BY id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let before = tasks(&conn);
+        migrate_for_test(&conn).unwrap();
+        assert_eq!(tasks(&conn), before);
+
+        conn.execute_batch(
+            "INSERT INTO work_goal(id, name, summary, repo_id) VALUES (1, 'g', 's', 1);
+             INSERT INTO task_label(task_id, goal_id) VALUES (1, 1);
+             INSERT INTO task_link(kind, from_task_id, to_task_id) VALUES ('replaces', 2, 1);
+             INSERT INTO work_map_log(actor, action) VALUES ('sr', 'x');",
+        )
+        .unwrap();
+        for bad in [
+            "UPDATE work_map_log SET action = 'y'",
+            "DELETE FROM work_map_log",
+            "DELETE FROM work_goal",
+            "INSERT INTO task_label(task_id, goal_id) VALUES (3, 1)",
+            "UPDATE task_label SET task_id = 3 WHERE task_id = 1",
+            "UPDATE work_goal SET project_id = 1, repo_id = NULL",
+            "UPDATE work_goal SET repo_id = 2",
+            "INSERT INTO work_goal(name, summary) VALUES ('g', 's')",
+            "INSERT INTO work_goal(name, summary, repo_id, project_id) VALUES ('g', 's', 1, 1)",
+            "INSERT INTO task_link(kind, from_task_id, to_task_id) VALUES ('after', 1, 1)",
+            "INSERT INTO task_link(kind, from_task_id, to_task_id) VALUES ('replaces', 3, 1)",
+        ] {
+            assert!(conn.execute_batch(bad).is_err(), "{bad}");
+        }
+        // The one move there is: from a repo to a project that repo is in.
+        conn.execute_batch(
+            "UPDATE workspace SET project_id = 1 WHERE id = 1;
+             UPDATE work_goal SET project_id = 1, repo_id = NULL;",
+        )
+        .unwrap();
+        assert!(
+            conn.execute_batch("UPDATE work_goal SET repo_id = 1, project_id = NULL")
+                .is_err()
+        );
     }
 
     #[test]

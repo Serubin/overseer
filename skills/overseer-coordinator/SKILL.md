@@ -255,7 +255,8 @@ result to check ([One-off requests](#one-off-requests)). Never paraphrase the us
 read it as their words. A design doc is `--kind doc --design-doc` (`--revises T-n` to replace one).
 
 Write a brief a worker can finish without you: the goal, what done looks like, files or
-areas involved, what not to touch, and whether to commit.
+areas involved, what not to touch, and whether to commit. Before you add, link or replace a
+task, read [Goals and short names](references/goals.md).
 
 **Map before you add several tasks.** Before adding more than one task, list the modules or
 files each one touches. Tasks that overlap go in a stack, bottom first:
@@ -284,9 +285,8 @@ namespace) and you know the worker is gone: sr then clears a terminal Orca shows
 stale, and records that you confirmed it. A live or detached terminal keeps blocking. Never
 pass `--worker-ended` to get past a block.
 
-Never run `done` or `cancel` again to retry cleanup. For a stack task, retry
-with `--keep-remote`: without it the retry deletes branches on origin, which needs the user's
-go-ahead.
+Never run `done` or `cancel` again to retry cleanup. For a stack task, retry with `--keep-remote`:
+without it the retry deletes branches on origin, which needs the user's go-ahead.
 
 Before `sr gc`, or when the user asks about disk space, build output or the cache disk, read
 [Reclaiming disk space](references/disk-space.md).

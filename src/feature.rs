@@ -255,6 +255,8 @@ pub fn refresh(conn: &Connection) -> Result<()> {
 #[derive(Clone, Copy)]
 pub enum Owner {
     Guard,
+    /// The command changes only what is shown, so the Director passes on a feature chat's task.
+    Display,
     /// The command is a worker's, or bulk housekeeping; the text says why.
     Skip(&'static str),
 }
@@ -263,6 +265,23 @@ fn has_claimed_in(conn: &Connection, scope: &[i64]) -> Result<bool> {
     Ok(open_features(conn)?
         .iter()
         .any(|f| f.run.is_some() && scope.contains(&f.ws)))
+}
+
+/// Where the display guard looks for feature chats around `ws`: every workspace of its repo,
+/// each with its project's members.
+pub(crate) fn repo_scope(conn: &Connection, ws: i64) -> Result<Vec<i64>> {
+    let all: Vec<i64> = conn
+        .prepare(
+            "SELECT id FROM workspace
+             WHERE repo_id = (SELECT repo_id FROM workspace WHERE id = ?1)",
+        )?
+        .query_map(params![ws], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for w in all {
+        out.extend(project::scope_of(conn, w)?.ids());
+    }
+    Ok(out)
 }
 
 /// Stops a chat from acting on a feature chat's task, and a feature chat from acting on a task
@@ -280,6 +299,16 @@ pub(crate) fn guard_with(
     action: &str,
     reply_run: Option<&str>,
 ) -> Result<()> {
+    guard(ctx, task, action, reply_run, false)
+}
+
+/// `guard_owner` for goals, names and links: a feature chat stays inside its design, and the
+/// Director may change any task (an exception to D-48).
+pub(crate) fn guard_display(ctx: &Ctx, task: i64, action: &str) -> Result<()> {
+    guard(ctx, task, action, None, true)
+}
+
+fn guard(ctx: &Ctx, task: i64, action: &str, reply_run: Option<&str>, display: bool) -> Result<()> {
     let conn = &ctx.conn;
     if open_features(conn)?.is_empty() {
         return Ok(());
@@ -290,9 +319,13 @@ pub(crate) fn guard_with(
         params![task],
         |r| r.get(0),
     )?;
-    let mut scope = project::scope_of(conn, task_ws)?.ids().to_vec();
-    if let Some(cur) = app::current_workspace_id(conn)? {
-        scope.extend(project::scope_of(conn, cur)?.ids());
+    let mut scope = Vec::new();
+    for ws in std::iter::once(task_ws).chain(app::current_workspace_id(conn)?) {
+        if display {
+            scope.extend(repo_scope(conn, ws)?);
+        } else {
+            scope.extend(project::scope_of(conn, ws)?.ids());
+        }
     }
     if !has_claimed_in(conn, &scope)? {
         return Ok(());
@@ -319,7 +352,7 @@ pub(crate) fn guard_with(
             mine.design
         );
     }
-    if let Some(t) = target {
+    if let Some(t) = target.filter(|_| !display) {
         bail!(
             "refusing `{action}`: T-{task} belongs to the feature chat {:?} for design T-{}, which \
              holds {}. Run it from that chat; the Director takes the design back with `sr feature \
@@ -335,13 +368,18 @@ pub(crate) fn guard_with(
 
 /// The feature chat the calling chat is, when its scope has a claimed one and it holds its run.
 pub(crate) fn caller_feature(ctx: &Ctx) -> Result<Option<Feature>> {
+    caller_feature_in(ctx, &[])
+}
+
+/// `caller_feature`, also looking for claimed feature chats among the workspaces in `extra`.
+pub(crate) fn caller_feature_in(ctx: &Ctx, extra: &[i64]) -> Result<Option<Feature>> {
     let conn = &ctx.conn;
-    let Some(cur) = app::current_workspace_id(conn)? else {
-        return Ok(None);
-    };
     refresh(conn)?;
-    let scope = project::scope_of(conn, cur)?;
-    if !has_claimed_in(conn, scope.ids())? {
+    let mut scope = extra.to_vec();
+    if let Some(cur) = app::current_workspace_id(conn)? {
+        scope.extend(project::scope_of(conn, cur)?.ids());
+    }
+    if !has_claimed_in(conn, &scope)? {
         return Ok(None);
     }
     match orca::current_run(&ctx.orca)? {
@@ -430,7 +468,7 @@ fn default_label(title: &str) -> Result<String> {
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
-        .filter(|c| project::validate_text(&c.to_string(), "label").is_ok())
+        .filter(|c| project::validate_text(&c.to_string(), "label", 40).is_ok())
         .take(40)
         .collect();
     let kept = kept.trim().to_owned();
@@ -560,7 +598,7 @@ pub fn open(ctx: &mut Ctx, task: &str, with_worktree: bool, name: Option<&str>) 
         );
     }
     let label = match name {
-        Some(n) => project::validate_text(n, "a feature chat label")?,
+        Some(n) => project::validate_text(n, "a feature chat label", 40)?,
         None => {
             let t: String =
                 ctx.conn

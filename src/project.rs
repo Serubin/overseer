@@ -129,15 +129,16 @@ pub fn run_of(conn: &Connection, project: i64) -> Result<Option<String>> {
 
 /// A project name goes into a chat title: 1 to 40 characters, no control or invisible ones.
 pub fn validate_name(raw: &str) -> Result<String> {
-    validate_text(raw, "a project name")
+    validate_text(raw, "a project name", 40)
 }
 
-/// `validate_name`'s rules for any text that reaches a chat title; `what` words the error.
-pub fn validate_text(raw: &str, what: &str) -> Result<String> {
+/// `validate_name`'s rules for any short line, of at most `max` characters; `what` words the
+/// error.
+pub fn validate_text(raw: &str, what: &str, max: usize) -> Result<String> {
     let name = raw.trim();
     let chars = name.chars().count();
-    if chars == 0 || chars > 40 {
-        bail!("{what} is 1 to 40 characters (got {chars})");
+    if chars == 0 || chars > max {
+        bail!("{what} is 1 to {max} characters (got {chars})");
     }
     if let Some(c) = name.chars().find(|c| is_hidden(*c)) {
         bail!(
