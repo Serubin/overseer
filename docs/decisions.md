@@ -3621,3 +3621,26 @@ except to add a `Superseded by` line.
   exists outside test databases. A workspace can still join a project after approval
   (`UPDATE workspace SET project_id`), which changes the repos a test covers; the digest fixes
   project ids, not their members. The limits listed in D-66 are unchanged.
+
+## D-69: The default models name no version, and the transcript says what ran
+
+- **Date:** 2026-12-30
+- **Decision:** Builds task T-475, no migration.
+  - **Defaults.** Every built-in model is `opus`, `sonnet` or `haiku`, in the same tier and at the
+    same effort as before. An exact ID in the config file or `--model` still passes unchanged.
+  - **The exact model.** `sr task show` prints `ran <id>` from the attempt's transcript, and a
+    successful decision mining stores the `modelUsage` IDs.
+  - **Transcript matching.** An attempt takes the session whose first user message names its
+    dispatch ID; the rest match by start time.
+- **Why:** New releases reach workers when Claude Code updates, with no change to sr. The stored
+  name no longer says which model ran, so usage must go to the right attempt: by start time
+  alone, a validator and a design checker that start together swapped transcripts.
+- **Threat model:** Model names from transcripts and miner output are untrusted. Printed
+  transcript names are escaped to one line and miner names pass `check_model`; neither reaches a
+  command line. A dispatch ID from a transcript decides usage reporting only, never a gate.
+- **Known limits:** An attempt that stores an unversioned name and was scanned by the old binary
+  keeps the usage it was given, so a swapped pair shows each other's model for good
+  (`sr stats --backfill` skips known usage). A rescan is left out: a transcript may be gone, which
+  would turn known usage into unknown. A config file that made the planner and builder equal by
+  setting one to the other's old default ID and effort now gets a separate planner and builder;
+  setting both the same way restores one session.

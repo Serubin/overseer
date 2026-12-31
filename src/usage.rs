@@ -160,6 +160,8 @@ fn dedup_existing(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 struct Session {
     file: PathBuf,
     start_ms: i64,
+    /// The dispatch named by the first user message, as Orca's preamble does.
+    dispatch: Option<String>,
 }
 
 impl Session {
@@ -181,21 +183,55 @@ impl Session {
     }
 }
 
-fn first_timestamp(file: &Path) -> Option<i64> {
+/// The session's first timestamp and the dispatch its first user message names.
+fn session_start(file: &Path) -> Option<(i64, Option<String>)> {
     let f = std::fs::File::open(file).ok()?;
+    let mut start = None;
+    let mut user: Option<Option<String>> = None;
     for line in std::io::BufReader::new(f).lines().take(200) {
-        let line = line.ok()?;
-        if !line.contains("\"timestamp\"") {
+        let Ok(line) = line else { break };
+        let wanted = (start.is_none() && line.contains("\"timestamp\""))
+            || (user.is_none() && line.contains("\"user\""));
+        if !wanted {
             continue;
         }
-        if let Some(ts) = serde_json::from_str::<Value>(&line)
-            .ok()
-            .and_then(|v| v.get("timestamp")?.as_str().and_then(parse_ts))
-        {
-            return Some(ts);
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if start.is_none() {
+            start = v
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .and_then(parse_ts);
+        }
+        if user.is_none() && v.get("type").and_then(Value::as_str) == Some("user") {
+            user = Some(v.pointer("/message/content").and_then(named_dispatch));
+        }
+        if start.is_some() && user.is_some() {
+            break;
         }
     }
-    None
+    Some((start?, user.flatten()))
+}
+
+/// The id after `--dispatch-id ` in a message's content, a string or a list of text blocks.
+fn named_dispatch(content: &Value) -> Option<String> {
+    let in_text = |t: &str| {
+        let (_, rest) = t.split_once("--dispatch-id ")?;
+        let id: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .collect();
+        (!id.is_empty()).then_some(id)
+    };
+    match content {
+        Value::String(t) => in_text(t),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| b.get("text")?.as_str())
+            .find_map(in_text),
+        _ => None,
+    }
 }
 
 /// Sessions under every project dir of `worktree`, oldest first.
@@ -220,8 +256,12 @@ fn sessions(roots: &[PathBuf], worktree: &str) -> (Vec<Session>, Vec<PathBuf>) {
             if p.extension().is_none_or(|x| x != "jsonl") || !seen.insert(p.clone()) {
                 continue;
             }
-            if let Some(start_ms) = first_timestamp(&p) {
-                out.push(Session { file: p, start_ms });
+            if let Some((start_ms, dispatch)) = session_start(&p) {
+                out.push(Session {
+                    file: p,
+                    start_ms,
+                    dispatch,
+                });
             }
         }
     }
@@ -311,6 +351,7 @@ struct AttemptRow {
     id: i64,
     start_ms: i64,
     terminal: Option<String>,
+    dispatch: Option<String>,
 }
 
 /// What a scan found for one attempt.
@@ -346,7 +387,8 @@ fn scan_task(
         |r| r.get(0),
     )?;
     let mut stmt = conn.prepare_cached(
-        "SELECT id, started_at, terminal FROM attempt WHERE task_id = ?1 ORDER BY started_at, id",
+        "SELECT id, started_at, terminal, orca_dispatch_id FROM attempt
+         WHERE task_id = ?1 ORDER BY started_at, id",
     )?;
     let attempts: Vec<AttemptRow> = stmt
         .query_map(params![task_id], |r| {
@@ -355,6 +397,7 @@ fn scan_task(
                 id: r.get(0)?,
                 start_ms: parse_ts(&started).unwrap_or(0),
                 terminal: r.get(2)?,
+                dispatch: r.get(3)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -384,19 +427,37 @@ fn scan_attempts(
             .and_then(|t| attempts.iter().find(|b| b.terminal.as_ref() == Some(t)))
             .map_or(a.id, |b| b.id)
     };
-    let mut taken: BTreeSet<usize> = BTreeSet::new();
+    let heads: Vec<&AttemptRow> = attempts.iter().filter(|a| head_of(a) == a.id).collect();
     let mut session_of: HashMap<i64, usize> = HashMap::new();
-    for a in attempts.iter().filter(|a| head_of(a) == a.id) {
-        let best = sessions
+    let nearest = |a: &AttemptRow, fits: &dyn Fn(usize, &Session) -> bool| {
+        sessions
             .iter()
             .enumerate()
-            .filter(|(i, s)| {
-                !taken.contains(i)
-                    && s.start_ms >= a.start_ms - MATCH_BEFORE_MS
-                    && s.start_ms <= a.start_ms + MATCH_AFTER_MS
-            })
+            .filter(|(i, s)| fits(*i, s))
             .min_by_key(|(_, s)| (s.start_ms - a.start_ms).abs())
-            .map(|(i, _)| i);
+            .map(|(i, _)| i)
+    };
+    for a in heads.iter().filter(|a| a.dispatch.is_some()) {
+        if let Some(i) = nearest(a, &|_, s| s.dispatch == a.dispatch) {
+            session_of.insert(a.id, i);
+        }
+    }
+    // A session naming one of this task's attempts is never matched to another by time.
+    let ours: BTreeSet<&str> = attempts
+        .iter()
+        .filter_map(|a| a.dispatch.as_deref())
+        .collect();
+    let mut taken: BTreeSet<usize> = session_of.values().copied().collect();
+    for a in &heads {
+        if session_of.contains_key(&a.id) {
+            continue;
+        }
+        let best = nearest(a, &|i, s| {
+            !taken.contains(&i)
+                && !s.dispatch.as_deref().is_some_and(|d| ours.contains(d))
+                && s.start_ms >= a.start_ms - MATCH_BEFORE_MS
+                && s.start_ms <= a.start_ms + MATCH_AFTER_MS
+        });
         if let Some(i) = best {
             taken.insert(i);
             session_of.insert(a.id, i);
@@ -611,6 +672,20 @@ impl AttemptUsage {
         self.state == "known"
     }
 
+    /// The exact models that ran, most messages first, safe to print on one line.
+    pub fn ran(&self) -> Option<String> {
+        if !self.is_known() {
+            return None;
+        }
+        let mut by_use: Vec<&ModelUsage> = self.models.iter().collect();
+        by_use.sort_by(|a, b| b.messages.cmp(&a.messages).then(a.model.cmp(&b.model)));
+        let names: Vec<String> = by_use
+            .iter()
+            .map(|m| crate::design::escape_inline(&m.model))
+            .collect();
+        (!names.is_empty()).then(|| names.join(", "))
+    }
+
     pub fn describe(&self) -> String {
         match self.state.as_str() {
             "known" => tokens_line(&self.total),
@@ -721,7 +796,108 @@ mod tests {
             id,
             start_ms: parse_ts(start).unwrap(),
             terminal: terminal.map(str::to_owned),
+            dispatch: None,
         }
+    }
+
+    fn named(id: i64, start: &str, terminal: &str, dispatch: &str) -> AttemptRow {
+        AttemptRow {
+            dispatch: Some(dispatch.to_owned()),
+            ..att(id, start, Some(terminal))
+        }
+    }
+
+    /// A session whose first user message carries `content`, saying `out` output tokens.
+    fn says(dir: &Path, name: &str, start: &str, content: Value, out: i64) {
+        let text = format!(
+            "{}\n{}\n{}\n",
+            serde_json::json!({"type": "queue-operation", "timestamp": start}),
+            serde_json::json!({"type": "user", "timestamp": start,
+                "message": {"role": "user", "content": content}}),
+            line(name, "m", start, 1, 1, 1, out),
+        );
+        std::fs::write(dir.join(format!("{name}.jsonl")), text).unwrap();
+    }
+
+    fn preamble(dispatch: &str) -> Value {
+        Value::String(format!(
+            "send --task-id t --dispatch-id {dispatch} --outcome"
+        ))
+    }
+
+    fn outputs(root: &Path, wt: &str, attempts: &[AttemptRow]) -> Vec<Option<i64>> {
+        let (sessions, dirs) = sessions(&[root.to_owned()], wt);
+        let ids: Vec<i64> = attempts.iter().map(|a| a.id).collect();
+        scan_attempts(attempts, &sessions, &dirs, wt, &ids)
+            .into_iter()
+            .map(|(_, s)| {
+                s.known
+                    .then(|| s.per_model.values().map(|(t, _)| t.output_tokens).sum())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn workers_that_start_together_are_told_apart_by_dispatch_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let d = root.join(project_dir_name("/w/t-1"));
+        std::fs::create_dir_all(&d).unwrap();
+        // By start time alone each attempt takes the other's session.
+        says(&d, "v", "2026-11-23T10:00:00.900Z", preamble("ctx_v"), 4);
+        let blocks = serde_json::json!([{"type": "text", "text": "intro"},
+            {"type": "text", "text": "worker_done --dispatch-id ctx_c."}]);
+        says(&d, "c", "2026-11-23T10:00:00.100Z", blocks, 9);
+        let attempts = [
+            named(1, "2026-11-23T10:00:00.000Z", "a", "ctx_v"),
+            named(2, "2026-11-23T10:00:01.000Z", "b", "ctx_c"),
+        ];
+        assert_eq!(outputs(root, "/w/t-1", &attempts), [Some(4), Some(9)]);
+    }
+
+    #[test]
+    fn a_named_session_goes_to_no_other_attempt_and_others_match_by_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let d = root.join(project_dir_name("/w/t-1"));
+        std::fs::create_dir_all(&d).unwrap();
+        says(&d, "mine", "2026-11-23T10:00:00.000Z", preamble("ctx_1"), 3);
+        let plain = Value::String("no preamble".into());
+        says(&d, "plain", "2026-11-23T11:00:00.000Z", plain, 5);
+        says(
+            &d,
+            "other",
+            "2026-11-23T12:00:00.000Z",
+            preamble("ctx_x"),
+            6,
+        );
+        let attempts = [
+            named(1, "2026-11-23T10:10:00.000Z", "a", "ctx_1"),
+            named(2, "2026-11-23T10:00:00.000Z", "b", "ctx_2"),
+            named(3, "2026-11-23T11:00:00.000Z", "c", "ctx_3"),
+            named(4, "2026-11-23T12:00:00.000Z", "d", "ctx_4"),
+        ];
+        assert_eq!(
+            outputs(root, "/w/t-1", &attempts),
+            [Some(3), None, Some(5), Some(6)]
+        );
+    }
+
+    #[test]
+    fn a_reused_terminal_still_splits_a_named_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let d = root.join(project_dir_name("/w/t-1"));
+        std::fs::create_dir_all(&d).unwrap();
+        says(&d, "s", "2026-11-23T10:00:00.000Z", preamble("ctx_1"), 3);
+        let mut text = std::fs::read_to_string(d.join("s.jsonl")).unwrap();
+        text.push_str(&line("fix", "m", "2026-11-23T11:00:10Z", 1, 1, 1, 7));
+        std::fs::write(d.join("s.jsonl"), text).unwrap();
+        let attempts = [
+            named(1, "2026-11-23T10:00:00.000Z", "a", "ctx_1"),
+            named(2, "2026-11-23T11:00:00.000Z", "a", "ctx_2"),
+        ];
+        assert_eq!(outputs(root, "/w/t-1", &attempts), [Some(3), Some(7)]);
     }
 
     #[test]
@@ -781,6 +957,7 @@ mod tests {
         let sessions = vec![Session {
             file: d.join("s1.jsonl"),
             start_ms: parse_ts("2026-11-23T10:00:00Z").unwrap(),
+            dispatch: None,
         }];
         let attempts = [att(1, "2026-11-23T10:00:02.000Z", Some("term_a"))];
         let got = scan_attempts(&attempts, &sessions, &[d.to_owned()], "/wt", &[1]);
