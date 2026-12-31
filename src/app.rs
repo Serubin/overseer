@@ -17,7 +17,7 @@ use crate::project::{self, Scope};
 use crate::status::{self, Status};
 use crate::{
     adjudicate, bind, cleanup, db, decisions, detect, doc, flow, git, hint, ingest, spec, store,
-    trust, usage, view,
+    trust, usage, view, wake,
 };
 
 pub struct Ctx {
@@ -27,6 +27,9 @@ pub struct Ctx {
     /// Whether a successful ingest reclaims the build output of parked tasks. `sr ui` and
     /// `sr gc` turn it off.
     pub auto_reclaim: bool,
+    /// Whether an ingest tells the user about a run Orca forgot. `sr ui` and
+    /// `sr watch --once` turn it off: nobody reads their stderr.
+    pub tell_forgotten: bool,
     /// Whether an ingest in this process read Orca's worker list.
     pub ingested: bool,
 }
@@ -39,6 +42,7 @@ impl Ctx {
             orca: Orca::from_env(),
             db_path,
             auto_reclaim: true,
+            tell_forgotten: true,
             ingested: false,
         })
     }
@@ -52,8 +56,9 @@ impl Ctx {
     /// of attempts that settled; that never fails the command.
     pub fn try_ingest(&mut self) -> bool {
         match ingest::ingest(&mut self.conn, &self.orca) {
-            Ok(_) => {
+            Ok(stats) => {
                 self.ingested = true;
+                self.tell_forgotten(&stats.forgotten);
                 if let Err(e) = usage::record_settled(&self.conn) {
                     errln!("sr: warning: recording token usage failed: {e:#}");
                 }
@@ -74,12 +79,55 @@ impl Ctx {
         if !self.auto_reclaim || !config::load().is_ok_and(|c| c.build.auto_reclaim) {
             return;
         }
-        let coordinator = cwd_top()
-            .and_then(|top| crate::worker::context_at(&self.conn, &top))
-            .is_ok_and(|w| w.is_none());
-        if coordinator {
+        if self.is_coordinator() {
             crate::reclaim::auto(&self.conn);
         }
+    }
+
+    fn is_coordinator(&self) -> bool {
+        cwd_top()
+            .and_then(|top| crate::worker::context_at(&self.conn, &top))
+            .is_ok_and(|w| w.is_none())
+    }
+
+    /// Warns the coordinator, once per run, that Orca forgot it.
+    fn tell_forgotten(&self, runs: &[String]) {
+        if !self.tell_forgotten || runs.is_empty() || !self.is_coordinator() {
+            return;
+        }
+        let mut named = Vec::new();
+        let mut of_workspace = false;
+        for run in runs {
+            // A failed insert repeats the warning rather than losing it.
+            if !wake::first_told(&self.conn, "run_forgotten", run).unwrap_or(true) {
+                continue;
+            }
+            let paths = workspace_paths(&self.conn, run).unwrap_or_default();
+            if paths.is_empty() {
+                named.push(run.clone());
+            } else {
+                of_workspace = true;
+                named.push(format!("{run} ({})", paths.join(", ")));
+            }
+        }
+        if named.is_empty() {
+            return;
+        }
+        let (noun, its) = if named.len() == 1 {
+            ("run", "its")
+        } else {
+            ("runs", "their")
+        };
+        let hint = if of_workspace {
+            ". `sr role claim director` from that repo's chat gives it a new run"
+        } else {
+            ""
+        };
+        errln!(
+            "sr: warning: Orca no longer knows {noun} {}; sr skips {its} workers and leaves \
+             their tasks as last recorded{hint}",
+            named.join(", ")
+        );
     }
 
     /// Ingests, then runs automatic done detection (D-13) for the acting workspace, skipping
@@ -106,6 +154,14 @@ impl Ctx {
             .parent()
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
     }
+}
+
+/// The paths of the workspaces whose stored run is `run`.
+fn workspace_paths(conn: &Connection, run: &str) -> Result<Vec<String>> {
+    Ok(conn
+        .prepare("SELECT path FROM workspace WHERE orca_run_id = ?1 ORDER BY path")?
+        .query_map(params![run], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 fn cwd() -> Result<PathBuf> {

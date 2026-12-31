@@ -157,6 +157,9 @@ case "$1 $2" in
     if [ -f "$FAKE_DIR/inbox.json" ]; then cat "$FAKE_DIR/inbox.json"; else echo '{"ok":true,"result":{"messages":[]}}'; fi ;;
   "orchestration worker-list")
     if [ -f "$FAKE_DIR/fail_workers" ]; then echo '{"ok":false,"error":{"code":"unavailable","message":"orca is down"}}'; exit 1; fi
+    if [ -f "$FAKE_DIR/run_gone_$5" ]; then echo '{"ok":false,"error":{"code":"run_not_found","message":"Run was not found."}}'; exit 1; fi
+    page="$FAKE_DIR/page_$5_${9:-first}"
+    if [ -f "$page" ]; then cat "$page"; if grep -q '"ok":false' "$page"; then exit 1; fi; exit 0; fi
     if [ -f "$FAKE_DIR/workers.json" ]; then cat "$FAKE_DIR/workers.json"; else echo '{"ok":true,"result":{"workers":[]}}'; fi ;;
   "orchestration worker-show")
     if [ -f "$FAKE_DIR/worker_gone" ]; then echo '{"ok":false,"error":{"code":"dispatch_not_found","message":"Worker Dispatch was not found."}}'; exit 1; fi
@@ -44544,4 +44547,248 @@ fn prompt_test_watch_start_without_test_keeps_overrides() {
     let s = starts(&env);
     assert_eq!(s.len(), 1, "{s:?}");
     assert!(s[0].contains("--model claude-haiku-5-5"), "{}", s[0]);
+}
+
+// ---- a run Orca forgot ------------------------------------------------------------------
+
+const FORGOTTEN: &str = "Orca no longer knows";
+
+/// Every column of every attempt.
+fn attempt_rows(env: &Env) -> Vec<String> {
+    let conn = db(env);
+    let mut stmt = conn.prepare("SELECT * FROM attempt ORDER BY id").unwrap();
+    let n = stmt.column_count();
+    stmt.query_map([], |r| {
+        (0..n)
+            .map(|i| {
+                r.get::<_, rusqlite::types::Value>(i)
+                    .map(|v| format!("{v:?}"))
+            })
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map(|c| c.join("|"))
+    })
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+/// Starts a new task whose worker runs on the chat run `run`.
+fn start_on_run(env: &Env, task: &str, run: &str) {
+    add_misc(env, task);
+    caller(env, run);
+    env.sr(&["task", "start", task, "--local-bind"]);
+}
+
+/// T-1 runs on `run_a`, which sorts before the workspace's `run_fake`, where T-2 runs.
+fn two_runs() -> Env {
+    let env = setup(false);
+    env.init();
+    start_on_run(&env, "T-1", "run_a");
+    add_misc(&env, "T-2");
+    caller(&env, "run_fake");
+    env.sr(&["task", "start", "T-2"]);
+    env
+}
+
+fn orca_forgets(env: &Env, run: &str) {
+    fs::write(env.root.join(format!("run_gone_{run}")), "").unwrap();
+}
+
+fn live_second_worker(env: &Env) {
+    env.set_inbox(json!([question_on(
+        "run_fake",
+        "msg_q2",
+        "ctx_fake2",
+        "Which way?"
+    )]));
+    env.set_workers(json!([{"dispatchId": "ctx_fake2", "taskId": "task_fake2",
+                            "state": "ready", "liveness": "live"}]));
+}
+
+fn set_page(env: &Env, run: &str, cursor: &str, doc: Value) {
+    let name = format!("page_{run}_{cursor}");
+    fs::write(env.root.join(name), doc.to_string()).unwrap();
+}
+
+/// Runs a command that must succeed, returning its stderr.
+fn read_stderr(env: &Env, args: &[&str]) -> String {
+    let out = env.sr_in(&env.repo, args, &[]);
+    ok(&out);
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// Asserts the last read asked for `run_a` before `run_fake`.
+fn assert_gone_run_read_first(env: &Env) {
+    let log = env.log();
+    let at = |run: &str| log.rfind(&format!("worker-list --json --run {run} "));
+    let gone = at("run_a").unwrap_or_else(|| panic!("run_a not read:\n{log}"));
+    let live = at("run_fake").unwrap_or_else(|| panic!("run_fake not read:\n{log}"));
+    assert!(gone < live, "{log}");
+}
+
+fn assert_second_worker_recorded(env: &Env) {
+    assert!(env.sr(&["questions"]).contains("Which way?"));
+    let state: (String, String) = db(env)
+        .query_row(
+            "SELECT orca_state, liveness FROM attempt WHERE orca_dispatch_id = 'ctx_fake2'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state, ("ready".to_owned(), "live".to_owned()));
+}
+
+#[test]
+fn ingest_forgotten_run_before_a_live_one_is_skipped() {
+    let env = two_runs();
+    orca_forgets(&env, "run_a");
+    live_second_worker(&env);
+    let err = read_stderr(&env, &["task", "list"]);
+    assert!(!err.contains("Orca ingest failed"), "{err}");
+    assert!(err.contains("Orca no longer knows run run_a;"), "{err}");
+    assert!(!err.contains("role claim"), "not a workspace run: {err}");
+    assert_gone_run_read_first(&env);
+    assert_second_worker_recorded(&env);
+    for args in [
+        &["watch", "--once"][..],
+        &["gc"][..],
+        &["task", "sweep"][..],
+    ] {
+        let err = read_stderr(&env, args);
+        assert!(!err.contains("Orca ingest failed"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn ingest_forgotten_run_part_way_drops_its_rows() {
+    let env = two_runs();
+    live_second_worker(&env);
+    set_page(
+        &env,
+        "run_a",
+        "first",
+        json!({"ok": true, "result": {"nextCursor": "c2", "workers": [
+            {"dispatchId": "ctx_fake1", "taskId": "task_fake1", "state": "failed",
+             "liveness": "exited"}]}}),
+    );
+    set_page(
+        &env,
+        "run_a",
+        "c2",
+        json!({"ok": false, "error": {"code": "run_not_found", "message": "Run was not found."}}),
+    );
+    let before = attempt_rows(&env)[0].clone();
+    let err = read_stderr(&env, &["task", "list"]);
+    assert!(!err.contains("Orca ingest failed"), "{err}");
+    assert!(env.log().contains("--cursor c2"), "{}", env.log());
+    assert_eq!(attempt_rows(&env)[0], before);
+    assert_second_worker_recorded(&env);
+}
+
+#[test]
+fn ingest_forgotten_run_does_not_hide_another_error() {
+    let down = json!({"ok": false, "error": {"code": "unavailable", "message": "orca is down"}});
+    for page in ["first", "c2"] {
+        let env = two_runs();
+        orca_forgets(&env, "run_a");
+        live_second_worker(&env);
+        if page == "c2" {
+            set_page(
+                &env,
+                "run_fake",
+                "first",
+                json!({"ok": true, "result": {"nextCursor": "c2", "workers": [
+                    {"dispatchId": "ctx_fake2", "state": "ready", "liveness": "live"}]}}),
+            );
+        }
+        set_page(&env, "run_fake", page, down.clone());
+        let before = attempt_rows(&env);
+        let err = read_stderr(&env, &["task", "list"]);
+        assert!(err.contains("Orca ingest failed"), "{page}: {err}");
+        assert!(err.contains("orca is down"), "{page}: {err}");
+        assert!(!err.contains(FORGOTTEN), "{page}: {err}");
+        assert_gone_run_read_first(&env);
+        assert_eq!(attempt_rows(&env), before, "{page}");
+        let messages: i64 = db(&env)
+            .query_row("SELECT count(*) FROM orca_message", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(messages, 0, "{page}");
+        env.sr_err(&["gc"]);
+    }
+}
+
+#[test]
+fn ingest_forgotten_run_is_told_once() {
+    let env = setup(false);
+    env.init();
+    start_on_run(&env, "T-1", "run_a");
+    start_on_run(&env, "T-2", "run_b");
+    start_on_run(&env, "T-3", "run_c");
+    caller(&env, "run_fake");
+    orca_forgets(&env, "run_a");
+    orca_forgets(&env, "run_b");
+    let read_a = || count_in_log(&env, "worker-list --json --run run_a ");
+
+    let wt = env.repo.join(".claude/worktrees/t-3");
+    let before = read_a();
+    let out = env.sr_in(&wt, &["task", "list"], &[("SR_TASK", "T-3")]);
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains(FORGOTTEN),
+        "{out:?}"
+    );
+    assert!(read_a() > before, "the worker command read Orca");
+
+    let before = read_a();
+    let err = read_stderr(&env, &["watch", "--once"]);
+    assert!(!err.contains(FORGOTTEN), "{err}");
+    assert!(read_a() > before, "watch --once read Orca");
+
+    let before = read_a();
+    let input = json!({"session_id": "s", "cwd": wt, "stop_hook_active": false}).to_string();
+    let out = stop_hook(&env, &wt, &input, &[("ORCA_TERMINAL_HANDLE", "term_hook")]);
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains(FORGOTTEN),
+        "{out:?}"
+    );
+    assert!(read_a() > before, "the Stop hook read Orca");
+
+    let err = read_stderr(&env, &["task", "list"]);
+    assert_eq!(err.matches(FORGOTTEN).count(), 1, "{err}");
+    assert!(
+        err.contains("runs run_a, run_b; sr skips their workers"),
+        "{err}"
+    );
+    let err = read_stderr(&env, &["task", "list"]);
+    assert!(!err.contains(FORGOTTEN), "{err}");
+
+    orca_forgets(&env, "run_c");
+    let err = read_stderr(&env, &["task", "list"]);
+    assert!(err.contains("Orca no longer knows run run_c;"), "{err}");
+    assert!(!err.contains("run_a"), "{err}");
+}
+
+#[test]
+fn ingest_forgotten_run_keeps_its_worker_and_worktree() {
+    let env = setup(false);
+    let wt = settled_task(&env);
+    git(&env.repo, &["cherry-pick", "sr/t-1"]);
+    env.set_workers(json!([{"dispatchId": "ctx_fake1", "taskId": "task_fake1",
+                            "state": "ready", "liveness": "live"}]));
+    env.sr(&["task", "list"]);
+    let before = attempt_rows(&env);
+    orca_forgets(&env, "run_fake");
+
+    let err = read_stderr(&env, &["task", "list"]);
+    assert!(
+        err.contains(&format!("run run_fake ({});", env.repo.display())),
+        "{err}"
+    );
+    assert!(err.contains("`sr role claim director`"), "{err}");
+    ok(&env.sr_detect(&["gc", "--all"], &[]));
+    ok(&env.sr_detect(&["task", "sweep", "--apply"], &[]));
+
+    assert_eq!(attempt_rows(&env), before);
+    assert_eq!(env.task("T-1")["task"]["status"], "in_progress");
+    assert!(wt.is_dir());
+    assert!(branch_exists(&env, "sr/t-1"));
 }

@@ -3621,3 +3621,25 @@ except to add a `Superseded by` line.
   exists outside test databases. A workspace can still join a project after approval
   (`UPDATE workspace SET project_id`), which changes the repos a test covers; the digest fixes
   project ids, not their members. The limits listed in D-66 are unchanged.
+
+## D-70: A run Orca forgot is skipped, and told once
+
+- **Decision:** When `worker-list` answers `run_not_found` for a run, on any page, ingest drops
+  that run's rows and reads the other runs. Inbox messages of the run are still recorded. Every
+  other Orca error fails the whole read before anything is written, as before. The run is asked
+  for again on every read, so a run Orca knows again is picked up by itself.
+- **Telling:** The coordinator's command warns once per run, with the workspace path where it is
+  a workspace's run. "Told" is a `wake_attempt` row (kind `run_forgotten`, ref the run id,
+  result `told`), added by one `INSERT ... WHERE NOT EXISTS`, so two commands at once print one
+  warning. A failed insert prints the warning anyway. A worker's command, `sr ui`,
+  `sr watch --once` and the hooks neither print nor use up the warning.
+- **Why:** One missing run stopped every project from recording worker news. A partial list of
+  any other kind must not pass for a full one. The existing append-only table holds the "told"
+  row without a migration, and delivery never selects a `told` row.
+- **Never evidence:** A missing run marks no attempt finished or failed and cleans up no
+  worktree. A worker missing from the list changes nothing, and D-62's evidence rules stand.
+- **Known limits:** If Orca forgets every run, the read counts as fresh; workers last seen live
+  still hold their tasks. A run is told once per database, even if Orca knows it again and
+  forgets it a second time. A task whose worker was running on a forgotten run stays in progress
+  until the user acts, and a project join still refuses while such a worker is recorded as
+  running.

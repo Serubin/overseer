@@ -82,6 +82,16 @@ pub fn append(
     Ok(())
 }
 
+/// True for the one caller that first records (kind, ref); a `told` row is never delivered.
+pub fn first_told(conn: &Connection, kind: &str, reference: &str) -> Result<bool> {
+    let added = conn.execute(
+        "INSERT INTO wake_attempt(kind, ref, result) SELECT ?1, ?2, 'told'
+         WHERE NOT EXISTS (SELECT 1 FROM wake_attempt WHERE kind = ?1 AND ref = ?2)",
+        params![kind, reference],
+    )?;
+    Ok(added == 1)
+}
+
 /// Every wake whose latest row is a failure or a `sending` that may be left over from a dead
 /// attempt, oldest first; `deliver` decides whether any of them is sent again.
 pub fn pending(conn: &Connection) -> Result<Vec<(String, String)>> {
