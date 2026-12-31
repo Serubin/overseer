@@ -1582,8 +1582,12 @@ pub fn task_show(ctx: &mut Ctx, task: &str, json: bool) -> Result<()> {
     if !attempts.is_empty() {
         outln!("\nattempts:");
         for a in &attempts {
+            let ran = a
+                .usage
+                .ran()
+                .map_or_else(String::new, |m| format!("ran {m}  "));
             outln!(
-                "  {:<14} {:<9} {} effort {} {}  {}",
+                "  {:<14} {:<9} {} effort {} {}  {ran}{}",
                 a.dispatch_id,
                 a.role,
                 crate::design::escape(a.model.as_deref().unwrap_or("-")),

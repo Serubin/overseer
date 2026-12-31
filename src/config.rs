@@ -71,16 +71,16 @@ impl ConfigRole {
 
     fn defaults(self) -> (&'static str, &'static str) {
         match self {
-            ConfigRole::Planner => ("claude-opus-5-5", "medium"),
-            ConfigRole::Builder => ("claude-sonnet-5-5", "high"),
-            ConfigRole::Reviewer => ("claude-opus-5-5", "high"),
-            ConfigRole::ReReview => ("claude-sonnet-5-5", "high"),
-            ConfigRole::Validator => ("claude-haiku-5-5", "high"),
-            ConfigRole::Adjudicator => ("claude-opus-5-5", "high"),
+            ConfigRole::Planner => ("opus", "medium"),
+            ConfigRole::Builder => ("sonnet", "high"),
+            ConfigRole::Reviewer => ("opus", "high"),
+            ConfigRole::ReReview => ("sonnet", "high"),
+            ConfigRole::Validator => ("haiku", "high"),
+            ConfigRole::Adjudicator => ("opus", "high"),
             // Replaced by the effective reviewer value in `load_with_home`.
-            ConfigRole::PlanReviewer => ("claude-opus-5-5", "high"),
-            ConfigRole::RoundDecider => ("claude-opus-5-5", "high"),
-            ConfigRole::DesignChecker => ("claude-opus-5-5", "high"),
+            ConfigRole::PlanReviewer => ("opus", "high"),
+            ConfigRole::RoundDecider => ("opus", "high"),
+            ConfigRole::DesignChecker => ("opus", "high"),
         }
     }
 }
@@ -92,10 +92,8 @@ impl fmt::Display for ConfigRole {
 }
 
 const COORDINATOR: &str = "coordinator";
-const COORDINATOR_KEYS: [(&str, &str); 2] = [
-    ("subagent_model", "claude-sonnet-5-5"),
-    ("code_review_model", "claude-opus-5-5"),
-];
+const COORDINATOR_KEYS: [(&str, &str); 2] =
+    [("subagent_model", "sonnet"), ("code_review_model", "opus")];
 const ROLE_KEYS: [&str; 2] = ["model", "effort"];
 const PIPELINE: &str = "pipeline";
 const MAX_ROUNDS_KEY: &str = "max_failed_rounds";
@@ -134,7 +132,7 @@ const DECISIONS: &str = "decisions";
 const DECISIONS_KEYS: [&str; 4] = ["enabled", "model", "effort", "timeout_secs"];
 /// Bounds for `decisions.timeout_secs`.
 const TIMEOUT_RANGE: std::ops::RangeInclusive<i64> = 10..=1800;
-pub const DEFAULT_MINER_MODEL: &str = "claude-haiku-5-5";
+pub const DEFAULT_MINER_MODEL: &str = "haiku";
 pub const DEFAULT_MINER_EFFORT: &str = "low";
 pub const DEFAULT_MINER_TIMEOUT_SECS: u64 = 180;
 /// Cap on sccache's cache when `build.sccache_cache_size` is not set.
@@ -1900,15 +1898,15 @@ mod tests {
         let c = load_from(&dir.path().join("none.toml")).unwrap();
         assert!(!c.exists);
         let want = [
-            ("planner", "claude-opus-5-5", "medium"),
-            ("builder", "claude-sonnet-5-5", "high"),
-            ("reviewer", "claude-opus-5-5", "high"),
-            ("re-review", "claude-sonnet-5-5", "high"),
-            ("validator", "claude-haiku-5-5", "high"),
-            ("adjudicator", "claude-opus-5-5", "high"),
-            ("plan-reviewer", "claude-opus-5-5", "high"),
-            ("round-decider", "claude-opus-5-5", "high"),
-            ("design-checker", "claude-opus-5-5", "high"),
+            ("planner", "opus", "medium"),
+            ("builder", "sonnet", "high"),
+            ("reviewer", "opus", "high"),
+            ("re-review", "sonnet", "high"),
+            ("validator", "haiku", "high"),
+            ("adjudicator", "opus", "high"),
+            ("plan-reviewer", "opus", "high"),
+            ("round-decider", "opus", "high"),
+            ("design-checker", "opus", "high"),
         ];
         for (role, model, effort) in want {
             let s = c.role(ConfigRole::parse(role).unwrap());
@@ -1919,8 +1917,8 @@ mod tests {
         assert_eq!(e.len(), 46);
         assert!(e.iter().all(|e| e.source == Source::Default));
         assert_eq!(e[18].key, "coordinator.subagent_model");
-        assert_eq!(e[18].value, "claude-sonnet-5-5");
-        assert_eq!(e[19].value, "claude-opus-5-5");
+        assert_eq!(e[18].value, "sonnet");
+        assert_eq!(e[19].value, "opus");
         assert_eq!(e[20].key, "pipeline.max_failed_rounds");
         assert_eq!(e[20].value, "2");
         let adj: Vec<_> = e
@@ -1949,10 +1947,7 @@ mod tests {
             (s.model, s.effort, label)
         };
         let c = load_from(&dir.path().join("none.toml")).unwrap();
-        assert_eq!(
-            pr(&c),
-            ("claude-opus-5-5".into(), "high".into(), "default".into())
-        );
+        assert_eq!(pr(&c), ("opus".into(), "high".into(), "default".into()));
 
         let p = write(&dir, "[reviewer]\nmodel = \"m1\"\neffort = \"low\"\n");
         let c = load_from(&p).unwrap();
@@ -2161,10 +2156,7 @@ mod tests {
         );
         let c = load_from(&p).unwrap();
         let b = c.role(ConfigRole::Builder);
-        assert_eq!(
-            (b.model.as_str(), b.effort.as_str()),
-            ("claude-sonnet-5-5", "medium")
-        );
+        assert_eq!((b.model.as_str(), b.effort.as_str()), ("sonnet", "medium"));
         assert_eq!(b.source_label(), "model from default, effort from file");
         let sub = c
             .entries()
@@ -2290,10 +2282,7 @@ mod tests {
             .role(ConfigRole::Builder)
             .with_overrides(None, Some("max"))
             .unwrap();
-        assert_eq!(
-            (s.model.as_str(), s.effort.as_str()),
-            ("claude-sonnet-5-5", "max")
-        );
+        assert_eq!((s.model.as_str(), s.effort.as_str()), ("sonnet", "max"));
         assert_eq!(s.source_label(), "model from default, effort from flag");
         assert!(
             c.role(ConfigRole::Builder)
@@ -2662,7 +2651,7 @@ mod tests {
         let c = load_from(&dir.path().join("none.toml")).unwrap();
         assert_eq!(c.decisions, Decisions::default());
         assert!(c.decisions.enabled);
-        assert_eq!(c.decisions.model, "claude-haiku-5-5");
+        assert_eq!(c.decisions.model, "haiku");
         assert_eq!(c.decisions.effort, "low");
         assert_eq!(c.decisions.timeout_secs, 180);
         let p = write(&dir, "[decisions]\nmodel = \"claude-sonnet-5-5\"\n");

@@ -252,7 +252,7 @@ fn line(r: &Row) {
     };
     outln!(
         "{:<18} {:>5} {:>9} {:>9} {:>9} {:>9} {:>9}  {}",
-        crate::design::escape(&r.key),
+        crate::design::escape_inline(&r.key),
         n,
         human(r.tokens.input_tokens as f64),
         human(r.tokens.cache_write_tokens as f64),

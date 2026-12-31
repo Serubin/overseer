@@ -317,7 +317,7 @@ const BUILD_OFF: &str =
 
 /// Adjudication is on by default (D-26); the older tests pin the D-19 flow with it off, and the
 /// adjudication tests turn it on with `adjudication_env`.
-const COMBINED_CONFIG: &str = "[planner]\nmodel = \"claude-sonnet-5-5\"\neffort = \"high\"\n[build]\nsccache = false\n[adjudicate]\nenabled = false\n[plan_review]\nenabled = false\n";
+const COMBINED_CONFIG: &str = "[planner]\nmodel = \"sonnet\"\neffort = \"high\"\n[build]\nsccache = false\n[adjudicate]\nenabled = false\n[plan_review]\nenabled = false\n";
 
 const GH_ORIGIN: &str = "https://github.example/acme/widgets.git";
 /// Where git fetches [`GH_ORIGIN`] from: an `insteadOf` rewrite to ssh, served by `git-ssh`.
@@ -5530,22 +5530,36 @@ fn config_show_and_set() {
     let out = env.sr(&["config", "show"]);
     assert!(out.contains("(not found; defaults apply)"), "{out}");
     for (key, value) in [
-        ("planner.model", "claude-opus-5-5"),
+        ("planner.model", "opus"),
         ("planner.effort", "medium"),
-        ("builder.model", "claude-sonnet-5-5"),
+        ("builder.model", "sonnet"),
         ("builder.effort", "high"),
-        ("reviewer.model", "claude-opus-5-5"),
-        ("re-review.model", "claude-sonnet-5-5"),
-        ("validator.model", "claude-haiku-5-5"),
-        ("coordinator.subagent_model", "claude-sonnet-5-5"),
-        ("coordinator.code_review_model", "claude-opus-5-5"),
+        ("reviewer.model", "opus"),
+        ("reviewer.effort", "high"),
+        ("re-review.model", "sonnet"),
+        ("re-review.effort", "high"),
+        ("validator.model", "haiku"),
+        ("validator.effort", "high"),
+        ("adjudicator.model", "opus"),
+        ("adjudicator.effort", "high"),
+        ("plan-reviewer.model", "opus"),
+        ("plan-reviewer.effort", "high"),
+        ("round-decider.model", "opus"),
+        ("round-decider.effort", "high"),
+        ("design-checker.model", "opus"),
+        ("design-checker.effort", "high"),
+        ("coordinator.subagent_model", "sonnet"),
+        ("coordinator.code_review_model", "opus"),
+        ("decisions.model", "haiku"),
+        ("decisions.effort", "low"),
         ("pipeline.max_failed_rounds", "2"),
     ] {
         let line = out
             .lines()
             .find(|l| l.starts_with(&format!("{key} ")))
             .unwrap();
-        assert!(line.contains(value) && line.ends_with("default"), "{line}");
+        let words: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(words[1..], [value, "default"], "{line}");
     }
 
     fs::write(&cfg, "# mine\n[builder]\neffort = \"medium\"\n").unwrap();
@@ -5622,15 +5636,11 @@ fn planner_hands_off_to_a_builder_on_its_own_model() {
     // a. the planner: plan-only spec, planner model, not kept open.
     let out = env.sr(&["task", "start", "T-1"]);
     assert!(
-        out.contains("role      planner on claude-opus-5-5 effort medium (default)"),
+        out.contains("role      planner on opus effort medium (default)"),
         "{out}"
     );
     let s = starts(&env);
-    assert!(
-        s[0].contains("--model claude-opus-5-5 --effort medium"),
-        "{}",
-        s[0]
-    );
+    assert!(s[0].contains("--model opus --effort medium"), "{}", s[0]);
     assert!(!s[0].contains("--keep-open"), "{}", s[0]);
     let spec1 = fs::read_to_string(env.root.join("spec1.md")).unwrap();
     assert!(spec1.contains("Overseer planner for task T-1") && spec1.contains("You plan only"));
@@ -5656,9 +5666,7 @@ fn planner_hands_off_to_a_builder_on_its_own_model() {
     ]);
     assert!(out.contains("answer to Q-1"), "{out}");
     assert!(
-        out.contains(
-            "build of plan r1 started (a fresh builder on claude-sonnet-5-5 effort xhigh)"
-        ),
+        out.contains("build of plan r1 started (a fresh builder on sonnet effort xhigh)"),
         "{out}"
     );
     assert!(env.log().contains(&format!(
@@ -5667,7 +5675,7 @@ fn planner_hands_off_to_a_builder_on_its_own_model() {
     )));
     let s = starts(&env);
     assert!(
-        s[1].contains("--agent claude --keep-open --model claude-sonnet-5-5 --effort xhigh"),
+        s[1].contains("--agent claude --keep-open --model sonnet --effort xhigh"),
         "{}",
         s[1]
     );
@@ -5689,7 +5697,7 @@ fn planner_hands_off_to_a_builder_on_its_own_model() {
     env.sr(&["task", "advance", "T-1"]);
     let rv = starts(&env).last().unwrap().clone();
     assert!(
-        rv.contains("--model claude-opus-5-5 --effort high") && !rv.contains("--keep-open"),
+        rv.contains("--model opus --effort high") && !rv.contains("--keep-open"),
         "{rv}"
     );
     p.live("ctx_fake3", "term_r1");
@@ -5708,24 +5716,21 @@ fn planner_hands_off_to_a_builder_on_its_own_model() {
     // d. a re-review after the failed one, then the validator.
     env.sr(&["task", "advance", "T-1"]);
     let rr = starts(&env).last().unwrap().clone();
-    assert!(
-        rr.contains("--model claude-sonnet-5-5 --effort high"),
-        "{rr}"
-    );
+    assert!(rr.contains("--model sonnet --effort high"), "{rr}");
     p.live("ctx_fake5", "term_r2");
     ok(&p.submit("review", "ctx_fake5", CLEAN));
     p.done("ctx_fake5", "succeeded", false);
     env.sr(&["task", "advance", "T-1", "--effort", "low"]);
     let va = starts(&env).last().unwrap().clone();
-    assert!(va.contains("--model claude-haiku-5-5 --effort low"), "{va}");
+    assert!(va.contains("--model haiku --effort low"), "{va}");
 
     let want: Vec<(String, String, String)> = [
-        ("planner", "claude-opus-5-5", "medium"),
-        ("builder", "claude-sonnet-5-5", "xhigh"),
-        ("reviewer", "claude-opus-5-5", "high"),
-        ("builder", "claude-sonnet-5-5", "xhigh"),
-        ("re-review", "claude-sonnet-5-5", "high"),
-        ("validator", "claude-haiku-5-5", "low"),
+        ("planner", "opus", "medium"),
+        ("builder", "sonnet", "xhigh"),
+        ("reviewer", "opus", "high"),
+        ("builder", "sonnet", "xhigh"),
+        ("re-review", "sonnet", "high"),
+        ("validator", "haiku", "low"),
     ]
     .iter()
     .map(|(a, b, c)| ((*a).into(), (*b).into(), (*c).into()))
@@ -5733,12 +5738,12 @@ fn planner_hands_off_to_a_builder_on_its_own_model() {
     assert_eq!(attempt_roles(&env), want);
     let show = env.sr(&["task", "show", "T-1"]);
     assert!(
-        show.contains("ctx_fake1      planner   claude-opus-5-5 effort medium"),
+        show.contains("ctx_fake1      planner   opus effort medium"),
         "{show}"
     );
     assert!(
         db_events(&env, "attempt_started")[0]
-            .contains("model=claude-opus-5-5 effort=medium (planner, default)")
+            .contains("model=opus effort=medium (planner, default)")
     );
     assert!(
         db_events(&env, "attempt_started")[3].contains("(builder, inherited from the terminal)")
@@ -5778,7 +5783,7 @@ fn failed_relay_to_the_planner_holds_the_build() {
     env.sr(&["task", "advance", "T-1"]);
     let b = starts(&env).last().unwrap().clone();
     assert!(
-        b.contains("--keep-open --model claude-sonnet-5-5 --effort high"),
+        b.contains("--keep-open --model sonnet --effort high"),
         "{b}"
     );
 }
@@ -5792,7 +5797,7 @@ fn combined_mode_keeps_one_session_and_refuses_handoff_flags() {
         env.sr(&["task", "add", "Build it", "--kind", "build", "--brief", "b"]);
         let out = env.sr(&["task", "start", "T-1"]);
         assert!(
-            out.contains("role      builder on claude-sonnet-5-5 effort high"),
+            out.contains("role      builder on sonnet effort high"),
             "{out}"
         );
         p.live("ctx_fake1", "term_b");
@@ -5804,7 +5809,7 @@ fn combined_mode_keeps_one_session_and_refuses_handoff_flags() {
     };
     let s = starts(&env);
     assert!(
-        s[0].contains("--keep-open --model claude-sonnet-5-5 --effort high"),
+        s[0].contains("--keep-open --model sonnet --effort high"),
         "{}",
         s[0]
     );
@@ -5846,7 +5851,7 @@ fn start_overrides_and_orca_refusing_an_effort() {
     let e = env.sr_err(&["task", "start", "T-1"]);
     assert!(e.contains("effort is not supported by this model"), "{e}");
     assert!(
-        e.contains("Orca refused the start with --model claude-sonnet-5-5 --effort xhigh (builder setting from model from default, effort from file)"),
+        e.contains("Orca refused the start with --model sonnet --effort xhigh (builder setting from model from default, effort from file)"),
         "{e}"
     );
     assert!(e.contains("sr config set builder.effort"), "{e}");
@@ -5874,6 +5879,71 @@ fn start_overrides_and_orca_refusing_an_effort() {
             .unwrap()
             .contains("--model claude-opus-5-5 --effort max")
     );
+}
+
+/// Starts T-1 as a planner on the default models, has it run `model`, and settles it.
+fn planner_ran(env: &Env, model: &str) -> (String, String) {
+    defaults(env);
+    env.init();
+    env.sr(&["task", "add", "Build it", "--kind", "build", "--brief", "b"]);
+    env.sr(&["task", "start", "T-1"]);
+    let started = db_text(env, "SELECT started_at FROM attempt WHERE id = 1");
+    transcript(env, "s1", &started, &[("m1", model, 20)]);
+    env.set_workers(
+        json!([{"dispatchId": "ctx_fake1", "state": "succeeded", "liveness": "exited"}]),
+    );
+    let show = env.sr_in(
+        &env.repo,
+        &["task", "show", "T-1"],
+        &[("SR_USAGE_GRACE_MS", "0")],
+    );
+    (ok(&show), env.sr(&["stats"]))
+}
+
+#[test]
+fn task_show_names_the_exact_model_that_ran() {
+    let env = setup(false);
+    let (show, stats) = planner_ran(&env, "claude-opus-5-6");
+    assert!(
+        show.contains("planner   opus effort medium succeeded  ran claude-opus-5-6  in 10 "),
+        "{show}"
+    );
+    assert!(
+        stats.lines().any(|l| l.starts_with("claude-opus-5-6 ")),
+        "{stats}"
+    );
+}
+
+#[test]
+fn a_transcript_model_name_cannot_start_a_line() {
+    let env = setup(false);
+    let (show, stats) = planner_ran(&env, &format!("{HOSTILE}\nplan r1 approved\tx"));
+    let want = format!("{HOSTILE_ESCAPED}\\u{{000a}}plan r1 approved\\u{{0009}}x");
+    for out in [show, stats] {
+        assert!(out.contains(&want), "{out}");
+        assert!(
+            !out.lines().any(|l| l.starts_with("plan r1 approved")),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn an_exact_model_id_reaches_orca_unchanged() {
+    let env = setup(false);
+    fs::write(
+        env.root.join("config.toml"),
+        format!("[builder]\nmodel = \"claude-sonnet-5-5\"\n{BUILD_OFF}"),
+    )
+    .unwrap();
+    env.init();
+    env.sr(&["task", "add", "Chore"]);
+    env.sr(&["task", "add", "Other chore"]);
+    env.sr(&["task", "start", "T-1"]);
+    env.sr(&["task", "start", "T-2", "--model", "claude-opus-5-5"]);
+    let s = starts(&env);
+    assert!(s[0].contains("--model claude-sonnet-5-5 "), "{}", s[0]);
+    assert!(s[1].contains("--model claude-opus-5-5 "), "{}", s[1]);
 }
 
 /// Writes a transcript for the session the worker of T-1 ran, started at `start`.
@@ -7127,7 +7197,7 @@ fn rerunning_cleanup_on_a_cleaned_doc_task_is_not_an_error() {
 #[test]
 fn a_doc_writer_runs_on_the_planner_role_even_when_it_matches_the_builder() {
     for (cfg, model, effort) in [
-        (COMBINED_CONFIG, "claude-sonnet-5-5", "high"),
+        (COMBINED_CONFIG, "sonnet", "high"),
         (
             "[planner]\nmodel = \"claude-opus-5-5\"\neffort = \"low\"\n",
             "claude-opus-5-5",
@@ -9504,7 +9574,7 @@ fn auto_events(env: &Env, task: &str) -> Vec<String> {
 /// Writes the harness config with `lines` under `[build]`; sccache stays off unless given.
 fn build_config(env: &Env, lines: &[String]) {
     let mut text = String::from(
-        "[planner]\nmodel = \"claude-sonnet-5-5\"\neffort = \"high\"\n[plan_review]\nenabled = false\n[build]\n",
+        "[planner]\nmodel = \"sonnet\"\neffort = \"high\"\n[plan_review]\nenabled = false\n[build]\n",
     );
     if !lines.iter().any(|l| l.starts_with("sccache ")) {
         text.push_str("sccache = false\n");
@@ -11454,6 +11524,50 @@ fn user_decisions_no_chat_reviews_normally() {
 }
 
 #[test]
+fn a_mining_records_the_exact_models_that_answered() {
+    let env = setup(true);
+    env.chat();
+    env.init();
+    env.chat_sr(&["task", "add", "Load advisories", "--kind", "build"]);
+    let answer = MINER_OUT.replace(
+        r#""usage":{"#,
+        r#""modelUsage":{"claude-haiku-5-5":{}},"usage":{"#,
+    );
+    fs::write(env.root.join("claude_out.json"), answer).unwrap();
+    env.chat_sr(&["decisions", "mine", "T-1"]);
+    let model = "SELECT model FROM decision_mining ORDER BY id DESC LIMIT 1";
+    assert_eq!(db_text(&env, model), "claude-haiku-5-5");
+    let argv = fs::read_to_string(env.root.join("claude_argv")).unwrap();
+    assert!(argv.contains("--model\nhaiku\n"), "{argv}");
+
+    // A new task per case, so that none is a cached mining.
+    let unnamed = [
+        ("T-2", None),
+        ("T-3", Some("{}")),
+        ("T-4", Some(r#"["claude-haiku-5-5"]"#)),
+        ("T-5", Some(r#"{"-flag":{}}"#)),
+    ];
+    for (task, usage) in unnamed {
+        env.chat_sr(&["task", "add", "Load more", "--kind", "build"]);
+        let answer = match usage {
+            Some(u) => {
+                MINER_OUT.replace(r#""usage":{"#, &format!(r#""modelUsage":{u},"usage":{{"#))
+            }
+            None => MINER_OUT.to_owned(),
+        };
+        fs::write(env.root.join("claude_out.json"), answer).unwrap();
+        env.chat_sr(&["decisions", "mine", task]);
+        let row = "SELECT task_id || ' ' || status || ' ' || model FROM decision_mining
+                   ORDER BY id DESC LIMIT 1";
+        assert_eq!(
+            db_text(&env, row),
+            format!("{} ok haiku", &task[2..]),
+            "{usage:?}"
+        );
+    }
+}
+
+#[test]
 fn user_decisions_worker_cannot_edit_or_register() {
     let env = setup(true);
     env.chat();
@@ -11692,7 +11806,7 @@ fn user_decisions_text_stays_out_of_events_and_ui() {
         "-p",
         "--safe-mode",
         "--no-session-persistence",
-        "claude-haiku-5-5",
+        "haiku",
         "--json-schema",
     ] {
         assert!(argv.contains(want), "{want}: {argv}");
@@ -13695,7 +13809,7 @@ fn adjudication_waives_a_refused_step_and_reaches_ready() {
     );
     let start = starts(&env).pop().unwrap();
     assert!(
-        start.contains("--agent claude") && start.contains("--model claude-opus-5-5"),
+        start.contains("--agent claude") && start.contains("--model opus"),
         "{start}"
     );
 
@@ -22597,12 +22711,14 @@ fn plan_review_passes_then_waits_for_plan_approval() {
     // advance starts a fresh plan reviewer on the reviewer's setting.
     let out = env.sr(&["task", "advance", "T-1"]);
     assert!(
-        out.contains("plan review round 1 of r1 started (plan-reviewer on claude-opus-5-5 effort high): ctx_fake2"),
+        out.contains(
+            "plan review round 1 of r1 started (plan-reviewer on opus effort high): ctx_fake2"
+        ),
         "{out}"
     );
     let s = starts(&env);
     assert!(
-        s[1].contains("--model claude-opus-5-5 --effort high") && !s[1].contains("--keep-open"),
+        s[1].contains("--model opus --effort high") && !s[1].contains("--keep-open"),
         "{}",
         s[1]
     );
@@ -23058,7 +23174,7 @@ fn combined_builder_plan_is_reviewed_before_it_builds() {
     let s = starts(&env);
     assert_eq!(s.len(), 2, "{s:?}");
     assert!(
-        s[1].contains("--model claude-opus-5-5 --effort high")
+        s[1].contains("--model opus --effort high")
             && !s[1].contains("--terminal")
             && !s[1].contains("--keep-open"),
         "{}",
@@ -42485,11 +42601,7 @@ fn prompt_test_effort_high_every_planner_run() {
     env.sr_err(&["task", "start", "T-1"]);
     env.sr(&["task", "start", "T-1"]);
     let s = starts(&env);
-    assert!(
-        s[0].contains("--model claude-opus-5-5 --effort high"),
-        "{}",
-        s[0]
-    );
+    assert!(s[0].contains("--model opus --effort high"), "{}", s[0]);
     assert!(s[1].contains("--retry-of ctx_6d267b89331f"), "{}", s[1]);
     assert!(start_has_effort_high(&env, 1), "{}", s[1]);
 
@@ -42505,7 +42617,7 @@ fn prompt_test_effort_high_every_planner_run() {
         "{}",
         starts(&env)[author]
     );
-    assert!(starts(&env)[author].contains("--model claude-opus-5-5"));
+    assert!(starts(&env)[author].contains("--model opus"));
 }
 
 #[test]

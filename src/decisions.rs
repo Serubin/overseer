@@ -915,6 +915,8 @@ fn input_fingerprint(cfg: &config::Decisions, inp: &MineInput<'_>, entries: &[En
 struct MinerReply {
     picks: Vec<Pick>,
     usage: Option<Value>,
+    /// The exact models that answered, sorted.
+    models: Vec<String>,
 }
 
 /// Runs the headless model call. The error is a short reason that holds neither the input nor
@@ -997,7 +999,17 @@ fn parse_miner_output(out: &[u8]) -> std::result::Result<MinerReply, String> {
         .cloned()
         .and_then(|s| serde_json::from_value(s).ok())
         .ok_or("the output had no structured result")?;
+    let mut models: Vec<String> = result
+        .get("modelUsage")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|m| m.keys())
+        .filter(|m| config::check_model(m).is_ok())
+        .cloned()
+        .collect();
+    models.sort();
     Ok(MinerReply {
+        models,
         picks: s.decisions,
         usage: result.get("usage").cloned(),
     })
@@ -1084,6 +1096,9 @@ pub(crate) fn mine(ctx: &mut Ctx, t: &TaskRow) -> Result<Mining> {
             base.status = "ok";
             base.rejected = rejected;
             base.usage = reply.usage;
+            if !reply.models.is_empty() {
+                base.model = Some(reply.models.join(", "));
+            }
             insert_mining(conn, t.id, &base, &decisions)
         }
         Err(reason) => {
@@ -2421,6 +2436,34 @@ mod tests {
             parse_miner_output(br#"{"type":"result","structured_output":{"decisions":[]}}"#)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn miner_output_names_the_models_that_answered() {
+        let models = |usage: &str| {
+            let out = format!(
+                r#"{{"type":"result","structured_output":{{"decisions":[]}},"modelUsage":{usage}}}"#
+            );
+            parse_miner_output(out.as_bytes()).unwrap().models
+        };
+        assert_eq!(
+            models(r#"{"claude-opus-5-6":{},"claude-haiku-5-5":{}}"#),
+            ["claude-haiku-5-5", "claude-opus-5-6"]
+        );
+        assert_eq!(
+            models(r#"{"-flag":{},"a\nb":{},"":{},"claude-haiku-5-5":{}}"#),
+            ["claude-haiku-5-5"]
+        );
+        for none in [
+            "{}",
+            "null",
+            "[\"claude-haiku-5-5\"]",
+            "\"claude-haiku-5-5\"",
+        ] {
+            assert!(models(none).is_empty(), "{none}");
+        }
+        let missing = br#"{"type":"result","structured_output":{"decisions":[]}}"#;
+        assert!(parse_miner_output(missing).unwrap().models.is_empty());
     }
 
     #[test]

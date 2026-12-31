@@ -1,15 +1,31 @@
 # Models and usage
 
 `sr config show` prints the model and effort each worker role runs on and whether each came
-from the defaults or `~/.config/sr/config.toml` (`$SR_CONFIG`). Roles: `planner`
-(`claude-opus-5-5`, medium), `builder` (`claude-sonnet-5-5`, high), `reviewer`
-(`claude-opus-5-5`, high), `re-review` for any review after the first on the same approved
-plan (`claude-sonnet-5-5`, high; it judges only the fix), `validator`
-(`claude-haiku-5-5`, high) and `plan-reviewer` (the reviewer's setting unless set); it lists the
-adjudicator, round decider and design checker too. `sr` passes them to
-Orca itself. Change one only when the user asks, with `sr config set <role>.<model|effort>
-<value>`; for a single start, `sr task start` and `sr task advance` take `--model` and
-`--effort`.
+from the defaults or `~/.config/sr/config.toml` (`$SR_CONFIG`). The defaults:
+
+- `planner` (`opus`, medium)
+- `builder` (`sonnet`, high)
+- `reviewer` (`opus`, high)
+- `re-review` (`sonnet`, high): any review after the first on the same approved plan; it judges
+  only the fix
+- `validator` (`haiku`, high)
+- `adjudicator` (`opus`, high)
+- `plan-reviewer` (`opus`, high): the reviewer's setting unless set
+- `round-decider` (`opus`, high)
+- `design-checker` (`opus`, high)
+- `coordinator.subagent_model` (`sonnet`)
+- `coordinator.code_review_model` (`opus`)
+- `decisions.model` (`haiku`)
+
+`sr` passes the role settings to Orca itself. Change one only when the user asks, with
+`sr config set <role>.<model|effort> <value>`; for a single start, `sr task start` and
+`sr task advance` take `--model` and `--effort`.
+
+**Model names.** `opus`, `sonnet` and `haiku` follow the installed Claude Code, so a new model
+arrives when Claude Code updates; a running session keeps the model it started with. An exact ID
+in the config file or in `--model` pins one. `ran` in `sr task show` and the MODEL table in
+`sr stats` give the exact model that ran. One session plans and builds only when the planner and
+builder settings are equal as text, so pin both the same way.
 
 **Stop gate.** The same file registers a Stop hook (`sr worker-hook stop`) that blocks a worker
 from ending its turn until it has sent `worker_done`, asked through Orca, or submitted its plan,
