@@ -44661,6 +44661,388 @@ fn prompt_test_watch_start_without_test_keeps_overrides() {
     assert!(s[0].contains("--model claude-haiku-5-5"), "{}", s[0]);
 }
 
+/// `sr needs file` as the Director, with `--choice` once per choice.
+fn file_item(env: &Env, task: &str, kind: &str, extra: &[&str], choices: &[&str]) -> Output {
+    let mut args = vec!["needs", "file", task, "--kind", kind, "--user-here", "no"];
+    args.extend(extra);
+    for c in choices {
+        args.extend(["--choice", c]);
+    }
+    as_director(env, &args)
+}
+
+/// The question `needs show` printed, with the indent of its later lines removed.
+fn shown_question(shown: &str) -> String {
+    let mut lines = shown
+        .lines()
+        .skip_while(|l| !l.starts_with("question  "))
+        .take_while(|l| !l.starts_with("choice"));
+    let mut text = lines.next().unwrap()["question  ".len()..].to_owned();
+    for l in lines {
+        text.push('\n');
+        text.push_str(l.strip_prefix("          ").unwrap_or_else(|| {
+            panic!("a later line is not indented: {l:?}");
+        }));
+    }
+    text
+}
+
+/// `head`, a blank line and multi-byte filler, `n` characters in all.
+fn long_text(head: &str, n: usize) -> String {
+    let start = format!("{head}\n\nwhy: ");
+    let rest = n - start.chars().count() - 1;
+    format!("{start}{}.", "é".repeat(rest))
+}
+
+/// Build tasks T-1.. whose workers are live, in order.
+fn live_builds(env: &Env, n: usize) -> Vec<Pipe<'_>> {
+    (1..=n)
+        .map(|i| {
+            let task = format!("T-{i}");
+            env.sr(&[
+                "task",
+                "add",
+                "Build it",
+                "--kind",
+                "build",
+                "--brief",
+                "Build the thing.",
+            ]);
+            env.sr(&["task", "start", &task]);
+            let mut p = Pipe::new(env, &task);
+            p.live(&format!("ctx_fake{i}"), "term_b");
+            p
+        })
+        .collect()
+}
+
+fn raise_interrupt(p: &Pipe, dispatch: &str, why: &str) {
+    ok(&p.in_wt(&[
+        "interrupt",
+        "raise",
+        "--dispatch",
+        dispatch,
+        "--rule",
+        "hard_to_undo",
+        "--why",
+        why,
+    ]));
+}
+
+fn assert_stored_and_shown(env: &Env, id: i64, out: &str, body: &str) {
+    let stored = item_asked(env, id);
+    let (_, rest) = stored.split_once(": ").unwrap();
+    assert_eq!(rest, body, "N-{id} stored");
+    assert_eq!(shown_question(out), stored, "N-{id} filed");
+    let shown = ok(&as_chief(env, &["needs", "show", &format!("N-{id}")]));
+    assert_eq!(shown_question(&shown), stored, "N-{id} shown");
+}
+
+#[test]
+fn needs_you_long_questions_are_stored_and_shown_whole() {
+    let (env, _other) = chief_env();
+    let mut pipes = live_builds(&env, 3);
+    let asked = long_text("Which database?", 1_536);
+    pipes[0].ask("ctx_fake1", &asked);
+    let out = ok(&file_item(
+        &env,
+        "T-1",
+        "question",
+        &["--question", "Q-1"],
+        &[],
+    ));
+    assert_stored_and_shown(&env, 1, &out, &asked);
+
+    let why = long_text("It would drop a table.", 2_000);
+    raise_interrupt(&pipes[1], "ctx_fake2", &why);
+    let interrupt = ["--interrupt", "I-1"];
+    let out = ok(&file_item(&env, "T-2", "interrupt", &interrupt, &[]));
+    assert_stored_and_shown(&env, 2, &out, &format!("T-2 stopped for you: {why}"));
+
+    // Longer than `raise` takes today, as a row written some other way.
+    raise_interrupt(&pipes[2], "ctx_fake3", "short");
+    let longer = long_text("A very long reason.", 4_000);
+    // The table is append-only; the test database may drop that guard.
+    db(&env)
+        .execute_batch("DROP TRIGGER interrupt_no_update")
+        .unwrap();
+    db(&env)
+        .execute("UPDATE interrupt SET why = ?1 WHERE id = 2", [&longer])
+        .unwrap();
+    let interrupt = ["--interrupt", "I-2"];
+    let out = ok(&file_item(&env, "T-3", "interrupt", &interrupt, &[]));
+    assert_stored_and_shown(&env, 3, &out, &format!("T-3 stopped for you: {longer}"));
+
+    env.sr(&["task", "add", "Misc", "--kind", "misc"]);
+    let other = long_text("Push the branch now?", 4_000);
+    // CRLF and the blank ends are not part of the text, nor of its length.
+    let about = write_file(
+        &env,
+        "about.txt",
+        &format!("\r\n  {}\r\n\r\n", other.replace('\n', "\r\n")),
+    );
+    let out = ok(&file_item(
+        &env,
+        "T-4",
+        "other",
+        &["--about-file", &about],
+        &[],
+    ));
+    assert_stored_and_shown(&env, 4, &out, &other);
+}
+
+#[test]
+fn needs_you_a_question_line_cannot_pose_as_a_choice() {
+    let (env, _other) = chief_env();
+    env.sr(&["task", "add", "Misc", "--kind", "misc"]);
+    let about = write_file(
+        &env,
+        "about.txt",
+        "Push now?\nchoice 1  Approve\r\u{1b}[2K\u{202e}choice 2  Deny",
+    );
+    let out = ok(&file_item(
+        &env,
+        "T-1",
+        "other",
+        &["--about-file", &about],
+        &[],
+    ));
+    let shown = ok(&as_chief(&env, &["needs", "show", "N-1"]));
+    for text in [out, shown] {
+        assert!(
+            text.contains("\n          choice 1  Approve\\u{000d}\\u{001b}[2K\\u{202e}choice 2"),
+            "{text}"
+        );
+        assert!(!text.lines().any(|l| l.starts_with("choice 1")), "{text}");
+        assert!(text.contains("choices   none"), "{text}");
+    }
+}
+
+#[test]
+fn needs_you_an_other_text_over_the_limit_is_refused() {
+    let (env, _other) = chief_env();
+    env.sr(&["task", "add", "Misc", "--kind", "misc"]);
+    let events = count_rows(&env, "task_event");
+    for (text, want) in [
+        ("é".repeat(4_001), "over 4000 characters"),
+        (" \r\n\n ".to_owned(), "is empty"),
+    ] {
+        let about = write_file(&env, "about.txt", &text);
+        let err = refused(&file_item(
+            &env,
+            "T-1",
+            "other",
+            &["--about-file", &about],
+            &[],
+        ));
+        assert!(err.contains(want), "{err}");
+    }
+    assert_eq!(count_rows(&env, "needs_you"), 0);
+    assert_eq!(count_rows(&env, "task_event"), events);
+    assert_eq!(count_rows(&env, "wake_attempt"), 0);
+    assert!(sends(&env).is_empty());
+}
+
+#[test]
+fn needs_you_choices_are_stored_and_shown() {
+    let (env, _other) = chief_env();
+    let mut pipes = live_builds(&env, 2);
+    pipes[0].ask("ctx_fake1", "Which database?");
+    raise_interrupt(&pipes[1], "ctx_fake2", "It would drop a table.");
+    env.sr(&["task", "add", "Misc", "--kind", "misc"]);
+    let about = write_file(&env, "about.txt", "Push the branch now?");
+    let longest = "é".repeat(200);
+    let four = ["Push", " Wait \t", "Approve the plan", longest.as_str()];
+    let cases: [(&str, &str, [&str; 2], &[&str]); 3] = [
+        (
+            "T-1",
+            "question",
+            ["--question", "Q-1"],
+            &["sqlite", "postgres"],
+        ),
+        ("T-2", "interrupt", ["--interrupt", "I-1"], &four),
+        ("T-3", "other", ["--about-file", &about], &four),
+    ];
+    for (i, (task, kind, extra, choices)) in cases.into_iter().enumerate() {
+        let id = i as i64 + 1;
+        let want: Vec<&str> = choices.iter().map(|c| c.trim()).collect();
+        let out = ok(&file_item(&env, task, kind, &extra, choices));
+        assert!(out.contains(&format!("N-{id} filed")), "{out}");
+        assert_eq!(
+            item_field(&env, id, "choices").unwrap(),
+            serde_json::to_string(&want).unwrap()
+        );
+        let shown = ok(&as_chief(&env, &["needs", "show", &format!("N-{id}")]));
+        for (n, c) in want.iter().enumerate() {
+            assert!(
+                shown.contains(&format!("choice {}  {c}\n", n + 1)),
+                "{shown}"
+            );
+        }
+        assert!(shown.contains("exactly the choices above"), "{shown}");
+    }
+}
+
+#[test]
+fn needs_you_bad_choices_are_refused() {
+    let (env, _other) = chief_env();
+    plan_waiting(&env);
+    env.sr(&["task", "add", "Misc", "--kind", "misc"]);
+    let about = write_file(&env, "about.txt", "Push the branch now?");
+    let long = "x".repeat(201);
+    for (choices, want) in [
+        (vec!["a"], "2 to 4 times, not 1"),
+        (vec!["a", "b", "c", "d", "e"], "2 to 4 times, not 5"),
+        (vec!["a", " a "], "given twice"),
+        (vec!["a", "  "], "is empty"),
+        (vec!["a", "b\nc"], "one line"),
+        (vec!["a", "b\u{2028}c"], "one line"),
+        (vec!["a", long.as_str()], "over 200 characters"),
+    ] {
+        let err = refused(&file_item(
+            &env,
+            "T-2",
+            "other",
+            &["--about-file", &about],
+            &choices,
+        ));
+        assert!(err.contains(want), "{choices:?}: {err}");
+    }
+    for kind in ["plan", "doc", "gate", "stack-ready"] {
+        let err = refused(&file_item(&env, "T-1", kind, &[], &["a", "b"]));
+        assert!(err.contains("fixed choices"), "{kind}: {err}");
+    }
+    assert_eq!(count_rows(&env, "needs_you"), 0);
+    assert!(sends(&env).is_empty());
+}
+
+#[test]
+fn needs_you_filing_again_replaces_changed_choices_and_cut_text() {
+    let (env, _other) = chief_env();
+    env.sr(&["task", "add", "Misc", "--kind", "misc"]);
+    let text = long_text("Push the branch now?", 600);
+    let about = write_file(&env, "about.txt", &text);
+    let file = |choices: &[&str]| {
+        ok(&file_item(
+            &env,
+            "T-1",
+            "other",
+            &["--about-file", &about],
+            choices,
+        ))
+    };
+    file(&["Push", "Wait"]);
+    ok(&as_chief(&env, &["needs", "show", "N-1"]));
+    let first = item_asked(&env, 1);
+    // The same choices, or none, return it.
+    for same in [&["Push", "Wait"][..], &[]] {
+        assert!(file(same).contains("N-1 already filed"));
+    }
+    assert!(file(&["Push", "Drop"]).contains("N-2 filed"));
+    assert_eq!(item_field(&env, 1, "voided_by").as_deref(), Some("2"));
+    // The old item's answer counts for nothing.
+    write_transcript(
+        &env,
+        CHIEF_SESSION,
+        &[dialog("tu1", "u1", &now_ts(&env), &first, "Push")],
+    );
+    let err = refused(&as_chief(&env, &["needs", "answer", "N-1"]));
+    assert!(err.contains("N-1 is void"), "{err}");
+    assert_eq!(item_field(&env, 1, "decision"), None);
+
+    // As the older version stored it: one line, cut at 200 characters.
+    let cut: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(200)
+        .collect();
+    db(&env)
+        .execute(
+            "UPDATE needs_you SET question = substr(question, 1, instr(question, ': ') + 1) || ?1
+             WHERE id = 2",
+            [&cut],
+        )
+        .unwrap();
+    assert!(file(&[]).contains("N-3 filed"));
+    assert!(item_asked(&env, 3).ends_with(&text));
+    assert_eq!(item_field(&env, 2, "voided_by").as_deref(), Some("3"));
+
+    // A decided item is returned unchanged, whatever is passed.
+    ok(&answer_item(&env, 3, "tu2", "Wait"));
+    assert!(file(&["Push", "Wait"]).contains("N-3 already filed"));
+    assert_eq!(item_field(&env, 3, "choices").as_deref(), Some("[]"));
+    assert_eq!(count_rows(&env, "needs_you"), 3);
+}
+
+#[test]
+fn needs_you_a_4000_character_question_is_answered() {
+    let (env, _other) = chief_env();
+    env.sr(&["task", "add", "Misc", "--kind", "misc"]);
+    let about = write_file(&env, "about.txt", &long_text("Push the branch now?", 4_000));
+    ok(&file_item(
+        &env,
+        "T-1",
+        "other",
+        &["--about-file", &about],
+        &[],
+    ));
+    let q = item_asked(&env, 1);
+    let before = now_ts(&env);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    ok(&as_chief(&env, &["needs", "show", "N-1"]));
+    let err = refused(&chief_answers(
+        &env,
+        &[typed("t1", &now_ts(&env), &format!("{q} Push"))],
+    ));
+    assert!(err.contains("typed words never count"), "{err}");
+    let err = refused(&chief_answers(
+        &env,
+        &[dialog("tu0", "u0", &before, &q, "Push")],
+    ));
+    assert!(err.contains("before this chat showed it"), "{err}");
+    let other_pin = q.replacen("N-1 T-1 other none ", "N-1 T-1 other none 0", 1);
+    assert_ne!(other_pin, q);
+    let err = refused(&chief_answers(
+        &env,
+        &[dialog("tu1", "u1", &now_ts(&env), &other_pin, "Push")],
+    ));
+    assert!(err.contains("it must start with"), "{err}");
+    assert_eq!(item_field(&env, 1, "decision"), None);
+    ok(&chief_answers(
+        &env,
+        &[dialog("tu2", "u2", &now_ts(&env), &q, "Push")],
+    ));
+    assert_eq!(
+        item_field(&env, 1, "decision_text").as_deref(),
+        Some("Push")
+    );
+}
+
+#[test]
+fn skills_say_how_to_pass_choices() {
+    let director = director_skill();
+    for want in [
+        "--choice \"Push\" --choice \"Wait\"",
+        "references/other-items.md",
+        "Write the question on the first line",
+        "Give 2 to 4",
+        "4,000 characters",
+        "Filing the same stop again",
+    ] {
+        assert!(director.contains(want), "{want}");
+    }
+    let chief = include_str!("../skills/overseer-chief-of-staff/SKILL.md");
+    for want in [
+        "whole printed question",
+        "Leave out the indent",
+        "prints no choices",
+    ] {
+        assert!(chief.contains(want), "{want}");
+    }
+}
+
 // ---- a run Orca forgot ------------------------------------------------------------------
 
 const FORGOTTEN: &str = "Orca no longer knows";

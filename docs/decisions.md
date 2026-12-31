@@ -2577,6 +2577,7 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-48 in part: `needs::owner_title` names the feature chat for a task it owns, and `sr overview` lists the
   feature chats of each group.
 - **Superseded by:** D-49 in part: `sr overview` prints the path of a repo in no project, and the Chief of Staff skill and the Director wording, which its "Out of scope" names, are built.
+- **Superseded by:** D-71 in part: filing the same pin again replaces an open `other`, `question` or `interrupt` item whose text or choices differ.
 
 ## D-48: A feature chat runs its design's tasks
 
@@ -3666,3 +3667,29 @@ except to add a `Superseded by` line.
   forgets it a second time. A task whose worker was running on a forgotten run stays in progress
   until the user acts, and a project join still refuses while such a worker is recorded as
   running.
+
+## D-71: Every question is stored whole, with its choices
+
+- **Date:** 2026-12-30
+- **Decision:** Builds items 1 to 3 of design T-474. No migration. Supersedes D-47 in part (filing
+  the same pin again).
+  - **Whole text.** Worker questions, interrupts and `other` items are no longer cut to one line
+    of 160 or 200 characters. The ends are trimmed, CRLF becomes a line break and the rest is
+    kept. An `other` text that is empty or over 4,000 characters is refused. Interrupts keep
+    their 2,000-character limit at `sr interrupt raise`.
+  - **Printing.** `sr needs show` indents every later line under the first, so worker text cannot
+    start a line that reads as `sr`'s own.
+  - **Choices.** `sr needs file --choice` takes 2 to 4 one-line choices of at most 200 characters
+    for `other`, `question` and `interrupt`. They are suggestions: any dialog answer still
+    decides `answer`. Approval kinds keep their fixed choices.
+  - **Filing again.** An open item of those three kinds is voided and replaced when its stored
+    text differs from the whole text, or other choices are given. A decided item is returned
+    unchanged. Pins do not change.
+  - **The answer check** of D-47 is unchanged: the prefix stays at the start of the first line.
+- **Why:** 22 of the 26 items filed so far were cut, and the choices given in chat were not
+  stored, so no later reader could show the question the user was asked.
+- **Trade-offs accepted:** An old cut `other` item keeps its cut text until it is filed again.
+- **Threat model:** Question text and choices are data: escaped when printed. A choice worded as
+  an approval approves nothing.
+- **Out of scope:** The web page, rewriting old items, and how `sr task show`, `sr overview` and
+  `sr interrupt show` print text.

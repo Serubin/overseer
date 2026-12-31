@@ -1503,7 +1503,8 @@ enum QuestionCmd {
 #[derive(Subcommand)]
 enum NeedsCmd {
     /// The chat that owns a task: file the stop that waits for the user. One stop is one item;
-    /// filing it again returns the open one.
+    /// filing it again returns the open one. An open `other`, `question` or `interrupt` item is
+    /// replaced when its text or the given choices differ.
     File {
         task: String,
         #[arg(long, value_enum)]
@@ -1514,9 +1515,14 @@ enum NeedsCmd {
         /// With --kind question: the question, Q-n.
         #[arg(long, value_name = "Q-N")]
         question: Option<String>,
-        /// With --kind other: what the user is asked.
+        /// With --kind other: what the user is asked, at most 4,000 characters. The first line
+        /// is the question, the rest is the reason.
         #[arg(long, value_name = "PATH")]
         about_file: Option<PathBuf>,
+        /// With --kind other, question or interrupt: one choice to offer; pass 2 to 4 times. One
+        /// line, at most 200 characters.
+        #[arg(long = "choice", value_name = "TEXT")]
+        choices: Vec<String>,
         /// Whether the user's last message started this chat's turn (yes), as opposed to mail
         /// from Orca (no). The Chief of Staff asks only when it is no.
         #[arg(long, value_enum)]
@@ -1743,6 +1749,7 @@ fn run(cli: Cli) -> Result<()> {
                 interrupt,
                 question,
                 about_file,
+                choices,
                 user_here,
             } => sr::needs::file(
                 &mut ctx,
@@ -1752,6 +1759,7 @@ fn run(cli: Cli) -> Result<()> {
                     interrupt: interrupt.as_deref(),
                     question: question.as_deref(),
                     about_file: about_file.as_deref(),
+                    choices: &choices,
                     user_here: matches!(user_here, YesNo::Yes),
                 },
             ),

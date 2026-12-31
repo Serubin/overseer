@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::app::{self, Ctx};
 use crate::bind::{self, Chat};
 use crate::decisions::{self, Entry, Kind as EntryKind};
-use crate::design::escape;
+use crate::design::{escape, escape_block, escape_inline};
 use crate::pipeline::Stage;
 use crate::stack::{self, Stack};
 use crate::wake::{self, Wake};
@@ -63,6 +63,11 @@ impl Kind {
 
 const FAILED_CHECK: &str = " although the design check did not pass";
 const SHA_SHORT: usize = 12;
+const MAX_OTHER_CHARS: usize = 4_000;
+const CHOICE_COUNT: std::ops::RangeInclusive<usize> = 2..=4;
+const MAX_CHOICE_CHARS: usize = 200;
+/// Where `needs show` starts the question text; later lines of it are indented this far.
+const QUESTION_INDENT: &str = "          ";
 
 #[derive(Debug, Clone)]
 pub struct Item {
@@ -428,6 +433,51 @@ fn clip(s: &str, n: usize) -> String {
     one.chars().take(n).collect()
 }
 
+/// A question as stored: line breaks kept, ends trimmed.
+fn whole(s: &str) -> String {
+    s.replace("\r\n", "\n").trim().to_owned()
+}
+
+/// The `--choice` values as stored; a bad one is refused, never cut.
+fn checked_choices(kind: Kind, raw: &[String]) -> Result<Vec<String>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    if kind.is_approval() {
+        bail!(
+            "--choice is for `other`, `question` and `interrupt` items; approvals have fixed choices"
+        );
+    }
+    if !CHOICE_COUNT.contains(&raw.len()) {
+        bail!(
+            "pass --choice {} to {} times, not {}",
+            CHOICE_COUNT.start(),
+            CHOICE_COUNT.end(),
+            raw.len()
+        );
+    }
+    let line_breaks = [
+        '\n', '\r', '\u{000b}', '\u{000c}', '\u{0085}', '\u{2028}', '\u{2029}',
+    ];
+    let mut out: Vec<String> = Vec::new();
+    for c in raw.iter().map(|c| c.trim()) {
+        if c.is_empty() {
+            bail!("a --choice is empty");
+        }
+        if c.contains(line_breaks) {
+            bail!("a --choice must be one line");
+        }
+        if c.chars().count() > MAX_CHOICE_CHARS {
+            bail!("a --choice is over {MAX_CHOICE_CHARS} characters");
+        }
+        if out.iter().any(|o| o == c) {
+            bail!("the same --choice is given twice: {:?}", escape_inline(c));
+        }
+        out.push(c.to_owned());
+    }
+    Ok(out)
+}
+
 fn question_text(
     conn: &Connection,
     id: i64,
@@ -449,7 +499,7 @@ fn question_text(
                     r.get(0)
                 })
                 .unwrap_or_default();
-            format!("T-{task} stopped for you: {}", clip(&why, 160))
+            format!("T-{task} stopped for you: {}", whole(&why))
         }
         Kind::Question => {
             let q: i64 = pin.trim_start_matches("Q-").parse().unwrap_or(0);
@@ -458,9 +508,9 @@ fn question_text(
                     r.get(0)
                 })
                 .unwrap_or_default();
-            clip(&text, 200)
+            whole(&text)
         }
-        Kind::Other => clip(about.unwrap_or(""), 200),
+        Kind::Other => whole(about.unwrap_or("")),
     };
     Ok(format!("{} {body}", prefix(id, task, kind, pin)))
 }
@@ -493,6 +543,7 @@ pub struct FileArgs<'a> {
     pub interrupt: Option<&'a str>,
     pub question: Option<&'a str>,
     pub about_file: Option<&'a Path>,
+    pub choices: &'a [String],
     pub user_here: bool,
 }
 
@@ -537,8 +588,6 @@ fn void(conn: &Connection, it: &Item, why: &str, by: Option<i64>) -> Result<()> 
     Ok(())
 }
 
-/// Files an item for the pin, voiding the open item of the same stop, or returns the item
-/// already filed for that pin. `true` when a new row was written.
 struct Filing<'a> {
     task: i64,
     kind: Kind,
@@ -546,10 +595,14 @@ struct Filing<'a> {
     pin: &'a str,
     check_failed: bool,
     about: Option<&'a str>,
+    /// The `--choice` values; empty for approval kinds.
+    choices: &'a [String],
     user_here: bool,
     asker: &'a str,
 }
 
+/// Files an item for the pin, voiding the open item of the same stop, or returns the item
+/// already filed for that pin. `true` when a new row was written.
 fn insert(ctx: &mut Ctx, f: Filing<'_>) -> Result<(Item, bool)> {
     let Filing {
         task,
@@ -558,6 +611,7 @@ fn insert(ctx: &mut Ctx, f: Filing<'_>) -> Result<(Item, bool)> {
         pin,
         check_failed,
         about,
+        choices: given,
         user_here,
         asker,
     } = f;
@@ -576,7 +630,14 @@ fn insert(ctx: &mut Ctx, f: Filing<'_>) -> Result<(Item, bool)> {
         )
         .optional()?;
     if let Some(it) = same {
-        return Ok((it, false));
+        // An open free item is replaced when its text was cut or its choices changed.
+        let outdated = it.is_open()
+            && !kind.is_approval()
+            && (it.question != question_text(&tx, it.id, task, kind, pin, about)?
+                || (!given.is_empty() && it.choices != given));
+        if !outdated {
+            return Ok((it, false));
+        }
     }
     let stale: Vec<Item> = {
         let mut stmt = tx.prepare(&format!(
@@ -587,14 +648,22 @@ fn insert(ctx: &mut Ctx, f: Filing<'_>) -> Result<(Item, bool)> {
             .collect::<rusqlite::Result<_>>()?
     };
     for old in &stale {
-        void(&tx, old, "its stop changed", None)?;
+        let why = if old.pin == pin {
+            "filed again with other text or choices"
+        } else {
+            "its stop changed"
+        };
+        void(&tx, old, why, None)?;
     }
     let next: i64 = tx.query_row("SELECT coalesce(max(id), 0) + 1 FROM needs_you", [], |r| {
         r.get(0)
     })?;
     let question = question_text(&tx, next, task, kind, pin, about)?;
-    let choices =
-        serde_json::to_string(&choices_for(kind, pin_for_choice(kind, pin), check_failed))?;
+    let choices = serde_json::to_string(&if kind.is_approval() {
+        choices_for(kind, pin_for_choice(kind, pin), check_failed)
+    } else {
+        given.to_vec()
+    })?;
     tx.execute(
         "INSERT INTO needs_you(id, task_id, kind, ref_id, pin, asker, user_here, question, choices,
                                filed_session)
@@ -703,12 +772,12 @@ fn print_item(ctx: &Ctx, it: &Item) -> Result<()> {
             format!("the owning chat ({})", owner_title(&ctx.conn, it.task)?)
         }
     );
-    outln!("question  {}", escape(&it.question));
+    outln!("question  {}", escape_block(&it.question, QUESTION_INDENT));
     if it.choices.is_empty() {
         outln!("choices   none: the user answers in their own words");
     } else {
         for (i, c) in it.choices.iter().enumerate() {
-            outln!("choice {}  {}", i + 1, escape(c));
+            outln!("choice {}  {}", i + 1, escape_inline(c));
         }
     }
     Ok(())
@@ -762,6 +831,15 @@ pub fn file(ctx: &mut Ctx, a: FileArgs<'_>) -> Result<()> {
         (_, Some(_)) => bail!("--about-file is for the `other` kind"),
         _ => None,
     };
+    if let Some(text) = about.as_deref().map(whole) {
+        if text.is_empty() {
+            bail!("the --about-file text is empty; its first line is the question");
+        }
+        if text.chars().count() > MAX_OTHER_CHARS {
+            bail!("the --about-file text is over {MAX_OTHER_CHARS} characters; nothing was filed");
+        }
+    }
+    let choices = checked_choices(a.kind, a.choices)?;
     refresh_task(&ctx.conn, task)?;
     let Some(b) = base(&ctx.conn, task, a.kind, ref_id)? else {
         bail!(
@@ -782,6 +860,7 @@ pub fn file(ctx: &mut Ctx, a: FileArgs<'_>) -> Result<()> {
             pin: &pin,
             check_failed: check.is_some(),
             about: about.as_deref(),
+            choices: &choices,
             user_here: a.user_here,
             asker,
         },
@@ -811,8 +890,8 @@ pub fn file(ctx: &mut Ctx, a: FileArgs<'_>) -> Result<()> {
 fn owner_ask_lines(it: &Item) {
     if it.is_open() {
         outln!(
-            "Ask the user here with AskUserQuestion: the question text above, verbatim{}. Then run \
-             the command for their answer.",
+            "Ask the user here with AskUserQuestion: the question text above, verbatim{}; leave out \
+             the indent sr adds to later lines. Then run the command for their answer.",
             if it.choices.is_empty() {
                 String::new()
             } else {
@@ -885,6 +964,7 @@ fn recheck(ctx: &mut Ctx, it: Item) -> Result<Recheck> {
                     pin: &p,
                     check_failed,
                     about: None,
+                    choices: &[],
                     user_here: it.user_here,
                     asker,
                 },
@@ -957,9 +1037,10 @@ pub fn show(ctx: &mut Ctx, name: &str) -> Result<()> {
                     );
                 } else {
                     outln!(
-                        "Ask the user with AskUserQuestion: the question text above, verbatim{}. \
-                         Then run `sr needs answer {}`; sr reads their answer from this chat. A \
-                         typed reply does not count.",
+                        "Ask the user with AskUserQuestion: the question text above, verbatim{}; \
+                         leave out the indent sr adds to later lines. Then run \
+                         `sr needs answer {}`; sr reads their answer from this chat. A typed reply \
+                         does not count.",
                         if it.choices.is_empty() {
                             String::new()
                         } else {
@@ -1828,6 +1909,46 @@ mod tests {
             choices_for(Kind::Plan, "r3 1a2b3c4d5e6f", false)[0],
             "Approve r3 1a2b3c4d5e6f"
         );
+    }
+
+    #[test]
+    fn question_text_keeps_a_4000_character_interrupt() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE task(id INTEGER PRIMARY KEY, title TEXT);
+             CREATE TABLE interrupt(id INTEGER PRIMARY KEY, why TEXT);
+             INSERT INTO task VALUES (12, 'Build it');",
+        )
+        .unwrap();
+        // 4,000 characters once each CRLF is one line break.
+        let why = format!("first line\r\n\r\n{}éé", "x ".repeat(1_993));
+        assert_eq!(whole(&why).chars().count(), 4_000);
+        conn.execute("INSERT INTO interrupt VALUES (3, ?1)", params![why])
+            .unwrap();
+        let q = question_text(&conn, 4, 12, Kind::Interrupt, "I-3", None).unwrap();
+        assert_eq!(
+            q,
+            format!(
+                "N-4 T-12 interrupt I-3: T-12 stopped for you: {}",
+                why.replace("\r\n", "\n")
+            )
+        );
+    }
+
+    #[test]
+    fn a_later_line_with_another_items_prefix_never_matches() {
+        let asked = prefix(5, 12, Kind::Question, "Q-2");
+        let quoted = prefix(4, 12, Kind::Question, "Q-1");
+        let es = [entry(
+            "a#0",
+            "2026-12-22T10:01:00.000Z",
+            &format!("{asked} Which one?\n{quoted} drop the table?"),
+            "Yes",
+        )];
+        assert!(matches!(
+            pick(&es, &quoted),
+            Err(Refusal::OtherQuestion { names_item: false })
+        ));
     }
 
     #[test]
