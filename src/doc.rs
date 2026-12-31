@@ -1,5 +1,6 @@
 //! Doc tasks (D-18): append-only doc revisions, their approval, optional review and file mirror.
 
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -187,43 +188,55 @@ pub fn derive_stage(f: &DocFacts) -> Option<Stage> {
 }
 
 pub fn load(conn: &Connection, task_id: i64) -> Result<DocFacts> {
-    let review: bool = conn.query_row(
-        "SELECT review FROM task WHERE id = ?1",
-        params![task_id],
-        |r| r.get(0),
+    load_many(conn, &[task_id])?
+        .remove(&task_id)
+        .with_context(|| format!("no such task T-{task_id}"))
+}
+
+/// The facts of every task of `ids` that exists, in a fixed number of queries.
+pub(crate) fn load_many(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, DocFacts>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let tasks = db::by_id(
+        conn,
+        "SELECT id, review, round_rules = 'cap' FROM task
+         WHERE id IN (SELECT value FROM json_each(?1))",
+        ids,
+        |r| Ok((r.get::<_, bool>(1)?, r.get::<_, bool>(2)?)),
     )?;
-    let mut stmt = conn.prepare_cached(
-        "SELECT d.id, d.revision, d.event_id, x.decision, x.event_id
+    let mut docs = db::by_id(
+        conn,
+        "SELECT d.task_id, d.id, d.revision, d.event_id, x.decision, x.event_id
          FROM doc d LEFT JOIN doc_decision x ON x.doc_id = d.id
-         WHERE d.task_id = ?1 ORDER BY d.revision",
-    )?;
-    let docs = stmt
-        .query_map(params![task_id], |r| {
-            let decision: Option<String> = r.get(3)?;
-            let ev: Option<i64> = r.get(4)?;
+         WHERE d.task_id IN (SELECT value FROM json_each(?1)) ORDER BY d.revision",
+        ids,
+        |r| {
+            let decision: Option<String> = r.get(4)?;
+            let ev: Option<i64> = r.get(5)?;
             Ok(RevFacts {
-                id: r.get(0)?,
-                revision: r.get(1)?,
-                event_id: r.get(2)?,
+                id: r.get(1)?,
+                revision: r.get(2)?,
+                event_id: r.get(3)?,
                 decision: decision.zip(ev).map(|(d, e)| (d == "approved", e)),
             })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut stmt = conn.prepare_cached(
-        "SELECT a.id, a.role, a.outcome, a.orca_state, a.liveness, a.attention,
+        },
+    )?;
+    let mut attempts = db::by_id(
+        conn,
+        "SELECT a.task_id, a.id, a.role, a.outcome, a.orca_state, a.liveness, a.attention,
                 (SELECT min(e.id) FROM task_event e WHERE e.attempt_id = a.id),
                 v.result, v.doc_id, v.event_id
          FROM attempt a LEFT JOIN doc_verdict v ON v.attempt_id = a.id
-         WHERE a.task_id = ?1",
-    )?;
-    let mut attempts = stmt
-        .query_map(params![task_id], |r| {
-            let reviewer = r.get::<_, Option<String>>(1)?.as_deref() == Some("reviewer");
-            let attention: Option<String> = r.get(5)?;
+         WHERE a.task_id IN (SELECT value FROM json_each(?1))",
+        ids,
+        |r| {
+            let reviewer = r.get::<_, Option<String>>(2)?.as_deref() == Some("reviewer");
+            let attention: Option<String> = r.get(6)?;
             let facts = AttemptFacts {
-                outcome: r.get(2)?,
-                orca_state: r.get(3)?,
-                liveness: r.get(4)?,
+                outcome: r.get(3)?,
+                orca_state: r.get(4)?,
+                liveness: r.get(5)?,
                 attention: attention
                     .and_then(|a| serde_json::from_str(&a).ok())
                     .unwrap_or_default(),
@@ -233,12 +246,12 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<DocFacts> {
                     Role::Builder
                 },
             };
-            let start: Option<i64> = r.get(6)?;
-            let result: Option<String> = r.get(7)?;
+            let start: Option<i64> = r.get(7)?;
+            let result: Option<String> = r.get(8)?;
             let verdict = match (
                 result,
-                r.get::<_, Option<i64>>(8)?,
                 r.get::<_, Option<i64>>(9)?,
+                r.get::<_, Option<i64>>(10)?,
             ) {
                 (Some(res), Some(doc_id), Some(event_id)) => Some(VerdictFacts {
                     pass: res == "pass",
@@ -248,44 +261,52 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<DocFacts> {
                 _ => None,
             };
             Ok(AttemptRow {
-                id: r.get(0)?,
+                id: r.get(1)?,
                 reviewer,
                 start_event: start.unwrap_or(0),
                 facts,
                 verdict,
             })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    attempts.sort_by_key(|a| (a.start_event, a.id));
-    let last_override = conn.query_row(
-        "SELECT max(id) FROM task_event WHERE task_id = ?1 AND kind = 'round_limit_override'",
-        params![task_id],
-        |r| r.get(0),
+        },
     )?;
-    let findings_sent = conn
-        .prepare_cached(
-            "SELECT id FROM task_event WHERE task_id = ?1 AND kind = 'findings_sent' ORDER BY id",
-        )?
-        .query_map(params![task_id], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<i64>>>()?;
-    Ok(DocFacts {
-        review,
-        docs,
-        attempts,
-        last_override,
-        findings_sent,
-        max_failed_rounds: config::max_failed_rounds()?,
-        capped_rules: conn.query_row(
-            "SELECT round_rules = 'cap' FROM task WHERE id = ?1",
-            params![task_id],
-            |r| r.get(0),
-        )?,
-        answered: crate::pipeline::load_decisions(conn, task_id)?
-            .iter()
-            .filter(|d| d.by_user)
-            .map(|d| d.failure)
-            .collect(),
-    })
+    let events = db::by_id(
+        conn,
+        "SELECT task_id, id, kind FROM task_event
+         WHERE task_id IN (SELECT value FROM json_each(?1))
+           AND kind IN ('round_limit_override', 'findings_sent') ORDER BY id",
+        ids,
+        |r| Ok((r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
+    )?;
+    let mut decisions = crate::pipeline::load_decisions_many(conn, ids)?;
+    let max_failed_rounds = config::max_failed_rounds()?;
+    Ok(tasks
+        .into_iter()
+        .map(|(task, flags)| {
+            let (review, capped_rules) = flags[0];
+            let mut attempts = attempts.remove(&task).unwrap_or_default();
+            attempts.sort_by_key(|a| (a.start_event, a.id));
+            let events = events.get(&task).map_or(&[][..], Vec::as_slice);
+            let ids_of =
+                |kind: &'static str| events.iter().filter(move |e| e.1 == kind).map(|e| e.0);
+            let facts = DocFacts {
+                review,
+                docs: docs.remove(&task).unwrap_or_default(),
+                attempts,
+                last_override: ids_of("round_limit_override").max(),
+                findings_sent: ids_of("findings_sent").collect(),
+                max_failed_rounds,
+                capped_rules,
+                answered: decisions
+                    .remove(&task)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|d| d.by_user)
+                    .map(|d| d.failure)
+                    .collect(),
+            };
+            (task, facts)
+        })
+        .collect())
 }
 
 // ---- rows ---------------------------------------------------------------------------------

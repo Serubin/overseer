@@ -37,15 +37,18 @@ pub(crate) fn kept_events(conn: &Connection, task_id: i64) -> Result<Vec<KeptEve
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows
         .into_iter()
-        .filter_map(|(event_id, body)| {
-            let b: KeptBody = serde_json::from_str(&body?).ok()?;
-            Some(KeptEvent {
-                event_id,
-                key: b.key,
-                rating: b.rating,
-            })
-        })
+        .filter_map(|(event_id, body)| kept_of(event_id, body.as_deref()))
         .collect())
+}
+
+/// The keep a `decision_kept` event records; `None` when its body does not say.
+pub(crate) fn kept_of(event_id: i64, body: Option<&str>) -> Option<KeptEvent> {
+    let b: KeptBody = serde_json::from_str(body?).ok()?;
+    Some(KeptEvent {
+        event_id,
+        key: b.key,
+        rating: b.rating,
+    })
 }
 
 /// The keys the Director kept on this task.

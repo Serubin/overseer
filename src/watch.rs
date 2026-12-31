@@ -18,7 +18,7 @@ use crate::config::Overrides;
 use crate::done::{self, Checks, DoneWhen, Found, Gate};
 use crate::project::Scope;
 use crate::status::{self, Status};
-use crate::{flow, git, procs, reclaim, sha256, store, worker};
+use crate::{db, flow, git, procs, reclaim, sha256, store, worker};
 
 /// Hex characters of a pin digest that `--confirm` must give at least, and that previews print.
 const DIGEST_MIN: usize = 12;
@@ -2691,15 +2691,18 @@ pub fn panel(conn: &Connection) -> Result<(String, Vec<PanelRow>)> {
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    let mut rows = Vec::new();
-    for id in ids {
-        let w = load(conn, id)?;
-        let path: String = conn.query_row(
-            "SELECT path FROM workspace WHERE id = ?1",
-            params![w.workspace],
-            |r| r.get(0),
-        )?;
-        rows.push(PanelRow {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {WATCH_COLS}, s.path FROM watch w JOIN workspace s ON s.id = w.workspace_id
+         WHERE w.id IN (SELECT value FROM json_each(?1)) ORDER BY w.id"
+    ))?;
+    let watches = stmt
+        .query_map(params![db::id_list(&ids)], |r| {
+            Ok((watch_of(r)?, r.get::<_, String>(11)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows = watches
+        .into_iter()
+        .map(|(w, path)| PanelRow {
             id: w.r(),
             summary: w.describe(),
             state: w.state.clone(),
@@ -2711,8 +2714,8 @@ pub fn panel(conn: &Connection) -> Result<(String, Vec<PanelRow>)> {
                 300,
             ),
             workspace: path,
-        });
-    }
+        })
+        .collect();
     Ok((heartbeat_line(conn)?, rows))
 }
 

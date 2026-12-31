@@ -52,16 +52,23 @@ impl Ctx {
         self.try_ingest();
     }
 
-    /// Like `ingest`, returning whether Orca's state was read. Then records the token usage
-    /// of attempts that settled; that never fails the command.
+    /// Reads Orca's state, then records the token usage of attempts that settled. Deletes
+    /// nothing. Returns whether Orca was asked: it is not when `sr` knows no run.
+    pub(crate) fn read_orca(&mut self) -> Result<bool> {
+        let stats = ingest::ingest(&mut self.conn, &self.orca)?;
+        self.ingested = true;
+        self.tell_forgotten(&stats.forgotten);
+        if let Err(e) = usage::record_settled(&self.conn) {
+            errln!("sr: warning: recording token usage failed: {e:#}");
+        }
+        Ok(stats.called_orca)
+    }
+
+    /// Like `ingest`, returning whether Orca's state was read. Then cleans up what that state
+    /// shows to be finished with; that never fails the command.
     pub fn try_ingest(&mut self) -> bool {
-        match ingest::ingest(&mut self.conn, &self.orca) {
-            Ok(stats) => {
-                self.ingested = true;
-                self.tell_forgotten(&stats.forgotten);
-                if let Err(e) = usage::record_settled(&self.conn) {
-                    errln!("sr: warning: recording token usage failed: {e:#}");
-                }
+        match self.read_orca() {
+            Ok(_) => {
                 self.reclaim_parked();
                 crate::rerun::sweep(&self.conn);
                 true

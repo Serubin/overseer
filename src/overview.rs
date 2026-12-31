@@ -69,14 +69,16 @@ impl Chats<'_> {
     }
 }
 
-struct Scope {
+pub(crate) struct Scope {
     name: String,
     path: Option<String>,
-    director_ws: i64,
+    /// The workspace whose stored run is the Director's.
+    pub(crate) director_ws: i64,
     members: Vec<i64>,
 }
 
-fn scopes(conn: &Connection) -> Result<Vec<Scope>> {
+/// Every project, and every repo in no project: one Director each.
+pub(crate) fn scopes(conn: &Connection) -> Result<Vec<Scope>> {
     let mut out = Vec::new();
     for name in crate::project::names(conn)? {
         if let Some(p) = crate::project::by_name(conn, &name)? {

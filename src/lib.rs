@@ -57,6 +57,7 @@ pub mod supersede;
 pub mod sweep;
 pub mod trust;
 pub mod ui;
+pub mod ui_refresh;
 pub mod usage;
 pub mod view;
 pub mod wake;

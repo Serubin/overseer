@@ -1,11 +1,13 @@
 //! Derived task status (PLAN.md "Data model", D-3). Nothing here is ever stored.
 
+use std::collections::HashMap;
 use std::fmt;
 
-use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use anyhow::{Context, Result};
+use rusqlite::Connection;
 use serde::Serialize;
 
+use crate::db;
 use crate::pipeline::{self, Role, Stage};
 
 /// Consecutive failed attempts that trip the retry breaker.
@@ -252,139 +254,223 @@ pub fn derive(f: &TaskFacts) -> Status {
 
 /// Loads the facts for one task from the DB.
 pub fn load_facts(conn: &Connection, task_id: i64) -> Result<TaskFacts> {
-    let (terminal, terminal_event_id) = conn
-        .query_row(
-            "SELECT id, kind FROM task_event WHERE task_id = ?1 AND kind IN ('done', 'canceled')
-             ORDER BY id DESC LIMIT 1",
-            params![task_id],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-        )
-        .optional()?
-        .map(|(id, k)| {
-            let t = if k == "done" {
+    load_facts_many(conn, &[task_id])?
+        .remove(&task_id)
+        .with_context(|| format!("no such task T-{task_id}"))
+}
+
+/// The `done` or `canceled` event that closed each closed task of `ids`, and which it was.
+pub(crate) fn closing_events(
+    conn: &Connection,
+    ids: &[i64],
+) -> Result<HashMap<i64, (Terminal, i64)>> {
+    let rows = db::by_id(
+        conn,
+        "SELECT task_id, id, kind FROM task_event
+         WHERE task_id IN (SELECT value FROM json_each(?1)) AND kind IN ('done', 'canceled')
+         ORDER BY id",
+        ids,
+        |r| {
+            let t = if r.get::<_, String>(2)? == "done" {
                 Terminal::Done
             } else {
                 Terminal::Canceled
             };
-            (Some(t), Some(id))
-        })
-        .unwrap_or_default();
-    let mut stmt = conn.prepare_cached(
-        "SELECT kind FROM wait WHERE task_id = ?1 AND closed_at IS NULL ORDER BY id",
+            Ok((t, r.get(1)?))
+        },
     )?;
-    let mut open_wait_kinds = stmt
-        .query_map(params![task_id], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<String>>>()?;
-    let open_escalations: i64 = conn.query_row(
+    Ok(rows
+        .into_iter()
+        .filter_map(|(task, events)| Some((task, events.into_iter().next_back()?)))
+        .collect())
+}
+
+/// An open wait: its kind and the question it waits on.
+type Wait = (String, Option<i64>);
+
+/// Each task's open waits, oldest first.
+fn open_waits(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, Vec<Wait>>> {
+    db::by_id(
+        conn,
+        "SELECT task_id, kind, question_id FROM wait
+         WHERE task_id IN (SELECT value FROM json_each(?1)) AND closed_at IS NULL ORDER BY id",
+        ids,
+        |r| Ok((r.get(1)?, r.get(2)?)),
+    )
+}
+
+fn open_escalations(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, Vec<()>>> {
+    db::by_id(
+        conn,
         &format!(
-            "SELECT count(*) FROM question WHERE task_id = ?1 AND kind = 'escalation' AND {}",
+            "SELECT task_id FROM question WHERE task_id IN (SELECT value FROM json_each(?1))
+               AND kind = 'escalation' AND {}",
             crate::store::OPEN_QUESTION
         ),
-        params![task_id],
-        |r| r.get(0),
+        ids,
+        |_| Ok(()),
+    )
+}
+
+pub(crate) const PLAIN_ATTEMPTS_SQL: &str =
+    "SELECT task_id, outcome, orca_state, liveness, attention FROM attempt
+     WHERE task_id IN (SELECT value FROM json_each(?1)) ORDER BY id";
+
+/// The attempts of tasks that run no pipeline, or of closed tasks, oldest first.
+fn plain_attempts(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, Vec<AttemptFacts>>> {
+    db::by_id(conn, PLAIN_ATTEMPTS_SQL, ids, |r| {
+        let attention: Option<String> = r.get(4)?;
+        let mut facts = AttemptFacts::from_columns(r, 1)?;
+        facts.attention = attention
+            .and_then(|a| serde_json::from_str(&a).ok())
+            .unwrap_or_default();
+        Ok(facts)
+    })
+}
+
+/// The facts of closed tasks, whose status is their closing event and which have no stage.
+pub(crate) fn load_closed_facts_many(
+    conn: &Connection,
+    closed: &HashMap<i64, (Terminal, i64)>,
+) -> Result<HashMap<i64, TaskFacts>> {
+    let ids: Vec<i64> = closed.keys().copied().collect();
+    let mut waits = open_waits(conn, &ids)?;
+    let escalations = open_escalations(conn, &ids)?;
+    let mut attempts = plain_attempts(conn, &ids)?;
+    Ok(closed
+        .iter()
+        .map(|(&task, &(terminal, event))| {
+            let facts = TaskFacts {
+                terminal: Some(terminal),
+                terminal_event_id: Some(event),
+                open_wait_kinds: waits
+                    .remove(&task)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|w| w.0)
+                    .collect(),
+                open_escalations: escalations.get(&task).map_or(0, Vec::len),
+                attempts: attempts.remove(&task).unwrap_or_default(),
+                ..TaskFacts::default()
+            };
+            (task, facts)
+        })
+        .collect())
+}
+
+/// The facts of every task of `ids` that exists, in a fixed number of queries.
+pub(crate) fn load_facts_many(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, TaskFacts>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let closing = closing_events(conn, ids)?;
+    let mut waits = open_waits(conn, ids)?;
+    let escalations = open_escalations(conn, ids)?;
+    let tasks = db::by_id(
+        conn,
+        "SELECT id, kind, legacy FROM task WHERE id IN (SELECT value FROM json_each(?1))",
+        ids,
+        |r| Ok((r.get::<_, String>(1)?, r.get::<_, bool>(2)?)),
     )?;
-    let open_escalations = open_escalations as usize;
-    let (kind, legacy): (String, bool) = conn.query_row(
-        "SELECT kind, legacy FROM task WHERE id = ?1",
-        params![task_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let mut assembled = false;
-    let mut design = None;
-    let mut relay_pending = false;
-    let mut replan_owed = false;
-    let mut ruling_first = false;
-    let (attempts, stage) = if kind == "doc" {
-        let f = crate::doc::load(conn, task_id)?;
-        let stage = match terminal {
-            Some(_) => None,
-            None => crate::doc::derive_stage(&f),
-        };
-        (f.attempts.into_iter().map(|a| a.facts).collect(), stage)
-    } else if pipeline::has_stage(&kind, legacy) {
-        let p = pipeline::load(conn, task_id)?;
-        let stage = match terminal {
-            Some(_) => None,
-            None => pipeline::derive_stage(&p),
-        };
-        assembled = p.stack.as_ref().is_some_and(|s| s.assembly.is_some());
-        design = p.stack.as_ref().and_then(|s| s.design.clone());
-        relay_pending = terminal.is_none() && p.relay_pending();
-        replan_owed = p.pending_replan(pipeline::Scope::Build).is_some();
-        // A newer plan's approval waits for the ruling on the gate it would replace.
-        ruling_first = matches!(
-            stage,
-            Some(Stage::AwaitingAdjudication | Stage::Adjudicating | Stage::AdjudicationIncomplete)
-        ) && p
-            .plans
-            .last()
-            .is_some_and(|x| x.decision.is_none() && x.amends.is_none());
-        (p.attempts.into_iter().map(|a| a.facts).collect(), stage)
-    } else {
-        let mut stmt = conn.prepare_cached(
-            "SELECT outcome, orca_state, liveness, attention FROM attempt WHERE task_id = ?1 ORDER BY id",
-        )?;
-        let attempts = stmt
-            .query_map(params![task_id], |r| {
-                let attention: Option<String> = r.get(3)?;
-                Ok(AttemptFacts {
-                    outcome: r.get(0)?,
-                    orca_state: r.get(1)?,
-                    liveness: r.get(2)?,
-                    attention: attention
-                        .and_then(|a| serde_json::from_str(&a).ok())
-                        .unwrap_or_default(),
-                    role: Role::Builder,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        (attempts, None)
-    };
-    // As is its question while a plan review's interrupt stands for the same decision.
-    let interrupted_plan = stage == Some(Stage::Interrupted)
-        && crate::interrupt::open_of(conn, task_id)?
-            .iter()
-            .any(|i| i.plan_id.is_some());
-    if (stage.is_some_and(|s| s.is_plan_review() || s.is_round_decision())
-        || relay_pending
-        || ruling_first
-        || interrupted_plan)
-        && let Some(qid) = crate::plan_review::open_plan_question_id(conn, task_id)?
-    {
-        // The wait of the plan's open question; any other open wait stays.
-        let own: Option<String> = conn
-            .query_row(
-                "SELECT kind FROM wait WHERE task_id = ?1 AND closed_at IS NULL
-                   AND kind = 'user_input' AND question_id = ?2 ORDER BY id LIMIT 1",
-                params![task_id, qid],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(kind) = own
-            && let Some(i) = open_wait_kinds.iter().position(|k| *k == kind)
-        {
-            open_wait_kinds.remove(i);
+    let (mut docs, mut piped, mut plain) = (Vec::new(), Vec::new(), Vec::new());
+    for (&task, row) in &tasks {
+        let (kind, legacy) = &row[0];
+        if kind == "doc" {
+            docs.push(task);
+        } else if pipeline::has_stage(kind, *legacy) {
+            piped.push(task);
+        } else {
+            plain.push(task);
         }
     }
-    // The revision a replan replaces still has its approval wait: not the user's to answer.
-    let replanning = matches!(
-        stage,
-        Some(Stage::AwaitingReplan | Stage::Planning | Stage::StuckNoPlan)
-    );
-    if (replan_owed && replanning) || ruling_first {
-        open_wait_kinds.retain(|k| k != "plan_approval");
+    let mut docs = crate::doc::load_many(conn, &docs)?;
+    let mut piped = pipeline::load_many(conn, &piped)?;
+    let mut plain = plain_attempts(conn, &plain)?;
+
+    let mut out = HashMap::new();
+    // Tasks whose plan question may not be the user's to answer.
+    let mut plan_questions = Vec::new();
+    let mut ruling_owed = HashMap::new();
+    let mut interrupted = Vec::new();
+    for &task in tasks.keys() {
+        let closed = closing.get(&task);
+        let terminal = closed.map(|c| c.0);
+        let mut facts = TaskFacts {
+            terminal,
+            terminal_event_id: closed.map(|c| c.1),
+            open_escalations: escalations.get(&task).map_or(0, Vec::len),
+            ..TaskFacts::default()
+        };
+        if let Some(f) = docs.remove(&task) {
+            facts.stage = match terminal {
+                Some(_) => None,
+                None => crate::doc::derive_stage(&f),
+            };
+            facts.attempts = f.attempts.into_iter().map(|a| a.facts).collect();
+        } else if let Some(p) = piped.remove(&task) {
+            let stage = match terminal {
+                Some(_) => None,
+                None => pipeline::derive_stage(&p),
+            };
+            facts.stage = stage;
+            facts.assembled = p.stack.as_ref().is_some_and(|s| s.assembly.is_some());
+            facts.design = p.stack.as_ref().and_then(|s| s.design.clone());
+            facts.relay_pending = terminal.is_none() && p.relay_pending();
+            let replan_owed = p.pending_replan(pipeline::Scope::Build).is_some();
+            // A newer plan's approval waits for the ruling on the gate it would replace.
+            let ruling_first = matches!(
+                stage,
+                Some(
+                    Stage::AwaitingAdjudication
+                        | Stage::Adjudicating
+                        | Stage::AdjudicationIncomplete
+                )
+            ) && p
+                .plans
+                .last()
+                .is_some_and(|x| x.decision.is_none() && x.amends.is_none());
+            ruling_owed.insert(task, (replan_owed, ruling_first));
+            facts.attempts = p.attempts.into_iter().map(|a| a.facts).collect();
+            if stage == Some(Stage::Interrupted) {
+                interrupted.push(task);
+            }
+            if stage.is_some_and(|s| s.is_plan_review() || s.is_round_decision())
+                || facts.relay_pending
+                || ruling_first
+            {
+                plan_questions.push(task);
+            }
+        } else {
+            facts.attempts = plain.remove(&task).unwrap_or_default();
+        }
+        out.insert(task, facts);
     }
-    Ok(TaskFacts {
-        terminal,
-        terminal_event_id,
-        open_wait_kinds,
-        open_escalations,
-        attempts,
-        stage,
-        assembled,
-        design,
-        relay_pending,
-    })
+    // As is its question while a plan review's interrupt stands for the same decision.
+    plan_questions.extend(crate::interrupt::open_on_plan_many(conn, &interrupted)?);
+    plan_questions.sort_unstable();
+    plan_questions.dedup();
+    let own = crate::plan_review::open_plan_question_ids(conn, &plan_questions)?;
+    for (task, facts) in &mut out {
+        let mut open = waits.remove(task).unwrap_or_default();
+        // The wait of the plan's open question; any other open wait stays.
+        if let Some(&qid) = own.get(task)
+            && open.iter().any(|w| w.0 == "user_input" && w.1 == Some(qid))
+            && let Some(i) = open.iter().position(|w| w.0 == "user_input")
+        {
+            open.remove(i);
+        }
+        facts.open_wait_kinds = open.into_iter().map(|w| w.0).collect();
+        // The revision a replan replaces still has its approval wait: not the user's to answer.
+        let replanning = matches!(
+            facts.stage,
+            Some(Stage::AwaitingReplan | Stage::Planning | Stage::StuckNoPlan)
+        );
+        let (replan_owed, ruling_first) = ruling_owed.get(task).copied().unwrap_or_default();
+        if (replan_owed && replanning) || ruling_first {
+            facts.open_wait_kinds.retain(|k| k != "plan_approval");
+        }
+    }
+    Ok(out)
 }
 
 pub fn task_status(conn: &Connection, task_id: i64) -> Result<Status> {

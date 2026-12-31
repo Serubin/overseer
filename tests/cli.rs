@@ -3359,54 +3359,108 @@ fn old_task_tracking_the_trunk_is_judged_by_its_own_remote_branch() {
     assert!(!wt.exists(), "{}", step(&env, "worktree"));
 }
 
+use std::time::{Duration, Instant};
+
+/// A running `sr ui`, killed on drop.
+struct Ui {
+    child: std::process::Child,
+    port: u16,
+    path: String,
+}
+
+impl Ui {
+    fn start(env: &Env, vars: &[(&str, &str)]) -> Ui {
+        use std::io::BufRead;
+        let mut cmd = sr_cmd();
+        cmd.current_dir(&env.repo)
+            .args(["ui", "--port", "0"])
+            .env("SR_DB", &env.db)
+            .env("SR_CONFIG", env.root.join("config.toml"))
+            .env("SR_ORCA", env.root.join("orca"))
+            .env("FAKE_DIR", &env.root)
+            .env("FAKE_WS", &env.repo)
+            .env("HOME", env.root.join("home"))
+            .env("SR_GH", env.root.join("gh"))
+            .env("SR_SSH", env.root.join("ssh"))
+            .env("GIT_SSH_COMMAND", git_ssh_command(&env.root))
+            .env_remove("SR_TASK")
+            .env_remove("SR_WORKSPACE")
+            .env_remove("ORCA_WORKTREE_ID")
+            .env_remove("ORCA_TERMINAL_HANDLE")
+            .envs(vars.iter().copied())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+        let mut first = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut first)
+            .unwrap();
+        let url = first.trim().strip_prefix("sr ui: http://127.0.0.1:");
+        let (port, path) = url.and_then(|u| u.split_once('/')).expect(&first);
+        Ui {
+            child,
+            port: port.parse().unwrap(),
+            path: format!("/{path}"),
+        }
+    }
+
+    /// The whole response, and how long it took.
+    fn get(&self) -> (String, Duration) {
+        use std::io::{Read, Write};
+        let asked = Instant::now();
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        write!(
+            s,
+            "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            self.path, self.port
+        )
+        .unwrap();
+        // Bytes: a chunk boundary can split a character.
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).unwrap();
+        let resp = String::from_utf8_lossy(&resp).into_owned();
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        (resp, asked.elapsed())
+    }
+
+    /// Loads the page until it says `needle`, which a background refresh puts there.
+    fn until(&self, needle: &str) -> String {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let (page, _) = self.get();
+            if page.contains(needle) {
+                return page;
+            }
+            assert!(Instant::now() < end, "no {needle:?} in {page}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Ui {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The header's `Orca read HH:MM:SS`.
+fn orca_read(page: &str) -> &str {
+    let at = page.find("Orca read ").expect(page);
+    &page[at..at + "Orca read 00:00:00".len()]
+}
+
 #[test]
 fn ui_never_runs_detection() {
-    use std::io::{BufRead, Read, Write};
     let env = setup(true);
     let wt = settled_task_as(&env, "pushed");
     env.push_branch(&wt);
-    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-        .to_string();
-    let mut cmd = sr_cmd();
-    cmd.current_dir(&env.repo)
-        .args(["ui", "--port", &port])
-        .env("SR_DB", &env.db)
-        .env("SR_ORCA", env.root.join("orca"))
-        .env("FAKE_DIR", &env.root)
-        .env("FAKE_WS", &env.repo)
-        .env("HOME", env.root.join("home"))
-        .env("SR_GH", env.root.join("gh"))
-        .env("SR_SSH", env.root.join("ssh"))
-        .env("GIT_SSH_COMMAND", git_ssh_command(&env.root))
-        .env("SR_DETECT_MAX", "2")
-        .env("SR_DETECT_BUDGET_MS", "600000")
-        .env_remove("SR_TASK")
-        .env_remove("SR_WORKSPACE")
-        .env_remove("ORCA_WORKTREE_ID")
-        .env_remove("ORCA_TERMINAL_HANDLE")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let mut child = cmd.spawn().unwrap();
-    let mut first = String::new();
-    std::io::BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut first)
-        .unwrap();
-    let path = &first[first.find("/?t=").expect(&first)..].trim().to_owned();
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
-    write!(
-        s,
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut resp = String::new();
-    s.read_to_string(&mut resp).unwrap();
-    child.kill().unwrap();
-    child.wait().unwrap();
-    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    let ui = Ui::start(
+        &env,
+        &[("SR_DETECT_MAX", "2"), ("SR_DETECT_BUDGET_MS", "600000")],
+    );
+    ui.until("Orca read ");
+    drop(ui);
     assert!(env.log().contains("worker-list"), "the page ingested");
     assert_eq!(env.task("T-1")["task"]["status"], "review");
     let probes: i64 = db(&env)
@@ -3414,6 +3468,106 @@ fn ui_never_runs_detection() {
         .unwrap();
     assert_eq!(probes, 0);
     assert!(wt.is_dir());
+}
+
+#[test]
+fn ui_orca_that_takes_30_seconds_does_not_hold_the_page() {
+    let env = setup(false);
+    env.init();
+    fs::write(env.root.join("orca_hang"), "30").unwrap();
+    let ui = Ui::start(&env, &[]);
+    for _ in 0..3 {
+        let (page, took) = ui.get();
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert!(page.contains("Orca not read yet"), "{page}");
+        assert!(!page.contains("class=\"orca-warning\""), "{page}");
+    }
+}
+
+#[test]
+fn ui_orca_turning_slow_leaves_the_time_of_the_last_good_read() {
+    let env = setup(false);
+    env.init();
+    let ui = Ui::start(&env, &[("SR_UI_REFRESH_MS", "50")]);
+    ui.until("Orca read ");
+    fs::write(env.root.join("orca_hang"), "30").unwrap();
+    let hung = env.root.join("orca_hang.pid");
+    let end = Instant::now() + Duration::from_secs(60);
+    while !hung.exists() {
+        ui.get();
+        assert!(Instant::now() < end, "no refresh reached the slow Orca");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (page, took) = ui.get();
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    let read = orca_read(&page).to_owned();
+    std::thread::sleep(Duration::from_millis(1500));
+    let (page, took) = ui.get();
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert_eq!(orca_read(&page), read);
+}
+
+#[test]
+fn ui_orca_refresh_never_deletes_build_output() {
+    let env = setup(false);
+    let wt = failed_task_with_output(&env);
+    let ui = Ui::start(&env, &[]);
+    ui.until("Orca read ");
+    drop(ui);
+    let outcome: String = db(&env)
+        .query_row("SELECT orca_state FROM attempt", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(outcome, "failed", "the refresh read the worker as ended");
+    assert!(wt.join("target/debug/x").exists());
+    assert!(auto_events(&env, "T-1").is_empty());
+    env.sr(&["task", "list"]);
+    assert!(
+        !wt.join("target").exists(),
+        "a command does delete this output"
+    );
+}
+
+#[test]
+fn ui_orca_refresh_leaves_an_ended_workers_scratch_clone() {
+    let env = setup(false);
+    failed_task_with_output(&env);
+    let clone = env.db.parent().unwrap().join("scratch/check/T-1/a1");
+    fs::create_dir_all(&clone).unwrap();
+    let ui = Ui::start(&env, &[]);
+    ui.until("Orca read ");
+    drop(ui);
+    assert!(clone.is_dir());
+    env.sr(&["task", "list"]);
+    assert!(!clone.exists(), "a command does remove this clone");
+}
+
+#[test]
+fn ui_orca_refresh_skips_a_forgotten_run_and_leaves_its_warning_for_a_command() {
+    let env = setup(false);
+    env.init();
+    start_on_run(&env, "T-1", "run_a");
+    caller(&env, "run_fake");
+    orca_forgets(&env, "run_a");
+    let ui = Ui::start(&env, &[("SR_UI_REFRESH_MS", "50")]);
+    let page = ui.until("Orca read ");
+    assert!(!page.contains("class=\"orca-warning\""), "{page}");
+    drop(ui);
+    assert!(count_in_log(&env, "worker-list --json --run run_a ") > 0);
+    let err = read_stderr(&env, &["task", "list"]);
+    assert_eq!(err.matches(FORGOTTEN).count(), 1, "{err}");
+    let err = read_stderr(&env, &["task", "list"]);
+    assert!(!err.contains(FORGOTTEN), "{err}");
+}
+
+#[test]
+fn ui_orca_with_no_run_known_says_so_and_does_not_ask() {
+    let env = setup(false);
+    let ui = Ui::start(&env, &[]);
+    let page = ui.until("no Orca runs yet");
+    assert!(!page.contains("class=\"orca-warning\""), "{page}");
+    drop(ui);
+    let log = fs::read_to_string(env.root.join("orca.log")).unwrap_or_default();
+    assert!(!log.contains("inbox"), "{log}");
 }
 
 #[test]
