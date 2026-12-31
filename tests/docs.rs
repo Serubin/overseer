@@ -519,3 +519,54 @@ fn skill_link_check_reports_a_missing_file_from_outside_the_skill() {
     let (n, bad) = check("README.md", "docs/operations.md#environment");
     assert_eq!((n, bad.len()), (0, 0), "{bad:?}");
 }
+
+#[test]
+fn models_reference_names_the_built_in_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_sr"))
+        .args(["config", "show", "--json"])
+        .env("HOME", dir.path())
+        .env("SR_CONFIG", dir.path().join("none.toml"))
+        .env("SR_DB", dir.path().join("sr.db"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let value = |key: &str| {
+        v["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["key"] == key)
+            .unwrap_or_else(|| panic!("no {key}"))["value"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (_, text) = REFERENCES
+        .iter()
+        .find(|(name, _)| *name == "models.md")
+        .unwrap();
+    let mut roles = 0;
+    for key in v["settings"].as_array().unwrap() {
+        let key = key["key"].as_str().unwrap();
+        if let Some(role) = key.strip_suffix(".effort").filter(|r| *r != "decisions") {
+            let want = format!(
+                "- `{role}` (`{}`, {})",
+                value(&format!("{role}.model")),
+                value(key)
+            );
+            assert!(text.contains(&want), "models.md lacks {want:?}");
+            roles += 1;
+        }
+    }
+    assert_eq!(roles, 9);
+    for key in [
+        "coordinator.subagent_model",
+        "coordinator.code_review_model",
+        "decisions.model",
+    ] {
+        let want = format!("- `{key}` (`{}`)", value(key));
+        assert!(text.contains(&want), "models.md lacks {want:?}");
+    }
+}
