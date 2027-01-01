@@ -189,7 +189,7 @@ the task:
 ```sh
 sr needs file T-12 --kind plan --user-here no          # kinds: plan, doc, gate, interrupt, question,
 sr needs file T-12 --kind interrupt --interrupt I-3 --user-here no   # stack-ready, other
-sr needs file T-12 --kind other --about-file q.txt --user-here no
+sr needs file T-12 --kind other --about-file q.txt --choice "Push" --choice "Wait" --user-here no
 sr needs show N-4
 sr needs close N-4                                     # an `other` item, once its answer was acted on
 ```
@@ -199,8 +199,8 @@ sr needs close N-4                                     # an `other` item, once i
   too. A wrong `yes` leaves the question waiting here.
 - `sr` fixes the asker when you file: you, if `--user-here yes`; else the Chief of Staff, if its
   chat is connected; else you. Follow what `sr needs file` prints: ask here, or leave it.
-- A stop with no kind of its own, such as a task check with its push decision, is `other`, with
-  the question in `--about-file`.
+- A stop with no kind of its own, such as a task check with its push decision, is `other`. Write
+  it and pass its choices as [`other` items](references/other-items.md) says.
 - Ask here the way [How to ask](#when-you-speak-to-the-user) says, with the choices `sr` prints.
   An approval is recorded only by its approving choice.
 - When the Chief of Staff took the answer, `sr` wakes you. Run `sr needs show N-n`: it gives the

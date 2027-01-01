@@ -6,7 +6,7 @@
 pub const SKILL: &str = include_str!("../../skills/overseer-coordinator/SKILL.md");
 
 /// Every file under `skills/overseer-coordinator/references/`, by file name.
-pub const REFERENCES: [(&str, &str); 17] = [
+pub const REFERENCES: [(&str, &str); 18] = [
     (
         "chats.md",
         include_str!("../../skills/overseer-coordinator/references/chats.md"),
@@ -34,6 +34,10 @@ pub const REFERENCES: [(&str, &str); 17] = [
     (
         "models.md",
         include_str!("../../skills/overseer-coordinator/references/models.md"),
+    ),
+    (
+        "other-items.md",
+        include_str!("../../skills/overseer-coordinator/references/other-items.md"),
     ),
     (
         "other-workspaces.md",

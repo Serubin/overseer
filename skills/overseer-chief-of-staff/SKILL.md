@@ -70,8 +70,10 @@ says you are the asker.
 
 1. Run `sr needs show N-n`. It prints the question, the pin (a revision and its sha) and the
    choices.
-2. Ask the user with the question UI, using the printed question text verbatim and exactly the
-   printed choices. Do not reword them, add choices, or ask it from memory later.
+2. Ask the user with the question UI, using the whole printed question text verbatim and exactly
+   the printed choices. Leave out the indent `sr` adds to the question's later lines. When it
+   prints no choices, the user answers in their own words. Do not reword them, add choices, or ask
+   it from memory later.
 3. Run `sr needs answer N-n`. It takes no text: it reads the user's dialog answer from this chat.
    Report what `sr` printed.
 
