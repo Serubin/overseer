@@ -22,3 +22,6 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"
 tiny_http = "0.12"
 toml_edit = "0.25"
+
+[dev-dependencies]
+rusqlite = { version = "0.43", features = ["trace"] }

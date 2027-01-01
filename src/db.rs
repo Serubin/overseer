@@ -48,6 +48,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0037_plan_marks.sql"),
     include_str!("migrations/0038_prompt_test.sql"),
     include_str!("migrations/0039_prompt_test_projects_fixed.sql"),
+    include_str!("migrations/0040_page_indexes.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -2730,16 +2731,47 @@ mod tests {
         assert_eq!(MIGRATIONS[at + 1], MIGRATION_0039);
     }
 
+    #[test]
+    fn page_indexes_upgrade_a_database_with_rows() {
+        let conn = open_memory_at(39).unwrap();
+        seed(&conn);
+        conn.execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id) VALUES (1, 'ctx_1')",
+            [],
+        )
+        .unwrap();
+        migrate_for_test(&conn).unwrap();
+        let indexes: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index'
+                 AND name IN ('attempt_task', 'task_event_attempt')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexes, 2);
+    }
+
     const MIGRATION_0039: &str = include_str!("migrations/0039_prompt_test_projects_fixed.sql");
+    const MIGRATION_0040: &str = include_str!("migrations/0040_page_indexes.sql");
 
     #[test]
-    fn migration_0039_follows_0038_and_is_newest() {
+    fn migration_0040_follows_0039_and_is_newest() {
+        let at = MIGRATIONS
+            .iter()
+            .position(|m| *m == MIGRATION_0040)
+            .expect("0040 is registered");
+        assert_eq!(MIGRATIONS[at - 1], MIGRATION_0039);
+        assert_eq!(at + 1, MIGRATIONS.len(), "0040 is the newest migration");
+    }
+
+    #[test]
+    fn migration_0039_follows_0038() {
         let at = MIGRATIONS
             .iter()
             .position(|m| *m == MIGRATION_0039)
             .expect("0039 is registered");
         assert_eq!(MIGRATIONS[at - 1], MIGRATION_0038);
-        assert_eq!(at + 1, MIGRATIONS.len(), "0039 is the newest migration");
     }
 
     #[test]
