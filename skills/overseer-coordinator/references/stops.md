@@ -1,5 +1,8 @@
 # Stops that `sr task advance` cannot move
 
+Where a stop below says to ask and each choice can be undone, take the best one yourself, record why
+with `sr note`, and go on. Still ask about a push that failed and anything on origin.
+
 - **`gate_failed`.** `sr task advance T-<c>` lists the failed steps (untrusted worker text).
   When they point clearly to one member, write the note, run
   `sr stack send-back <name> T-n --file note.md` (it attaches the gate report), and run

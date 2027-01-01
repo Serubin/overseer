@@ -1090,10 +1090,8 @@ fn stage_action(
         ),
         Stage::Ready if design_stack => format!(
             "stack {name} passed the gate: `sr task advance {r}` pushes it, one draft PR per joined \
-             task, with no question. Once the whole-design check has passed on what was pushed, \
-             `sr stack ready {name}` prints what to ask the user, and `sr stack ready {name} --sha \
-             <sha shown>` marks the PRs ready only on their yes. Do not push layer branches or open \
-             PRs by hand"
+             task, with no question. Then {}. Do not push layer branches or open PRs by hand",
+            crate::automerge::stack_text(conn, t.id, &name)?
         ),
         Stage::Ready => format!(
             "stack {name} passed the gate: run `sr stack show {name} --push-plan`, show the user \
@@ -1110,18 +1108,19 @@ fn stage_action(
             recorded_sha(conn, t.id)?
         ),
         Stage::Pushed if design_stack => format!(
-            "stack {name} is on GitHub ({}); its PRs are drafts until `sr stack ready {name}` \
-             marks them, on the user's yes, once the whole-design check has passed. The user merges \
-             them there; never open a PR for a member by hand. The stack closes at the next `sr \
+            "stack {name} is on GitHub ({}). Next: {}. Never open a PR for a \
+             member by hand. The stack closes at the next `sr \
              watch --once` or `sr stack show {name}` once its work is on the trunk and no PR is open",
-            pushed_summary(conn, t.id)?
+            pushed_summary(conn, t.id)?,
+            crate::automerge::stack_text(conn, t.id, &name)?
         ),
         Stage::Pushed => format!(
-            "stack {name} is on GitHub as one stack ({}); the user merges it there, as a stack. \
+            "stack {name} is on GitHub as one stack ({}); {}. \
              Never open a PR for a member by hand. The stack task closes on its own under the \
              repo's done-when; then `sr stack cleanup {name}` deletes the merged layer branches \
              on origin, only on the user's go-ahead",
-            pushed_summary(conn, t.id)?
+            pushed_summary(conn, t.id)?,
+            crate::automerge::hand_stack_text(conn, t.id)?
         ),
         Stage::StepInvalid => step_invalid_hint(conn, t)?,
         other => return Ok(format!("stage {other}")),
@@ -1302,19 +1301,20 @@ pub(crate) fn advance(
         ),
         Stage::Pushed if stack.is_design() => {
             outln!(
-                "stack {name} is pushed: {}. Its PRs are drafts until `sr stack ready {name}`; \
-                 the user merges them on GitHub; there is nothing to start. The stack closes at \
-                 the next `sr watch --once` or `sr stack show {name}` once its work is on the \
-                 trunk and no PR is open.",
-                pushed_summary(&ctx.conn, t.id)?
+                "stack {name} is pushed: {}. Next: {}. There is nothing to \
+                 start. The stack closes at the next `sr watch --once` or \
+                 `sr stack show {name}` once its work is on the trunk and no PR is open.",
+                pushed_summary(&ctx.conn, t.id)?,
+                crate::automerge::stack_text(&ctx.conn, t.id, name)?
             );
             Ok(())
         }
         Stage::Pushed => {
             outln!(
-                "stack {name} is pushed: {}. The user merges it on GitHub, as a stack; there is \
-                 nothing to start. The stack task closes on its own under the repo's done-when.",
-                pushed_summary(&ctx.conn, t.id)?
+                "stack {name} is pushed: {}. Next: {}. There is nothing to start. The stack task \
+                 closes on its own under the repo's done-when.",
+                pushed_summary(&ctx.conn, t.id)?,
+                crate::automerge::hand_stack_text(&ctx.conn, t.id)?
             );
             Ok(())
         }

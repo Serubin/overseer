@@ -5,8 +5,11 @@
   already amended and needs no question; a waived or rewritten one is shown at the task's check.
   A verdict that leaves a step `unsure`, or with too little real signal, is `step_invalid`.
 - **`step_invalid`.** Show each such step with its evidence, what was observed or every ruling,
-  reruns and proposed fix, plus any real failures. Ask, then record the answer for that
-  validator:
+  reruns and proposed fix, plus any real failures. Settle it yourself when you can, with
+  `--director "$(cat why.txt)"`: send steps back with `--real`, revise, or accept when an
+  adjudicator ruled, each waived step asks only that its own command passes, and every rerun of it
+  at HEAD passed (`sr` refuses otherwise, and always for a stack or a `user` task). Ask only when neither sending back nor revising is right.
+  Record the answer for that validator:
 
   ```sh
   sr validate accept T-3 --dispatch <validator dispatch> --note "$(cat note.txt)"

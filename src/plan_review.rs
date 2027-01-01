@@ -554,7 +554,7 @@ pub fn verdict_submit(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> 
             Some(&format!(
                 "failed plan review {k}: {now} failing {}, down from {previous}; stops at {}",
                 plural(now),
-                pipeline::PLAN_REVIEW_LIMIT
+                pipeline::AGENT_ROUND_LIMIT
             )),
             None,
         )?;
@@ -705,9 +705,9 @@ pub(crate) fn failed_findings(
         }))
 }
 
-/// The `follow_up` findings of every plan review in the approved plan's review cycle, for the
-/// builder and first reviewer; `None` when there are none. The cycle is the chain root's, so a
-/// VALIDATION-only amendment keeps them.
+/// The `follow_up` findings of every plan review in the approved plan's review cycle, and the
+/// blocking ones the plan was approved with, for the builder and first reviewer; `None` when
+/// there are none. The cycle is the chain root's, so a VALIDATION-only amendment keeps them.
 pub(crate) fn risks_text(
     conn: &Connection,
     t: &TaskRow,
@@ -718,13 +718,17 @@ pub(crate) fn risks_text(
     };
     let root = *facts.chain(approved).last().unwrap_or(&approved);
     let rows = cycle_verdicts(conn, t.id, &facts.review_cycle_of(root.id))?;
+    let passed = rows.iter().any(|v| v.plan_id == root.id && v.pass);
     let mut out = String::new();
     for (i, v) in rows.iter().enumerate() {
         let risks: Vec<_> = v
             .report
             .findings
             .iter()
-            .filter(|f| f.severity == pipeline::Severity::FollowUp)
+            .filter(|f| {
+                f.severity == pipeline::Severity::FollowUp
+                    || (f.severity.is_blocking() && v.plan_id == root.id && !passed)
+            })
             .collect();
         if risks.is_empty() {
             continue;
@@ -732,8 +736,9 @@ pub(crate) fn risks_text(
         out.push_str(&format!("Plan review round {}, plan r{}:\n", i + 1, v.rev));
         for (n, f) in risks.iter().enumerate() {
             out.push_str(&format!(
-                "{}. [follow_up] {} {} - {}\n",
+                "{}. [{}] {} {} - {}\n",
                 n + 1,
+                flow::ser(&f.severity),
                 flow::ser(&f.area),
                 f.location,
                 f.summary
@@ -803,6 +808,38 @@ pub(crate) fn record_skip(
             p.revision
         )),
         None,
+    )?;
+    Ok(())
+}
+
+/// Approves `p`, whose review failed, on a round decider's word (D-74). The findings still open
+/// reach the builder through `risks_text`. The caller has checked that it may.
+pub(crate) fn approve_for_build(
+    conn: &Connection,
+    task_id: i64,
+    p: &PlanRow,
+    attempt_id: i64,
+    by: &str,
+) -> Result<()> {
+    let who = interrupt::auto_approver(by).context("internal: not an automatic approver")?;
+    let ev = store::add_event(
+        conn,
+        task_id,
+        Some(attempt_id),
+        "plan_approved",
+        by,
+        Some(&format!(
+            "r{} sha256 {}: approved automatically by {who}, not by the user; the build fixes the \
+             findings still open",
+            p.revision,
+            flow::short(&p.sha256)
+        )),
+        None,
+    )?;
+    conn.execute(
+        "INSERT INTO plan_decision(plan_id, decision, note, actor, event_id)
+         VALUES (?1, 'approved', 'the build fixes the findings still open', ?2, ?3)",
+        params![p.id, by, ev],
     )?;
     Ok(())
 }
@@ -1102,7 +1139,8 @@ pub(crate) fn next_action(t: &TaskRow, stage: Stage) -> String {
             "show the user the plan review findings history (`sr task show {r}`) and ask: \
              `sr task advance {r} --allow-another-round` for another round, \
              `sr plan approve {r} --rev <n> --sha <sha> --skip-review` to approve without it, \
-             `sr plan request-changes`, or cancel"
+             `sr plan request-changes`, or cancel. {}",
+            crate::rounds::own_round_text(r)
         ),
     }
 }

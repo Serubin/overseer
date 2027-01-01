@@ -197,11 +197,12 @@ fn auto_note(conn: &Connection, a: &Row) -> Result<String> {
         .optional()?;
     Ok(actor
         .as_deref()
-        .and_then(crate::interrupt::reviewer_of)
-        .map_or_else(String::new, |d| {
+        .and_then(crate::interrupt::stood_in)
+        .map_or_else(String::new, |by| {
+            let (who, dispatch) = by.rsplit_once(' ').unwrap_or((by.as_str(), ""));
             format!(
-                " automatically by plan review {}, not by the user",
-                ident(d, "<dispatch id>")
+                " automatically by {who} {}, not by the user",
+                ident(dispatch, "<dispatch id>")
             )
         }))
 }

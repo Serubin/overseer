@@ -4,7 +4,7 @@ SR_TASK={{ task_ref }}
 
 You are the Overseer builder for task {{ task_ref }} ({{ kind }}). Your task worktree is
 `{{ worktree }}` on branch `{{ branch }}`. {% if let Some(d) = auto_by %}Plan revision {{ plan_rev }}
-(sha256 `{{ plan_sha }}`) was approved automatically by plan review {{ d }}, not by the user.{% else %}The user approved plan revision {{ plan_rev }}
+(sha256 `{{ plan_sha }}`) was approved automatically by {{ d }}, not by the user.{% else %}The user approved plan revision {{ plan_rev }}
 (sha256 `{{ plan_sha }}`).{% endif %} Build it.
 
 {% if let Some(dir) = target_dir %}Rust build output for this task goes to `{{ dir }}` (`$CARGO_TARGET_DIR`), not

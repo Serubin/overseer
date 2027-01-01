@@ -49,9 +49,26 @@ impl Rule {
     }
 }
 
-/// The dispatch id of the plan reviewer an approval's `actor` names; `None` for any other actor.
-pub(crate) fn reviewer_of(actor: &str) -> Option<&str> {
-    actor.strip_prefix("plan-reviewer:")
+/// The worker an automatic approval's `actor` names, as `plan review <dispatch>` or `round
+/// decider <dispatch>`; `None` for any other actor.
+pub(crate) fn auto_approver(actor: &str) -> Option<String> {
+    actor
+        .strip_prefix("plan-reviewer:")
+        .map(|d| format!("plan review {d}"))
+        .or_else(|| {
+            actor
+                .strip_prefix("round-decider:")
+                .map(|d| format!("round decider {d}"))
+        })
+}
+
+/// Who approved in place of the user: an automatic approver, or the Director for the fixes its
+/// accept applied.
+pub(crate) fn stood_in(actor: &str) -> Option<String> {
+    if actor == "director" {
+        return Some("the Director".to_owned());
+    }
+    auto_approver(actor)
 }
 
 /// Whether the task's plan review may approve its plans: set to `auto`, with a design to judge
@@ -619,21 +636,33 @@ pub(crate) fn recorded(conn: &Connection, task_id: i64) -> Result<Vec<Decided>> 
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     out.extend(assumptions);
+    let cap = crate::rounds::cap_of(conn, task_id)?;
     out.extend(
         crate::rounds::decisions(conn, task_id)?
             .into_iter()
             .map(|d| {
                 let what = format!(
-                    "after failed {} ({} of {}): {}: {}",
+                    "after failed {} ({} of {cap}): {}: {}",
                     crate::rounds::scope_words(d.scope),
                     d.count,
-                    crate::pipeline::HARD_ROUND_CAP,
                     d.decision,
                     d.reason
                 );
                 plain("round", d.at, d.actor, what)
             }),
     );
+    // What the Director decided in place of the user (D-74).
+    let stood_in = conn
+        .prepare(
+            "SELECT created_at, actor, coalesce(body, '') FROM task_event
+             WHERE task_id = ?1 AND actor = 'director' AND kind != 'round_limit_override'
+             ORDER BY id",
+        )?
+        .query_map(params![task_id], |r| {
+            Ok(plain("director", r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    out.extend(stood_in);
     let converging = conn
         .prepare(
             "SELECT created_at, coalesce(body, '') FROM task_event

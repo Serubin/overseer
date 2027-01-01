@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 use crate::app::{self, Ctx, Dispatch, Placement, RunAs, resolve_task};
 use crate::config::{self, ConfigRole, Overrides};
 use crate::flow::{self, TaskRow, load_task, plan_row, read_input, require_open};
+use crate::needs::Decider;
 use crate::pipeline::{
-    self, Continuation, HARD_ROUND_CAP, PipelineFacts, PlanStop, ReviewReport, Role, RoundChoice,
-    RoundRules, Scope, Stage, StepOutcome, ValidationReport,
+    self, Continuation, PipelineFacts, ReviewReport, Role, RoundChoice, RoundRules, Scope, Stage,
+    StepOutcome, ValidationReport,
 };
 use crate::relay::{self, Delivery};
 use crate::status::AttemptFacts;
@@ -331,8 +332,9 @@ pub(crate) fn retry_advice(
         Scope::Build => "code review or validation",
     };
     Ok(Some(format!(
-        "Round decider's advice (retry at failed {what} {} of {HARD_ROUND_CAP}):\n{reason}",
-        n + 1
+        "Round decider's advice (retry at failed {what} {} of {}):\n{reason}",
+        n + 1,
+        facts.round_cap()
     )))
 }
 
@@ -412,7 +414,7 @@ pub(crate) fn check_progress(
     let Some(p) = progress else {
         bail!(
             "a retry needs `progress`: name a failure of round {} that is gone in round {}. If \
-             none is gone, choose replan or ask_user",
+             none is gone, choose replan",
             prev.n,
             latest.n
         );
@@ -467,7 +469,7 @@ pub(crate) fn check_progress(
     if !gone {
         bail!(
             "failure {} is still in round {}: the same failure repeating is no progress. Choose \
-             replan or ask_user",
+             replan",
             p.closed,
             latest.n
         );
@@ -492,17 +494,31 @@ fn open_scope(facts: &PipelineFacts) -> Scope {
     }
 }
 
+/// The failures a scope of the task may have before the user is asked.
+pub(crate) fn cap_of(conn: &Connection, task_id: i64) -> Result<usize> {
+    let rules: String = conn.query_row(
+        "SELECT round_rules FROM task WHERE id = ?1",
+        params![task_id],
+        |r| r.get(0),
+    )?;
+    Ok(RoundRules::parse(&rules).cap())
+}
+
 fn decisions_history(conn: &Connection, task_id: i64) -> Result<String> {
+    let cap = cap_of(conn, task_id)?;
     let mut lines: Vec<(i64, String)> = decisions(conn, task_id)?
         .iter()
         .map(|d| {
             (
                 d.event_id,
                 format!(
-                    "{} ({}, by the {}, at {} of {HARD_ROUND_CAP}): {}\n",
+                    "{} ({}, by {}, at {} of {cap}): {}\n",
                     d.decision,
                     scope_words(d.scope),
-                    d.by,
+                    match d.by.as_str() {
+                        "sr" => "the Director".to_owned(),
+                        by => format!("the {by}"),
+                    },
                     d.count,
                     d.reason
                 ),
@@ -572,9 +588,11 @@ pub(crate) fn start_decider(
             what: scope_words(scope),
             plan_count: facts.failures(Scope::PlanReview).len(),
             build_count: facts.failures(Scope::Build).len(),
-            cap: HARD_ROUND_CAP,
-            left: HARD_ROUND_CAP.saturating_sub(rounds.len()),
+            cap: facts.round_cap(),
+            left: facts.round_cap().saturating_sub(rounds.len()),
             has_previous: rounds.len() > 1,
+            can_approve: scope == Scope::PlanReview
+                && approve_refusal(&ctx.conn, t.id, &plan)?.is_none(),
             failures: &rounds_text(&rounds, true),
             decisions: &decisions_history(&ctx.conn, t.id)?,
             interrupts: &interrupt::history(&ctx.conn, t.id)?,
@@ -698,7 +716,7 @@ pub fn decide(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
     let raw = read_input(file, MAX_DECISION_BYTES, "decision")?;
     let answer: Answer = serde_json::from_str(&raw).map_err(|e| {
         anyhow::anyhow!(
-            "not a round decision ({e}); want {{\"decision\":\"retry|replan|ask_user\",\
+            "not a round decision ({e}); want {{\"decision\":\"retry|replan|approve_plan|ask_user\",\
              \"reason\":\"...\",\"progress\":{{\"closed\":\"r2.1\",\"quote\":\"...\"}}}}"
         )
     })?;
@@ -740,9 +758,10 @@ pub fn decide(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
         .context("internal: bad round decider scope")?;
     let facts = pipeline::load(&tx, task_id)?;
     let counted = facts.failures(scope);
-    if counted.len() >= HARD_ROUND_CAP {
+    let cap = facts.round_cap();
+    if counted.len() >= cap {
         bail!(
-            "{} has {} failed {}, at the cap of {HARD_ROUND_CAP}: only the user can allow more",
+            "{} has {} failed {}, at the cap of {cap}: only the user can allow more",
             t.task_ref,
             counted.len(),
             scope_words(scope)
@@ -764,6 +783,18 @@ pub fn decide(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
         _ => None,
     };
     let by = format!("round-decider:{dispatch}");
+    let plan = if answer.decision == RoundChoice::ApprovePlan {
+        if scope != Scope::PlanReview {
+            bail!("`approve_plan` is only for failed plan reviews; choose retry or replan");
+        }
+        let plan = plan_row(&tx, task_id, None)?.context("internal: no plan")?;
+        if let Some(why) = approve_refusal(&tx, task_id, &plan)? {
+            bail!("`approve_plan` is refused: {why}; choose another decision");
+        }
+        Some(plan)
+    } else {
+        None
+    };
     let ev = store::add_event(
         &tx,
         task_id,
@@ -771,7 +802,7 @@ pub fn decide(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
         "round_decided",
         &by,
         Some(&format!(
-            "{} ({}, {} of {HARD_ROUND_CAP}): {reason}",
+            "{} ({}, {} of {cap}): {reason}",
             answer.decision.as_str(),
             scope_words(scope),
             counted.len()
@@ -784,7 +815,7 @@ pub fn decide(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
             task_id,
             scope,
             choice: answer.decision,
-            by_user: false,
+            by: "agent",
             actor: &by,
             attempt_id: Some(aid),
             failure,
@@ -794,6 +825,9 @@ pub fn decide(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
             event_id: ev,
         },
     )?;
+    if let Some(plan) = &plan {
+        plan_review::approve_for_build(&tx, task_id, plan, aid, &by)?;
+    }
     tx.commit()?;
     outln!(
         "{} round decision recorded: {}",
@@ -804,11 +838,53 @@ pub fn decide(ctx: &mut Ctx, dispatch: &str, file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Why a round decider may not approve `plan`, whose review failed; `None` when it may.
+fn approve_refusal(
+    conn: &Connection,
+    task_id: i64,
+    plan: &flow::PlanRow,
+) -> Result<Option<String>> {
+    if !interrupt::is_auto(conn, task_id)? {
+        return Ok(Some("the user approves this task's plans".to_owned()));
+    }
+    if plan.amends.is_some() {
+        return Ok(Some("the revision only amends VALIDATION".to_owned()));
+    }
+    let open = interrupt::open_of(conn, task_id)?;
+    if !open.is_empty() {
+        return Ok(Some(format!(
+            "the user has not answered {}",
+            interrupt::names(&open)
+        )));
+    }
+    if let Some(by) = design::pinned(conn, task_id)?.and_then(|d| d.replaced_by) {
+        return Ok(Some(format!("design {by} replaced this task's design")));
+    }
+    let body: Option<String> = conn
+        .query_row(
+            "SELECT body FROM plan_verdict WHERE plan_id = ?1 AND result = 'fail'
+             ORDER BY id DESC LIMIT 1",
+            params![plan.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(body) = body else {
+        return Ok(Some("no failed review of the latest revision".to_owned()));
+    };
+    // Approval fixes VALIDATION, so a check that proves nothing cannot be left to the build.
+    Ok(ReviewReport::from_stored(&body)?
+        .findings
+        .iter()
+        .any(|f| f.severity.is_blocking() && f.test_proves_nothing == Some(true))
+        .then(|| "a finding says a test proves nothing, which the build cannot fix".to_owned()))
+}
+
 struct New<'a> {
     task_id: i64,
     scope: Scope,
     choice: RoundChoice,
-    by_user: bool,
+    /// `agent`, `user` or `sr`, as `round_decision.decided_by` holds it.
+    by: &'static str,
     actor: &'a str,
     attempt_id: Option<i64>,
     failure: i64,
@@ -834,7 +910,7 @@ fn insert(conn: &Connection, d: &New<'_>) -> Result<()> {
             d.task_id,
             d.scope.as_str(),
             d.choice.as_str(),
-            if d.by_user { "user" } else { "agent" },
+            d.by,
             d.actor,
             d.attempt_id,
             d.failure,
@@ -857,13 +933,47 @@ pub(crate) enum Allowed {
     Replan,
 }
 
-/// Records that the user allowed a round or chose a replan at `stage`. `answers` is the scope
+/// Why `by` may not allow a round or a replan of a task at `stage`; `None` when it may.
+/// `asked` is whether a round decider asks the user, and `past` whether the scope is at its cap.
+pub(crate) fn allow_refusal(
+    stage: Stage,
+    asked: bool,
+    past: bool,
+    by: &Decider,
+) -> Option<&'static str> {
+    if by.is_user() || stage == Stage::StuckNoVerdict {
+        None
+    } else if !matches!(stage, Stage::StuckRoundLimit | Stage::StuckPlanReviewLimit) {
+        Some("a round decider decides this; `sr task advance` starts it")
+    } else if asked {
+        Some("the round decider found something only the user decides")
+    } else if past {
+        Some("the task is at its cap: ask the user")
+    } else {
+        None
+    }
+}
+
+/// Whether the newest failure of the scope at `stage` has a decider that asks the user, and
+/// whether the scope is at its cap.
+pub(crate) fn limit_state(facts: &PipelineFacts, stage: Stage) -> (bool, bool) {
+    let scope = scope_at(facts, stage);
+    let failures = facts.failures(scope);
+    let asked = failures
+        .last()
+        .and_then(|f| facts.answer(scope, *f))
+        .is_some_and(|d| d.choice == RoundChoice::AskUser);
+    (asked, failures.len() >= facts.round_cap())
+}
+
+/// Records that `by` allowed a round or chose a replan at `stage`. `answers` is the scope
 /// and its counted failures, oldest first, where a decision is recorded per failure.
-pub(crate) fn record_user(
+pub(crate) fn record_allowed(
     conn: &Connection,
     task_id: i64,
     stage: Stage,
     allowed: Allowed,
+    by: &Decider,
     answers: Option<(Scope, Vec<i64>)>,
 ) -> Result<()> {
     let (choice, what) = match allowed {
@@ -875,10 +985,11 @@ pub(crate) fn record_user(
         task_id,
         None,
         "round_limit_override",
-        "coordinator",
-        Some(&format!(
-            "the user {what} at {stage}, recorded by the Director"
-        )),
+        by.actor(),
+        Some(&match by {
+            Decider::User => format!("the user {what} at {stage}, recorded by the Director"),
+            Decider::Director(why) => format!("{} {what} at {stage}: {why}", by.who()),
+        }),
         None,
     )?;
     if let Some((scope, counted)) = answers
@@ -890,12 +1001,15 @@ pub(crate) fn record_user(
                 task_id,
                 scope,
                 choice,
-                by_user: true,
-                actor: "coordinator",
+                by: if by.is_user() { "user" } else { "sr" },
+                actor: by.actor(),
                 attempt_id: None,
                 failure: *failure,
                 count: counted.len(),
-                reason: &format!("the user {what}"),
+                reason: &match by {
+                    Decider::User => format!("the user {what}"),
+                    Decider::Director(why) => format!("{} {what}: {why}", by.who()),
+                },
                 progress: None,
                 event_id: ev,
             },
@@ -951,16 +1065,16 @@ pub(crate) fn replan_block(
     let Some(d) = facts.pending_replan(scope) else {
         return Ok(None);
     };
-    let reason: String = conn.query_row(
-        "SELECT reason FROM round_decision WHERE event_id = ?1",
+    let (reason, by): (String, String) = conn.query_row(
+        "SELECT reason, decided_by FROM round_decision WHERE event_id = ?1",
         params![d.event_id],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let plan = plan_row(conn, task_id, None)?.context("internal: no plan")?;
-    let by = if d.by_user {
-        "the user"
-    } else {
-        "the round decider"
+    let by = match by.as_str() {
+        "user" => "the user",
+        "agent" => "the round decider",
+        _ => "the Director",
     };
     let text = format!(
         "Why ({by}): {reason}\n\n{}",
@@ -1057,7 +1171,7 @@ pub(crate) fn scope_words(scope: Scope) -> &'static str {
 pub struct DecisionView {
     pub scope: Scope,
     pub decision: String,
-    /// `agent` or `user`.
+    /// `agent`, `user` or `sr`.
     pub by: String,
     pub actor: String,
     /// The decider's words, untrusted.
@@ -1106,9 +1220,6 @@ pub struct RoundsView {
     pub plan_reviews: usize,
     pub code_and_validation: usize,
     pub cap: usize,
-    /// The most failed plan reviews before the user must allow each one: 8 on a converging
-    /// task, else `cap`.
-    pub plan_limit: usize,
     /// The failing counts of the last two plan reviews while sr continues them on its own.
     pub plan_converging: Option<ConvergingView>,
     pub decisions: Vec<DecisionView>,
@@ -1132,12 +1243,7 @@ pub(crate) fn view(
     Ok(Some(RoundsView {
         plan_reviews: facts.failures(Scope::PlanReview).len(),
         code_and_validation: facts.failures(Scope::Build).len(),
-        cap: HARD_ROUND_CAP,
-        plan_limit: if facts.plan_converging {
-            pipeline::PLAN_REVIEW_LIMIT
-        } else {
-            HARD_ROUND_CAP
-        },
+        cap: facts.round_cap(),
         plan_converging: converging_view(facts),
         decisions: decisions(conn, id)?,
     }))
@@ -1157,10 +1263,6 @@ fn converging_view(facts: &PipelineFacts) -> Option<ConvergingView> {
     }
 }
 
-fn findings_word(n: usize) -> &'static str {
-    if n == 1 { "finding" } else { "findings" }
-}
-
 pub(crate) fn print_counts(v: &RoundsView) {
     match v.plan_converging {
         Some(c) => outln!(
@@ -1169,7 +1271,7 @@ pub(crate) fn print_counts(v: &RoundsView) {
             v.plan_reviews,
             c.previous,
             c.latest,
-            v.plan_limit,
+            v.cap,
             v.code_and_validation,
             v.cap
         ),
@@ -1182,40 +1284,12 @@ pub(crate) fn print_counts(v: &RoundsView) {
     }
 }
 
-/// Why a failed plan review of a converging task stops for the user.
-fn plan_stop_text(r: &str, n: usize, stop: PlanStop) -> Option<String> {
-    let more = "only the user can allow more";
-    Some(match stop {
-        PlanStop::NotExtended | PlanStop::BelowCap => return None,
-        PlanStop::NotFalling { previous, latest } => format!(
-            "{r} has {n} failed plan reviews: {latest} failing {}, not fewer than {previous} \
-             before; {more}",
-            findings_word(latest)
-        ),
-        PlanStop::Limit => {
-            let how = if n > pipeline::PLAN_REVIEW_LIMIT {
-                "past"
-            } else {
-                "at"
-            };
-            format!(
-                "{r} has {n} failed plan reviews, {how} the limit of {}; {more}",
-                pipeline::PLAN_REVIEW_LIMIT
-            )
-        }
-        PlanStop::AfterBoundary => format!(
-            "{r} has {n} failed plan reviews: the first since a new review cycle or a replan, \
-             which never continues on its own; {more}"
-        ),
-        PlanStop::AfterUserStop => format!(
-            "{r} has {n} failed plan reviews: an earlier one past {HARD_ROUND_CAP} stopped for \
-             the user, so {more}"
-        ),
-        PlanStop::Unreadable => format!(
-            "{r} has {n} failed plan reviews: a verdict's findings cannot be read, so the count \
-             does not fall; {more}"
-        ),
-    })
+/// When the Director allows a round itself at a stop the user is not needed for.
+pub(crate) fn own_round_text(r: &str) -> String {
+    format!(
+        "Below the cap, or when workers ended without a verdict, do not ask: `sr task advance {r} \
+         --allow-another-round --director \"<why>\"`"
+    )
 }
 
 /// Why the limit of an agent task's stage is the user's, and what they can do.
@@ -1232,6 +1306,7 @@ pub(crate) fn stuck_next(
         .last()
         .and_then(|f| facts.answer(scope, *f))
         .filter(|d| d.choice == RoundChoice::AskUser);
+    let past = failures.len() >= facts.round_cap();
     let why = match asked {
         Some(d) => {
             let reason: String = conn.query_row(
@@ -1244,20 +1319,12 @@ pub(crate) fn stuck_next(
                 design::escape(&reason)
             )
         }
-        None if failures.len() >= HARD_ROUND_CAP => failures
-            .last()
-            .filter(|_| scope == Scope::PlanReview && facts.plan_converging)
-            .and_then(|f| match facts.plan_continuation(*f) {
-                Continuation::Stops(stop) => plan_stop_text(r, failures.len(), stop),
-                Continuation::Continues { .. } => None,
-            })
-            .unwrap_or_else(|| {
-                format!(
-                    "{r} has {} failed {}, at the cap of {HARD_ROUND_CAP}",
-                    failures.len(),
-                    scope_words(scope)
-                )
-            }),
+        None if past => format!(
+            "{r} has {} failed {}, at the cap of {}",
+            failures.len(),
+            scope_words(scope),
+            facts.round_cap()
+        ),
         None => "no round decider reached a decision".to_owned(),
     };
     let unruled = match facts.unruled_gate() {
@@ -1274,6 +1341,13 @@ pub(crate) fn stuck_next(
     } else {
         String::new()
     };
+    if asked.is_none() && !past {
+        return Ok(format!(
+            "{why}{unruled}. Read the findings history (`sr task show {r}`) and decide it yourself: \
+             `sr task advance {r} --allow-another-round --director \"<why>\"` for one more round, or \
+             `sr task advance {r} --replan --director \"<why>\"` for a new plan"
+        ));
+    }
     Ok(format!(
         "{why}{unruled}. Show the user the findings history (`sr task show {r}`) and ask: `sr task advance \
          {r} --allow-another-round` for one more round, `sr task advance {r} --replan` for a new \
@@ -1453,51 +1527,6 @@ mod tests {
     }
 
     #[test]
-    fn converging_stop_text_names_the_counts() {
-        use pipeline::PlanStop;
-        let text = |n, stop| plan_stop_text("T-3", n, stop).unwrap();
-        assert_eq!(
-            text(
-                6,
-                PlanStop::NotFalling {
-                    previous: 2,
-                    latest: 2
-                }
-            ),
-            "T-3 has 6 failed plan reviews: 2 failing findings, not fewer than 2 before; only \
-             the user can allow more"
-        );
-        assert!(
-            text(
-                5,
-                PlanStop::NotFalling {
-                    previous: 3,
-                    latest: 1
-                }
-            )
-            .contains("1 failing finding, not fewer than 3 before")
-        );
-        assert_eq!(
-            text(8, PlanStop::Limit),
-            "T-3 has 8 failed plan reviews, at the limit of 8; only the user can allow more"
-        );
-        assert!(text(9, PlanStop::Limit).contains("past the limit of 8"));
-        for stop in [
-            PlanStop::Limit,
-            PlanStop::AfterBoundary,
-            PlanStop::AfterUserStop,
-            PlanStop::Unreadable,
-            PlanStop::NotFalling {
-                previous: 1,
-                latest: 1,
-            },
-        ] {
-            assert!(!text(5, stop).contains("cap of"), "{stop:?}");
-        }
-        assert!(plan_stop_text("T-3", 4, PlanStop::NotExtended).is_none());
-    }
-
-    #[test]
     fn decisions_history_lists_converging_events() {
         let conn = crate::db::open_memory().unwrap();
         conn.execute_batch(
@@ -1509,11 +1538,12 @@ mod tests {
         .unwrap();
         let failure =
             store::add_event(&conn, 1, None, "plan_review_verdict", "worker", None, None).unwrap();
-        record_user(
+        record_allowed(
             &conn,
             1,
             Stage::StuckPlanReviewLimit,
             Allowed::Round,
+            &Decider::User,
             Some((Scope::PlanReview, vec![failure])),
         )
         .unwrap();
@@ -1529,7 +1559,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             decisions_history(&conn, 1).unwrap(),
-            "retry (plan reviews, by the user, at 1 of 4): the user allowed another round\n\
+            "retry (plan reviews, by the user, at 1 of 8): the user allowed another round\n\
              continued (plan reviews, by sr, converging): failed plan review 5: 1 failing \
              finding, down from 3; stops at 8"
         );

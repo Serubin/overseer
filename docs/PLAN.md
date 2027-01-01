@@ -112,15 +112,16 @@ the latest attempt succeeded (D-9) or a build/debug task is in review or its val
    plan with a VALIDATION section; a plan review approves it, or on a `user` task the user does;
    the builder builds; a fresh reviewer reviews until clean; a fresh validator runs every
    VALIDATION step; a pass leads to the design check (D-37), and only a passed check makes the
-   task `ready`, when the coordinator asks about push and PR. `sr task advance` takes each step. At the failed-round limit a fresh agent
-   decides, and no task passes its fourth failed round without the user (D-36).
+   task `ready`, when the Director opens a draft PR and asks whether to mark it ready and merge it. `sr task advance` takes each step. At the failed-round limit a fresh agent
+   decides, and no build or debug task passes its eighth failed round without the user (D-36,
+   D-74).
    Designs (D-34, the first of five stacked changes toward fewer interrupts): every new build and
    debug task links to an approved design doc or carries the user's request as its design, and
    `sr design list|show` report which "done" items no task covers.
    Automatic approval (D-35, the second): a passing plan review approves an `auto` task's plan
    unless an interrupt rule applies.
    Round decision (D-36, the third): a fresh agent chooses retry, replan or ask the user at the
-   failed-round limit, under a hard cap of 4.
+   failed-round limit, under a hard cap of 8 (4 for docs and stacks).
    Design checks (D-37, the fourth): a fresh agent judges each task's result against its design
    after the gate, then the whole design with `sr design check`; only that closes a design.
    Coordinator skill (D-38, the fifth): the coordinator speaks to the user for a design, an
