@@ -1202,6 +1202,10 @@ enum ValidateCmd {
         /// A note recorded with the decision.
         #[arg(long)]
         note: Option<String>,
+        /// The Director decides this itself, and why; recorded as its decision, never the
+        /// user's. Refused where only the user may decide.
+        #[arg(long, value_name = "WHY")]
+        director: Option<String>,
         /// Required to act on a task in another workspace: that workspace's path or Orca id.
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
@@ -1214,8 +1218,12 @@ enum ValidateCmd {
         /// The validator's dispatch id, as `sr task show` lists it.
         #[arg(long)]
         dispatch: String,
-        /// The changes the user wants.
+        /// The changes wanted.
         changes: String,
+        /// The Director decides this itself, and why; recorded as its decision, never the
+        /// user's.
+        #[arg(long, value_name = "WHY")]
+        director: Option<String>,
         /// Required to act on a task in another workspace: that workspace's path or Orca id.
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
@@ -1345,6 +1353,18 @@ enum TaskCmd {
     },
     /// Return a task to the workspace's Orca run. Running workers keep their run.
     Unbind { task: String },
+    /// Record that the user let this task merge by itself once every check has passed, or take
+    /// that back. On a design's doc task it covers the design's stack. Without it, finished work
+    /// becomes a draft PR and the user is asked once to mark it ready and merge it.
+    AutoMerge {
+        task: String,
+        /// The user's own words that allow it.
+        #[arg(long, value_name = "WORDS", required_unless_present = "off")]
+        quote: Option<String>,
+        /// Ask the user before merging again.
+        #[arg(long, conflicts_with = "quote")]
+        off: bool,
+    },
     /// Take the next step of a build or debug task's pipeline: start the build of an approved
     /// plan, a fresh reviewer, the findings follow-up to the builder, or the validation gate.
     /// On a doc task with --review: start its review, or send the findings to its writer.
@@ -1359,6 +1379,10 @@ enum TaskCmd {
         /// The user chose a new plan at the round limit of a build or debug task.
         #[arg(long, conflicts_with = "allow_another_round")]
         replan: bool,
+        /// The Director decides this itself, and why; recorded as its decision, never the
+        /// user's. Refused where only the user may decide.
+        #[arg(long, value_name = "WHY")]
+        director: Option<String>,
         /// Start the validation gate although a builder or reviewer flagged a step as suspect
         /// (`sr validate suspect`); records the override.
         #[arg(long)]
@@ -1598,6 +1622,7 @@ impl Cmd {
                 | TaskCmd::Cleanup { .. }
                 | TaskCmd::Bind { .. }
                 | TaskCmd::Unbind { .. }
+                | TaskCmd::AutoMerge { .. }
                 | TaskCmd::Advance { .. } => true,
                 TaskCmd::Sweep { apply, .. } => *apply,
                 TaskCmd::List { .. } | TaskCmd::Show { .. } => false,
@@ -1909,11 +1934,15 @@ fn run(cli: Cli) -> Result<()> {
                 worker_ended,
                 confirm_workspace.as_deref(),
             ),
+            TaskCmd::AutoMerge { task, quote, .. } => {
+                sr::automerge::set(&mut ctx, &task, quote.as_deref())
+            }
             TaskCmd::Advance {
                 task,
                 agent,
                 allow_another_round,
                 replan,
+                director,
                 despite_suspect,
                 model,
                 effort,
@@ -1926,6 +1955,7 @@ fn run(cli: Cli) -> Result<()> {
                     allow_another_round,
                     replan,
                     despite_suspect,
+                    director: director.as_deref(),
                     confirm: confirm_workspace.as_deref(),
                     overrides: Overrides { model, effort },
                 },
@@ -2304,6 +2334,7 @@ fn run(cli: Cli) -> Result<()> {
             dispatch,
             real,
             note,
+            director,
             confirm_workspace,
         }) => flow::validate_decide(
             &mut ctx,
@@ -2313,6 +2344,7 @@ fn run(cli: Cli) -> Result<()> {
                 accept: true,
                 note: note.as_deref(),
                 real,
+                director: director.as_deref(),
                 confirm: confirm_workspace.as_deref(),
             },
         ),
@@ -2320,6 +2352,7 @@ fn run(cli: Cli) -> Result<()> {
             task,
             dispatch,
             changes,
+            director,
             confirm_workspace,
         }) => flow::validate_decide(
             &mut ctx,
@@ -2329,6 +2362,7 @@ fn run(cli: Cli) -> Result<()> {
                 accept: false,
                 note: Some(&changes),
                 real: Vec::new(),
+                director: director.as_deref(),
                 confirm: confirm_workspace.as_deref(),
             },
         ),

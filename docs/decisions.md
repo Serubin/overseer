@@ -1302,6 +1302,7 @@ except to add a `Superseded by` line.
   and submodule warm-up for the clones; T-67's mapping; UI beyond the stage.
 - **Superseded by:** D-37 in part: the rerun clone, timeout and excerpt code is shared with the design checks.
 - **Superseded by:** D-38 in part: an applied fix is shown at the task's check, not when it happens.
+- **Superseded by:** D-74 in part: an adjudication left `unsure` may be settled by the Director when `sr`'s own rerun of each waived step passed.
 
 ## D-27: Cleanup proves a worker ended, sweeps merged tasks and cleans a workspace in bulk
 
@@ -1976,6 +1977,7 @@ except to add a `Superseded by` line.
   an automatic approval, and doc and stack gate plans.
 - **Superseded by:** D-37 in part: `sr task show` also lists what a design check found decided, and the check's deviations.
 - **Superseded by:** D-39 in part: sr replies only to a question that names the plan.
+- **Superseded by:** D-74 in part: a round decider may also approve the plan of an `auto` task, with its open findings fixed in the build.
 
 ## D-36: A fresh agent decides at the failed-round limit, under a hard cap
 
@@ -2025,6 +2027,7 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-53 in part: the round decider's `retry` reason goes to the next builder or planner, verbatim and as untrusted text.
 - **Superseded by:** D-56 in part: failed plan reviews of a new build or debug task may pass the 4th while their failing count falls, up to 8.
 - **Superseded by:** D-57 in part: a design check that ran alongside the gate counts only once a gate that settles ready judges it; gates count as before.
+- **Superseded by:** D-74 in part: the cap of a build or debug task is 8, not 4, and the decider may approve a plan; docs, stacks and older tasks keep 4.
 
 ## D-37: A fresh agent checks each task, then the whole design, before it counts as done
 
@@ -2129,6 +2132,7 @@ except to add a `Superseded by` line.
 - **Superseded by:** D-47 in part: the Director files each stop that waits for the user as a needs-you item, and the Chief of Staff may ask it when the user is not in the owning chat.
 - **Superseded by:** D-49 in part: the Director's four cases are unchanged, but the Chief of Staff asks them when its chat is connected, and the skills say "Director".
 - **Superseded by:** D-55 in part: the Director confirms a superseded decision itself, with `sr decisions drop`, `add --from` or `keep`, and tells the user each edit in its next question about the task instead of asking first.
+- **Superseded by:** D-74 in part: a finished task is pushed as a draft without asking and one question covers ready and merge; the Director settles what can be undone.
 
 ## D-39: The known leftovers of the design-approval stack are fixed
 
@@ -2389,6 +2393,7 @@ except to add a `Superseded by` line.
   `git spr`.
 - **Superseded by:** D-45 in part: `sr watch --once` reports a PR marked ready by hand, which was out of scope here, and
   one-off requests push ready PRs only until their work changes.
+- **Superseded by:** D-74 in part: the ready question also covers the merge, and the user's own words may allow both in advance.
 
 ## D-45: A PR marked ready by hand is reported, and watches know drafts and joins
 
@@ -3008,6 +3013,7 @@ except to add a `Superseded by` line.
   flag cannot be changed after creation.
 - **Out of scope:** The build count, a configurable limit, a decider for doc or stack tasks, and
   resuming automatic continuation after the user has allowed a round.
+- **Superseded by:** D-74 in part: past the 4th failed plan review a decider is asked, where the user was, when the count stops falling.
 
 ## D-57: The design check runs alongside validation once code review passes
 
@@ -3666,3 +3672,46 @@ except to add a `Superseded by` line.
   forgets it a second time. A task whose worker was running on a forgotten run stays in progress
   until the user acts, and a project join still refuses while such a worker is recorded as
   running.
+
+## D-74: sr decides what can be undone, and asks the user only for the rest
+
+- **Date:** 2027-01-01
+- **Decision:** Migration `0041_fewer_questions.sql`. Supersedes D-26, D-35, D-36, D-38, D-44
+  and D-56 in part (see their `Superseded by` lines).
+  - **Round limits.** A build or debug task goes to the user after 8 failed rounds, not 4
+    (`pipeline::AGENT_ROUND_LIMIT`), counted for plan reviews and for code review plus validation.
+    Below 8 the round decider answers. Doc and stack tasks have no decider and keep 4.
+  - **Approve and fix in the build.** The decider may choose `approve_plan`. `sr` refuses it when
+    the user approves the task's plans, an interrupt is open, an amendment is pending, the design
+    was replaced, or a blocking finding says a test proves nothing. The approval is recorded as
+    `round-decider:<dispatch>`. The open findings go to the builder and the first code reviewer
+    with their severity, and one left unfixed is still a finding.
+  - **`ask_user` needs a reason.** The decider picks it only when an interrupt rule applies.
+  - **The Director decides alone** with `--director "<why>"`: another round or a new plan below the
+    cap when no decider reached a decision, and `sr validate` for steps an adjudicator left
+    `unsure`. An accept needs enough passed steps, and each waived step must ask only that its one
+    command passes, which every `sr` rerun at HEAD did. It is refused for a stack and for a task
+    whose plans the user approves. Such a step reads `waived_by_director`, and a fix applied with
+    it is the Director's approval.
+  - **Publishing.** A finished task is pushed and opened as a draft PR with no question. One question
+    then covers marking it ready and merging it. `sr task auto-merge T-n --quote "<words>"` stores
+    the user's words that allow both in advance, for a task, a whole design or a hand-made stack
+    (its merge only). A design stack whose check is due again is never told to merge.
+  - **The record.** Decisions are stored as `director` or `round-decider`, not as the
+    user's, and are listed with the choices made without the user at the task's check.
+- **Why:** The user asked to run without them more often than not. Of 363 dialogs between
+  2026-12-20 and 2026-12-30, 129 needed nothing only the user had. Pushing, opening and merging PRs
+  was the largest group (83). At a round limit the user mostly chose a new plan or "approve, fix it
+  in the build".
+- **Trade-offs accepted:** A task that does not converge can cost 4 more rounds before the user hears
+  of it. A Director that is unsure between choices that can be undone takes one, and may take the
+  worse.
+- **Threat model:** Findings, plans and questions stay untrusted text. Workers are refused every
+  new flag and command. The refusals above are checked by `sr` against stored rows. Whether a
+  question is a design choice is not: that rule is only in the Director's skill, and so is what
+  counts as the user's words for `auto-merge`. A Director that leaves out `--director` has its
+  decision recorded as the user's, as before.
+- **Out of scope:** A question that decides itself after a wait, which needs the stored choices of
+  design T-474 and follows it; hand-made stacks, whose PRs open ready and so are still asked about before the
+  push; tasks whose plans the user approves; a stack gate's new commands (D-64); `sr` merging a PR
+  itself.

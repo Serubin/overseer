@@ -13,11 +13,12 @@ At `ready` and at `awaiting_assembly`, read `sr check show T-3` and `sr task sho
   and two assertions (say so if the new one looks weaker);
 - changed files the plan does not name, the commit and branch.
 
-A task from before design checks has none: show its verdicts and the same lists. Then, at
-`ready`, ask whether to push and open the PR (their CLAUDE.md gate), and do not push unless they
-say so. Waived steps also go in the PR body draft they approve. A stack member asks nothing: the
-push is asked once, for the stack (a design's drafts need no question), and members never reach
-`ready`.
+A task from before design checks has none: show its verdicts and the same lists. At `ready`, push
+the branch and open a draft PR with no question; waived steps go in its body. Then show the lists
+above with the PR's link, title and body, and ask once: mark it ready and merge it, or not yet.
+When `sr` says the user allowed merging (`sr task auto-merge`), do both once the PR's checks pass,
+and report it. A stack member asks nothing: the question is asked once, for the stack, and members
+never reach `ready`.
 
 ## The whole-design check
 

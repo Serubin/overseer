@@ -188,7 +188,8 @@ pub(crate) fn open_and_carried(
 fn auto_amendments(conn: &Connection, chain: &[i64]) -> Result<usize> {
     let n: i64 = conn.query_row(
         &format!(
-            "SELECT count(*) FROM plan_decision WHERE plan_id IN ({}) AND actor LIKE 'adjudicator:%'",
+            "SELECT count(*) FROM plan_decision WHERE plan_id IN ({})
+             AND (actor LIKE 'adjudicator:%' OR actor = 'director')",
             id_list(chain)
         ),
         [],
@@ -461,7 +462,7 @@ fn insert_approved_amendment(
         } else {
             "plan_amended"
         },
-        if auto { "worker" } else { "coordinator" },
+        if auto { "worker" } else { actor },
         Some(&format!(
             "r{rev} amends r{} (VALIDATION only) sha256 {}: {} validation steps; approved by {actor}: {note}",
             parent.revision,
@@ -499,6 +500,7 @@ pub(crate) fn apply_fixes_for_user(
     task_id: i64,
     gate: &Gate,
     real: &[usize],
+    by: &crate::needs::Decider,
 ) -> Result<Option<i64>> {
     let Some(aid) = gate.adjudication else {
         return Ok(None);
@@ -525,10 +527,15 @@ pub(crate) fn apply_fixes_for_user(
     }
     let (body, steps, _) = build_amendment(&parent, &fixes)?;
     let note = format!(
-        "fix(es) for step(s) {} proposed by adjudication A-{aid}, applied on the user's accept",
-        steps_text(&fixes.iter().map(|(n, _)| *n).collect::<Vec<_>>())
+        "fix(es) for step(s) {} proposed by adjudication A-{aid}, applied on the accept of {}",
+        steps_text(&fixes.iter().map(|(n, _)| *n).collect::<Vec<_>>()),
+        if by.is_user() {
+            "the user"
+        } else {
+            "the Director"
+        }
     );
-    insert_approved_amendment(tx, task_id, &parent, &body, &steps, "coordinator", &note).map(Some)
+    insert_approved_amendment(tx, task_id, &parent, &body, &steps, by.actor(), &note).map(Some)
 }
 
 /// The proposed replacement steps of an adjudicated verdict that a stack gate never applies:
@@ -1244,7 +1251,8 @@ pub struct RulingView {
     pub step: usize,
     pub text: String,
     pub ruling: String,
-    /// `real`, `waived`, `fixed`, `unsure`, `waived_by_user` or `real_by_user`.
+    /// `real`, `waived`, `fixed`, `unsure`, `waived_by_user`, `real_by_user`,
+    /// `waived_by_director` or `real_by_director`.
     pub status: String,
     pub reason: Option<String>,
     pub action: Option<String>,
@@ -1292,6 +1300,7 @@ struct AdjRow {
     decision: Option<String>,
     real_steps: Option<String>,
     steps: String,
+    decided_by: Option<String>,
 }
 
 fn adjudications_of(conn: &Connection, chain: &[i64]) -> Result<Vec<AdjRow>> {
@@ -1300,7 +1309,7 @@ fn adjudications_of(conn: &Connection, chain: &[i64]) -> Result<Vec<AdjRow>> {
                 j.head_sha, j.base_sha, j.real_count, j.not_real_count, j.unsure_count,
                 j.waived_count, j.fixed_count, j.carried_count, j.signal_ok,
                 coalesce(j.amendment_plan_id, d.amendment_plan_id),
-                d.decision, d.real_steps, p.steps
+                d.decision, d.real_steps, p.steps, d.actor
          FROM adjudication j JOIN verdict v ON v.id = j.verdict_id
               JOIN attempt va ON va.id = v.attempt_id JOIN plan p ON p.id = j.plan_id
               LEFT JOIN attempt aa ON aa.id = j.attempt_id
@@ -1331,6 +1340,7 @@ fn adjudications_of(conn: &Connection, chain: &[i64]) -> Result<Vec<AdjRow>> {
                 decision: r.get(15)?,
                 real_steps: r.get(16)?,
                 steps: r.get(17)?,
+                decided_by: r.get(18)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -1364,7 +1374,7 @@ fn rerun_views(conn: &Connection, ids: &[i64]) -> Result<Vec<RerunView>> {
 }
 
 /// The adjudications of the chain in force: the latest one's summary, and every ruling that
-/// waived, fixed or was waived by the user across the chain.
+/// waived, fixed or was waived by the user or the Director across the chain.
 pub fn view(
     conn: &Connection,
     task_id: i64,
@@ -1390,12 +1400,15 @@ pub fn view(
             .as_deref()
             .and_then(|j| serde_json::from_str(j).ok())
             .unwrap_or_default();
+        let by_director = row.decided_by.as_deref() == Some("director");
         let in_force = Some(row.verdict_id) == latest_gate_verdict;
         let mut rulings = Vec::new();
         for r in stored_rulings(conn, row.id)? {
             let status = match (r.ruling, row.decision.as_deref()) {
+                _ if user_real.contains(&r.step) && by_director => "real_by_director",
                 _ if user_real.contains(&r.step) => "real_by_user",
                 (RulingKind::Real, _) => "real",
+                (RulingKind::Unsure, Some("accepted")) if by_director => "waived_by_director",
                 (RulingKind::Unsure, Some("accepted")) => "waived_by_user",
                 (RulingKind::Unsure, _) => "unsure",
                 (RulingKind::NotReal, _) if r.action == Some(Action::Fix) => "fixed",
@@ -1432,7 +1445,12 @@ pub fn view(
         waivers.extend(
             rulings
                 .iter()
-                .filter(|r| matches!(r.status.as_str(), "waived" | "fixed" | "waived_by_user"))
+                .filter(|r| {
+                    matches!(
+                        r.status.as_str(),
+                        "waived" | "fixed" | "waived_by_user" | "waived_by_director"
+                    )
+                })
                 .cloned(),
         );
         let (amendment_revision, amendment_diff) = match row.amendment {
@@ -1477,14 +1495,19 @@ pub fn view(
 }
 
 /// The waivers the latest gate verdict left in force: steps waived by the adjudicator, carried
-/// forward, or waived by the user.
+/// forward, or waived by the user or the Director.
 pub(crate) fn current_waivers(conn: &Connection, task_id: i64) -> Result<Vec<RulingView>> {
     let (latest, _) = view(conn, task_id)?;
     Ok(latest
         .map(|a| {
             a.rulings
                 .into_iter()
-                .filter(|r| matches!(r.status.as_str(), "waived" | "waived_by_user"))
+                .filter(|r| {
+                    matches!(
+                        r.status.as_str(),
+                        "waived" | "waived_by_user" | "waived_by_director"
+                    )
+                })
                 .collect()
         })
         .unwrap_or_default())
@@ -1507,10 +1530,10 @@ pub(crate) fn waived_steps(conn: &Connection, task_id: i64) -> Result<Vec<usize>
 }
 
 fn waiver_reason(w: &RulingView) -> String {
-    if w.status == "waived_by_user" {
-        "user".to_owned()
-    } else {
-        w.reason.clone().unwrap_or_default()
+    match w.status.as_str() {
+        "waived_by_user" => "user".to_owned(),
+        "waived_by_director" => "Director, not the user".to_owned(),
+        _ => w.reason.clone().unwrap_or_default(),
     }
 }
 
@@ -1545,6 +1568,10 @@ pub(crate) fn ready_lines(conn: &Connection, task_id: i64) -> Vec<String> {
                 format!("  not run by the gate: step {} - {first}", w.step)
             }
             ("waived_by_user", _) => format!("  waived by the user: step {} - {first}", w.step),
+            ("waived_by_director", _) => format!(
+                "  waived by the Director, not the user: step {} - {first}",
+                w.step
+            ),
             _ => format!(
                 "  waived: step {} ({}) - {first}",
                 w.step,
@@ -1648,6 +1675,79 @@ pub(crate) fn unsure_steps(conn: &Connection, verdict_id: i64) -> Result<Vec<usi
     Ok(steps)
 }
 
+/// Those of `steps` that sr's reruns at the gate's HEAD do not back: the step must ask only that
+/// its one command passes, and that command must have been rerun and never failed.
+pub(crate) fn steps_without_rerun(
+    conn: &Connection,
+    verdict_id: i64,
+    texts: &[String],
+    steps: &[usize],
+) -> Result<Vec<usize>> {
+    let mut stmt = conn.prepare(
+        "SELECT coalesce(min(r.timed_out = 0 AND coalesce(r.exit_status, 1) = 0), 0)
+         FROM adjudication_rerun r JOIN adjudication j ON j.attempt_id = r.attempt_id
+         WHERE j.verdict_id = ?1 AND r.step = ?2 AND r.side = 'head'
+           AND trim(r.command) IN (?3, ?4)",
+    )?;
+    let mut out = Vec::new();
+    for s in steps {
+        let backed = match texts.get(s - 1).and_then(|t| passing_command(t)) {
+            Some(c) => {
+                let words: Vec<String> = c.split_whitespace().map(str::to_owned).collect();
+                let quoted = rerun::command_text(&words)?;
+                stmt.query_row(params![verdict_id, *s as i64, c, quoted], |r| r.get(0))?
+            }
+            None => false,
+        };
+        if !backed {
+            out.push(*s);
+        }
+    }
+    Ok(out)
+}
+
+/// The command of a step that says only that one command passes, as in "`make test` exits 0". Any
+/// other word may be a condition on its output, which an exit status does not show.
+fn passing_command(step: &str) -> Option<&str> {
+    const FILLER: [&str; 13] = [
+        "run", "from", "the", "worktree", "root", "and", "expect", "it", "then", "with", "status",
+        "code", "0",
+    ];
+    const PASSES: [&str; 5] = ["exits", "exit", "passes", "pass", "succeeds"];
+    let parts: Vec<&str> = step.split('`').collect();
+    let &[before, command, after] = parts.as_slice() else {
+        return None;
+    };
+    let words: Vec<String> = format!("{before} {after}")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let plain = words
+        .iter()
+        .all(|w| FILLER.contains(&w.as_str()) || PASSES.contains(&w.as_str()));
+    let passes = words.iter().any(|w| PASSES.contains(&w.as_str()));
+    let command = command.trim();
+    (plain && passes && !command.is_empty()).then_some(command)
+}
+
+/// Whether the gate keeps enough real signal when `more` steps are waived too.
+pub(crate) fn signal_after(conn: &Connection, verdict_id: i64, more: usize) -> Result<bool> {
+    let (body, waived): (String, i64) = conn.query_row(
+        "SELECT v.body, j.waived_count FROM verdict v JOIN adjudication j ON j.verdict_id = v.id
+         WHERE v.id = ?1",
+        params![verdict_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let report: pipeline::ValidationReport = serde_json::from_str(&body)?;
+    let passed = report
+        .steps
+        .iter()
+        .filter(|s| s.result == StepOutcome::Pass)
+        .count();
+    Ok(pipeline::real_signal(passed, waived as usize + more))
+}
+
 /// The failed steps an adjudicated verdict still owes the builder: those ruled `real` and
 /// those the user named real. `None` for a verdict with no adjudication.
 pub(crate) fn real_set(
@@ -1714,4 +1814,31 @@ pub(crate) fn needs_user_reason(conn: &Connection, task_id: i64) -> Result<Strin
     } else {
         "the rulings need the user".to_owned()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::passing_command;
+
+    #[test]
+    fn passing_command_takes_only_a_step_about_the_exit_status() {
+        for (step, want) in [
+            ("`make test` exits 0.", Some("make test")),
+            (
+                "From the worktree root, run `make test`; it exits 0.",
+                Some("make test"),
+            ),
+            ("run `cargo build` and expect exit 0", Some("cargo build")),
+            ("`cargo test` passes.", Some("cargo test")),
+            ("`grep -rn foo src` prints nothing.", None),
+            ("`cargo test new_case` passes and runs 3 tests.", None),
+            ("`make test` does not exit 0.", None),
+            ("`make test` exits 1.", None),
+            ("`a` and `b` pass.", None),
+            ("`make test`", None),
+            ("The CLI prints help.", None),
+        ] {
+            assert_eq!(passing_command(step), want, "{step}");
+        }
+    }
 }

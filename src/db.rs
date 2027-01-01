@@ -49,6 +49,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0038_prompt_test.sql"),
     include_str!("migrations/0039_prompt_test_projects_fixed.sql"),
     include_str!("migrations/0040_page_indexes.sql"),
+    include_str!("migrations/0041_fewer_questions.sql"),
 ];
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
@@ -2586,11 +2587,11 @@ mod tests {
         let before = stage(&conn);
         conn.execute_batch("ALTER TABLE task DROP COLUMN plan_converging")
             .unwrap();
-        assert!(before.contains("StuckPlanReviewLimit"), "{before}");
+        assert!(before.contains("AwaitingRoundDecision"), "{before}");
 
         apply(&conn, 32, MIGRATIONS[31]).unwrap();
 
-        assert_eq!(stage(&conn), before, "a stopped task stays stopped");
+        assert_eq!(stage(&conn), before, "the stage does not move");
         let flag: i64 = conn
             .query_row("SELECT plan_converging FROM task WHERE id = 1", [], |r| {
                 r.get(0)
@@ -2756,13 +2757,13 @@ mod tests {
     const MIGRATION_0040: &str = include_str!("migrations/0040_page_indexes.sql");
 
     #[test]
-    fn migration_0040_follows_0039_and_is_newest() {
+    fn migration_0040_follows_0039_and_precedes_0041() {
         let at = MIGRATIONS
             .iter()
             .position(|m| *m == MIGRATION_0040)
             .expect("0040 is registered");
         assert_eq!(MIGRATIONS[at - 1], MIGRATION_0039);
-        assert_eq!(at + 1, MIGRATIONS.len(), "0040 is the newest migration");
+        assert_eq!(MIGRATIONS[at + 1], MIGRATION_0041);
     }
 
     #[test]
@@ -2772,6 +2773,60 @@ mod tests {
             .position(|m| *m == MIGRATION_0039)
             .expect("0039 is registered");
         assert_eq!(MIGRATIONS[at - 1], MIGRATION_0038);
+    }
+
+    const MIGRATION_0041: &str = include_str!("migrations/0041_fewer_questions.sql");
+
+    #[test]
+    fn migration_0041_follows_0040_and_is_newest() {
+        let at = MIGRATIONS
+            .iter()
+            .position(|m| *m == MIGRATION_0041)
+            .expect("0041 is registered");
+        assert_eq!(MIGRATIONS[at - 1], MIGRATION_0040);
+        assert_eq!(at + 1, MIGRATIONS.len(), "0041 is the newest migration");
+    }
+
+    #[test]
+    fn migration_0041_keeps_rows_and_admits_the_new_values() {
+        let at = MIGRATIONS
+            .iter()
+            .position(|m| *m == MIGRATION_0041)
+            .expect("0041 is registered");
+        let conn = open_memory_at(at).unwrap();
+        conn.execute_batch(
+            "INSERT INTO repo(path, default_base) VALUES ('/r', 'main');
+             INSERT INTO workspace(orca_id, repo_id, path) VALUES ('x::/r', 1, '/r');
+             INSERT INTO task(workspace_id, title, kind) VALUES (1, 't', 'build');
+             INSERT INTO task_event(task_id, kind, actor) VALUES (1, 'x', 'sr');
+             INSERT INTO round_decision(task_id, scope, decision, decided_by, actor,
+                                        failure_event_id, lifetime_count, reason, event_id)
+               VALUES (1, 'build', 'retry', 'user', 'coordinator', 1, 5, 'r', 1);",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let kept: i64 = conn
+            .query_row("SELECT lifetime_count FROM round_decision", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(kept, 5);
+        for refused in [
+            "INSERT INTO round_decision(task_id, scope, decision, decided_by, actor,
+                                        failure_event_id, lifetime_count, reason, event_id)
+             VALUES (1, 'plan_review', 'approve_plan', 'sr', 'x', 1, 1, 'r', 1)",
+            "UPDATE round_decision SET reason = 'x'",
+            "DELETE FROM round_decision",
+        ] {
+            assert!(conn.execute(refused, []).is_err(), "{refused}");
+        }
+        conn.execute(
+            "INSERT INTO round_decision(task_id, scope, decision, decided_by, actor,
+                                        failure_event_id, lifetime_count, reason, event_id)
+             VALUES (1, 'build', 'retry', 'sr', 'director', 1, 8, 'r', 1)",
+            [],
+        )
+        .unwrap();
     }
 
     #[test]

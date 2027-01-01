@@ -6,6 +6,7 @@ pub mod out;
 pub mod adjudicate;
 pub mod app;
 pub mod assemble;
+pub mod automerge;
 pub mod basesync;
 pub mod bind;
 pub mod check;

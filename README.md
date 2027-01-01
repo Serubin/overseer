@@ -22,8 +22,9 @@ The rules each chat follows live in two skills: the
 Who decides:
 
 - **The Chief of Staff alone:** which project an idea belongs to.
-- **The Director alone:** everything it may do without you, such as opening draft PRs.
-- **Always you:** approving designs, marking PRs ready, and every interrupt.
+- **The Director alone:** everything it may do without you, such as opening draft PRs and
+  choices that can be undone.
+- **Always you:** approving designs, marking PRs ready and merging, and every interrupt.
 
 ```mermaid
 flowchart LR
@@ -64,8 +65,8 @@ only when you are talking to it. Otherwise the Chief of Staff asks.
    earlier one, the task waits until the Director confirms it.
 4. **Stack.** Finished tasks of one design join a stack. `sr` assembles them, runs the combined
    tests and opens draft PRs.
-5. **Ready.** A whole-design check judges the result. **You mark the PRs ready**, then merge on
-   GitHub. `sr` closes the tasks. Deleting the merged branches on origin asks you first.
+5. **Ready.** A whole-design check judges the result. **You say when the PRs are marked ready
+   and merged**, and the Director does both. `sr` closes the tasks. Deleting the merged branches on origin asks you first.
 
 The stage names are in the Director skill's
 [Pipeline by stage](skills/overseer-coordinator/SKILL.md#pipeline-by-stage) table.
@@ -88,7 +89,7 @@ flowchart TD
   rev --> checks["Validation and design check, side by side"]
   checks -->|"fail"| build
   checks --> ready["Ready"]
-  ready -->|"own task"| push(["Asks you: push and PR"])
+  ready -->|"own task"| push(["Opens a draft PR, then asks you: ready and merge"])
   ready -->|"in a design"| join["Joins the design's stack"]
 ```
 
@@ -127,13 +128,15 @@ flowchart TD
   drafts --> whole["Whole-design check"]
   whole -->|"an item is unmet"| wask(["Asks you: send a task back, add one, or revise the design"])
   wask --> tasks
-  whole -->|"pass"| mark(["Asks you: mark the PRs ready"])
-  mark --> merge(["You merge on GitHub"])
+  whole -->|"pass"| mark(["Asks you: mark ready and merge"])
+  mark --> merge["The Director merges the stack"]
   merge --> done["Done: tasks close"]
 ```
 
 `sr` opens the draft PRs itself and asks nothing. Work added after the push goes back through
-assembly, and the same PRs are updated. `sr` never merges.
+assembly, and the same PRs are updated. `sr` never merges: the Director does, on your yes. To
+allow it in advance, tell it to open the PR and merge; it records your words with
+`sr task auto-merge`.
 
 ## Install
 

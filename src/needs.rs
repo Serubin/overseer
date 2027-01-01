@@ -400,10 +400,12 @@ fn full_pin(
 
 // ---- asking ------------------------------------------------------------------------------------
 
+const READY_AND_MERGE: &str = "Mark ready and merge";
+
 fn approve_label(kind: Kind, pin: &str, check_failed: bool) -> String {
     match kind {
         Kind::StackReady => format!(
-            "Mark ready {pin}{}",
+            "{READY_AND_MERGE} {pin}{}",
             if check_failed { FAILED_CHECK } else { "" }
         ),
         _ => format!("Approve {pin}"),
@@ -441,7 +443,7 @@ fn question_text(
         Kind::Plan => format!("Approve the plan of T-{task} \"{title}\" as shown?"),
         Kind::Gate => format!("Approve the gate plan of T-{task} \"{title}\" as shown?"),
         Kind::Doc => format!("Approve the doc of T-{task} \"{title}\" as shown?"),
-        Kind::StackReady => format!("Mark the stack of T-{task} \"{title}\" ready for review?"),
+        Kind::StackReady => format!("Mark the stack of T-{task} \"{title}\" ready and merge it?"),
         Kind::Interrupt => {
             let i: i64 = pin.trim_start_matches("I-").parse().unwrap_or(0);
             let why: String = conn
@@ -1029,6 +1031,16 @@ fn owner_guidance(it: &Item) {
                     "The user approved, given to the Chief of Staff. Run, without asking again:"
                 );
                 outln!("  {c}");
+                if it.kind == Kind::StackReady {
+                    // An item filed before the question covered the merge has the older choice.
+                    if it.choices.iter().any(|c| c.starts_with(READY_AND_MERGE)) {
+                        outln!(
+                            "Then merge the stack once its checks pass: the answer covers both."
+                        );
+                    } else {
+                        outln!("Then ask whether to merge the stack: the answer did not cover it.");
+                    }
+                }
             }
         }
         (State::Decided, Some("changes"), Some("chief")) if it.acted_at.is_none() => {
@@ -1389,6 +1401,53 @@ pub fn close(ctx: &mut Ctx, name: &str) -> Result<()> {
     tx.commit()?;
     outln!("{} closed", name);
     Ok(())
+}
+
+// ---- who decided --------------------------------------------------------------------------------
+
+/// Whose decision a Director command records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decider {
+    User,
+    /// The Director, with its reason.
+    Director(String),
+}
+
+impl Decider {
+    /// The Director's when its command carries `--director <why>`, else the user's.
+    pub fn from_flag(director: Option<&str>) -> Result<Decider> {
+        match director.map(str::trim) {
+            None => Ok(Decider::User),
+            Some("") => bail!("--director needs the reason"),
+            Some(why) => Ok(Decider::Director(why.to_owned())),
+        }
+    }
+
+    pub fn is_user(&self) -> bool {
+        matches!(self, Decider::User)
+    }
+
+    /// The task event's actor.
+    pub fn actor(&self) -> &'static str {
+        match self {
+            Decider::User => "coordinator",
+            Decider::Director(_) => "director",
+        }
+    }
+
+    pub fn who(&self) -> &'static str {
+        match self {
+            Decider::User => "the user",
+            Decider::Director(_) => "the Director, not the user,",
+        }
+    }
+
+    pub fn why(&self) -> &str {
+        match self {
+            Decider::User => "",
+            Decider::Director(why) => why,
+        }
+    }
 }
 
 // ---- the owner's commands ------------------------------------------------------------------------
@@ -1810,7 +1869,10 @@ mod tests {
         ] {
             assert!(decide_from(&it, bad).is_err(), "{bad}");
         }
-        let held = item(Kind::StackReady, &["Mark ready s 1a2b3c4d5e6f", "Not yet"]);
+        let held = item(
+            Kind::StackReady,
+            &["Mark ready and merge s 1a2b3c4d5e6f", "Not yet"],
+        );
         assert_eq!(decide_from(&held, "Not yet").unwrap(), "not_yet");
         let free = item(Kind::Interrupt, &[]);
         assert_eq!(decide_from(&free, "anything").unwrap(), "answer");
@@ -1821,7 +1883,7 @@ mod tests {
         let c = choices_for(Kind::StackReady, "mira abcdefabcdef", true);
         assert_eq!(
             c[0],
-            "Mark ready mira abcdefabcdef although the design check did not pass"
+            "Mark ready and merge mira abcdefabcdef although the design check did not pass"
         );
         assert_eq!(c[1], "Not yet");
         assert_eq!(

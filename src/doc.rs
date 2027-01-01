@@ -18,6 +18,7 @@ use crate::flow::{
     self, Decision, TaskRow, decision_text, load_task, open_question_after, read_input,
     require_open, shell_quote, short, worker_context,
 };
+use crate::needs::Decider;
 use crate::pipeline::{self, HARD_ROUND_CAP, MAX_NO_VERDICT, ReviewReport, Role, Scope, Stage};
 use crate::status::{self, AttemptFacts, Status};
 use crate::{cleanup, db, lean, rounds, sha256, spec, store};
@@ -1170,16 +1171,22 @@ pub(crate) fn check_can_advance(t: &TaskRow) -> Result<()> {
     Ok(())
 }
 
+/// Whether the task's failed reviews are at the hard cap.
+pub(crate) fn at_cap(conn: &Connection, task_id: i64) -> Result<bool> {
+    Ok(load(conn, task_id)?.failures().len() >= pipeline::HARD_ROUND_CAP)
+}
+
+/// `allow` is who allowed another round past the limit, if anyone did.
 pub(crate) fn advance(
     ctx: &mut Ctx,
     t: &TaskRow,
     agent: &str,
-    allow_another_round: bool,
+    allow: Option<&Decider>,
     ov: &Overrides,
 ) -> Result<()> {
     let mut facts = load(&ctx.conn, t.id)?;
     let mut stage = derive_stage(&facts);
-    if allow_another_round {
+    if let Some(by) = allow {
         if !matches!(stage, Some(Stage::StuckRoundLimit | Stage::StuckNoVerdict)) {
             bail!(
                 "--allow-another-round is only for a task at its round limit; {} is at stage {}",
@@ -1190,7 +1197,10 @@ pub(crate) fn advance(
         let at = stage.context("internal: no stage")?;
         let answers = (facts.capped_rules && at == Stage::StuckRoundLimit)
             .then(|| (Scope::Build, facts.failures()));
-        rounds::record_user(&ctx.conn, t.id, at, rounds::Allowed::Round, answers)?;
+        if let Some(why) = rounds::allow_refusal(at, false, at_cap(&ctx.conn, t.id)?, by) {
+            bail!("{} --allow-another-round is refused: {why}", t.task_ref);
+        }
+        rounds::record_allowed(&ctx.conn, t.id, at, rounds::Allowed::Round, by, answers)?;
         facts = load(&ctx.conn, t.id)?;
         stage = derive_stage(&facts);
     }
@@ -1209,10 +1219,11 @@ pub(crate) fn advance(
         Stage::ReviewFailed => send_findings(ctx, t, agent, ov),
         Stage::StuckRoundLimit | Stage::StuckNoVerdict => bail!(
             "{} is at its limit ({}). Show the user the findings history (`sr task show {}`) \
-             and ask; if they want another round, rerun with --allow-another-round",
+             and ask; if they want another round, rerun with --allow-another-round. {}",
             t.task_ref,
             stage.label(),
-            t.task_ref
+            t.task_ref,
+            rounds::own_round_text(&t.task_ref)
         ),
         other => bail!(
             "nothing to advance: {} is at stage {other}. {}",
@@ -1678,7 +1689,8 @@ pub(crate) fn next_action(conn: &Connection, t: &TaskRow, stage: Stage) -> Resul
         ),
         Stage::StuckRoundLimit | Stage::StuckNoVerdict => format!(
             "show the user the findings history and ask; `sr task advance {r} --allow-another-round` \
-             if they want another round, else cancel"
+             if they want another round, else cancel. {}",
+            rounds::own_round_text(r)
         ),
         other => format!("stage {other}"),
     })
@@ -1724,7 +1736,6 @@ pub fn view(conn: &Connection, data_dir: &Path, id: i64) -> Result<Option<DocVie
                 plan_reviews: 0,
                 code_and_validation: facts.failures().len(),
                 cap: HARD_ROUND_CAP,
-                plan_limit: HARD_ROUND_CAP,
                 plan_converging: None,
                 decisions: rounds::decisions(conn, id)?,
             })

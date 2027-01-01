@@ -11,12 +11,13 @@ use crate::status::AttemptFacts;
 
 /// Consecutive reviewer or validator attempts that end without a verdict before the same.
 pub const MAX_NO_VERDICT: usize = 3;
-/// Failed plan reviews, and separately failed code reviews and gates, a task may have over its
-/// life before only the user can allow more (D-36).
+/// Failures a doc or stack task may have over its life before the user is asked (D-36), and the
+/// failed plan review from which a falling count skips the round decider (D-56).
 pub const HARD_ROUND_CAP: usize = 4;
 
-/// The most failed plan reviews a converging task continues through on its own (D-56).
-pub const PLAN_REVIEW_LIMIT: usize = 2 * HARD_ROUND_CAP;
+/// Failed plan reviews, and separately failed code reviews and gates, a build or debug task may
+/// have over its life before the user is asked (D-74).
+pub const AGENT_ROUND_LIMIT: usize = 8;
 pub const MAX_STEPS: usize = 50;
 pub const MAX_PLAN_BYTES: usize = 256 * 1024;
 pub const MAX_REPORT_BYTES: usize = 64 * 1024;
@@ -380,6 +381,14 @@ impl RoundRules {
             _ => RoundRules::Legacy,
         }
     }
+
+    /// The failures a scope may have over the task's life before the user is asked.
+    pub fn cap(self) -> usize {
+        match self {
+            RoundRules::Agent => AGENT_ROUND_LIMIT,
+            RoundRules::Cap | RoundRules::Legacy => HARD_ROUND_CAP,
+        }
+    }
 }
 
 /// The two counts of a task's failures.
@@ -422,6 +431,8 @@ pub enum RoundChoice {
     Retry,
     Replan,
     AskUser,
+    /// Approve a plan that failed its review; the builder fixes what is left (D-74).
+    ApprovePlan,
 }
 
 impl RoundChoice {
@@ -430,6 +441,7 @@ impl RoundChoice {
             RoundChoice::Retry => "retry",
             RoundChoice::Replan => "replan",
             RoundChoice::AskUser => "ask_user",
+            RoundChoice::ApprovePlan => "approve_plan",
         }
     }
 
@@ -438,6 +450,7 @@ impl RoundChoice {
             "retry" => Some(RoundChoice::Retry),
             "replan" => Some(RoundChoice::Replan),
             "ask_user" => Some(RoundChoice::AskUser),
+            "approve_plan" => Some(RoundChoice::ApprovePlan),
             _ => None,
         }
     }
@@ -448,6 +461,7 @@ impl RoundChoice {
 pub struct RoundDecisionFacts {
     pub scope: Scope,
     pub choice: RoundChoice,
+    /// The user's, or taken for them by the Director; never an agent's.
     pub by_user: bool,
     /// The verdict event of the failure it answers.
     pub failure: i64,
@@ -833,11 +847,11 @@ impl Default for PipelineFacts {
 /// Why a failed plan review stops for the user instead of going back to the planner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanStop {
-    /// The task keeps the cap of 4.
+    /// Converging plan reviews are off for the task.
     NotExtended,
     /// Fewer than 4 failures: the soft limit and the decider apply.
     BelowCap,
-    /// The failure reached `PLAN_REVIEW_LIMIT`.
+    /// The failure reached `AGENT_ROUND_LIMIT`.
     Limit,
     /// The first failure since a new review cycle or a replan.
     AfterBoundary,
@@ -1114,7 +1128,7 @@ impl PipelineFacts {
 
     /// Whether the failed plan review with verdict event `failure` goes back to the planner
     /// without the user: from the 4th failure on, only while the failing count falls within one
-    /// run of reviews, and never past `PLAN_REVIEW_LIMIT`.
+    /// run of reviews, and never past `AGENT_ROUND_LIMIT`.
     pub fn plan_continuation(&self, failure: i64) -> Continuation {
         use Continuation::{Continues, Stops};
         let failures = self.plan_failures();
@@ -1128,7 +1142,7 @@ impl PipelineFacts {
         if k < HARD_ROUND_CAP {
             return Stops(PlanStop::BelowCap);
         }
-        if k >= PLAN_REVIEW_LIMIT {
+        if k >= AGENT_ROUND_LIMIT {
             return Stops(PlanStop::Limit);
         }
         let (latest, before) = (failures[at], failures[at - 1]);
@@ -1260,14 +1274,19 @@ impl PipelineFacts {
             .any(|p| p.decision.is_some_and(|(_, at)| at > event))
     }
 
-    /// Whether the hard cap holds `scope` for the user: 4 or more failures, the newest not
-    /// answered by a retry or a replan.
+    /// The failures a scope may have over the task's life before the user is asked.
+    pub fn round_cap(&self) -> usize {
+        self.rules.cap()
+    }
+
+    /// Whether the hard cap holds `scope` for the user: `round_cap` or more failures, the newest
+    /// answered by nothing that carries the task on.
     pub fn capped(&self, scope: Scope) -> bool {
         if self.rules == RoundRules::Legacy {
             return false;
         }
         let failures = self.failures(scope);
-        failures.len() >= HARD_ROUND_CAP
+        failures.len() >= self.round_cap()
             && failures.last().is_some_and(|f| {
                 !self.continued(scope, *f)
                     && self
@@ -1307,13 +1326,13 @@ impl PipelineFacts {
                 let failures = self.failures(scope);
                 let newest = *failures.last()?;
                 match self.answer(scope, newest).map(|d| d.choice) {
-                    Some(RoundChoice::Retry) => None,
+                    Some(RoundChoice::Retry | RoundChoice::ApprovePlan) => None,
                     Some(RoundChoice::Replan) => self
                         .pending_replan(scope)
                         .map(|d| self.replan_stage(d.event_id)),
                     Some(RoundChoice::AskUser) => Some(scope.stuck()),
                     None if self.continued(scope, newest) => None,
-                    None if failures.len() >= HARD_ROUND_CAP => Some(scope.stuck()),
+                    None if failures.len() >= self.round_cap() => Some(scope.stuck()),
                     None => soft.then(|| self.decider_stage(scope, newest)),
                 }
             }
@@ -2187,7 +2206,7 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 decision: decision.zip(ev).map(|(d, e)| (d == "approved", e)),
                 amends: r.get(5)?,
                 review_required: r.get::<_, i64>(6)? != 0,
-                auto: crate::interrupt::reviewer_of(&r.get::<_, String>(7)?).is_some(),
+                auto: crate::interrupt::auto_approver(&r.get::<_, String>(7)?).is_some(),
                 steps: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
             })
         })?
@@ -2547,7 +2566,7 @@ pub fn load_decisions(conn: &Connection, task_id: i64) -> Result<Vec<RoundDecisi
             Ok(RoundDecisionFacts {
                 scope: Scope::parse(&scope).context("unknown round decision scope")?,
                 choice: RoundChoice::parse(&choice).context("unknown round decision")?,
-                by_user: by == "user",
+                by_user: by != "agent",
                 failure,
                 event_id,
             })
@@ -6600,7 +6619,7 @@ mod tests {
     #[test]
     fn decision_hold_keep_at_cap_gives_stuck_round_limit() {
         let mut p = approved();
-        p.rules = RoundRules::Agent;
+        p.rules = RoundRules::Cap;
         p.max_failed_rounds = 99;
         for (i, start) in [(0, 11), (1, 21), (2, 31)] {
             p.attempts.push(with_verdict(
@@ -7841,7 +7860,10 @@ mod tests {
 
     #[test]
     fn round_cap_counts_the_task_life_and_is_answered_one_failure_at_a_time() {
-        let p = failed_reviews(4);
+        let p = failed_reviews(7);
+        assert!(!p.capped(Scope::Build));
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingRoundDecision));
+        let p = failed_reviews(8);
         assert!(p.capped(Scope::Build));
         assert_eq!(derive_stage(&p), Some(Stage::StuckRoundLimit));
 
@@ -7849,7 +7871,7 @@ mod tests {
         let mut replanned = p.clone();
         replanned.plans.push(plan(2, 60, Some((true, 61))));
         assert_eq!(replanned.failed_rounds(), 0);
-        assert_eq!(replanned.failures(Scope::Build).len(), 4);
+        assert_eq!(replanned.failures(Scope::Build).len(), 8);
         assert_eq!(derive_stage(&replanned), Some(Stage::StuckRoundLimit));
         replanned.plans.push(plan(3, 62, None));
         assert_eq!(
@@ -7864,7 +7886,7 @@ mod tests {
         allowed.last_override = Some(60);
         assert_eq!(
             allowed.failed_rounds(),
-            4,
+            8,
             "an allowed round resets nothing"
         );
 
@@ -8036,8 +8058,8 @@ mod tests {
         assert_eq!(derive_stage(&p), Some(Stage::PlanReviewFailed));
         let mut unwritten = p.clone();
         unwritten.converging.clear();
-        assert_eq!(derive_stage(&unwritten), Some(Stage::StuckPlanReviewLimit));
-        assert!(unwritten.capped(Scope::PlanReview));
+        assert_eq!(derive_stage(&unwritten), Some(Stage::AwaitingRoundDecision));
+        assert!(!unwritten.capped(Scope::PlanReview));
     }
 
     #[test]
@@ -8050,7 +8072,7 @@ mod tests {
                 latest: 2
             })
         );
-        assert_eq!(derive_stage(&p), Some(Stage::StuckPlanReviewLimit));
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingRoundDecision));
         let (_, out) = plan_fails_with(&[9, 3, 2, 3]);
         assert!(matches!(
             out[3],
@@ -8073,7 +8095,7 @@ mod tests {
                 p.review_cycle_of(newest).iter().any(|x| x.id == 3),
                 "a replan leaves the revision in the old cycle"
             );
-            assert_eq!(derive_stage(&p), Some(Stage::StuckPlanReviewLimit));
+            assert_eq!(derive_stage(&p), Some(Stage::AwaitingRoundDecision));
         }
 
         // A user's approval ends the cycle, and the next revision starts a new one.
@@ -8081,7 +8103,11 @@ mod tests {
         p.plans[2].decision = Some((true, 313));
         let (_, c) = plan_fails(&mut p, Some(1));
         assert_eq!(c, Continuation::Stops(PlanStop::AfterBoundary));
-        assert_eq!(derive_stage(&p), Some(Stage::StuckPlanReviewLimit));
+        assert_eq!(
+            derive_stage(&p),
+            Some(Stage::PlanReviewFailed),
+            "the first failure of a cycle is below the soft limit"
+        );
     }
 
     #[test]
@@ -8092,13 +8118,13 @@ mod tests {
             out[4],
             Continuation::Stops(PlanStop::NotFalling { .. })
         ));
-        assert_eq!(derive_stage(&p), Some(Stage::StuckPlanReviewLimit));
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingRoundDecision));
         let fifth = *p.failures(Scope::PlanReview).last().unwrap();
         plan_answered(&mut p, RoundChoice::Retry, true, fifth);
         assert_eq!(derive_stage(&p), Some(Stage::PlanReviewFailed));
         let (_, c) = plan_fails(&mut p, Some(1));
         assert_eq!(c, Continuation::Stops(PlanStop::AfterUserStop));
-        assert_eq!(derive_stage(&p), Some(Stage::StuckPlanReviewLimit));
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingRoundDecision));
     }
 
     #[test]
@@ -8118,7 +8144,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_reviews_of_older_tasks_keep_the_cap() {
+    fn plan_reviews_of_older_tasks_always_go_to_the_decider() {
         let mut p = converging_task();
         p.plan_converging = false;
         let out: Vec<Continuation> = [9, 5, 4, 3]
@@ -8126,7 +8152,7 @@ mod tests {
             .map(|n| plan_fails(&mut p, Some(*n)).1)
             .collect();
         assert_eq!(out[3], Continuation::Stops(PlanStop::NotExtended));
-        assert_eq!(derive_stage(&p), Some(Stage::StuckPlanReviewLimit));
+        assert_eq!(derive_stage(&p), Some(Stage::AwaitingRoundDecision));
         for rules in [RoundRules::Cap, RoundRules::Legacy] {
             let mut q = p.clone();
             q.plan_converging = true;
@@ -8148,13 +8174,13 @@ mod tests {
             plan_fails(&mut p, before);
             let (_, c) = plan_fails(&mut p, latest);
             assert_eq!(c, Continuation::Stops(PlanStop::Unreadable), "{before:?}");
-            assert_eq!(derive_stage(&p), Some(Stage::StuckPlanReviewLimit));
+            assert_eq!(derive_stage(&p), Some(Stage::AwaitingRoundDecision));
         }
     }
 
     #[test]
     fn the_build_count_ignores_falling_finding_counts() {
-        let mut p = failed_reviews(4);
+        let mut p = failed_reviews(8);
         p.plan_converging = true;
         assert_eq!(derive_stage(&p), Some(Stage::StuckRoundLimit));
         assert!(p.capped(Scope::Build));
@@ -8504,11 +8530,11 @@ mod tests {
     #[test]
     fn parallel_check_the_cap_waits_for_the_checker_then_stops() {
         for met in [true, false] {
-            let mut p = pc_reviewed(3);
+            let mut p = pc_reviewed(7);
             p.attempts.push(pc_gate(110, 118, 120, false, 1));
             p.attempts
                 .push(pc_attempt(running(Role::DesignChecker, 111), 1));
-            assert_eq!(p.failures(Scope::Build).len(), 4);
+            assert_eq!(p.failures(Scope::Build).len(), 8);
             assert_eq!(derive_stage(&p), Some(Stage::DesignChecking));
             let n = p.attempts.len();
             p.attempts[n - 1] = pc_check(111, 130, met, 1, &[]);
@@ -8574,18 +8600,18 @@ mod tests {
             "the soft limit stops the check's failure"
         );
 
-        // At the cap: three earlier failures, the gate's the 4th, with the user's retry on it.
-        let mut q = build(2);
-        assert_eq!(q.failures(Scope::Build).len(), 3);
+        // At the cap: six earlier failures, the gate's the 7th, with a retry on it.
+        let mut q = build(6);
+        assert_eq!(q.failures(Scope::Build).len(), 7);
         answered(&mut q, RoundChoice::Retry, false, 122);
         pc_amend(&mut q, "Run `cargo fmt --check`.");
         q.attempts.push(pc_gate(150, 156, 160, true, 2));
-        assert_eq!(q.failures(Scope::Build).len(), 4);
+        assert_eq!(q.failures(Scope::Build).len(), 8);
         assert_eq!(q.failures(Scope::Build).last(), Some(&160));
         assert_eq!(derive_stage(&q), Some(Stage::StuckRoundLimit));
         assert!(q.capped(Scope::Build));
 
-        // The user allows the 4th; the 5th failure stops again.
+        // The user allows the 8th; the 9th failure stops again.
         q.decisions.push(RoundDecisionFacts {
             scope: Scope::Build,
             choice: RoundChoice::Retry,
@@ -8599,7 +8625,7 @@ mod tests {
             with_verdict(ended(Role::Reviewer, "succeeded", 172, 174), false, 2, 175),
             2,
         ));
-        assert_eq!(q.failures(Scope::Build).len(), 5);
+        assert_eq!(q.failures(Scope::Build).len(), 9);
         assert_eq!(derive_stage(&q), Some(Stage::StuckRoundLimit));
     }
 

@@ -10,6 +10,23 @@ To send a member back to its builder, write the note to a file and run
 `sr stack send-back <name> T-n --file note.md`; review and validation run again. If the task's
 HEAD moved after its gate, run `sr task advance` first.
 
+## The gate
+
+Assembly needs one: the repo's (`sr repo set --gate "$(cat gate.txt)"`, set only on
+the user's word) or `--gate-file PATH` for that stack. It writes a gate plan for the stack task.
+The gate runs repo commands with the user's permissions. When assembly writes a plan whose
+commands are the repo's saved gate and are exactly the text the user last approved for this
+repo, sr approves it itself, names that approval and its date, and asks nothing: run
+`sr task advance T-<c>`. Anything else still asks: a repo's first gate, commands that differ from
+the newest approved text (an older approved text too), a `--gate-file` (its approval reaches no
+other stack), a stack already waiting for its answer, and a text the user asked to change or
+revised. Show `sr plan show T-<c>` verbatim, say that approving a saved gate also lets sr approve
+the same commands on the repo's next new stacks, ask, and only on a yes run
+`sr plan approve T-<c> --rev <n> --sha <12>`. You cannot approve for sr, and `sr repo set --gate`
+is not approval: changing the gate, including back to an earlier text, needs the user's word,
+because sr may not ask. Then `sr task advance T-<c>` runs it on the top layer. A proposed fix is
+never applied to a stack gate: to adopt one, show it, change the gate, reassemble and ask again.
+
 ## A design's stack
 
 A design's build and debug tasks join its stack (`design-t<n>`) as `sr task add --design`
@@ -18,7 +35,7 @@ creates them; `sr stack remove`, `move` and `sr task done` are refused for them.
 
 1. **Joining.** It assembles every task that has passed its checks, one commit each, while others
    run, and starts the gate (asked only when the repo's gate text is new, as in
-   [the gate](../SKILL.md#stacks)). A conflict goes back to the later
+   [the gate](#the-gate)). A conflict goes back to the later
    task with the assembled work merged in; its review, gate and check run again. A `done` watch
    on the task fires at the join ([Watches](watches.md)).
 2. **Drafts.** Once the gate passed, `sr task advance <stack task>` pushes one draft PR per
@@ -30,8 +47,9 @@ creates them; `sr stack remove`, `move` and `sr task done` are refused for them.
    new task, and GitHub's rebase of the PRs above it is accepted.
 4. **Ready.** When every task has joined and the gate passed, run `sr design check T-5`. Then
    show its result and `sr stack ready <name>` verbatim (every PR's number, commit, title and
-   body, as GitHub holds them; worker text, so do not summarize) and ask once. Only on a yes run
-   `sr stack ready <name> --sha <sha shown>`. It refuses unless the check passed on the assembly
+   body, as GitHub holds them; worker text, so do not summarize) and ask once: mark ready and
+   merge. Only on a yes run `sr stack ready <name> --sha <sha shown>`, then merge the stack once its
+   checks pass. With `sr task auto-merge` on for the design, do both without asking. It refuses unless the check passed on the assembly
    the PRs hold. Only on the user's own words: add `--despite-design-check "$(cat words.txt)"`,
    which covers one assembly. Never put that flag on `sr stack push` for a design stack.
 5. **A new task or revision while PRs are ready** makes the check due again and flags the stack:
@@ -66,8 +84,9 @@ A stack made by hand (`sr stack add`) works as it did, not as the steps above:
 
 ## Merging and cleaning up a stack
 
-sr does not merge. At `pushed`, tell the user to merge **as a stack** on GitHub (the top PR's
-merge button, or `gh stack merge <n> --yes`).
+sr does not merge; you do, on the user's yes to "ready and merge" or their `sr task auto-merge`
+words, once GitHub shows every check passed. Merge **as a stack**: `gh stack merge <n> --yes`, or
+the top PR's merge button. If the merge is refused, show the error and ask; never bypass a rule.
 The stack task closes on its own under the repo's done-when, which never
 deletes a branch on origin. If someone changed a layer and the rule cannot be met,
 `sr task done <stack task>` closes it, on the user's word. A design's stack is the exception: it

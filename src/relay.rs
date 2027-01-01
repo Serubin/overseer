@@ -289,7 +289,8 @@ pub(crate) fn approval_replaced(conn: &Connection, task_id: i64) -> Result<bool>
         "SELECT EXISTS(
              SELECT 1 FROM plan p JOIN plan_decision d ON d.plan_id = p.id
              JOIN task_event e ON e.task_id = p.task_id AND e.kind = 'plan_findings_sent'
-               AND e.id > CASE WHEN d.actor LIKE 'plan-reviewer:%' THEN p.event_id
+               AND e.id > CASE WHEN d.actor LIKE 'plan-reviewer:%'
+                                 OR d.actor LIKE 'round-decider:%' THEN p.event_id
                                ELSE d.event_id END
              WHERE p.task_id = ?1 AND d.decision = 'approved'
                AND p.revision = (SELECT max(revision) FROM plan WHERE task_id = p.task_id))",
@@ -306,7 +307,7 @@ pub(crate) fn owed_approval(conn: &Connection, attempt_id: i64) -> Result<bool> 
             "SELECT p.task_id FROM plan p JOIN plan_decision d ON d.plan_id = p.id
              WHERE p.attempt_id = ?1 AND d.decision = 'approved'
                AND p.revision = (SELECT max(revision) FROM plan WHERE task_id = p.task_id)
-               AND (d.actor LIKE 'plan-reviewer:%'
+               AND (d.actor LIKE 'plan-reviewer:%' OR d.actor LIKE 'round-decider:%'
                     OR EXISTS (SELECT 1 FROM task_event e WHERE e.task_id = p.task_id
                                AND e.kind = 'plan_relay_failed' AND e.id > d.event_id))
                AND NOT EXISTS (SELECT 1 FROM task_event e WHERE e.task_id = p.task_id
