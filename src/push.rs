@@ -3,7 +3,7 @@
 //!
 //! usage: `sr stack show <name> --push-plan`, then `sr stack push <name> --sha <hex>`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -21,7 +21,7 @@ use crate::done::{
 use crate::pipeline::{self, Stage};
 use crate::stack::{self, Stack};
 use crate::status::{self, Status};
-use crate::{cleanup, decisions, flow, gate, git, sha256, store};
+use crate::{cleanup, db, decisions, flow, gate, git, sha256, store};
 
 const SHA_MIN: usize = 12;
 const MAX_TITLE_CHARS: usize = 256;
@@ -1075,11 +1075,19 @@ pub(crate) fn gh_stack_of(conn: &Connection, stack_id: i64) -> Result<Option<i64
 
 /// Whether the repo refused a draft PR for this stack: some push recorded no PR mode `none`.
 pub(crate) fn drafts_refused(conn: &Connection, stack_id: i64) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM stack_push WHERE stack_id = ?1 AND pr_mode = 'none')",
-        params![stack_id],
-        |r| r.get(0),
-    )?)
+    Ok(drafts_refused_many(conn, &[stack_id])?.contains(&stack_id))
+}
+
+/// The stacks of `stack_ids` where a push found the repo refuses draft PRs.
+pub(crate) fn drafts_refused_many(conn: &Connection, stack_ids: &[i64]) -> Result<HashSet<i64>> {
+    let rows = db::by_id(
+        conn,
+        "SELECT stack_id FROM stack_push
+         WHERE stack_id IN (SELECT value FROM json_each(?1)) AND pr_mode = 'none'",
+        stack_ids,
+        |_| Ok(()),
+    )?;
+    Ok(rows.into_keys().collect())
 }
 
 /// The latest pushed sha of every layer branch the stack's complete pushes recorded.

@@ -1,12 +1,14 @@
 //! Plan → build → review → validation-gate pipeline for build and debug tasks (D-14).
 //! The stage is derived from rows, never stored, like the status (status.rs).
 
+use std::collections::HashMap;
 use std::fmt;
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
+use crate::db;
 use crate::status::AttemptFacts;
 
 /// Consecutive reviewer or validator attempts that end without a verdict before the same.
@@ -2168,45 +2170,9 @@ fn derive_unstacked_stage(p: &PipelineFacts) -> Option<Stage> {
     })
 }
 
-pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT p.id, p.revision, p.event_id, d.decision, d.event_id, p.amends, p.review_required,
-                coalesce(d.actor, ''), p.steps
-         FROM plan p LEFT JOIN plan_decision d ON d.plan_id = p.id
-         WHERE p.task_id = ?1 AND NOT (p.amends IS NOT NULL AND coalesce(d.decision, '') = 'changes_requested')
-         ORDER BY p.revision",
-    )?;
-    let plans = stmt
-        .query_map(params![task_id], |r| {
-            let decision: Option<String> = r.get(3)?;
-            let ev: Option<i64> = r.get(4)?;
-            Ok(PlanFacts {
-                id: r.get(0)?,
-                revision: r.get(1)?,
-                event_id: r.get(2)?,
-                decision: decision.zip(ev).map(|(d, e)| (d == "approved", e)),
-                amends: r.get(5)?,
-                review_required: r.get::<_, i64>(6)? != 0,
-                auto: crate::interrupt::reviewer_of(&r.get::<_, String>(7)?).is_some(),
-                steps: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let settings = crate::config::pipeline_settings()?;
-    let (is_stack, rules, design_check, check_task, plan_converging): (
-        bool,
-        String,
-        bool,
-        bool,
-        bool,
-    ) = conn.query_row(
-        "SELECT kind = 'stack', round_rules, result_check, kind = 'check', plan_converging
-         FROM task WHERE id = ?1",
-        params![task_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    )?;
-    let mut stmt = conn.prepare_cached(
-        "SELECT a.id, a.role, a.outcome, a.orca_state, a.liveness, a.attention,
+/// The attempts of the tasks `?1`, each with its events and what it reported.
+pub(crate) const ATTEMPTS_SQL: &str =
+    "SELECT a.id, a.role, a.outcome, a.orca_state, a.liveness, a.attention,
                 (SELECT min(e.id) FROM task_event e WHERE e.attempt_id = a.id),
                 (SELECT min(e.id) FROM task_event e WHERE e.attempt_id = a.id AND e.kind = 'worker_done'),
                 (SELECT max(e.id) FROM task_event e WHERE e.attempt_id = a.id),
@@ -2219,284 +2185,427 @@ pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
                 pv.result, pv.plan_id, pv.event_id, c.result, c.event_id,
                 (SELECT body FROM task_event e
                  WHERE e.attempt_id = a.id AND e.kind = 'round_decider_scope'),
-                pv.body, d.event_id, c.id
+                pv.body, d.event_id, c.id, a.task_id
          FROM attempt a LEFT JOIN verdict v ON v.attempt_id = a.id
               LEFT JOIN design_check c ON c.attempt_id = a.id
               LEFT JOIN plan_verdict pv ON pv.attempt_id = a.id
               LEFT JOIN verdict_decision d ON d.verdict_id = v.id
               LEFT JOIN adjudication j ON j.verdict_id = v.id
               LEFT JOIN adjudication k ON k.attempt_id = a.id
-         WHERE a.task_id = ?1",
-    )?;
-    let adjudication_at =
-        |r: &rusqlite::Row<'_>, at: usize| -> rusqlite::Result<Option<AdjudicationFacts>> {
-            let Some(id) = r.get::<_, Option<i64>>(at)? else {
-                return Ok(None);
-            };
-            Ok(Some(AdjudicationFacts {
-                id,
-                real: r.get::<_, i64>(at + 1)? as usize,
-                unsure: r.get::<_, i64>(at + 2)? as usize,
-                waived: r.get::<_, i64>(at + 3)? as usize,
-                fixed: r.get::<_, i64>(at + 4)? as usize,
-                signal_ok: r.get::<_, i64>(at + 5)? != 0,
-                event_id: r.get(at + 6)?,
-                stack: is_stack,
-            }))
-        };
-    let mut attempts = stmt
-        .query_map(params![task_id], |r| {
-            let role = Role::parse(r.get::<_, Option<String>>(1)?.as_deref());
-            let attention: Option<String> = r.get(5)?;
-            let facts = AttemptFacts {
-                outcome: r.get(2)?,
-                orca_state: r.get(3)?,
-                liveness: r.get(4)?,
-                attention: attention
-                    .and_then(|a| serde_json::from_str(&a).ok())
-                    .unwrap_or_default(),
-                role,
-            };
-            let id: i64 = r.get(0)?;
-            let start: Option<i64> = r.get(6)?;
-            let done: Option<i64> = r.get(7)?;
-            let last: Option<i64> = r.get(8)?;
-            let end_event = done.or(if facts.is_running() { None } else { last });
-            let result: Option<String> = r.get(9)?;
-            let verdict = match (
-                result,
-                r.get::<_, Option<i64>>(10)?,
-                r.get::<_, Option<i64>>(11)?,
-            ) {
-                (Some(res), Some(plan_id), Some(event_id)) => Some(VerdictFacts {
-                    pass: res == "pass",
-                    plan_id,
-                    event_id,
-                    failed_steps: r.get::<_, Option<i64>>(13)?.map(|n| n as usize),
-                    invalid_steps: r.get::<_, Option<i64>>(14)?.unwrap_or(0) as usize,
-                    decision: r
-                        .get::<_, Option<String>>(15)?
-                        .as_deref()
-                        .and_then(StepInvalidDecision::parse),
-                    decision_event: r.get(41)?,
-                    refused_steps: r.get::<_, Option<i64>>(17)?.map(|n| n as usize),
-                    adjudication: adjudication_at(r, 19)?,
-                    user_real: r
-                        .get::<_, Option<String>>(18)?
-                        .and_then(|j| serde_json::from_str::<Vec<usize>>(&j).ok())
-                        .map_or(0, |v| v.len()),
-                    adjudicate_on: settings.adjudicate,
-                }),
-                _ => None,
-            };
-            let plan_only = r.get::<_, Option<String>>(12)?.as_deref() == Some("planner");
-            Ok(RoleAttempt {
-                id,
-                role,
-                start_event: start.unwrap_or(0),
-                end_event,
-                facts,
-                verdict,
-                adjudication: adjudication_at(r, 26)?,
-                plan_verdict: match (
-                    r.get::<_, Option<String>>(34)?,
-                    r.get::<_, Option<i64>>(35)?,
-                    r.get::<_, Option<i64>>(36)?,
-                ) {
-                    (Some(res), Some(plan_id), Some(event_id)) => Some(PlanVerdictFacts {
-                        pass: res == "pass",
-                        plan_id,
-                        event_id,
-                        failing: match r.get::<_, Option<String>>(40)? {
-                            Some(body) if res != "pass" => {
-                                ReviewReport::from_stored(&body).ok().map(|rep| {
-                                    rep.findings
-                                        .iter()
-                                        .filter(|f| f.severity.is_blocking())
-                                        .count()
-                                })
-                            }
-                            _ => None,
-                        },
-                    }),
-                    _ => None,
-                },
-                check: match (
-                    r.get::<_, Option<String>>(37)?,
-                    r.get::<_, Option<i64>>(38)?,
-                ) {
-                    (Some(res), Some(event_id)) => Some(CheckFacts {
-                        met: res == "met",
-                        plan_id: r.get(16)?,
-                        event_id,
-                        reruns: match r.get::<_, Option<i64>>(42)? {
-                            Some(check) if res == "met" || res == "unmet" => {
-                                met_reruns(conn, check)?
-                            }
-                            _ => Vec::new(),
-                        },
-                    }),
-                    _ => None,
-                },
-                plan_only,
-                plan_id: r.get(16)?,
-                head_sha: r.get(33)?,
-                decides: r
-                    .get::<_, Option<String>>(39)?
-                    .and_then(|b| Scope::parse(b.split(' ').next().unwrap_or_default())),
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    attempts.sort_by_key(|a| (a.start_event, a.id));
-    let last_override = conn.query_row(
-        "SELECT max(id) FROM task_event WHERE task_id = ?1 AND kind = 'round_limit_override'",
-        params![task_id],
-        |r| r.get(0),
-    )?;
-    let mut stmt = conn.prepare_cached(
-        "SELECT id FROM task_event WHERE task_id = ?1 AND kind = 'head_moved' ORDER BY id",
-    )?;
-    let head_moved = stmt
-        .query_map(params![task_id], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<i64>>>()?;
-    let stacked = conn.query_row(
-        "SELECT EXISTS (
-             SELECT 1 FROM stack_member m JOIN stack s ON s.id = m.stack_id
-             WHERE m.task_id = ?1
-               AND NOT EXISTS (SELECT 1 FROM task_event e WHERE e.task_id = s.carrier_task_id
-                               AND e.kind IN ('done', 'canceled')))",
-        params![task_id],
-        |r| r.get(0),
-    )?;
-    let stack = if is_stack {
-        Some(crate::gate::load_facts(conn, task_id)?)
-    } else {
-        None
-    };
-    let mut stmt = conn.prepare_cached(
-        "SELECT id FROM task_event WHERE task_id = ?1 AND kind = 'plan_findings_sent' ORDER BY id",
-    )?;
-    let findings_sent = stmt
-        .query_map(params![task_id], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<i64>>>()?;
-    let events_of = |kind: &str| -> Result<Vec<i64>> {
-        Ok(conn
-            .prepare_cached("SELECT id FROM task_event WHERE task_id = ?1 AND kind = ?2")?
-            .query_map(params![task_id, kind], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<i64>>>()?)
-    };
-    // A design stack keeps counting only the failures after its last passed gate.
-    let failure_floor = if stack.as_ref().is_some_and(|s| s.design.is_some()) {
-        attempts
-            .iter()
-            .filter(|a| a.role == Role::Validator)
-            .filter_map(|a| a.verdict.as_ref())
-            .filter(|v| v.settles_ready())
-            .map(|v| v.event_id)
-            .max()
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    // sr writes the event against the plan reviewer's attempt, which names the verdict.
-    let converging = conn
-        .prepare_cached(
-            "SELECT pv.event_id FROM task_event e
-             JOIN plan_verdict pv ON pv.attempt_id = e.attempt_id
-             WHERE e.task_id = ?1 AND e.kind = 'plan_review_converging' ORDER BY pv.event_id",
-        )?
-        .query_map(params![task_id], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<i64>>>()?;
-    let (ratings, confirmations, keeps) = load_decision_facts(conn, task_id)?;
-    let mut facts = PipelineFacts {
-        plan_converging,
-        converging,
-        ratings,
-        confirmations,
-        keeps,
-        failure_floor,
-        design_check,
-        check_task,
-        rules: RoundRules::parse(&rules),
-        decisions: load_decisions(conn, task_id)?,
-        interrupted: crate::interrupt::any_open(conn, task_id)?,
-        relayed: events_of("plan_approval_relayed")?,
-        relay_failed: events_of("plan_relay_failed")?,
-        plans,
-        attempts,
-        last_override,
-        head_moved,
-        max_failed_rounds: settings.max_failed_rounds,
-        stacked,
-        stack,
-        findings_sent,
-        plan_review_max_rounds: settings.plan_review_max_rounds,
-    };
-    // After a failed gate nothing joins while a joined task is still being fixed.
-    if gate_failed_at_top(&facts)
-        && let Some(d) = facts.stack.as_mut().and_then(|s| s.design.as_mut())
-        && !d.fixing.is_empty()
-    {
-        d.ready = false;
-    }
-    Ok(facts)
+         WHERE a.task_id IN (SELECT value FROM json_each(?1))";
+
+/// The kinds of `task_event` the pipeline facts read, besides those its attempts name.
+const EVENTS_SQL: &str = "SELECT task_id, id, kind, body FROM task_event
+     WHERE task_id IN (SELECT value FROM json_each(?1))
+       AND kind IN ('round_limit_override', 'head_moved', 'plan_findings_sent',
+                    'plan_approval_relayed', 'plan_relay_failed', 'decision_kept')
+     ORDER BY id";
+
+struct TaskEvent {
+    id: i64,
+    kind: String,
+    body: Option<String>,
 }
 
-/// The commands of the reruns that the `met` rows of design check `check` cite.
-fn met_reruns(conn: &Connection, check: i64) -> rusqlite::Result<Vec<String>> {
-    let rows: Vec<String> = conn
-        .prepare_cached(
-            "SELECT evidence FROM design_check_item WHERE check_id = ?1 AND status = 'met'",
-        )?
-        .query_map(params![check], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut out = Vec::new();
-    for evidence in rows {
-        let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&evidence) else {
-            continue;
-        };
-        for e in items {
-            if e["kind"] == "rerun"
-                && let Some(id) = e["id"].as_i64()
-                && let Some(cmd) = conn
-                    .query_row(
-                        "SELECT command FROM check_rerun WHERE id = ?1",
-                        params![id],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?
-                && !out.contains(&cmd)
-            {
-                out.push(cmd);
+struct TaskFlags {
+    is_stack: bool,
+    rules: String,
+    design_check: bool,
+    check_task: bool,
+    plan_converging: bool,
+}
+
+/// Columns `at..at + 7` of [`ATTEMPTS_SQL`] as a ruling.
+fn adjudication_at(
+    r: &rusqlite::Row<'_>,
+    at: usize,
+    stack: bool,
+) -> rusqlite::Result<Option<AdjudicationFacts>> {
+    let Some(id) = r.get::<_, Option<i64>>(at)? else {
+        return Ok(None);
+    };
+    Ok(Some(AdjudicationFacts {
+        id,
+        real: r.get::<_, i64>(at + 1)? as usize,
+        unsure: r.get::<_, i64>(at + 2)? as usize,
+        waived: r.get::<_, i64>(at + 3)? as usize,
+        fixed: r.get::<_, i64>(at + 4)? as usize,
+        signal_ok: r.get::<_, i64>(at + 5)? != 0,
+        event_id: r.get(at + 6)?,
+        stack,
+    }))
+}
+
+fn role_attempt(
+    r: &rusqlite::Row<'_>,
+    is_stack: bool,
+    settings: &crate::config::PipelineSettings,
+) -> rusqlite::Result<RoleAttempt> {
+    let role = Role::parse(r.get::<_, Option<String>>(1)?.as_deref());
+    let attention: Option<String> = r.get(5)?;
+    let facts = AttemptFacts {
+        outcome: r.get(2)?,
+        orca_state: r.get(3)?,
+        liveness: r.get(4)?,
+        attention: attention
+            .and_then(|a| serde_json::from_str(&a).ok())
+            .unwrap_or_default(),
+        role,
+    };
+    let id: i64 = r.get(0)?;
+    let start: Option<i64> = r.get(6)?;
+    let done: Option<i64> = r.get(7)?;
+    let last: Option<i64> = r.get(8)?;
+    let end_event = done.or(if facts.is_running() { None } else { last });
+    let result: Option<String> = r.get(9)?;
+    let verdict = match (
+        result,
+        r.get::<_, Option<i64>>(10)?,
+        r.get::<_, Option<i64>>(11)?,
+    ) {
+        (Some(res), Some(plan_id), Some(event_id)) => Some(VerdictFacts {
+            pass: res == "pass",
+            plan_id,
+            event_id,
+            failed_steps: r.get::<_, Option<i64>>(13)?.map(|n| n as usize),
+            invalid_steps: r.get::<_, Option<i64>>(14)?.unwrap_or(0) as usize,
+            decision: r
+                .get::<_, Option<String>>(15)?
+                .as_deref()
+                .and_then(StepInvalidDecision::parse),
+            decision_event: r.get(41)?,
+            refused_steps: r.get::<_, Option<i64>>(17)?.map(|n| n as usize),
+            adjudication: adjudication_at(r, 19, is_stack)?,
+            user_real: r
+                .get::<_, Option<String>>(18)?
+                .and_then(|j| serde_json::from_str::<Vec<usize>>(&j).ok())
+                .map_or(0, |v| v.len()),
+            adjudicate_on: settings.adjudicate,
+        }),
+        _ => None,
+    };
+    let plan_only = r.get::<_, Option<String>>(12)?.as_deref() == Some("planner");
+    Ok(RoleAttempt {
+        id,
+        role,
+        start_event: start.unwrap_or(0),
+        end_event,
+        facts,
+        verdict,
+        adjudication: adjudication_at(r, 26, is_stack)?,
+        plan_verdict: match (
+            r.get::<_, Option<String>>(34)?,
+            r.get::<_, Option<i64>>(35)?,
+            r.get::<_, Option<i64>>(36)?,
+        ) {
+            (Some(res), Some(plan_id), Some(event_id)) => Some(PlanVerdictFacts {
+                pass: res == "pass",
+                plan_id,
+                event_id,
+                failing: match r.get::<_, Option<String>>(40)? {
+                    Some(body) if res != "pass" => {
+                        ReviewReport::from_stored(&body).ok().map(|rep| {
+                            rep.findings
+                                .iter()
+                                .filter(|f| f.severity.is_blocking())
+                                .count()
+                        })
+                    }
+                    _ => None,
+                },
+            }),
+            _ => None,
+        },
+        check: match (
+            r.get::<_, Option<String>>(37)?,
+            r.get::<_, Option<i64>>(38)?,
+        ) {
+            (Some(res), Some(event_id)) => Some(CheckFacts {
+                met: res == "met",
+                plan_id: r.get(16)?,
+                event_id,
+                reruns: Vec::new(),
+            }),
+            _ => None,
+        },
+        plan_only,
+        plan_id: r.get(16)?,
+        head_sha: r.get(33)?,
+        decides: r
+            .get::<_, Option<String>>(39)?
+            .and_then(|b| Scope::parse(b.split(' ').next().unwrap_or_default())),
+    })
+}
+
+pub fn load(conn: &Connection, task_id: i64) -> Result<PipelineFacts> {
+    load_many(conn, &[task_id])?
+        .remove(&task_id)
+        .with_context(|| format!("no such task T-{task_id}"))
+}
+
+/// The facts of every task of `ids` that exists, in a fixed number of queries.
+pub(crate) fn load_many(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, PipelineFacts>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let settings = crate::config::pipeline_settings()?;
+    let flags = db::by_id(
+        conn,
+        "SELECT id, kind = 'stack', round_rules, result_check, kind = 'check', plan_converging
+         FROM task WHERE id IN (SELECT value FROM json_each(?1))",
+        ids,
+        |r| {
+            Ok(TaskFlags {
+                is_stack: r.get(1)?,
+                rules: r.get(2)?,
+                design_check: r.get(3)?,
+                check_task: r.get(4)?,
+                plan_converging: r.get(5)?,
+            })
+        },
+    )?;
+    let mut plans = db::by_id(
+        conn,
+        "SELECT p.task_id, p.id, p.revision, p.event_id, d.decision, d.event_id, p.amends,
+                p.review_required, coalesce(d.actor, ''), p.steps
+         FROM plan p LEFT JOIN plan_decision d ON d.plan_id = p.id
+         WHERE p.task_id IN (SELECT value FROM json_each(?1))
+           AND NOT (p.amends IS NOT NULL AND coalesce(d.decision, '') = 'changes_requested')
+         ORDER BY p.task_id, p.revision",
+        ids,
+        |r| {
+            let decision: Option<String> = r.get(4)?;
+            let ev: Option<i64> = r.get(5)?;
+            Ok(PlanFacts {
+                id: r.get(1)?,
+                revision: r.get(2)?,
+                event_id: r.get(3)?,
+                decision: decision.zip(ev).map(|(d, e)| (d == "approved", e)),
+                amends: r.get(6)?,
+                review_required: r.get::<_, i64>(7)? != 0,
+                auto: crate::interrupt::reviewer_of(&r.get::<_, String>(8)?).is_some(),
+                steps: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
+            })
+        },
+    )?;
+    let mut attempts: HashMap<i64, Vec<RoleAttempt>> = HashMap::new();
+    let mut checks = Vec::new();
+    {
+        let mut stmt = conn.prepare_cached(ATTEMPTS_SQL)?;
+        let mut rows = stmt.query(params![db::id_list(ids)])?;
+        while let Some(r) = rows.next()? {
+            let task: i64 = r.get(43)?;
+            let is_stack = flags.get(&task).is_some_and(|f| f[0].is_stack);
+            let attempt = role_attempt(r, is_stack, &settings)?;
+            let result: Option<String> = r.get(37)?;
+            if let (Some(check), Some("met" | "unmet"), true) = (
+                r.get::<_, Option<i64>>(42)?,
+                result.as_deref(),
+                attempt.check.is_some(),
+            ) {
+                checks.push((task, attempt.id, check));
             }
+            attempts.entry(task).or_default().push(attempt);
+        }
+    }
+    let mut reruns = met_reruns(conn, &checks.iter().map(|c| c.2).collect::<Vec<_>>())?;
+    for (task, attempt, check) in checks {
+        if let Some(c) = attempts
+            .get_mut(&task)
+            .and_then(|a| a.iter_mut().find(|a| a.id == attempt))
+            .and_then(|a| a.check.as_mut())
+        {
+            c.reruns = reruns.remove(&check).unwrap_or_default();
+        }
+    }
+    let events = db::by_id(conn, EVENTS_SQL, ids, |r| {
+        Ok(TaskEvent {
+            id: r.get(1)?,
+            kind: r.get(2)?,
+            body: r.get(3)?,
+        })
+    })?;
+    let stacked = db::by_id(
+        conn,
+        "SELECT m.task_id FROM stack_member m JOIN stack s ON s.id = m.stack_id
+         WHERE m.task_id IN (SELECT value FROM json_each(?1))
+           AND NOT EXISTS (SELECT 1 FROM task_event e WHERE e.task_id = s.carrier_task_id
+                           AND e.kind IN ('done', 'canceled'))",
+        ids,
+        |_| Ok(()),
+    )?;
+    let stack_tasks: Vec<i64> = ids
+        .iter()
+        .copied()
+        .filter(|id| flags.get(id).is_some_and(|f| f[0].is_stack))
+        .collect();
+    let mut stacks = crate::gate::load_facts_many(conn, &stack_tasks)?;
+    // sr writes the event against the plan reviewer's attempt, which names the verdict.
+    let mut converging = db::by_id(
+        conn,
+        "SELECT e.task_id, pv.event_id FROM task_event e
+         JOIN plan_verdict pv ON pv.attempt_id = e.attempt_id
+         WHERE e.task_id IN (SELECT value FROM json_each(?1)) AND e.kind = 'plan_review_converging'
+         ORDER BY pv.event_id",
+        ids,
+        |r| r.get::<_, i64>(1),
+    )?;
+    let mut rated = load_ratings(conn, ids)?;
+    let mut drops = db::by_id(
+        conn,
+        "SELECT task_id, event_id, key FROM decision_edit
+         WHERE task_id IN (SELECT value FROM json_each(?1)) AND action = 'drop'
+         ORDER BY event_id",
+        ids,
+        |r| Ok((r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
+    )?;
+    let mut decisions = load_decisions_many(conn, ids)?;
+    let interrupted = crate::interrupt::open_many(conn, ids)?;
+
+    let mut out = HashMap::new();
+    for (&task, flags) in &flags {
+        let flags = &flags[0];
+        let mut attempts = attempts.remove(&task).unwrap_or_default();
+        attempts.sort_by_key(|a| (a.start_event, a.id));
+        let events = events.get(&task).map_or(&[][..], Vec::as_slice);
+        let ids_of = |kind: &str| -> Vec<i64> {
+            events
+                .iter()
+                .filter(|e| e.kind == kind)
+                .map(|e| e.id)
+                .collect()
+        };
+        let keeps: Vec<Keep> = events
+            .iter()
+            .filter(|e| e.kind == "decision_kept")
+            .filter_map(|e| crate::supersede::kept_of(e.id, e.body.as_deref()))
+            .map(|k| Keep {
+                event_id: k.event_id,
+                key: k.key,
+            })
+            .collect();
+        let mut confirmations = drops.remove(&task).unwrap_or_default();
+        confirmations.extend(keeps.iter().map(|k| (k.event_id, k.key.clone())));
+        let stack = flags
+            .is_stack
+            .then(|| stacks.remove(&task).unwrap_or_default());
+        // A design stack keeps counting only the failures after its last passed gate.
+        let failure_floor = if stack.as_ref().is_some_and(|s| s.design.is_some()) {
+            attempts
+                .iter()
+                .filter(|a| a.role == Role::Validator)
+                .filter_map(|a| a.verdict.as_ref())
+                .filter(|v| v.settles_ready())
+                .map(|v| v.event_id)
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let mut facts = PipelineFacts {
+            plan_converging: flags.plan_converging,
+            converging: converging.remove(&task).unwrap_or_default(),
+            ratings: rated.remove(&task).unwrap_or_default(),
+            confirmations,
+            keeps,
+            failure_floor,
+            design_check: flags.design_check,
+            check_task: flags.check_task,
+            rules: RoundRules::parse(&flags.rules),
+            decisions: decisions.remove(&task).unwrap_or_default(),
+            interrupted: interrupted.contains(&task),
+            relayed: ids_of("plan_approval_relayed"),
+            relay_failed: ids_of("plan_relay_failed"),
+            plans: plans.remove(&task).unwrap_or_default(),
+            attempts,
+            last_override: ids_of("round_limit_override").into_iter().max(),
+            head_moved: ids_of("head_moved"),
+            max_failed_rounds: settings.max_failed_rounds,
+            stacked: stacked.contains_key(&task),
+            stack,
+            findings_sent: ids_of("plan_findings_sent"),
+            plan_review_max_rounds: settings.plan_review_max_rounds,
+        };
+        // After a failed gate nothing joins while a joined task is still being fixed.
+        if gate_failed_at_top(&facts)
+            && let Some(d) = facts.stack.as_mut().and_then(|s| s.design.as_mut())
+            && !d.fixing.is_empty()
+        {
+            d.ready = false;
+        }
+        out.insert(task, facts);
+    }
+    Ok(out)
+}
+
+/// The commands of the reruns that the `met` rows of each design check of `checks` cite.
+fn met_reruns(conn: &Connection, checks: &[i64]) -> Result<HashMap<i64, Vec<String>>> {
+    let rows = db::by_id(
+        conn,
+        "SELECT check_id, evidence FROM design_check_item
+         WHERE check_id IN (SELECT value FROM json_each(?1)) AND status = 'met'
+         ORDER BY check_id, n",
+        checks,
+        |r| r.get::<_, String>(1),
+    )?;
+    let cited: Vec<(i64, i64)> = rows
+        .iter()
+        .flat_map(|(check, evidence)| evidence.iter().map(|e| (*check, e)))
+        .filter_map(|(check, e)| {
+            let items = serde_json::from_str::<Vec<serde_json::Value>>(e).ok()?;
+            Some(
+                items
+                    .into_iter()
+                    .filter(|e| e["kind"] == "rerun")
+                    .filter_map(move |e| Some((check, e["id"].as_i64()?))),
+            )
+        })
+        .flatten()
+        .collect();
+    let commands = db::by_id(
+        conn,
+        "SELECT id, command FROM check_rerun WHERE id IN (SELECT value FROM json_each(?1))",
+        &cited.iter().map(|c| c.1).collect::<Vec<_>>(),
+        |r| r.get::<_, String>(1),
+    )?;
+    let mut out: HashMap<i64, Vec<String>> = HashMap::new();
+    for (check, id) in cited {
+        let list = out.entry(check).or_default();
+        if let Some(cmd) = commands.get(&id).map(|c| &c[0])
+            && !list.contains(cmd)
+        {
+            list.push(cmd.clone());
         }
     }
     Ok(out)
 }
 
-type DecisionFacts = (Vec<Rating>, Vec<(i64, String)>, Vec<Keep>);
-
-/// The ratings of decisions in every review of the task, and the drops and keeps that answer them.
-fn load_decision_facts(conn: &Connection, task_id: i64) -> Result<DecisionFacts> {
-    let mut ratings = Vec::new();
+/// Every review's decision ratings, oldest first.
+fn load_ratings(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, Vec<Rating>>> {
     // Bodies are parsed only when some review rated a decision `superseded`.
-    let any: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM verdict WHERE task_id = ?1 AND role = 'reviewer'
-                        AND body LIKE '%\"superseded\"%')
-             OR EXISTS (SELECT 1 FROM plan_verdict WHERE task_id = ?1
-                        AND body LIKE '%\"superseded\"%')",
-        params![task_id],
-        |r| r.get(0),
+    let any = db::by_id(
+        conn,
+        "SELECT task_id FROM verdict WHERE task_id IN (SELECT value FROM json_each(?1))
+           AND role = 'reviewer' AND body LIKE '%\"superseded\"%'
+         UNION SELECT task_id FROM plan_verdict
+         WHERE task_id IN (SELECT value FROM json_each(?1)) AND body LIKE '%\"superseded\"%'",
+        ids,
+        |_| Ok(()),
     )?;
-    if any {
-        let mut bodies: Vec<(i64, String)> = conn
-            .prepare_cached(
-                "SELECT event_id, body FROM verdict WHERE task_id = ?1 AND role = 'reviewer'
-                 UNION ALL SELECT event_id, body FROM plan_verdict WHERE task_id = ?1",
-            )?
-            .query_map(params![task_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+    let any: Vec<i64> = any.into_keys().collect();
+    let bodies = db::by_id(
+        conn,
+        "SELECT task_id, event_id, body FROM verdict
+         WHERE task_id IN (SELECT value FROM json_each(?1)) AND role = 'reviewer'
+         UNION ALL SELECT task_id, event_id, body FROM plan_verdict
+         WHERE task_id IN (SELECT value FROM json_each(?1))",
+        &any,
+        |r| Ok((r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
+    )?;
+    let mut out = HashMap::new();
+    for (task, mut bodies) in bodies {
         bodies.sort_by_key(|(e, _)| *e);
+        let mut ratings = Vec::new();
         for (event_id, body) in bodies {
             let Ok(report) = ReviewReport::from_stored(&body) else {
                 continue;
@@ -2507,50 +2616,52 @@ fn load_decision_facts(conn: &Connection, task_id: i64) -> Result<DecisionFacts>
                 superseded: d.status == DecisionStatus::Superseded,
             }));
         }
+        out.insert(task, ratings);
     }
-    let mut confirmations: Vec<(i64, String)> = conn
-        .prepare_cached(
-            "SELECT event_id, key FROM decision_edit WHERE task_id = ?1 AND action = 'drop'",
-        )?
-        .query_map(params![task_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let keeps: Vec<Keep> = crate::supersede::kept_events(conn, task_id)?
-        .into_iter()
-        .map(|k| Keep {
-            event_id: k.event_id,
-            key: k.key,
-        })
-        .collect();
-    confirmations.extend(keeps.iter().map(|k| (k.event_id, k.key.clone())));
-    Ok((ratings, confirmations, keeps))
+    Ok(out)
 }
 
 /// The task's round decisions, oldest first.
 pub fn load_decisions(conn: &Connection, task_id: i64) -> Result<Vec<RoundDecisionFacts>> {
-    let rows = conn
-        .prepare_cached(
-            "SELECT scope, decision, decided_by, failure_event_id, event_id FROM round_decision
-             WHERE task_id = ?1 ORDER BY id",
-        )?
-        .query_map(params![task_id], |r| {
+    Ok(load_decisions_many(conn, &[task_id])?
+        .remove(&task_id)
+        .unwrap_or_default())
+}
+
+pub(crate) fn load_decisions_many(
+    conn: &Connection,
+    ids: &[i64],
+) -> Result<HashMap<i64, Vec<RoundDecisionFacts>>> {
+    let rows = db::by_id(
+        conn,
+        "SELECT task_id, scope, decision, decided_by, failure_event_id, event_id
+         FROM round_decision WHERE task_id IN (SELECT value FROM json_each(?1)) ORDER BY id",
+        ids,
+        |r| {
             Ok((
-                r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
+                r.get::<_, String>(3)?,
                 r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
             ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        },
+    )?;
     rows.into_iter()
-        .map(|(scope, choice, by, failure, event_id)| {
-            Ok(RoundDecisionFacts {
-                scope: Scope::parse(&scope).context("unknown round decision scope")?,
-                choice: RoundChoice::parse(&choice).context("unknown round decision")?,
-                by_user: by == "user",
-                failure,
-                event_id,
-            })
+        .map(|(task, rows)| {
+            let decisions = rows
+                .into_iter()
+                .map(|(scope, choice, by, failure, event_id)| {
+                    Ok(RoundDecisionFacts {
+                        scope: Scope::parse(&scope).context("unknown round decision scope")?,
+                        choice: RoundChoice::parse(&choice).context("unknown round decision")?,
+                        by_user: by == "user",
+                        failure,
+                        event_id,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok((task, decisions))
         })
         .collect()
 }

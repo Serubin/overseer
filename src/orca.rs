@@ -41,6 +41,12 @@ pub struct Orca {
 }
 
 impl Orca {
+    /// The `orca` at `bin`, for a test's stub.
+    #[cfg(test)]
+    pub(crate) fn at(bin: PathBuf) -> Self {
+        Orca { bin }
+    }
+
     pub fn from_env() -> Self {
         let from_config = || {
             let cfg = crate::config::load().ok()?;

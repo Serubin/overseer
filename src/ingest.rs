@@ -19,6 +19,8 @@ pub struct Stats {
     pub applied: usize,
     pub worker_updates: usize,
     pub waits_closed: usize,
+    /// `ingest` asked Orca: it does not when `sr` knows no run.
+    pub called_orca: bool,
     /// Listed runs Orca answered `run_not_found` for; their workers were not read.
     pub forgotten: Vec<String>,
 }
@@ -50,6 +52,7 @@ pub fn ingest(conn: &mut Connection, orca: &Orca) -> Result<Stats> {
     }
     let mut stats = apply(conn, &inbox, &workers, &runs.messages)?;
     stats.forgotten = forgotten;
+    stats.called_orca = true;
     Ok(stats)
 }
 
@@ -99,6 +102,11 @@ fn run_set(conn: &Connection, sql: &str) -> Result<BTreeSet<String>> {
         .prepare(sql)?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<BTreeSet<String>>>()?)
+}
+
+/// Whether `ingest` would ask Orca.
+pub(crate) fn knows_a_run(conn: &Connection) -> Result<bool> {
+    Ok(!known_runs(conn)?.messages.is_empty())
 }
 
 fn known_runs(conn: &Connection) -> Result<Runs> {

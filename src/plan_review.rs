@@ -2,6 +2,7 @@
 //! findings handed back to the plan's author, plan verdicts and the review as `sr plan show`
 //! and `sr task show` report it.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -10,20 +11,52 @@ use serde::Serialize;
 
 use crate::app::{self, Ctx, Dispatch, Placement, RunAs, resolve_task};
 use crate::config::{self, ConfigRole, Overrides};
+use crate::db;
 use crate::flow::{self, PlanRow, TaskRow, load_task, plan_row, read_input, require_open};
 use crate::interrupt::{self, Rule};
 use crate::pipeline::{self, PipelineFacts, ReviewReport, Role, Scope, Severity, Stage};
-use crate::relay::{self, Delivery};
+use crate::relay::{self, About, Delivery};
 pub(crate) use crate::spec::AuthorBlock;
 use crate::status::AttemptFacts;
 use crate::{design, lean, rounds, spec, store};
 
-/// The id of the question the plan's author has open about the latest revision, if any.
-pub(crate) fn open_plan_question_id(conn: &Connection, task_id: i64) -> Result<Option<i64>> {
-    let Some(p) = plan_row(conn, task_id, None)? else {
-        return Ok(None);
-    };
-    Ok(relay::open_question(conn, p.attempt_id, p.about())?.map(|(qid, _)| qid))
+/// The id of the question the plan's author has open about the latest revision, by task.
+pub(crate) fn open_plan_question_ids(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, i64>> {
+    let plans = db::by_id(
+        conn,
+        "SELECT p.task_id, p.revision, p.sha256, p.event_id, p.attempt_id FROM plan p
+         WHERE p.task_id IN (SELECT value FROM json_each(?1))
+           AND p.revision = (SELECT max(x.revision) FROM plan x WHERE x.task_id = p.task_id)",
+        ids,
+        |r| {
+            Ok((
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+            ))
+        },
+    )?;
+    let authors: Vec<(i64, About<'_>)> = plans
+        .values()
+        .filter_map(|p| {
+            let (rev, sha, after, attempt) = p.first()?;
+            let about = About::Plan {
+                rev: *rev,
+                sha,
+                after: *after,
+            };
+            Some(((*attempt)?, about))
+        })
+        .collect();
+    let asked = relay::first_questions(conn, &authors)?;
+    Ok(plans
+        .iter()
+        .filter_map(|(&task, p)| {
+            let (id, _, open) = asked.get(&p.first()?.3?)?;
+            open.then_some((task, *id))
+        })
+        .collect())
 }
 
 /// Whether the revision must pass a plan review before it can be approved.

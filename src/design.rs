@@ -1,6 +1,7 @@
 //! Designs (D-34): every build and debug task is judged against an approved design doc or the
 //! user's own request. Parsing, storage, the `sr design` commands and the views live here.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use anyhow::{Context, Result, bail};
@@ -10,7 +11,8 @@ use serde_json::{Value, json};
 
 use crate::app::{self, Ctx};
 use crate::pipeline::{collapse_ws, heading, list_item};
-use crate::{sha256, store};
+use crate::status::Terminal;
+use crate::{db, sha256, store};
 
 pub const MAX_ITEMS: usize = 50;
 /// Characters per "done" item, doc goal or request goal.
@@ -1186,63 +1188,105 @@ fn closed_kind(conn: &Connection, task: i64) -> Result<Option<String>> {
         .optional()?)
 }
 
+/// Every revision link and approved design doc: what decides which designs replace which.
+pub(crate) struct Revisions {
+    /// The task each revision revises.
+    revised: HashMap<i64, i64>,
+    /// The revisions of each task that were not canceled, oldest first.
+    live: HashMap<i64, Vec<i64>>,
+    /// The latest approved design of each design doc task.
+    approved: HashMap<i64, DesignRow>,
+}
+
+impl Revisions {
+    pub(crate) fn load(conn: &Connection) -> Result<Self> {
+        let links: Vec<(i64, i64)> = conn
+            .prepare_cached(
+                "SELECT id, revises_task_id FROM task WHERE revises_task_id IS NOT NULL
+                 ORDER BY id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let revisions: Vec<i64> = links.iter().map(|l| l.0).collect();
+        let closed = crate::status::closing_events(conn, &revisions)?;
+        let mut live: HashMap<i64, Vec<i64>> = HashMap::new();
+        for &(task, revised) in &links {
+            if closed.get(&task).map(|c| c.0) != Some(Terminal::Canceled) {
+                live.entry(revised).or_default().push(task);
+            }
+        }
+        let approved = conn
+            .prepare_cached(&format!(
+                "SELECT {DESIGN_COLS} FROM design d JOIN doc ON doc.id = d.doc_id
+                 WHERE d.origin = 'doc'
+                   AND EXISTS (SELECT 1 FROM doc_decision x
+                               WHERE x.doc_id = d.doc_id AND x.decision = 'approved')
+                 ORDER BY d.id"
+            ))?
+            .query_map([], design_from)?
+            .map(|d| d.map(|d| (d.task_id, d)))
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Revisions {
+            revised: links.into_iter().collect(),
+            live,
+            approved,
+        })
+    }
+
+    /// The design doc task's approved revision.
+    pub(crate) fn approved(&self, task: i64) -> Option<&DesignRow> {
+        self.approved.get(&task)
+    }
+
+    /// The newest approved design that replaces `task`, if any.
+    pub(crate) fn replacement(&self, task: i64) -> Option<i64> {
+        let mut found = None;
+        let mut cur = task;
+        while let Some(&next) = self
+            .live
+            .get(&cur)
+            .and_then(|c| c.iter().find(|c| self.approved.contains_key(c)))
+        {
+            found = Some(next);
+            cur = next;
+        }
+        found
+    }
+
+    /// The chain `task` belongs to, oldest first: designs that replace one another, canceled
+    /// revisions left out.
+    pub(crate) fn chain(&self, task: i64) -> Vec<i64> {
+        let mut root = task;
+        while let Some(&up) = self.revised.get(&root) {
+            root = up;
+        }
+        let mut out = vec![root];
+        let mut cur = root;
+        while let Some(&next) = self.live.get(&cur).and_then(|c| c.first()) {
+            out.push(next);
+            cur = next;
+        }
+        out
+    }
+}
+
 /// Tasks that revise `task` and were not canceled, oldest first.
 fn children(conn: &Connection, task: i64) -> Result<Vec<i64>> {
-    let all: Vec<i64> = conn
-        .prepare("SELECT id FROM task WHERE revises_task_id = ?1 ORDER BY id")?
-        .query_map(params![task], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut live = Vec::new();
-    for c in all {
-        if closed_kind(conn, c)?.as_deref() != Some("canceled") {
-            live.push(c);
-        }
-    }
-    Ok(live)
+    Ok(Revisions::load(conn)?
+        .live
+        .remove(&task)
+        .unwrap_or_default())
 }
 
 /// The newest approved design that replaces `task`, if any.
 pub(crate) fn replacement(conn: &Connection, task: i64) -> Result<Option<i64>> {
-    let mut found = None;
-    let mut cur = task;
-    loop {
-        let mut next = None;
-        for c in children(conn, cur)? {
-            if approved_design(conn, c)?.is_some() {
-                next = Some(c);
-                break;
-            }
-        }
-        match next {
-            Some(c) => {
-                found = Some(c);
-                cur = c;
-            }
-            None => return Ok(found),
-        }
-    }
+    Ok(Revisions::load(conn)?.replacement(task))
 }
 
 /// The chain `task` belongs to, oldest first: designs that replace one another, canceled
 /// revisions left out.
 pub(crate) fn chain(conn: &Connection, task: i64) -> Result<Vec<i64>> {
-    let mut root = task;
-    while let Some(up) = conn
-        .query_row(
-            "SELECT revises_task_id FROM task WHERE id = ?1",
-            params![root],
-            |r| r.get::<_, Option<i64>>(0),
-        )
-        .optional()?
-        .flatten()
-    {
-        root = up;
-    }
-    let mut out = vec![root];
-    while let Some(next) = children(conn, *out.last().expect("non-empty"))?.first() {
-        out.push(*next);
-    }
-    Ok(out)
+    Ok(Revisions::load(conn)?.chain(task))
 }
 
 /// One task linked to a design of a chain.
@@ -1268,7 +1312,11 @@ pub struct ItemCover {
     pub covered_by: Vec<String>,
 }
 
-fn linked_tasks(conn: &Connection, design: &DesignRow) -> Result<Vec<(LinkedTask, bool)>> {
+fn linked_tasks(
+    conn: &Connection,
+    revisions: &Revisions,
+    design: &DesignRow,
+) -> Result<Vec<(LinkedTask, bool)>> {
     let links: Vec<(i64, i64)> = conn
         .prepare("SELECT id, task_id FROM design_link WHERE design_id = ?1 ORDER BY id")?
         .query_map(params![design.id], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -1285,7 +1333,7 @@ fn linked_tasks(conn: &Connection, design: &DesignRow) -> Result<Vec<(LinkedTask
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let st = crate::status::task_status(conn, task)?;
-        let outdated = design.origin == "doc" && replacement(conn, design.task_id)?.is_some();
+        let outdated = design.origin == "doc" && revisions.replacement(design.task_id).is_some();
         out.push((
             LinkedTask {
                 task: format!("T-{task}"),
@@ -1332,29 +1380,15 @@ pub fn coverage(conn: &Connection, head: i64) -> Result<(Vec<ItemCover>, Vec<Lin
         })
         .collect();
     let mut tasks = Vec::new();
-    for entry in chain(conn, head)? {
+    let revisions = Revisions::load(conn)?;
+    for entry in revisions.chain(head) {
         let Some(d) = approved_design(conn, entry)? else {
             continue;
         };
         let old_items = items_of(conn, d.id)?;
-        for (lt, canceled) in linked_tasks(conn, &d)? {
+        for (lt, canceled) in linked_tasks(conn, &revisions, &d)? {
             if !canceled {
-                for n in &lt.covers {
-                    let text = old_items
-                        .iter()
-                        .find(|(m, _)| m == n)
-                        .map(|(_, t)| collapse_ws(t));
-                    for item in &mut items {
-                        let same = if entry == head {
-                            item.n == *n
-                        } else {
-                            text.as_deref() == Some(collapse_ws(&item.text).as_str())
-                        };
-                        if same && !item.covered_by.contains(&lt.task) {
-                            item.covered_by.push(lt.task.clone());
-                        }
-                    }
-                }
+                mark_covered(&mut items, &lt.task, &lt.covers, &old_items, entry == head);
             }
             tasks.push(lt);
         }
@@ -1363,6 +1397,133 @@ pub fn coverage(conn: &Connection, head: i64) -> Result<(Vec<ItemCover>, Vec<Lin
         }
     }
     Ok((items, tasks))
+}
+
+/// Adds `task` to each of the head design's `items` that its link covers. `covers` are item
+/// numbers of the design it is linked to, whose items are `linked`; an older design covers an
+/// item only when the text is the same apart from whitespace.
+fn mark_covered(
+    items: &mut [ItemCover],
+    task: &str,
+    covers: &[i64],
+    linked: &[(i64, String)],
+    on_head: bool,
+) {
+    for n in covers {
+        let text = linked
+            .iter()
+            .find(|(m, _)| m == n)
+            .map(|(_, t)| collapse_ws(t));
+        for item in items.iter_mut() {
+            let same = if on_head {
+                item.n == *n
+            } else {
+                text.as_deref() == Some(collapse_ws(&item.text).as_str())
+            };
+            if same && !item.covered_by.iter().any(|t| t == task) {
+                item.covered_by.push(task.to_owned());
+            }
+        }
+    }
+}
+
+/// The tasks that cover an item of each head design, ascending. A head with no approved design
+/// has none. The cover rule of [`coverage`], in a fixed number of queries.
+pub(crate) fn covering_tasks(
+    conn: &Connection,
+    revisions: &Revisions,
+    heads: &[i64],
+) -> Result<HashMap<i64, Vec<i64>>> {
+    // The approved designs of each head's chain, up to the head.
+    let chains: Vec<(i64, Vec<&DesignRow>)> = heads
+        .iter()
+        .filter(|h| revisions.approved(**h).is_some())
+        .map(|&head| {
+            let mut designs = Vec::new();
+            for entry in revisions.chain(head) {
+                designs.extend(revisions.approved(entry));
+                if entry == head {
+                    break;
+                }
+            }
+            (head, designs)
+        })
+        .collect();
+    let mut designs: Vec<i64> = chains
+        .iter()
+        .flat_map(|(head, c)| {
+            c.iter()
+                .map(|d| d.id)
+                .chain(revisions.approved(*head).map(|d| d.id))
+        })
+        .collect();
+    designs.sort_unstable();
+    designs.dedup();
+    let items = db::by_id(
+        conn,
+        "SELECT design_id, n, text FROM design_item
+         WHERE design_id IN (SELECT value FROM json_each(?1)) ORDER BY n",
+        &designs,
+        |r| Ok((r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
+    )?;
+    let links = db::by_id(
+        conn,
+        "SELECT design_id, id, task_id FROM design_link
+         WHERE design_id IN (SELECT value FROM json_each(?1)) ORDER BY id",
+        &designs,
+        |r| Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+    )?;
+    let all_links: Vec<i64> = links.values().flatten().map(|l| l.0).collect();
+    let covers = db::by_id(
+        conn,
+        "SELECT link_id, n FROM design_link_item
+         WHERE link_id IN (SELECT value FROM json_each(?1)) ORDER BY n",
+        &all_links,
+        |r| r.get::<_, i64>(1),
+    )?;
+    let linked: Vec<i64> = links.values().flatten().map(|l| l.1).collect();
+    let closed = crate::status::closing_events(conn, &linked)?;
+    let mut out = HashMap::new();
+    for (head, chain) in chains {
+        let Some(design) = revisions.approved(head) else {
+            continue;
+        };
+        let mut covered: Vec<ItemCover> = items
+            .get(&design.id)
+            .into_iter()
+            .flatten()
+            .map(|(n, text)| ItemCover {
+                n: *n,
+                text: text.clone(),
+                covered_by: Vec::new(),
+            })
+            .collect();
+        for d in chain {
+            let old = items.get(&d.id).map_or(&[][..], Vec::as_slice);
+            for (link, task) in links.get(&d.id).into_iter().flatten() {
+                if closed.get(task).map(|c| c.0) == Some(Terminal::Canceled) {
+                    continue;
+                }
+                let numbers = covers.get(link).map_or(&[][..], Vec::as_slice);
+                mark_covered(
+                    &mut covered,
+                    &format!("T-{task}"),
+                    numbers,
+                    old,
+                    d.task_id == head,
+                );
+            }
+        }
+        let mut tasks: Vec<i64> = covered
+            .iter()
+            .flat_map(|i| &i.covered_by)
+            .filter_map(|t| t.strip_prefix("T-")?.parse().ok())
+            .collect();
+        tasks.sort_unstable();
+        tasks.dedup();
+        out.insert(head, tasks);
+    }
+    Ok(out)
 }
 
 // ---- a task's design ----------------------------------------------------------------------
@@ -1426,18 +1587,20 @@ pub(crate) fn link_of(conn: &Connection, task: i64) -> Result<Option<(i64, Desig
     Ok(Some((link, design_by_id(conn, design)?)))
 }
 
-fn newer_of(conn: &Connection, d: &DesignRow) -> Result<Option<Newer>> {
+fn newer_of(revisions: &Revisions, d: &DesignRow) -> Result<Option<Newer>> {
     if d.origin != "doc" {
         return Ok(None);
     }
-    let Some(t) = replacement(conn, d.task_id)? else {
+    let Some(t) = revisions.replacement(d.task_id) else {
         return Ok(None);
     };
-    let n = approved_design(conn, t)?.context("replacement lost its design")?;
+    let n = revisions
+        .approved(t)
+        .context("replacement lost its design")?;
     Ok(Some(Newer {
         design: format!("T-{t}"),
         revision: n.revision,
-        sha256: n.sha256,
+        sha256: n.sha256.clone(),
     }))
 }
 
@@ -1465,7 +1628,7 @@ pub fn task_design(conn: &Connection, task: i64) -> Result<Option<TaskDesign>> {
             text,
         })
         .collect();
-    let newer = newer_of(conn, &d)?;
+    let newer = newer_of(&Revisions::load(conn)?, &d)?;
     Ok(Some(TaskDesign {
         origin: d.origin.clone(),
         design: format!("T-{}", d.task_id),
@@ -1482,18 +1645,41 @@ pub fn task_design(conn: &Connection, task: i64) -> Result<Option<TaskDesign>> {
 }
 
 pub fn design_ref(conn: &Connection, task: i64) -> Result<Option<DesignRef>> {
-    let Some((_, d)) = link_of(conn, task)? else {
-        return Ok(None);
-    };
-    let newer = newer_of(conn, &d)?;
-    Ok(Some(DesignRef {
-        design: format!("T-{}", d.task_id),
-        origin: d.origin,
-        revision: d.revision,
-        sha256: d.sha256,
-        outdated: newer.is_some(),
-        newer: newer.map(|n| n.design),
-    }))
+    Ok(design_refs(conn, &Revisions::load(conn)?, &[task])?.remove(&task))
+}
+
+/// `design_ref` of each task of `ids` that has a design, in a fixed number of queries.
+pub(crate) fn design_refs(
+    conn: &Connection,
+    revisions: &Revisions,
+    ids: &[i64],
+) -> Result<HashMap<i64, DesignRef>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {DESIGN_COLS}, l.task_id FROM design_link l JOIN design d ON d.id = l.design_id
+         LEFT JOIN doc ON doc.id = d.doc_id
+         WHERE l.task_id IN (SELECT value FROM json_each(?1))
+           AND l.id = (SELECT max(x.id) FROM design_link x WHERE x.task_id = l.task_id)"
+    ))?;
+    let linked = stmt
+        .query_map(params![db::id_list(ids)], |r| {
+            Ok((r.get::<_, i64>(8)?, design_from(r)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    linked
+        .into_iter()
+        .map(|(task, d)| {
+            let newer = newer_of(revisions, &d)?;
+            let design = DesignRef {
+                design: format!("T-{}", d.task_id),
+                origin: d.origin,
+                revision: d.revision,
+                sha256: d.sha256,
+                outdated: newer.is_some(),
+                newer: newer.map(|n| n.design),
+            };
+            Ok((task, design))
+        })
+        .collect()
 }
 
 impl TaskDesign {
@@ -1573,7 +1759,7 @@ pub(crate) fn pinned(conn: &Connection, task: i64) -> Result<Option<Pinned>> {
             .into_iter()
             .filter(|(n, _)| covered.contains(n))
             .collect(),
-        replaced_by: newer_of(conn, &d)?.map(|n| n.design),
+        replaced_by: newer_of(&Revisions::load(conn)?, &d)?.map(|n| n.design),
     }))
 }
 
@@ -1740,7 +1926,7 @@ fn show_view(conn: &Connection, id: i64) -> Result<DesignShow> {
             covered_by: vec![format!("T-{id}")],
         })
         .collect();
-    let lt = linked_tasks(conn, &d)?;
+    let lt = linked_tasks(conn, &Revisions::load(conn)?, &d)?;
     let state = crate::check::request_state(conn, id)?;
     Ok(DesignShow {
         check: Some(state.label().to_owned()),

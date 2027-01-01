@@ -1,7 +1,7 @@
 //! Stacks: ordered, named groups of tasks in one workspace (T-149, section 5). Every command here
 //! is local: the database and git, no fetch and no network.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::app::{self, Ctx};
 use crate::status::{self, Status};
-use crate::{assemble, decisions, flow, store};
+use crate::{assemble, db, decisions, flow, store};
 
 const MAX_NAME: usize = 40;
 /// Added to positions while they are rewritten, so the unique index never sees a duplicate.
@@ -115,13 +115,19 @@ pub fn find(conn: &Connection, workspace_id: i64, name: &str) -> Result<Option<S
 
 /// The stack whose stack task is `task`, if any.
 pub fn of_carrier(conn: &Connection, task: i64) -> Result<Option<Stack>> {
-    Ok(conn
-        .query_row(
-            &format!("SELECT {STACK_COLS} FROM stack s WHERE s.carrier_task_id = ?1"),
-            params![task],
-            stack_from_row,
-        )
-        .optional()?)
+    Ok(of_carriers(conn, &[task])?.remove(&task))
+}
+
+/// The stack each stack task of `tasks` carries, by stack task.
+pub(crate) fn of_carriers(conn: &Connection, tasks: &[i64]) -> Result<HashMap<i64, Stack>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {STACK_COLS} FROM stack s
+         WHERE s.carrier_task_id IN (SELECT value FROM json_each(?1))"
+    ))?;
+    let stacks = stmt
+        .query_map(params![db::id_list(tasks)], stack_from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(stacks.into_iter().map(|s| (s.carrier, s)).collect())
 }
 
 /// The stack `task` is a member of, if any.
@@ -260,10 +266,22 @@ pub(crate) fn merged_prs(conn: &Connection, stack_id: i64) -> Result<Vec<i64>> {
 
 /// Every task of the stack whose PR is recorded merged.
 pub(crate) fn merged_tasks(conn: &Connection, stack_id: i64) -> Result<Vec<i64>> {
-    Ok(conn
-        .prepare("SELECT task_id FROM stack_merged WHERE stack_id = ?1 ORDER BY id")?
-        .query_map(params![stack_id], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?)
+    Ok(merged_tasks_many(conn, &[stack_id])?
+        .remove(&stack_id)
+        .unwrap_or_default())
+}
+
+pub(crate) fn merged_tasks_many(
+    conn: &Connection,
+    stack_ids: &[i64],
+) -> Result<HashMap<i64, Vec<i64>>> {
+    db::by_id(
+        conn,
+        "SELECT stack_id, task_id FROM stack_merged
+         WHERE stack_id IN (SELECT value FROM json_each(?1)) ORDER BY id",
+        stack_ids,
+        |r| r.get(1),
+    )
 }
 
 /// Whether the task's layer was in a push of the stack.
@@ -296,13 +314,23 @@ fn state_of(conn: &Connection, stack: &Stack) -> Result<&'static str> {
 
 /// Layer members in position order.
 pub(crate) fn layer_members(conn: &Connection, stack_id: i64) -> Result<Vec<i64>> {
-    Ok(conn
-        .prepare(
-            "SELECT task_id FROM stack_member WHERE stack_id = ?1 AND position IS NOT NULL
-             ORDER BY position",
-        )?
-        .query_map(params![stack_id], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?)
+    Ok(layer_members_many(conn, &[stack_id])?
+        .remove(&stack_id)
+        .unwrap_or_default())
+}
+
+pub(crate) fn layer_members_many(
+    conn: &Connection,
+    stack_ids: &[i64],
+) -> Result<HashMap<i64, Vec<i64>>> {
+    db::by_id(
+        conn,
+        "SELECT stack_id, task_id FROM stack_member
+         WHERE stack_id IN (SELECT value FROM json_each(?1)) AND position IS NOT NULL
+         ORDER BY position",
+        stack_ids,
+        |r| r.get(1),
+    )
 }
 
 /// Errors unless the layer positions of the stack are exactly 1..n.

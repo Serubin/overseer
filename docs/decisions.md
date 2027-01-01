@@ -3693,3 +3693,28 @@ except to add a `Superseded by` line.
   an approval approves nothing.
 - **Out of scope:** The web page, rewriting old items, and how `sr task show`, `sr overview` and
   `sr interrupt show` print text.
+
+## D-72: The status page never waits for Orca and reads in a fixed number of queries
+
+- **Date:** 2026-12-30
+- **Decision:** Builds task T-479, migration `0040_page_indexes.sql`.
+  - **Two indexes**, `attempt(task_id)` and `task_event(attempt_id, kind)`.
+  - **Many ids per read.** The readers behind the task rows take a list of task ids, and their
+    one-task forms call that. `sr ui` and `sr task list` share them.
+  - **Background refresh.** One thread of `sr ui`, on its own connection, reads Orca for the
+    first page, for the first page after two minutes without one, and then 30 seconds after the
+    last read ended while pages are asked for. A page never waits for it.
+  - **The refresh deletes nothing.** It runs the part of ingest before cleanup, so build output
+    and scratch clones are left to other commands.
+  - **Age on the page.** The header shows when Orca was last read, and a line warns once that
+    is more than two minutes old. With no run known there is no time and no warning.
+  - **The page cannot write.** Its connection is `query_only`, and it builds in one read
+    transaction.
+- **Why:** A page reloads every 5 seconds and took many times that on a copy of the live
+  database, because each task ran its own queries, two of them table scans. It also read Orca
+  before answering, so a slow Orca held the page. Indexes alone left the many small queries.
+- **Threat model:** Unchanged: the page is read-only on 127.0.0.1 behind the same token, Host
+  check, methods and content policy. Orca error text goes to stderr, not to the page.
+- **Known limits:** An Orca call that never returns stops later refreshes; the page then says
+  its data is old. `sr task list` still reads its stack notes one stack at a time. The thread
+  also records which chats are open, which this page does not show.

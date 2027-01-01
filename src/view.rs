@@ -1,9 +1,12 @@
 //! Read models shared by `sr task list|show` and the UI.
 
-use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, params};
 use serde::Serialize;
 
+use crate::db;
 use crate::flow::PinnedBase;
 use crate::pipeline::{Role, Stage};
 use crate::project::Scope;
@@ -94,47 +97,60 @@ impl StackRef {
     }
 }
 
-fn stack_ref(conn: &Connection, task: i64) -> Result<Option<StackRef>> {
-    if let Some(m) = crate::stack::membership(conn, task)? {
-        return Ok(Some(StackRef {
-            open: !crate::stack::is_closed(conn, &m.stack)?,
-            name: m.stack.name,
-            id: m.stack.id,
-            stack_task: format!("T-{}", m.stack.carrier),
-            position: m.position,
-            layers: m.layers,
-            fixes: m.fixes.map(|t| format!("T-{t}")),
-            carrier: false,
-        }));
-    }
-    let carried: Option<(i64, String)> = conn
-        .query_row(
-            "SELECT id, name FROM stack WHERE carrier_task_id = ?1",
-            params![task],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((id, name)) = carried else {
-        return Ok(None);
-    };
-    let layers = conn.query_row(
-        "SELECT count(*) FROM stack_member WHERE stack_id = ?1 AND position IS NOT NULL",
-        params![id],
-        |r| r.get(0),
-    )?;
-    Ok(Some(StackRef {
-        name,
-        id,
-        stack_task: format!("T-{task}"),
-        position: None,
-        layers,
-        fixes: None,
-        carrier: true,
-        open: !matches!(
-            status::task_status(conn, task)?,
-            Status::Done | Status::Canceled
+/// The stack chip of each task of `ids` that is in a stack or carries one.
+fn stack_refs(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, StackRef>> {
+    const LAYERS: &str = "(SELECT count(*) FROM stack_member x
+                           WHERE x.stack_id = s.id AND x.position IS NOT NULL)";
+    // The stack task's closing event, not its status: status reads every member.
+    const OPEN: &str = "NOT EXISTS (SELECT 1 FROM task_event e
+                        WHERE e.task_id = s.carrier_task_id AND e.kind IN ('done', 'canceled'))";
+    let mut carried = db::by_id(
+        conn,
+        &format!(
+            "SELECT s.carrier_task_id, s.id, s.name, {LAYERS}, {OPEN} FROM stack s
+             WHERE s.carrier_task_id IN (SELECT value FROM json_each(?1))"
         ),
-    }))
+        ids,
+        |r| {
+            Ok(StackRef {
+                stack_task: format!("T-{}", r.get::<_, i64>(0)?),
+                id: r.get(1)?,
+                name: r.get(2)?,
+                layers: r.get(3)?,
+                open: r.get(4)?,
+                position: None,
+                fixes: None,
+                carrier: true,
+            })
+        },
+    )?;
+    // A task's own membership wins over a stack it carries.
+    carried.extend(db::by_id(
+        conn,
+        &format!(
+            "SELECT m.task_id, s.id, s.name, {LAYERS}, {OPEN}, s.carrier_task_id, m.position,
+                    m.fixes_task_id
+             FROM stack_member m JOIN stack s ON s.id = m.stack_id
+             WHERE m.task_id IN (SELECT value FROM json_each(?1))"
+        ),
+        ids,
+        |r| {
+            Ok(StackRef {
+                id: r.get(1)?,
+                name: r.get(2)?,
+                layers: r.get(3)?,
+                open: r.get(4)?,
+                stack_task: format!("T-{}", r.get::<_, i64>(5)?),
+                position: r.get(6)?,
+                fixes: r.get::<_, Option<i64>>(7)?.map(|t| format!("T-{t}")),
+                carrier: false,
+            })
+        },
+    )?);
+    Ok(carried
+        .into_iter()
+        .filter_map(|(task, refs)| Some((task, refs.into_iter().next()?)))
+        .collect())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -171,10 +187,28 @@ pub fn tasks(conn: &Connection, workspace_id: Option<&Scope>) -> Result<Vec<Task
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut watches = crate::watch::refs_by_task(conn, workspace_id)?;
+    let ids: Vec<i64> = base.iter().map(|t| t.0).collect();
+    // A closed task's status is its closing event and it has no stage, so less is read for it.
+    let closed = status::closing_events(conn, &ids)?;
+    let open: Vec<i64> = ids
+        .iter()
+        .copied()
+        .filter(|id| !closed.contains_key(id))
+        .collect();
+    let mut facts = status::load_facts_many(conn, &open)?;
+    facts.extend(status::load_closed_facts_many(conn, &closed)?);
+    let mut suspects = crate::flow::suspect_steps_many(conn, &ids)?;
+    let mut waived = crate::adjudicate::waived_steps_many(conn, &ids)?;
+    let mut workers = last_workers(conn, &ids)?;
+    let mut stacks = stack_refs(conn, &ids)?;
+    let revisions = crate::design::Revisions::load(conn)?;
+    let mut designs = crate::design::design_refs(conn, &revisions, &ids)?;
     base.into_iter()
         .map(
             |(id, title, kind, repo, workspace, worktree, branch, pr_url, run, approval)| {
-                let facts = status::load_facts(conn, id)?;
+                let facts = facts
+                    .remove(&id)
+                    .with_context(|| format!("no such task T-{id}"))?;
                 let count =
                     |kind: &str| facts.open_wait_kinds.iter().filter(|k| *k == kind).count();
                 let open_user_input = count("user_input");
@@ -207,43 +241,47 @@ pub fn tasks(conn: &Connection, workspace_id: Option<&Scope>) -> Result<Vec<Task
                         ),
                     stage: facts.stage,
                     stage_label: facts.stage.map(|s| s.label().to_owned()),
-                    suspect_steps: crate::flow::suspect_steps(conn, id)?,
-                    waived_steps: crate::adjudicate::waived_steps(conn, id)?,
+                    suspect_steps: suspects.remove(&id).unwrap_or_default(),
+                    waived_steps: waived.remove(&id).unwrap_or_default(),
                     waits: facts.open_wait_kinds,
                     running_workers,
-                    last_worker: last_worker(conn, id)?,
+                    last_worker: workers.remove(&id),
                     closed_event_id,
                     cleanup_eligible: None,
                     cleanup_hint: None,
                     stack_note: None,
-                    stack: stack_ref(conn, id)?,
+                    stack: stacks.remove(&id),
                     watches: watches.remove(&id).unwrap_or_default(),
                     plan_approval: approval,
-                    design: crate::design::design_ref(conn, id)?,
+                    design: designs.remove(&id),
                 })
             },
         )
         .collect()
 }
 
-fn last_worker(conn: &Connection, task_id: i64) -> Result<Option<WorkerRow>> {
-    Ok(conn
-        .query_row(
-            "SELECT orca_dispatch_id, agent, orca_state, liveness, outcome, started_at
-             FROM attempt WHERE task_id = ?1 ORDER BY id DESC LIMIT 1",
-            params![task_id],
-            |r| {
-                Ok(WorkerRow {
-                    dispatch_id: r.get(0)?,
-                    agent: r.get(1)?,
-                    state: r.get(2)?,
-                    liveness: r.get(3)?,
-                    outcome: r.get(4)?,
-                    started_at: r.get(5)?,
-                })
-            },
-        )
-        .optional()?)
+/// A task's latest worker.
+pub(crate) const LAST_WORKERS_SQL: &str =
+    "SELECT task_id, orca_dispatch_id, agent, orca_state, liveness, outcome, started_at
+     FROM attempt WHERE id IN (
+         SELECT max(id) FROM attempt WHERE task_id IN (SELECT value FROM json_each(?1))
+         GROUP BY task_id)";
+
+fn last_workers(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, WorkerRow>> {
+    let rows = db::by_id(conn, LAST_WORKERS_SQL, ids, |r| {
+        Ok(WorkerRow {
+            dispatch_id: r.get(1)?,
+            agent: r.get(2)?,
+            state: r.get(3)?,
+            liveness: r.get(4)?,
+            outcome: r.get(5)?,
+            started_at: r.get(6)?,
+        })
+    })?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(task, rows)| Some((task, rows.into_iter().next()?)))
+        .collect())
 }
 
 /// One worker start of a task, with the model it ran on and its token usage.

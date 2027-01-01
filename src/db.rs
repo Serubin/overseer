@@ -1,10 +1,11 @@
 //! SQLite store: connection setup and embedded migrations.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, Row, params};
 
 /// Ordered migrations; index + 1 is the `user_version` after applying it.
 /// A migration that rebuilds `task` must recreate trigger `task_legacy_fixed` (0005).
@@ -48,7 +49,33 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0037_plan_marks.sql"),
     include_str!("migrations/0038_prompt_test.sql"),
     include_str!("migrations/0039_prompt_test_projects_fixed.sql"),
+    include_str!("migrations/0040_page_indexes.sql"),
 ];
+
+/// `ids` as the `?1` of `IN (SELECT value FROM json_each(?1))`.
+pub(crate) fn id_list(ids: &[i64]) -> String {
+    serde_json::Value::from(ids).to_string()
+}
+
+/// Runs `sql`, whose `?1` is [`id_list`] and whose first column is the id a row belongs to.
+/// Each id's rows keep the query's order. No ids, no query.
+pub(crate) fn by_id<T>(
+    conn: &Connection,
+    sql: &str,
+    ids: &[i64],
+    mut row: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<HashMap<i64, Vec<T>>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut rows = stmt.query(params![id_list(ids)])?;
+    let mut out: HashMap<i64, Vec<T>> = HashMap::new();
+    while let Some(r) = rows.next()? {
+        out.entry(r.get(0)?).or_default().push(row(r)?);
+    }
+    Ok(out)
+}
 
 /// Default DB path: `$SR_DB`, else `~/.local/share/overseer/sr.db`.
 pub fn default_path() -> Result<PathBuf> {
@@ -2730,16 +2757,95 @@ mod tests {
         assert_eq!(MIGRATIONS[at + 1], MIGRATION_0039);
     }
 
-    const MIGRATION_0039: &str = include_str!("migrations/0039_prompt_test_projects_fixed.sql");
+    /// The `EXPLAIN QUERY PLAN` lines of a reader's query.
+    fn query_plan(conn: &Connection, sql: &str) -> Vec<String> {
+        conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(["[1,2]"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// Whether some line reads all of `attempt` or `task_event`, under its name or alias.
+    fn scans_workers_or_events(plan: &[String]) -> bool {
+        plan.iter().any(|l| {
+            ["attempt", "task_event", "a", "e"]
+                .iter()
+                .any(|t| l == &format!("SCAN {t}") || l.starts_with(&format!("SCAN {t} ")))
+        })
+    }
 
     #[test]
-    fn migration_0039_follows_0038_and_is_newest() {
+    fn page_indexes_find_a_tasks_workers() {
+        let conn = open_memory().unwrap();
+        for sql in [
+            crate::status::PLAIN_ATTEMPTS_SQL,
+            crate::view::LAST_WORKERS_SQL,
+            crate::pipeline::ATTEMPTS_SQL,
+        ] {
+            let plan = query_plan(&conn, sql);
+            assert!(
+                plan.iter().any(|l| l.contains("attempt_task")),
+                "{sql}: {plan:#?}"
+            );
+            assert!(!scans_workers_or_events(&plan), "{sql}: {plan:#?}");
+        }
+    }
+
+    #[test]
+    fn page_indexes_find_a_workers_events() {
+        let conn = open_memory().unwrap();
+        let plan = query_plan(&conn, crate::pipeline::ATTEMPTS_SQL);
+        let events = plan
+            .iter()
+            .filter(|l| l.contains("task_event_attempt"))
+            .count();
+        assert_eq!(events, 4, "first, last, done and scope events: {plan:#?}");
+        assert!(!scans_workers_or_events(&plan), "{plan:#?}");
+    }
+
+    #[test]
+    fn page_indexes_upgrade_a_database_with_rows() {
+        let conn = open_memory_at(39).unwrap();
+        seed(&conn);
+        conn.execute(
+            "INSERT INTO attempt(task_id, orca_dispatch_id) VALUES (1, 'ctx_1')",
+            [],
+        )
+        .unwrap();
+        migrate_for_test(&conn).unwrap();
+        let indexes: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index'
+                 AND name IN ('attempt_task', 'task_event_attempt')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexes, 2);
+    }
+
+    const MIGRATION_0039: &str = include_str!("migrations/0039_prompt_test_projects_fixed.sql");
+    const MIGRATION_0040: &str = include_str!("migrations/0040_page_indexes.sql");
+
+    #[test]
+    fn migration_0040_follows_0039_and_is_newest() {
+        let at = MIGRATIONS
+            .iter()
+            .position(|m| *m == MIGRATION_0040)
+            .expect("0040 is registered");
+        assert_eq!(MIGRATIONS[at - 1], MIGRATION_0039);
+        assert_eq!(at + 1, MIGRATIONS.len(), "0040 is the newest migration");
+    }
+
+    #[test]
+    fn migration_0039_follows_0038() {
         let at = MIGRATIONS
             .iter()
             .position(|m| *m == MIGRATION_0039)
             .expect("0039 is registered");
         assert_eq!(MIGRATIONS[at - 1], MIGRATION_0038);
-        assert_eq!(at + 1, MIGRATIONS.len(), "0039 is the newest migration");
     }
 
     #[test]

@@ -17,6 +17,7 @@ h2 { font-size: 16px; margin: 16px 0 8px; overflow-wrap: anywhere; }
 h3 { font-size: 13px; margin: 0 0 8px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
 nav, .stamp, .where, .worker, .count { color: var(--muted); }
 .stamp { margin-left: auto; font-size: 12px; }
+.orca-warning { color: var(--needs); margin: -8px 0 12px; }
 a { color: inherit; }
 .badge { padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
 .badge.needs { background: var(--needs-bg); color: var(--needs); }

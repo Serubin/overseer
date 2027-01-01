@@ -3,15 +3,17 @@
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, anyhow};
 use askama::Template;
+use rusqlite::Connection;
 use tiny_http::{Header, Method, Response, Server};
 
 use crate::app::Ctx;
 use crate::spec::random_hex;
 use crate::status::Status;
+use crate::ui_refresh::{OrcaState, Refresher};
 use crate::view::{self, TaskRow};
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'none'; \
@@ -110,6 +112,9 @@ struct Page<'a> {
     group_by: &'a str,
     refresh_secs: u64,
     generated_at: String,
+    /// How old the worker states are; empty when the page has no Orca state.
+    orca_stamp: String,
+    orca_warning: Option<String>,
     needs_you: usize,
     groups: Vec<Group>,
     heartbeat: String,
@@ -134,6 +139,28 @@ pub fn render(rows: Vec<TaskRow>, group_by: GroupBy, token: &str, now: String) -
     render_with(rows, group_by, token, now, (String::new(), Vec::new()))
 }
 
+/// The status page as of `now`, read in one transaction so a refresh cannot mix rows.
+pub fn page(
+    conn: &Connection,
+    group_by: GroupBy,
+    token: &str,
+    now: SystemTime,
+    orca: &OrcaState,
+) -> Result<String> {
+    let tx = conn.unchecked_transaction()?;
+    let generated_at: String = tx.query_row(
+        "SELECT strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime')",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut rows = view::tasks(&tx, None)?;
+    // The cache only: a page render never runs git.
+    crate::hint::annotate(&tx, &mut rows, None)?;
+    let watches = crate::watch::panel(&tx)?;
+    let orca = (orca.stamp(), orca.warning(now));
+    render_all(rows, group_by, token, generated_at, watches, orca)
+}
+
 /// `render`, with the Watches section: the heartbeat line and the watch rows.
 pub fn render_with(
     rows: Vec<TaskRow>,
@@ -141,6 +168,18 @@ pub fn render_with(
     token: &str,
     now: String,
     watches: (String, Vec<crate::watch::PanelRow>),
+) -> Result<String> {
+    render_all(rows, group_by, token, now, watches, (String::new(), None))
+}
+
+/// `render_with`, with the Orca stamp and warning.
+fn render_all(
+    rows: Vec<TaskRow>,
+    group_by: GroupBy,
+    token: &str,
+    now: String,
+    watches: (String, Vec<crate::watch::PanelRow>),
+    (orca_stamp, orca_warning): (String, Option<String>),
 ) -> Result<String> {
     let needs_you = rows.iter().map(|r| r.needs_you).sum();
     let mut by: BTreeMap<String, Vec<TaskRow>> = BTreeMap::new();
@@ -191,6 +230,8 @@ pub fn render_with(
         },
         refresh_secs: REFRESH_SECS,
         generated_at: now,
+        orca_stamp,
+        orca_warning,
         needs_you,
         groups,
         heartbeat: watches.0,
@@ -249,9 +290,6 @@ pub fn bind(port: Option<u16>, default: u16) -> Result<(TcpListener, Option<Stri
 }
 
 pub fn serve(ctx: &mut Ctx, port: Option<u16>) -> Result<()> {
-    // The UI is read-only: it never deletes build output.
-    ctx.auto_reclaim = false;
-    ctx.tell_forgotten = false;
     let (listener, warning) = bind(port, DEFAULT_PORT)?;
     if let Some(w) = warning {
         errln!("{w}");
@@ -260,9 +298,12 @@ pub fn serve(ctx: &mut Ctx, port: Option<u16>) -> Result<()> {
     let server = Server::from_listener(listener, None)
         .map_err(|e| anyhow!("serving 127.0.0.1:{port}: {e}"))?;
     let token = random_hex(32)?;
+    // Orca is read on the thread's own connection, so no page waits for it.
+    let refresher = Refresher::start(Ctx::open(ctx.db_path.clone())?)?;
+    // The page only reads: a write from a page load is an error.
+    ctx.conn.pragma_update(None, "query_only", "ON")?;
     outln!("sr ui: http://127.0.0.1:{port}/?t={token}");
     outln!("(read-only; Ctrl-C to stop)");
-    let mut last_ingest: Option<Instant> = None;
 
     for req in server.incoming_requests() {
         let host = req
@@ -284,25 +325,8 @@ pub fn serve(ctx: &mut Ctx, port: Option<u16>) -> Result<()> {
                 "text/javascript; charset=utf-8",
             ),
             Ok(Route::Page(group)) => {
-                if last_ingest.is_none_or(|t| t.elapsed() >= Duration::from_secs(REFRESH_SECS)) {
-                    ctx.ingest();
-                    last_ingest = Some(Instant::now());
-                }
-                let now: String = ctx.conn.query_row(
-                    "SELECT strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime')",
-                    [],
-                    |r| r.get(0),
-                )?;
-                match view::tasks(&ctx.conn, None)
-                    .and_then(|mut rows| {
-                        // The cache only: a page render never runs git.
-                        crate::hint::annotate(&ctx.conn, &mut rows, None)?;
-                        Ok(rows)
-                    })
-                    .and_then(|rows| {
-                        let panel = crate::watch::panel(&ctx.conn)?;
-                        render_with(rows, group, &token, now, panel)
-                    }) {
+                let orca = refresher.page_asked();
+                match page(&ctx.conn, group, &token, SystemTime::now(), &orca) {
                     Ok(html) => respond(html.into_bytes(), 200, "text/html; charset=utf-8"),
                     Err(e) => {
                         errln!("sr ui: {e:#}");

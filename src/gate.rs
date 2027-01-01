@@ -1,6 +1,7 @@
 //! The repo gate on an assembled stack (T-149, section 7): the gate setting, the synthetic gate
 //! plan the user approves, and `sr task advance` on the stack task.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -9,6 +10,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::app::{self, Ctx, Dispatch, Placement, RunAs};
 use crate::assemble::{self, Complete};
 use crate::config::{self, ConfigRole, Overrides};
+use crate::db;
 use crate::flow::{self, PinSource, PinnedBase, TaskRow};
 use crate::pipeline::{
     self, AssemblyFacts, DesignFacts, MAX_REPORT_BYTES, MAX_STEPS, PipelineFacts, PushFacts, Role,
@@ -620,164 +622,327 @@ fn short(sha: &str) -> &str {
     flow::short(sha)
 }
 
-/// Why a layer member is not ready at its layer's `source_tip`, from the database alone.
-fn member_wait(conn: &Connection, id: i64, source_tip: &str) -> Result<Option<String>> {
-    let kind: String = conn.query_row("SELECT kind FROM task WHERE id = ?1", params![id], |r| {
-        r.get(0)
-    })?;
-    if kind == "misc" {
-        let facts = status::load_facts(conn, id)?;
-        if facts.attempts.iter().any(|a| a.is_running()) {
-            return Ok(Some("has a worker running".to_owned()));
+/// Why a layer member is not ready at its layer's `source_tip`, from its loaded facts.
+fn member_wait(m: &Member, source_tip: &str) -> Option<String> {
+    if m.kind == "misc" {
+        let attempts = &m.status.attempts;
+        if attempts.iter().any(|a| a.is_running()) {
+            return Some("has a worker running".to_owned());
         }
-        return Ok(match facts.attempts.last() {
+        return match attempts.last() {
             Some(a) if a.is_succeeded() => None,
             Some(_) => Some("its latest attempt did not succeed".to_owned()),
             None => Some("it has no attempt".to_owned()),
-        });
+        };
     }
-    let facts = pipeline::load(conn, id)?;
-    let stage = pipeline::derive_stage(&facts);
-    if stage != Some(Stage::AwaitingAssembly) {
-        return Ok(Some(format!(
+    if m.stage != Some(Stage::AwaitingAssembly) {
+        return Some(format!(
             "is at stage {}, not awaiting_assembly",
-            stage.map_or("-", Stage::as_str)
-        )));
+            m.stage.map_or("-", Stage::as_str)
+        ));
     }
-    match flow::validated_head(conn, id)? {
-        Some(h) if h == source_tip => Ok(None),
-        Some(h) => Ok(Some(format!(
+    match &m.validated {
+        Some(h) if h == source_tip => None,
+        Some(h) => Some(format!(
             "its validated commit {} is not the assembled {}",
-            short(&h),
+            short(h),
             short(source_tip)
-        ))),
-        None => Ok(Some("it has no validated commit".to_owned())),
+        )),
+        None => Some("it has no validated commit".to_owned()),
     }
+}
+
+/// One member of a stack, as the stack task's facts read it.
+struct Member {
+    kind: String,
+    stage: Option<Stage>,
+    validated: Option<String>,
+    status: status::TaskFacts,
+}
+
+impl Member {
+    /// The validated commit while the task sits at `awaiting_assembly`.
+    fn passed_head(&self) -> Option<&str> {
+        if self.stage != Some(Stage::AwaitingAssembly)
+            || status::derive(&self.status) != status::Status::Ready
+        {
+            return None;
+        }
+        self.validated.as_deref()
+    }
+}
+
+fn load_members(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, Member>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let kinds = db::by_id(
+        conn,
+        "SELECT id, kind FROM task WHERE id IN (SELECT value FROM json_each(?1))",
+        ids,
+        |r| r.get::<_, String>(1),
+    )?;
+    let facts = pipeline::load_many(conn, ids)?;
+    let mut validated = flow::validated_heads(conn, &facts)?;
+    let mut statuses = status::load_facts_many(conn, ids)?;
+    let mut out = HashMap::new();
+    for (&id, kind) in &kinds {
+        let (Some(facts), Some(status)) = (facts.get(&id), statuses.remove(&id)) else {
+            continue;
+        };
+        out.insert(
+            id,
+            Member {
+                kind: kind[0].clone(),
+                stage: pipeline::derive_stage(facts),
+                validated: validated.remove(&id),
+                status,
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// What the database holds about one stack task's stack.
+struct Loaded {
+    stack: Stack,
+    latest: Option<(Complete, String)>,
+    /// Layer members in position order.
+    members: Vec<i64>,
+    merged: Vec<i64>,
+    pushed: bool,
+}
+
+impl Loaded {
+    /// The members whose facts the stack's stage reads.
+    fn wanted(&self) -> Vec<i64> {
+        if self.stack.is_design() {
+            return self.design_members();
+        }
+        match &self.latest {
+            Some((done, _)) if !self.pushed && self.members == layer_tasks(done) => {
+                self.members.clone()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// A merged task is on the trunk: it is not a member to join, and its layer is dropped.
+    fn design_members(&self) -> Vec<i64> {
+        self.members
+            .iter()
+            .copied()
+            .filter(|m| !self.merged.contains(m))
+            .collect()
+    }
+}
+
+fn layer_tasks(done: &Complete) -> Vec<i64> {
+    done.layers.iter().map(|l| l.task).collect()
 }
 
 /// The stack facts of a stack task, from the database alone (no git).
 pub fn load_facts(conn: &Connection, task_id: i64) -> Result<StackGateFacts> {
-    let Some(stack) = stack::of_carrier(conn, task_id)? else {
-        return Ok(StackGateFacts::default());
-    };
-    // An assembly always has a layer; one without is no assembly.
-    let latest = assemble::latest_complete(conn, stack.id)?.filter(|d| !d.layers.is_empty());
-    let design = if stack.is_design() {
-        Some(design_facts(conn, &stack, latest.as_ref())?)
-    } else {
-        None
-    };
-    let Some(done) = latest else {
-        return Ok(StackGateFacts {
-            design,
-            ..StackGateFacts::default()
-        });
-    };
-    let created_at: String = conn.query_row(
-        "SELECT created_at FROM stack_assembly WHERE stack_id = ?1 AND n = ?2",
-        params![stack.id, done.n],
-        |r| r.get(0),
+    Ok(load_facts_many(conn, &[task_id])?
+        .remove(&task_id)
+        .unwrap_or_default())
+}
+
+/// The stack facts of the stack tasks of `ids`; a task that carries no stack is left out.
+pub(crate) fn load_facts_many(
+    conn: &Connection,
+    ids: &[i64],
+) -> Result<HashMap<i64, StackGateFacts>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let carried = stack::of_carriers(conn, ids)?;
+    let stack_ids: Vec<i64> = carried.values().map(|s| s.id).collect();
+    let mut latest = assemble::latest_complete_many(conn, &stack_ids)?;
+    let mut members = stack::layer_members_many(conn, &stack_ids)?;
+    let mut merged = stack::merged_tasks_many(conn, &stack_ids)?;
+    // `(assembly, completed)` of each push whose branches went out, oldest first.
+    let pushes = db::by_id(
+        conn,
+        "SELECT stack_id, assembly, completed_at IS NOT NULL FROM stack_push
+         WHERE stack_id IN (SELECT value FROM json_each(?1)) AND branches_pushed_at IS NOT NULL
+         ORDER BY id",
+        &stack_ids,
+        |r| Ok((r.get::<_, i64>(1)?, r.get::<_, bool>(2)?)),
     )?;
-    let members = stack::layer_members(conn, stack.id)?;
-    let layer_tasks: Vec<i64> = done.layers.iter().map(|l| l.task).collect();
-    let mut waiting_on = Vec::new();
-    // Once pushed the members are closed and the layers fixed, so they are not checked again.
-    let pushed = stack::is_pushed(conn, stack.id)?;
-    if design.is_some() {
-        // A design stack's members join as they finish; the stage reads who has joined.
-    } else if !pushed && members != layer_tasks {
-        for m in members.iter().filter(|m| !layer_tasks.contains(m)) {
-            waiting_on.push((*m, format!("is not in assembly {}", done.n)));
-        }
-        for l in layer_tasks.iter().filter(|l| !members.contains(l)) {
-            waiting_on.push((*l, format!("left the stack since assembly {}", done.n)));
-        }
-        if waiting_on.is_empty() {
-            waiting_on.push((0, format!("the order changed since assembly {}", done.n)));
-        }
-    } else if !pushed {
-        for l in &done.layers {
-            if let Some(why) = member_wait(conn, l.task, &l.source_tip)? {
-                waiting_on.push((l.task, why));
+    let loaded: Vec<(i64, Loaded)> = carried
+        .into_iter()
+        .map(|(task, stack)| {
+            let id = stack.id;
+            let loaded = Loaded {
+                // An assembly always has a layer; one without is no assembly.
+                latest: latest.remove(&id).filter(|(d, _)| !d.layers.is_empty()),
+                members: members.remove(&id).unwrap_or_default(),
+                merged: merged.remove(&id).unwrap_or_default(),
+                pushed: pushes.contains_key(&id),
+                stack,
+            };
+            (task, loaded)
+        })
+        .collect();
+    let mut wanted: Vec<i64> = loaded.iter().flat_map(|(_, l)| l.wanted()).collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let facts = load_members(conn, &wanted)?;
+    let extra = DesignExtra::load(conn, &loaded, &wanted)?;
+
+    let mut out = HashMap::new();
+    for (task, l) in &loaded {
+        let design = if l.stack.is_design() {
+            Some(design_facts(l, &facts, &extra)?)
+        } else {
+            None
+        };
+        let Some((done, created_at)) = &l.latest else {
+            out.insert(
+                *task,
+                StackGateFacts {
+                    design,
+                    ..StackGateFacts::default()
+                },
+            );
+            continue;
+        };
+        let layer_tasks = layer_tasks(done);
+        let mut waiting_on = Vec::new();
+        // Once pushed the members are closed and the layers fixed, so they are not checked again.
+        if design.is_some() {
+            // A design stack's members join as they finish; the stage reads who has joined.
+        } else if !l.pushed && l.members != layer_tasks {
+            for m in l.members.iter().filter(|m| !layer_tasks.contains(m)) {
+                waiting_on.push((*m, format!("is not in assembly {}", done.n)));
+            }
+            for t in layer_tasks.iter().filter(|t| !l.members.contains(t)) {
+                waiting_on.push((*t, format!("left the stack since assembly {}", done.n)));
+            }
+            if waiting_on.is_empty() {
+                waiting_on.push((0, format!("the order changed since assembly {}", done.n)));
+            }
+        } else if !l.pushed {
+            for layer in &done.layers {
+                let m = facts
+                    .get(&layer.task)
+                    .with_context(|| format!("no such task T-{}", layer.task))?;
+                if let Some(why) = member_wait(m, &layer.source_tip) {
+                    waiting_on.push((layer.task, why));
+                }
             }
         }
+        let push = pushes
+            .get(&l.stack.id)
+            .and_then(|p| p.iter().find(|(n, _)| *n == done.n))
+            .map(|&(_, complete)| PushFacts { complete });
+        out.insert(
+            *task,
+            StackGateFacts {
+                assembly: Some(AssemblyFacts {
+                    n: done.n,
+                    top: done.top().to_owned(),
+                    trunk: done.trunk_sha.clone(),
+                    created_at: created_at.clone(),
+                }),
+                waiting_on,
+                push,
+                design,
+            },
+        );
     }
-    let push = conn
-        .query_row(
-            "SELECT completed_at IS NOT NULL FROM stack_push
-             WHERE stack_id = ?1 AND assembly = ?2 AND branches_pushed_at IS NOT NULL
-             ORDER BY id LIMIT 1",
-            params![stack.id, done.n],
-            |r| r.get::<_, bool>(0),
-        )
-        .optional()?
-        .map(|complete| PushFacts { complete });
-    Ok(StackGateFacts {
-        assembly: Some(AssemblyFacts {
-            n: done.n,
-            top: done.top().to_owned(),
-            trunk: done.trunk_sha.clone(),
-            created_at,
-        }),
-        waiting_on,
-        push,
-        design,
-    })
+    Ok(out)
 }
 
 /// The validated commit of `id` while it sits at `awaiting_assembly`, from the database alone.
 pub(crate) fn passed_head(conn: &Connection, id: i64) -> Result<Option<String>> {
-    let facts = pipeline::load(conn, id)?;
-    if pipeline::derive_stage(&facts) != Some(Stage::AwaitingAssembly) {
-        return Ok(None);
-    }
-    if status::derive(&status::load_facts(conn, id)?) != status::Status::Ready {
-        return Ok(None);
-    }
-    flow::validated_head(conn, id)
+    let members = load_members(conn, &[id])?;
+    let member = members
+        .get(&id)
+        .with_context(|| format!("no such task T-{id}"))?;
+    Ok(member.passed_head().map(str::to_owned))
 }
 
-/// Why the latest assembly left out the task's passed commit `head` for a reason other than a
-/// conflict (a `stack_left_out` event), if it did.
-fn left_out_reason(conn: &Connection, task: i64, head: &str) -> Result<Option<String>> {
-    let body: Option<String> = conn
-        .query_row(
-            "SELECT body FROM task_event WHERE task_id = ?1 AND kind = 'stack_left_out'
-             ORDER BY id DESC LIMIT 1",
-            params![task],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(body.and_then(|b| {
-        b.strip_prefix(head)
-            .and_then(|rest| rest.strip_prefix(' '))
-            .map(str::to_owned)
-    }))
+/// What a design stack's facts read beyond its members' own facts.
+struct DesignExtra {
+    /// The latest `stack_left_out` event's body of each member.
+    left_out: HashMap<i64, Vec<Option<String>>>,
+    /// Whether each member's send-backs, oldest first, were for a conflict.
+    conflicts: HashMap<i64, Vec<bool>>,
+    /// By stack id.
+    flags: HashMap<i64, String>,
+}
+
+impl DesignExtra {
+    fn load(conn: &Connection, loaded: &[(i64, Loaded)], members: &[i64]) -> Result<Self> {
+        let left_out = db::by_id(
+            conn,
+            "SELECT task_id, body FROM task_event
+             WHERE task_id IN (SELECT value FROM json_each(?1)) AND kind = 'stack_left_out'
+             ORDER BY id",
+            members,
+            |r| r.get::<_, Option<String>>(1),
+        )?;
+        let conflicts = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT task_id, note = ?2 FROM stack_send_back
+                 WHERE task_id IN (SELECT value FROM json_each(?1)) ORDER BY id",
+            )?;
+            let mut rows = stmt.query(params![db::id_list(members), assemble::MERGE_NOTE])?;
+            let mut out: HashMap<i64, Vec<bool>> = HashMap::new();
+            while let Some(r) = rows.next()? {
+                out.entry(r.get(0)?).or_default().push(r.get(1)?);
+            }
+            out
+        };
+        let designs: Vec<&Stack> = loaded
+            .iter()
+            .map(|(_, l)| &l.stack)
+            .filter(|s| s.is_design())
+            .collect();
+        let flags = crate::ready::flag_reasons(conn, &designs)?;
+        Ok(DesignExtra {
+            left_out,
+            conflicts,
+            flags,
+        })
+    }
+
+    /// Why the latest assembly left out the task's passed commit `head` for a reason other than
+    /// a conflict (a `stack_left_out` event), if it did.
+    fn left_out_reason(&self, task: i64, head: &str) -> Option<&str> {
+        self.left_out
+            .get(&task)?
+            .last()?
+            .as_deref()?
+            .strip_prefix(head)?
+            .strip_prefix(' ')
+    }
 }
 
 /// Who has joined a design stack's latest assembly, and what can join it now.
 fn design_facts(
-    conn: &Connection,
-    stack: &Stack,
-    latest: Option<&Complete>,
+    l: &Loaded,
+    facts: &HashMap<i64, Member>,
+    extra: &DesignExtra,
 ) -> Result<DesignFacts> {
-    // A merged task is on the trunk: it is not a member to join, and its layer is dropped.
-    let merged = stack::merged_tasks(conn, stack.id)?;
-    let members: Vec<i64> = stack::layer_members(conn, stack.id)?
-        .into_iter()
-        .filter(|m| !merged.contains(m))
-        .collect();
-    let layers = latest.map(|d| d.layers.as_slice()).unwrap_or_default();
+    let members = l.design_members();
+    let layers = l
+        .latest
+        .as_ref()
+        .map(|(d, _)| d.layers.as_slice())
+        .unwrap_or_default();
     let mut d = DesignFacts::default();
     let (mut new_ready, mut out) = (false, false);
     for m in &members {
-        let head = passed_head(conn, *m)?;
-        let left_out = match &head {
-            Some(h) => left_out_reason(conn, *m, h)?,
-            None => None,
-        };
-        match (layers.iter().find(|l| l.task == *m), head) {
-            (Some(l), Some(h)) if h == l.source_tip => {}
+        let head = facts
+            .get(m)
+            .with_context(|| format!("no such task T-{m}"))?
+            .passed_head();
+        let left_out = head.and_then(|h| extra.left_out_reason(*m, h));
+        match (layers.iter().find(|x| x.task == *m), head) {
+            (Some(x), Some(h)) if h == x.source_tip => {}
             (Some(_), Some(_)) if left_out.is_some() => {
                 d.unjoined.push((
                     *m,
@@ -798,14 +963,10 @@ fn design_facts(
             (Some(_), None) => {
                 d.fixing.push(*m);
                 d.unjoined.push((*m, "is being fixed".into()));
-                out |= conn
-                    .query_row(
-                        "SELECT note = ?2 FROM stack_send_back WHERE task_id = ?1
-                         ORDER BY id DESC LIMIT 1",
-                        params![m, assemble::MERGE_NOTE],
-                        |r| r.get::<_, bool>(0),
-                    )
-                    .optional()?
+                out |= extra
+                    .conflicts
+                    .get(m)
+                    .and_then(|c| c.last().copied())
                     .unwrap_or(false);
             }
             (None, Some(_)) if left_out.is_some() => {
@@ -828,11 +989,11 @@ fn design_facts(
     }
     let canceled: Vec<i64> = layers
         .iter()
-        .map(|l| l.task)
+        .map(|x| x.task)
         .filter(|t| !members.contains(t))
         .collect();
     d.every_joined_canceled =
-        !layers.is_empty() && layers.iter().all(|l| !members.contains(&l.task));
+        !layers.is_empty() && layers.iter().all(|x| !members.contains(&x.task));
     d.changed.extend(canceled.iter().copied());
     let canceled_layer = !canceled.is_empty();
     d.ready = if d.every_joined_canceled {
@@ -840,7 +1001,7 @@ fn design_facts(
     } else {
         (new_ready && !(out && canceled_layer)) || (!d.changed.is_empty() && !out)
     };
-    d.flag = crate::ready::flag_reason(conn, stack)?;
+    d.flag = extra.flags.get(&l.stack.id).cloned();
     Ok(d)
 }
 

@@ -2740,12 +2740,10 @@ pub(crate) fn head_of(conn: &Connection, task: i64) -> Result<i64> {
 
 /// The tasks that count for the design: every one that covers an item of it.
 pub(crate) fn counted_tasks(conn: &Connection, head: i64) -> Result<Vec<i64>> {
-    let (items, _) = design::coverage(conn, head)?;
-    let mut out = BTreeSet::new();
-    for name in items.iter().flat_map(|i| &i.covered_by) {
-        out.insert(store::parse_task_id(name)?);
-    }
-    Ok(out.into_iter().collect())
+    let revisions = design::Revisions::load(conn)?;
+    Ok(design::covering_tasks(conn, &revisions, &[head])?
+        .remove(&head)
+        .unwrap_or_default())
 }
 
 /// An open stack a counted task is in, with its latest assembly.

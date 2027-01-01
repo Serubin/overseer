@@ -20,8 +20,11 @@
     {% if group_by == "workspace" %}<strong>workspace</strong>{% else %}<a href="/?t={{ token }}&amp;group=workspace">workspace</a>{% endif %}
   </nav>
   <button type="button" id="closed-toggle" class="toggle" aria-pressed="false" hidden>Show closed (0)</button>
-  <span class="stamp">updated {{ generated_at }}</span>
+  <span class="stamp">updated {{ generated_at }}{% if !orca_stamp.is_empty() %} · {{ orca_stamp }}{% endif %}</span>
 </header>
+{% if let Some(w) = orca_warning %}
+<p class="orca-warning">{{ w }}</p>
+{% endif %}
 {% if !watches.is_empty() %}
 <section class="watches">
   <h2>Watches <span class="count">{{ watches.len() }}</span></h2>

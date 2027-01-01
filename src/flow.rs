@@ -1,6 +1,6 @@
 //! Build and debug pipeline commands: plans, `sr task advance` and verdicts (D-14).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
@@ -27,7 +27,7 @@ use crate::relay::{self, About, Delivery};
 use crate::rounds::{self, Allowed};
 use crate::stack;
 use crate::status::{self, Status};
-use crate::{git, lean, sha256, spec, store, worker};
+use crate::{db, git, lean, sha256, spec, store, worker};
 
 const SHA_PREFIX_MIN: usize = 12;
 
@@ -3382,30 +3382,50 @@ pub(crate) fn check_ready_head(conn: &Connection, id: i64) -> Result<Option<Stri
 /// The commit the passing validation ran against, while the task is at stage `ready` or
 /// `awaiting_assembly`.
 pub(crate) fn validated_head(conn: &Connection, id: i64) -> Result<Option<String>> {
-    let facts = pipeline::load(conn, id)?;
-    let stage = pipeline::derive_stage(&facts);
+    let facts = HashMap::from([(id, pipeline::load(conn, id)?)]);
+    Ok(validated_heads(conn, &facts)?.remove(&id))
+}
+
+/// `validated_head` of each task whose facts are loaded; one without a head is left out.
+pub(crate) fn validated_heads(
+    conn: &Connection,
+    facts: &HashMap<i64, PipelineFacts>,
+) -> Result<HashMap<i64, String>> {
+    let gates: HashMap<i64, i64> = facts
+        .iter()
+        .filter_map(|(&task, f)| Some((validating_attempt(f)?, task)))
+        .collect();
+    let heads = db::by_id(
+        conn,
+        "SELECT attempt_id, head_sha FROM verdict
+         WHERE attempt_id IN (SELECT value FROM json_each(?1))",
+        &gates.keys().copied().collect::<Vec<_>>(),
+        |r| r.get::<_, String>(1),
+    )?;
+    Ok(heads
+        .into_iter()
+        .filter_map(|(attempt, shas)| Some((*gates.get(&attempt)?, shas.into_iter().next()?)))
+        .collect())
+}
+
+/// The attempt whose verdict validates the task's head.
+fn validating_attempt(facts: &PipelineFacts) -> Option<i64> {
+    let stage = pipeline::derive_stage(facts);
     // A failed gate whose design check still runs beside it is not validated.
     if facts.stack.is_some()
         || facts.check_task
         || facts.gate_failed()
         || !stage.is_some_and(|s| s.passed_gate() || s.is_design_check())
     {
-        return Ok(None);
+        return None;
     }
     // The gate verdict, which an adjudicator's attempt may follow.
-    let Some(last) = facts
+    facts
         .attempts
         .iter()
         .rev()
         .find(|a| a.role == Role::Validator && a.verdict.is_some())
-    else {
-        return Ok(None);
-    };
-    Ok(Some(conn.query_row(
-        "SELECT head_sha FROM verdict WHERE attempt_id = ?1",
-        params![last.id],
-        |r| r.get(0),
-    )?))
+        .map(|a| a.id)
 }
 
 /// Records `head_moved` when `what` (HEAD, or the branch tip) is at `now`, not `validated`.
@@ -4131,36 +4151,48 @@ pub struct SuspectView {
 
 /// The flags on the latest approved revision; approving a newer revision closes them.
 pub(crate) fn open_suspects(conn: &Connection, task_id: i64) -> Result<Vec<SuspectView>> {
-    let mut stmt = conn.prepare(
-        "SELECT s.step, coalesce(a.role, 'builder'), a.orca_dispatch_id, s.evidence, s.created_at
-         FROM step_suspect s JOIN attempt a ON a.id = s.attempt_id
-         WHERE s.task_id = ?1 AND s.plan_id = (
-             SELECT p.id FROM plan p JOIN plan_decision d ON d.plan_id = p.id
-             WHERE p.task_id = ?1 AND d.decision = 'approved' ORDER BY p.revision DESC LIMIT 1)
-         ORDER BY s.step, s.id",
-    )?;
-    let rows = stmt
-        .query_map(params![task_id], |r| {
-            Ok(SuspectView {
-                step: r.get::<_, i64>(0)? as usize,
-                role: r.get(1)?,
-                dispatch_id: r.get(2)?,
-                evidence: r.get(3)?,
-                created_at: r.get(4)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+    Ok(open_suspects_many(conn, &[task_id])?
+        .remove(&task_id)
+        .unwrap_or_default())
 }
 
-/// The distinct flagged step numbers, ascending.
-pub(crate) fn suspect_steps(conn: &Connection, task_id: i64) -> Result<Vec<usize>> {
-    let mut steps: Vec<usize> = open_suspects(conn, task_id)?
+fn open_suspects_many(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, Vec<SuspectView>>> {
+    db::by_id(
+        conn,
+        "SELECT s.task_id, s.step, coalesce(a.role, 'builder'), a.orca_dispatch_id, s.evidence,
+                s.created_at
+         FROM step_suspect s JOIN attempt a ON a.id = s.attempt_id
+         WHERE s.task_id IN (SELECT value FROM json_each(?1)) AND s.plan_id = (
+             SELECT p.id FROM plan p JOIN plan_decision d ON d.plan_id = p.id
+             WHERE p.task_id = s.task_id AND d.decision = 'approved'
+             ORDER BY p.revision DESC LIMIT 1)
+         ORDER BY s.step, s.id",
+        ids,
+        |r| {
+            Ok(SuspectView {
+                step: r.get::<_, i64>(1)? as usize,
+                role: r.get(2)?,
+                dispatch_id: r.get(3)?,
+                evidence: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        },
+    )
+}
+
+/// The distinct flagged step numbers of each task, ascending.
+pub(crate) fn suspect_steps_many(
+    conn: &Connection,
+    ids: &[i64],
+) -> Result<HashMap<i64, Vec<usize>>> {
+    Ok(open_suspects_many(conn, ids)?
         .into_iter()
-        .map(|s| s.step)
-        .collect();
-    steps.dedup();
-    Ok(steps)
+        .map(|(task, flags)| {
+            let mut steps: Vec<usize> = flags.into_iter().map(|s| s.step).collect();
+            steps.dedup();
+            (task, steps)
+        })
+        .collect())
 }
 
 pub(crate) fn flag_list(flags: &[SuspectView]) -> String {

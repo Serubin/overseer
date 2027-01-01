@@ -1,6 +1,7 @@
 //! Adjudicating failed validation steps (D-26): a fresh worker rules on each non-pass step of a
 //! gate verdict as `real`, `not_real` or `unsure`, from evidence sr records itself.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use crate::pipeline::{
     self, Action, AdjudicationInput, Evidence, PipelineFacts, Reason, RerunRef, Role, RulingKind,
     Stage, StepOutcome, ValidationReport,
 };
-use crate::{lean, rerun, sha256, spec, status, store};
+use crate::{db, lean, rerun, sha256, spec, status, store};
 
 const MAX_EXECS: usize = 30;
 
@@ -1363,6 +1364,28 @@ fn rerun_views(conn: &Connection, ids: &[i64]) -> Result<Vec<RerunView>> {
     Ok(out)
 }
 
+/// A ruling's status after the user's decision on its gate.
+fn ruling_status(
+    ruling: RulingKind,
+    action: Option<Action>,
+    user_real: bool,
+    decision: Option<&str>,
+) -> &'static str {
+    match (ruling, decision) {
+        _ if user_real => "real_by_user",
+        (RulingKind::Real, _) => "real",
+        (RulingKind::Unsure, Some("accepted")) => "waived_by_user",
+        (RulingKind::Unsure, _) => "unsure",
+        (RulingKind::NotReal, _) if action == Some(Action::Fix) => "fixed",
+        (RulingKind::NotReal, _) => "waived",
+    }
+}
+
+/// Whether the ruling's step still counts as waived: by the adjudicator or by the user.
+fn is_waived(status: &str) -> bool {
+    matches!(status, "waived" | "waived_by_user")
+}
+
 /// The adjudications of the chain in force: the latest one's summary, and every ruling that
 /// waived, fixed or was waived by the user across the chain.
 pub fn view(
@@ -1393,14 +1416,12 @@ pub fn view(
         let in_force = Some(row.verdict_id) == latest_gate_verdict;
         let mut rulings = Vec::new();
         for r in stored_rulings(conn, row.id)? {
-            let status = match (r.ruling, row.decision.as_deref()) {
-                _ if user_real.contains(&r.step) => "real_by_user",
-                (RulingKind::Real, _) => "real",
-                (RulingKind::Unsure, Some("accepted")) => "waived_by_user",
-                (RulingKind::Unsure, _) => "unsure",
-                (RulingKind::NotReal, _) if r.action == Some(Action::Fix) => "fixed",
-                (RulingKind::NotReal, _) => "waived",
-            };
+            let status = ruling_status(
+                r.ruling,
+                r.action,
+                user_real.contains(&r.step),
+                row.decision.as_deref(),
+            );
             let rerun_ids: Vec<i64> = r
                 .evidence
                 .iter()
@@ -1484,26 +1505,116 @@ pub(crate) fn current_waivers(conn: &Connection, task_id: i64) -> Result<Vec<Rul
         .map(|a| {
             a.rulings
                 .into_iter()
-                .filter(|r| matches!(r.status.as_str(), "waived" | "waived_by_user"))
+                .filter(|r| is_waived(&r.status))
                 .collect()
         })
         .unwrap_or_default())
 }
 
-/// The step numbers of [`current_waivers`], for `sr task list`.
+/// The step numbers of [`current_waivers`], ascending.
 pub(crate) fn waived_steps(conn: &Connection, task_id: i64) -> Result<Vec<usize>> {
-    let any: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM adjudication WHERE task_id = ?1)",
-        params![task_id],
-        |r| r.get(0),
+    Ok(waived_steps_many(conn, &[task_id])?
+        .remove(&task_id)
+        .unwrap_or_default())
+}
+
+/// `waived_steps` by task, for `sr task list`, in a fixed number of
+/// queries: none of the reruns or amendment diffs a [`view`] reads.
+pub(crate) fn waived_steps_many(
+    conn: &Connection,
+    ids: &[i64],
+) -> Result<HashMap<i64, Vec<usize>>> {
+    // Each task's revisions, oldest first: `(id, amends, declined amendment)`.
+    let plans = db::by_id(
+        conn,
+        "SELECT p.task_id, p.id, p.amends,
+                p.amends IS NOT NULL AND coalesce(d.decision, '') = 'changes_requested'
+         FROM plan p LEFT JOIN plan_decision d ON d.plan_id = p.id
+         WHERE p.task_id IN (SELECT value FROM json_each(?1))
+           AND EXISTS (SELECT 1 FROM adjudication j WHERE j.task_id = p.task_id)
+         ORDER BY p.revision",
+        ids,
+        |r| {
+            Ok((
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, bool>(3)?,
+            ))
+        },
     )?;
-    if !any {
-        return Ok(Vec::new());
+    let adjudicated: Vec<i64> = plans.keys().copied().collect();
+    // The adjudication of each task's latest gate verdict, if it has one yet.
+    let latest = db::by_id(
+        conn,
+        "SELECT j.task_id, j.id, j.plan_id, d.decision, d.real_steps
+         FROM adjudication j JOIN verdict v ON v.id = j.verdict_id
+              LEFT JOIN verdict_decision d ON d.verdict_id = v.id
+         WHERE j.task_id IN (SELECT value FROM json_each(?1))
+           AND v.id = (SELECT max(x.id) FROM verdict x
+                       WHERE x.task_id = j.task_id AND x.role = 'validator')",
+        &adjudicated,
+        |r| {
+            Ok((
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        },
+    )?;
+    let ids: Vec<i64> = latest.values().flatten().map(|a| a.0).collect();
+    let rulings = db::by_id(
+        conn,
+        "SELECT adjudication_id, step, ruling, action FROM adjudication_ruling
+         WHERE adjudication_id IN (SELECT value FROM json_each(?1)) ORDER BY step",
+        &ids,
+        |r| {
+            Ok((
+                r.get::<_, i64>(1)? as usize,
+                parse_ruling_kind(&r.get::<_, String>(2)?),
+                r.get::<_, Option<String>>(3)?
+                    .as_deref()
+                    .and_then(Action::parse),
+            ))
+        },
+    )?;
+    let mut out = HashMap::new();
+    for (task, rows) in latest {
+        let Some((id, plan, decision, real_steps)) = rows.into_iter().next() else {
+            continue;
+        };
+        // Only an adjudication on the chain of the revision in force counts.
+        let plans = plans.get(&task).map_or(&[][..], Vec::as_slice);
+        let mut at = plans.iter().rev().find(|p| !p.2).map(|p| p.0);
+        while let Some(cur) = at
+            && cur != plan
+        {
+            at = plans.iter().find(|p| p.0 == cur).and_then(|p| p.1);
+        }
+        if at.is_none() {
+            continue;
+        }
+        let user_real: Vec<usize> = real_steps
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok())
+            .unwrap_or_default();
+        let steps: Vec<usize> = rulings
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter(|(step, ruling, action)| {
+                is_waived(ruling_status(
+                    *ruling,
+                    *action,
+                    user_real.contains(step),
+                    decision.as_deref(),
+                ))
+            })
+            .map(|r| r.0)
+            .collect();
+        out.insert(task, steps);
     }
-    Ok(current_waivers(conn, task_id)?
-        .iter()
-        .map(|w| w.step)
-        .collect())
+    Ok(out)
 }
 
 fn waiver_reason(w: &RulingView) -> String {

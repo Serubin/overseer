@@ -9,6 +9,7 @@ use anyhow::Result;
 use rusqlite::{Connection, params};
 
 use crate::cleanup::{self, ScanCell};
+use crate::db;
 use crate::git;
 use crate::project::Scope;
 use crate::view::TaskRow;
@@ -134,21 +135,21 @@ pub fn annotate(
     rows: &mut [TaskRow],
     held: Option<&HashSet<i64>>,
 ) -> Result<()> {
-    let mut stmt = conn.prepare(
-        "SELECT eligible, why, (julianday('now') - julianday(checked_at)) * 86400.0
-         FROM cleanup_hint WHERE task_id = ?1",
+    let id_of = |r: &TaskRow| -> i64 { r.id.trim_start_matches("T-").parse().unwrap_or_default() };
+    let ids: Vec<i64> = rows.iter().map(id_of).collect();
+    let mut cache = db::by_id(
+        conn,
+        "SELECT task_id, eligible, why, (julianday('now') - julianday(checked_at)) * 86400.0
+         FROM cleanup_hint WHERE task_id IN (SELECT value FROM json_each(?1))",
+        &ids,
+        // A row that does not parse reads as no cached check.
+        |c| Ok(c.get(1).and_then(|e| Ok((e, c.get(2)?, c.get(3)?))).ok()),
     )?;
     for r in rows {
-        let id: i64 = r.id.trim_start_matches("T-").parse().unwrap_or_default();
-        let cached = stmt
-            .query_row(params![id], |c| {
-                Ok((
-                    c.get::<_, bool>(0)?,
-                    c.get::<_, String>(1)?,
-                    c.get::<_, f64>(2)?,
-                ))
-            })
-            .ok();
+        let id = id_of(r);
+        let cached: Option<(bool, String, f64)> = cache
+            .remove(&id)
+            .and_then(|c| c.into_iter().flatten().next());
         match cached {
             Some((eligible, why, age)) => {
                 r.cleanup_eligible = Some(eligible);

@@ -32,8 +32,9 @@ Repo
 - **Orca:** worker lifecycle and messages (`ask`, `reply`, `send`, `worker_done`, escalations,
   retries).
 - **`sr`:** tasks, kinds, dependencies, waits, plans, decisions, notes.
-- Every `sr` command first ingests `orca orchestration inbox --json` and `worker-list --json`,
-  idempotently, keyed by Orca message and dispatch ids. `sr` never calls `check`. Run as
+- `sr` commands that act on worker state first ingest `orca orchestration inbox --json` and
+  `worker-list --json`, idempotently, keyed by Orca message and dispatch ids; `sr ui` reads them
+  in the background (D-72). `sr` never calls `check`. Run as
   the coordinator, a command then closes `review` tasks that meet the repo's `done_when`
   rule and cleans them up (D-13).
 - Workers follow CLAUDE.md unchanged and write only notes and decisions through `sr`. They

@@ -1,11 +1,14 @@
 //! Interrupts and assumptions (D-35): the rules that stop a task for the user, their answers,
 //! and the choices workers record instead of asking.
 
+use std::collections::HashSet;
+
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::app::{CrossWorkspace, Ctx, check_workspace, record_cross, require_task, resolve_task};
+use crate::db;
 use crate::design::escape;
 use crate::feature::Owner;
 use crate::flow::{self, load_task, require_open};
@@ -126,14 +129,22 @@ pub(crate) fn open_of(conn: &Connection, task_id: i64) -> Result<Vec<Interrupt>>
         .collect())
 }
 
-pub(crate) fn any_open(conn: &Connection, task_id: i64) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM interrupt i WHERE i.task_id = ?1
-            AND NOT EXISTS (SELECT 1 FROM interrupt_answer a WHERE a.interrupt_id = i.id))",
-        params![task_id],
-        |r| r.get(0),
-    )?)
+/// The tasks of `ids` with an unanswered interrupt.
+pub(crate) fn open_many(conn: &Connection, ids: &[i64]) -> Result<HashSet<i64>> {
+    let rows = db::by_id(conn, OPEN_SQL, ids, |_| Ok(()))?;
+    Ok(rows.into_keys().collect())
 }
+
+/// The tasks of `ids` with an unanswered interrupt that names a plan.
+pub(crate) fn open_on_plan_many(conn: &Connection, ids: &[i64]) -> Result<HashSet<i64>> {
+    let sql = format!("{OPEN_SQL} AND i.plan_id IS NOT NULL");
+    let rows = db::by_id(conn, &sql, ids, |_| Ok(()))?;
+    Ok(rows.into_keys().collect())
+}
+
+const OPEN_SQL: &str = "SELECT i.task_id FROM interrupt i
+     WHERE i.task_id IN (SELECT value FROM json_each(?1))
+       AND NOT EXISTS (SELECT 1 FROM interrupt_answer a WHERE a.interrupt_id = i.id)";
 
 /// Whether the attempt raised an interrupt that is still unanswered.
 pub(crate) fn raised_and_open(conn: &Connection, attempt_id: i64) -> Result<bool> {

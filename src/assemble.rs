@@ -17,7 +17,7 @@ use crate::cleanup::{Merged, Scratch, raw_commit, supports_isolated_merge};
 use crate::pipeline::{self, Stage};
 use crate::stack::{self, Stack};
 use crate::status::{self, Status};
-use crate::{flow, git, store};
+use crate::{db, flow, git, store};
 
 #[cfg(test)]
 mod histories;
@@ -185,19 +185,21 @@ pub(crate) fn layers_of(conn: &Connection, stack_id: i64, n: i64) -> Result<Vec<
             "SELECT assembly, position, task_id, branch, sha, tree, source_tip, merge_base
              FROM stack_layer WHERE stack_id = ?1 AND assembly = ?2 ORDER BY position",
         )?
-        .query_map(params![stack_id, n], |r| {
-            Ok(LayerRow {
-                assembly: r.get(0)?,
-                position: r.get(1)?,
-                task: r.get(2)?,
-                branch: r.get(3)?,
-                sha: r.get(4)?,
-                tree: r.get(5)?,
-                source_tip: r.get(6)?,
-                merge_base: r.get(7)?,
-            })
-        })?
+        .query_map(params![stack_id, n], |r| layer_from_row(r, 0))?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+fn layer_from_row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<LayerRow> {
+    Ok(LayerRow {
+        assembly: r.get(at)?,
+        position: r.get(at + 1)?,
+        task: r.get(at + 2)?,
+        branch: r.get(at + 3)?,
+        sha: r.get(at + 4)?,
+        tree: r.get(at + 5)?,
+        source_tip: r.get(at + 6)?,
+        merge_base: r.get(at + 7)?,
+    })
 }
 
 /// Every layer the stack ever had, as (task, commit).
@@ -210,22 +212,49 @@ pub(crate) fn all_layers(conn: &Connection, stack_id: i64) -> Result<Vec<(i64, S
 
 /// The latest `complete` assembly of the stack.
 pub fn latest_complete(conn: &Connection, stack_id: i64) -> Result<Option<Complete>> {
-    let row: Option<(i64, String)> = conn
-        .query_row(
-            "SELECT n, trunk_sha FROM stack_assembly WHERE stack_id = ?1 AND state = 'complete'
-             ORDER BY n DESC LIMIT 1",
-            params![stack_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    row.map(|(n, trunk_sha)| {
-        Ok(Complete {
-            n,
-            trunk_sha,
-            layers: layers_of(conn, stack_id, n)?,
+    Ok(latest_complete_many(conn, &[stack_id])?
+        .remove(&stack_id)
+        .map(|(complete, _)| complete))
+}
+
+/// The latest `complete` assembly of each stack, with when it was created.
+pub(crate) fn latest_complete_many(
+    conn: &Connection,
+    stack_ids: &[i64],
+) -> Result<HashMap<i64, (Complete, String)>> {
+    let rows = db::by_id(
+        conn,
+        "SELECT stack_id, n, trunk_sha, created_at FROM stack_assembly a
+         WHERE stack_id IN (SELECT value FROM json_each(?1)) AND state = 'complete'
+           AND n = (SELECT max(n) FROM stack_assembly x
+                    WHERE x.stack_id = a.stack_id AND x.state = 'complete')",
+        stack_ids,
+        |r| Ok((r.get::<_, i64>(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let mut layers = db::by_id(
+        conn,
+        "SELECT l.stack_id, l.assembly, l.position, l.task_id, l.branch, l.sha, l.tree,
+                l.source_tip, l.merge_base
+         FROM stack_layer l
+         WHERE l.stack_id IN (SELECT value FROM json_each(?1))
+           AND l.assembly = (SELECT max(n) FROM stack_assembly x
+                             WHERE x.stack_id = l.stack_id AND x.state = 'complete')
+         ORDER BY l.position",
+        stack_ids,
+        |r| layer_from_row(r, 1),
+    )?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(stack, rows)| {
+            let (n, trunk_sha, created_at) = rows.into_iter().next()?;
+            let complete = Complete {
+                n,
+                trunk_sha,
+                layers: layers.remove(&stack).unwrap_or_default(),
+            };
+            Some((stack, (complete, created_at)))
         })
-    })
-    .transpose()
+        .collect())
 }
 
 /// Assembly `n` of the stack, when it is complete.

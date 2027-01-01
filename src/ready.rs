@@ -3,19 +3,20 @@
 //!
 //! usage: `sr stack ready <name>`, then `sr stack ready <name> --sha <hex>`; `--undo` turns back.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 use crate::app::Ctx;
 use crate::check::{self, ReadyDesign};
+use crate::design::Revisions;
 use crate::done::{self, PullFull};
 use crate::push::{self, GhRepo, PlanLayer, PushRow};
 use crate::stack::{self, Stack};
-use crate::{assemble, decisions, sha256, store};
+use crate::{assemble, db, decisions, sha256, store};
 
 const SHA_MIN: usize = 12;
 const WORDS_MAX: usize = 2000;
@@ -95,25 +96,46 @@ struct ReadyRow {
     tasks: Vec<i64>,
 }
 
+type RawReadyRow = (
+    i64,
+    i64,
+    String,
+    Option<String>,
+    Option<String>,
+    bool,
+    Option<i64>,
+    String,
+);
+
+fn ready_row(raw: RawReadyRow) -> Result<ReadyRow> {
+    let (id, assembly, kind, plan_sha256, words, done, design_id, tasks) = raw;
+    Ok(ReadyRow {
+        id,
+        assembly,
+        kind,
+        plan_sha256,
+        words,
+        done,
+        design_id,
+        tasks: serde_json::from_str(&tasks).context("reading stack_ready tasks")?,
+    })
+}
+
 fn ready_rows(conn: &Connection, stack_id: i64) -> Result<Vec<ReadyRow>> {
-    type Raw = (
-        i64,
-        i64,
-        String,
-        Option<String>,
-        Option<String>,
-        bool,
-        Option<i64>,
-        String,
-    );
-    let raw: Vec<Raw> = conn
-        .prepare(
-            "SELECT id, assembly, kind, plan_sha256, words, done_at IS NOT NULL, design_id, tasks
-             FROM stack_ready WHERE stack_id = ?1 ORDER BY id",
-        )?
-        .query_map(params![stack_id], |r| {
+    Ok(ready_rows_many(conn, &[stack_id])?
+        .remove(&stack_id)
+        .unwrap_or_default())
+}
+
+fn ready_rows_many(conn: &Connection, stack_ids: &[i64]) -> Result<HashMap<i64, Vec<ReadyRow>>> {
+    let raw: HashMap<i64, Vec<RawReadyRow>> = db::by_id(
+        conn,
+        "SELECT stack_id, id, assembly, kind, plan_sha256, words, done_at IS NOT NULL, design_id,
+                tasks
+         FROM stack_ready WHERE stack_id IN (SELECT value FROM json_each(?1)) ORDER BY id",
+        stack_ids,
+        |r| {
             Ok((
-                r.get(0)?,
                 r.get(1)?,
                 r.get(2)?,
                 r.get(3)?,
@@ -121,24 +143,17 @@ fn ready_rows(conn: &Connection, stack_id: i64) -> Result<Vec<ReadyRow>> {
                 r.get(5)?,
                 r.get(6)?,
                 r.get(7)?,
+                r.get(8)?,
             ))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+        },
+    )?;
     raw.into_iter()
-        .map(
-            |(id, assembly, kind, plan_sha256, words, done, design_id, tasks)| {
-                Ok(ReadyRow {
-                    id,
-                    assembly,
-                    kind,
-                    plan_sha256,
-                    words,
-                    done,
-                    design_id,
-                    tasks: serde_json::from_str(&tasks).context("reading stack_ready tasks")?,
-                })
-            },
-        )
+        .map(|(stack, raw)| {
+            Ok((
+                stack,
+                raw.into_iter().map(ready_row).collect::<Result<_>>()?,
+            ))
+        })
         .collect()
 }
 
@@ -255,47 +270,76 @@ pub(crate) fn readiness(
 
 /// Why a design stack with ready PRs needs attention, from the database alone: no GitHub call.
 pub(crate) fn flag_reason(conn: &Connection, st: &Stack) -> Result<Option<String>> {
-    if !st.is_design() {
-        return Ok(None);
+    Ok(flag_reasons(conn, &[st])?.remove(&st.id))
+}
+
+/// Why each design stack of `stacks` with ready PRs needs attention, by stack id, from the
+/// database alone: no GitHub call. In a fixed number of queries.
+pub(crate) fn flag_reasons(conn: &Connection, stacks: &[&Stack]) -> Result<HashMap<i64, String>> {
+    let design: Vec<&&Stack> = stacks.iter().filter(|s| s.is_design()).collect();
+    if design.is_empty() {
+        return Ok(HashMap::new());
     }
+    let ids: Vec<i64> = design.iter().map(|s| s.id).collect();
+    let carriers: Vec<i64> = design.iter().map(|s| s.carrier).collect();
     // Read from events, not the task's status: the status itself asks for this flag.
-    let closed: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM task_event WHERE task_id = ?1
-                        AND kind IN ('done', 'canceled'))",
-        params![st.carrier],
-        |r| r.get(0),
+    let closed = crate::status::closing_events(conn, &carriers)?;
+    let hand = newest_hand_events(conn, &carriers)?;
+    let mut ready = ready_rows_many(conn, &ids)?;
+    let refused = push::drafts_refused_many(conn, &ids)?;
+    let pushed = db::by_id(
+        conn,
+        "SELECT stack_id, assembly FROM stack_push
+         WHERE stack_id IN (SELECT value FROM json_each(?1)) AND completed_at IS NOT NULL",
+        &ids,
+        |r| r.get::<_, i64>(1),
     )?;
-    if closed {
-        return Ok(None);
-    }
-    if let Some((EV_BY_HAND, Some(detail))) = newest_hand_event(conn, st.carrier)?
-        .as_ref()
-        .map(|(k, b)| (k.as_str(), b.clone()))
-        && let Some((prs, rest)) = detail.split_once(" on assembly ")
-        && let Some((n, check)) = rest.split_once(", check ")
-        && let Ok(n) = n.parse::<i64>()
-    {
-        return Ok(Some(hand_marked_text(&st.name, prs, n, check == "met")));
-    }
-    let rows = ready_rows(conn, st.id)?;
-    let Some(last) = rows.iter().rev().find(|r| r.done) else {
-        return Ok(None);
-    };
-    if last.kind != "ready" {
-        return Ok(None);
-    }
-    let refused = push::drafts_refused(conn, st.id)?;
-    let first = st
-        .design_task_id
-        .context("internal: a design stack names its design")?;
-    let head = check::head_of(conn, first)?;
-    let design = crate::design::approved_design(conn, head)?.map(|d| d.id);
-    let counted = check::counted_tasks(conn, head)?;
-    let changed = design != last.design_id || counted.iter().any(|t| !last.tasks.contains(t));
-    let pushed_later = push::push_rows(conn, st.id)?
+    let revisions = Revisions::load(conn)?;
+    let firsts: Vec<i64> = design.iter().filter_map(|s| s.design_task_id).collect();
+    let heads: Vec<i64> = firsts
         .iter()
-        .any(|r| r.complete() && r.assembly > last.assembly);
-    Ok(flag_text(&st.name, refused, changed, pushed_later))
+        .map(|&t| revisions.replacement(t).unwrap_or(t))
+        .collect();
+    let counted = crate::design::covering_tasks(conn, &revisions, &heads)?;
+
+    let mut out = HashMap::new();
+    for st in design {
+        if closed.contains_key(&st.carrier) {
+            continue;
+        }
+        if let Some((EV_BY_HAND, Some(detail))) =
+            hand.get(&st.carrier).map(|(k, b)| (k.as_str(), b.as_ref()))
+            && let Some((prs, rest)) = detail.split_once(" on assembly ")
+            && let Some((n, check)) = rest.split_once(", check ")
+            && let Ok(n) = n.parse::<i64>()
+        {
+            out.insert(st.id, hand_marked_text(&st.name, prs, n, check == "met"));
+            continue;
+        }
+        let rows = ready.remove(&st.id).unwrap_or_default();
+        let Some(last) = rows.iter().rev().find(|r| r.done) else {
+            continue;
+        };
+        if last.kind != "ready" {
+            continue;
+        }
+        let first = st
+            .design_task_id
+            .context("internal: a design stack names its design")?;
+        let head = revisions.replacement(first).unwrap_or(first);
+        let design = revisions.approved(head).map(|d| d.id);
+        let changed = design != last.design_id
+            || counted
+                .get(&head)
+                .is_some_and(|c| c.iter().any(|t| !last.tasks.contains(t)));
+        let pushed_later = pushed
+            .get(&st.id)
+            .is_some_and(|p| p.iter().any(|&n| n > last.assembly));
+        if let Some(text) = flag_text(&st.name, refused.contains(&st.id), changed, pushed_later) {
+            out.insert(st.id, text);
+        }
+    }
+    Ok(out)
 }
 
 /// The flag: `changed` is a new task or revision since the ready row, `pushed_later` a push of
@@ -394,14 +438,28 @@ fn hand_marked_text(name: &str, prs: &str, assembly: i64, met: bool) -> String {
 
 /// The newest `stack_ready_by_hand`, `_cleared` or `stack_ready_done` event of the stack task.
 fn newest_hand_event(conn: &Connection, carrier: i64) -> Result<Option<(String, Option<String>)>> {
-    Ok(conn
-        .query_row(
-            "SELECT kind, body FROM task_event
-             WHERE task_id = ?1 AND kind IN (?2, ?3, ?4) ORDER BY id DESC LIMIT 1",
-            params![carrier, EV_BY_HAND, EV_CLEARED, EV_DONE],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?)
+    Ok(newest_hand_events(conn, &[carrier])?.remove(&carrier))
+}
+
+/// Each stack task's latest event about a PR marked ready by hand: its kind and body.
+fn newest_hand_events(
+    conn: &Connection,
+    carriers: &[i64],
+) -> Result<HashMap<i64, (String, Option<String>)>> {
+    let rows = db::by_id(
+        conn,
+        &format!(
+            "SELECT task_id, kind, body FROM task_event
+             WHERE task_id IN (SELECT value FROM json_each(?1))
+               AND kind IN ('{EV_BY_HAND}', '{EV_CLEARED}', '{EV_DONE}') ORDER BY id"
+        ),
+        carriers,
+        |r| Ok((r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)),
+    )?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(task, events)| Some((task, events.into_iter().next_back()?)))
+        .collect())
 }
 
 /// Whether the open PRs of a pushed design stack include one marked ready by something other

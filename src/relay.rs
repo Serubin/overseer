@@ -1,9 +1,12 @@
 //! Getting a message from sr to a running worker, whether or not it still has a question open.
 
-use anyhow::Result;
+use std::collections::HashMap;
+
+use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::app::Ctx;
+use crate::db;
 use crate::flow::TaskRow;
 use crate::status::AttemptFacts;
 use crate::store;
@@ -66,40 +69,74 @@ pub(crate) fn first_question(
     let Some(aid) = attempt else {
         return Ok(None);
     };
-    let running = conn
-        .query_row(
-            "SELECT outcome, orca_state, liveness FROM attempt WHERE id = ?1",
-            params![aid],
-            |r| AttemptFacts::from_columns(r, 0),
-        )?
-        .is_running();
-    if !running {
-        return Ok(None);
-    }
-    let after = match about {
-        About::Plan { after, .. } | About::Since(after) => after,
-    };
-    let asked: Vec<(i64, String, bool, String)> = conn
-        .prepare(&format!(
-            "SELECT q.id, q.orca_message_id, {}, q.text FROM question q
-             WHERE q.attempt_id = ?1 AND q.kind = 'question' AND q.orca_message_id IS NOT NULL
-               AND EXISTS (SELECT 1 FROM task_event e WHERE e.attempt_id = q.attempt_id
-                           AND e.kind = 'question' AND e.orca_message_id = q.orca_message_id
-                           AND e.id > ?2)
+    Ok(first_questions(conn, &[(aid, about)])?.remove(&aid))
+}
+
+/// `first_question` of each attempt, which is named at most once.
+pub(crate) fn first_questions(
+    conn: &Connection,
+    asked_about: &[(i64, About<'_>)],
+) -> Result<HashMap<i64, (i64, String, bool)>> {
+    let ids: Vec<i64> = asked_about.iter().map(|(aid, _)| *aid).collect();
+    let attempts = db::by_id(
+        conn,
+        "SELECT id, outcome, orca_state, liveness FROM attempt
+         WHERE id IN (SELECT value FROM json_each(?1))",
+        &ids,
+        |r| AttemptFacts::from_columns(r, 1),
+    )?;
+    let mut asked = db::by_id(
+        conn,
+        &format!(
+            "SELECT q.attempt_id, q.id, q.orca_message_id, {}, q.text,
+                    (SELECT max(e.id) FROM task_event e WHERE e.attempt_id = q.attempt_id
+                     AND e.kind = 'question' AND e.orca_message_id = q.orca_message_id)
+             FROM question q
+             WHERE q.attempt_id IN (SELECT value FROM json_each(?1)) AND q.kind = 'question'
+               AND q.orca_message_id IS NOT NULL
              ORDER BY q.id",
             store::OPEN_QUESTION_Q
-        ))?
-        .query_map(params![aid, after], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(asked
-        .into_iter()
-        .find(|(_, _, _, text)| match about {
-            About::Plan { rev, sha, .. } => names_plan(text, rev, sha),
-            About::Since(_) => true,
-        })
-        .map(|(id, msg, open, _)| (id, msg, open)))
+        ),
+        &ids,
+        |r| {
+            Ok((
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, bool>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ))
+        },
+    )?;
+    let mut out = HashMap::new();
+    for (aid, about) in asked_about {
+        let running = attempts
+            .get(aid)
+            .with_context(|| format!("no such attempt {aid}"))?[0]
+            .is_running();
+        if !running {
+            continue;
+        }
+        let after = match about {
+            About::Plan { after, .. } | About::Since(after) => *after,
+        };
+        let first =
+            asked
+                .remove(aid)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|(_, _, _, text, event)| {
+                    event.is_some_and(|e| e > after)
+                        && match about {
+                            About::Plan { rev, sha, .. } => names_plan(text, *rev, sha),
+                            About::Since(_) => true,
+                        }
+                });
+        if let Some((id, msg, open, ..)) = first {
+            out.insert(*aid, (id, msg, open));
+        }
+    }
+    Ok(out)
 }
 
 /// `first_question`, only while it is open.
