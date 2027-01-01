@@ -329,7 +329,9 @@ fn write_comparison_db() {
     generate(path, 200);
     let db = Connection::open(path).unwrap();
     db.execute_batch(
-        "DROP INDEX attempt_task; DROP INDEX task_event_attempt; PRAGMA user_version = 39;",
+        "DROP TABLE task_link; DROP TABLE task_label; DROP TABLE work_map_log;
+         DROP TABLE work_goal;
+         DROP INDEX attempt_task; DROP INDEX task_event_attempt; PRAGMA user_version = 39;",
     )
     .unwrap();
 }

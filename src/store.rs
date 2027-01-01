@@ -7,6 +7,10 @@ pub fn parse_task_id(s: &str) -> Result<i64> {
     parse_prefixed(s, "T-").with_context(|| format!("not a task id (want T-n): {s}"))
 }
 
+pub fn parse_goal_id(s: &str) -> Result<i64> {
+    parse_prefixed(s, "G-").with_context(|| format!("not a goal id (want G-n): {s}"))
+}
+
 pub fn parse_question_id(s: &str) -> Result<i64> {
     parse_prefixed(s, "Q-").with_context(|| format!("not a question id (want Q-n): {s}"))
 }

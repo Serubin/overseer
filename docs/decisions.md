@@ -3718,3 +3718,21 @@ except to add a `Superseded by` line.
 - **Known limits:** An Orca call that never returns stops later refreshes; the page then says
   its data is old. `sr task list` still reads its stack notes one stack at a time. The thread
   also records which chats are open, which this page does not show.
+
+## D-73: Goals, short names and task links are display data
+
+- **Date:** 2026-12-31
+- **Decision:** Builds task T-480, migration `0041_work_goals.sql`, for the work map design.
+  - A goal (`G-n`), a task's goal and short names, the `after` and `replaces` links and an
+    append-only log of their changes live in their own tables, written only by `src/goal.rs`.
+    No stage, approval, check, stack order or cleanup reads them.
+  - A goal covers a repo, never one workspace: every workspace of its repo, or of every repo in
+    its project. When a repo joins or starts a project its goals move there.
+  - **Exception to the owner guard of D-48.** The Director may run `sr goal set`, `sr task name`
+    and `sr task link` on a feature chat's task (`Owner::Display`). A feature chat stays inside
+    its design, and `sr task cancel` keeps the full guard.
+- **Why:** The names are only what the user reads, and the user corrects them in any chat. A
+  side table keeps them away from every query that derives a stage.
+- **Threat model:** Every command and flag that writes them refuses a worker first. Names and
+  summaries refuse line breaks and hidden characters, and are refused rather than cut at their
+  limit. Someone with direct access to the database file is out of scope.

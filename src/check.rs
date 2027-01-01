@@ -3259,6 +3259,7 @@ pub fn design_check(ctx: &mut Ctx, task: &str, agent: &str, ov: &Overrides) -> R
     )?;
     let check = tx.last_insert_rowid();
     store::add_event(&tx, check, None, "created", "coordinator", None, None)?;
+    crate::goal::inherit(&tx, check, crate::goal::design_goal(&tx, head)?)?;
     if let Some(root) = crate::feature::design_root(&tx, head)? {
         crate::feature::bind_new(&tx, check, root)?;
     }

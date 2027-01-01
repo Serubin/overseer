@@ -9,6 +9,7 @@ sr init --project Mira --workspace path:/abs/other-repo --done-when pr   # from 
   repo's old run, or when Orca's worker list cannot be read. Tasks bound to another chat's run
   keep that binding.
 
+- A repo's [goals](goals.md) move to the project when the repo joins or starts one.
 - A repo in no project works as it always did.
 
 ## Set up once per workspace

@@ -870,6 +870,16 @@ pub fn add(ctx: &mut Ctx, a: AddArgs) -> Result<()> {
         }
     }
     insert_members(&tx, &stack, &order, &tasks, at)?;
+    if created {
+        // The new stack task takes its members' goal, when they all share one.
+        let goals = tasks
+            .iter()
+            .map(|t| crate::goal::goal_of(&tx, *t))
+            .collect::<Result<HashSet<_>>>()?;
+        if let [shared] = goals.into_iter().collect::<Vec<_>>()[..] {
+            crate::goal::inherit(&tx, stack.carrier, shared)?;
+        }
+    }
     tx.commit()?;
 
     if created {
@@ -1141,6 +1151,8 @@ pub fn apply_design_join(conn: &Connection, plan: DesignJoin, id: i64) -> Result
                 None,
             )?;
             crate::feature::bind_new(conn, carrier, root)?;
+            let design = crate::design::link_of(conn, id)?.map_or(root, |(_, d)| d.task_id);
+            crate::goal::inherit(conn, carrier, crate::goal::design_goal(conn, design)?)?;
             conn.execute(
                 "INSERT INTO stack(workspace_id, name, trunk, carrier_task_id, kind,
                                    design_task_id)
@@ -1520,10 +1532,14 @@ pub fn cancel_member(
     plan: &CancelPlan,
     task: i64,
     detail: Option<&str>,
+    replaced: Option<&crate::goal::Replacement>,
 ) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     remove_in_tx(&tx, &plan.stack, task, &plan.layers, true)?;
     store::add_event(&tx, task, None, "canceled", "coordinator", detail, None)?;
+    if let Some(r) = replaced {
+        crate::goal::write_replacement(&tx, r)?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -1546,6 +1562,7 @@ pub fn cancel_design_after_push(
     conn: &mut Connection,
     stack: &Stack,
     detail: Option<&str>,
+    replaced: Option<&crate::goal::Replacement>,
 ) -> Result<CanceledAfterPush> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     store::add_event(
@@ -1557,6 +1574,9 @@ pub fn cancel_design_after_push(
         detail,
         None,
     )?;
+    if let Some(r) = replaced {
+        crate::goal::write_replacement(&tx, r)?;
+    }
     let mut out = CanceledAfterPush {
         done: Vec::new(),
         canceled: Vec::new(),

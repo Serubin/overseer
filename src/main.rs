@@ -35,6 +35,8 @@ struct Cli {
     cmd: Cmd,
 }
 
+// One value is parsed per process, so the variants' sizes do not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Cmd {
     /// Register the current Orca workspace as a Director workspace.
@@ -91,6 +93,9 @@ enum Cmd {
     /// Manage tasks.
     #[command(subcommand)]
     Task(TaskCmd),
+    /// Goals: what a project's tasks add up to. For display only.
+    #[command(subcommand)]
+    Goal(GoalCmd),
     /// Stacks: ordered, named groups of tasks that build on one another. These commands read
     /// and write sr's own records and local git only.
     #[command(subcommand)]
@@ -1222,6 +1227,8 @@ enum ValidateCmd {
     },
 }
 
+// One value is parsed per process, so the variants' sizes do not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum TaskCmd {
     /// Add a task to the current workspace; prints its id.
@@ -1276,9 +1283,58 @@ enum TaskCmd {
         /// With --request: one "done" item the result is checked against; repeat for each.
         #[arg(long, value_name = "ITEM")]
         done: Vec<String>,
+        /// Put the task in this goal. Without it, the task takes the goal of its design, else
+        /// of its stack. Refused from a worker.
+        #[arg(long = "in", value_name = "G-N", conflicts_with = "new_goal")]
+        in_goal: Option<String>,
+        /// Create a goal of this name (at most 60 characters) and put the task in it. Needs
+        /// --summary. Refused from a worker.
+        #[arg(long, value_name = "NAME", requires = "summary")]
+        new_goal: Option<String>,
+        /// With --new-goal: the goal's one-line summary, at most 160 characters.
+        #[arg(
+            long,
+            value_name = "LINE",
+            requires = "new_goal",
+            conflicts_with = "in_goal"
+        )]
+        summary: Option<String>,
+        /// A short name for the task, at most 48 characters. Refused from a worker.
+        #[arg(long, value_name = "TEXT")]
+        short: Option<String>,
+        /// What the task adds, in one line of at most 160 characters. Refused from a worker.
+        #[arg(long, value_name = "LINE")]
+        about: Option<String>,
         /// Workspace path or Orca id [env: SR_WORKSPACE]
         #[arg(long, env = "SR_WORKSPACE")]
         workspace: Option<String>,
+    },
+    /// Change a task's short name or summary line; empty text clears one. Refused from a
+    /// worker.
+    Name {
+        task: String,
+        /// At most 48 characters.
+        #[arg(long)]
+        short: Option<String>,
+        /// One line, at most 160 characters.
+        #[arg(long)]
+        about: Option<String>,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
+    },
+    /// Record that a task starts after another. For display only: it never starts a task.
+    /// Refused from a worker.
+    Link {
+        task: String,
+        #[arg(long, value_name = "TASK")]
+        after: String,
+        /// Take the link away.
+        #[arg(long)]
+        remove: bool,
+        /// Required to act on a task in another workspace: that workspace's path or Orca id.
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm_workspace: Option<String>,
     },
     /// List tasks in the current workspace, or in every repo of its project.
     List {
@@ -1395,6 +1451,9 @@ enum TaskCmd {
         task: String,
         #[arg(long)]
         reason: Option<String>,
+        /// The task that takes this one's place, for display. Refused from a worker.
+        #[arg(long, value_name = "TASK")]
+        replaced_by: Option<String>,
         /// Keep the worktree, branch and trust; still release settled worker terminals.
         #[arg(long)]
         keep_worktree: bool,
@@ -1440,6 +1499,42 @@ enum TaskCmd {
         /// Required outside a workspace: that workspace's path or Orca id.
         #[arg(long, value_name = "WORKSPACE")]
         confirm_workspace: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum GoalCmd {
+    /// Put tasks in a goal, or take them out with `none`; all or nothing. Refused from a
+    /// worker.
+    Set {
+        /// G-n, or `none`.
+        goal: String,
+        #[arg(required = true, value_name = "TASK")]
+        tasks: Vec<String>,
+    },
+    /// Change a goal's name or summary. Refused from a worker.
+    Rename {
+        goal: String,
+        /// At most 60 characters.
+        #[arg(long)]
+        name: Option<String>,
+        /// One line, at most 160 characters.
+        #[arg(long)]
+        summary: Option<String>,
+    },
+    /// The goals that cover the current workspace.
+    List {
+        /// Workspace path or Orca id [env: SR_WORKSPACE]
+        #[arg(long, env = "SR_WORKSPACE")]
+        workspace: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one goal: its summary, tasks and log.
+    Show {
+        goal: String,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1604,10 +1699,13 @@ impl Cmd {
                 | TaskCmd::Cleanup { .. }
                 | TaskCmd::Bind { .. }
                 | TaskCmd::Unbind { .. }
-                | TaskCmd::Advance { .. } => true,
+                | TaskCmd::Advance { .. }
+                | TaskCmd::Name { .. }
+                | TaskCmd::Link { .. } => true,
                 TaskCmd::Sweep { apply, .. } => *apply,
                 TaskCmd::List { .. } | TaskCmd::Show { .. } => false,
             },
+            Cmd::Goal(g) => matches!(g, GoalCmd::Set { .. } | GoalCmd::Rename { .. }),
             Cmd::Stack(s) => !matches!(s, StackCmd::List { .. } | StackCmd::Show { .. }),
             Cmd::Plan(p) => match p {
                 PlanCmd::Submit { .. }
@@ -1811,6 +1909,11 @@ fn run(cli: Cli) -> Result<()> {
                 request_file,
                 goal,
                 done,
+                in_goal,
+                new_goal,
+                summary,
+                short,
+                about,
                 workspace,
             } => {
                 if brief_file.as_deref().is_some_and(|p| p.as_os_str() == "-")
@@ -1848,6 +1951,17 @@ fn run(cli: Cli) -> Result<()> {
                             done: &done,
                         },
                         handoff: handoff.as_deref(),
+                        labels: sr::goal::AddFlags {
+                            goal: match (&in_goal, &new_goal, &summary) {
+                                (Some(g), _, _) => sr::goal::GoalFlag::In(g),
+                                (None, Some(name), Some(summary)) => {
+                                    sr::goal::GoalFlag::New { name, summary }
+                                }
+                                _ => sr::goal::GoalFlag::None,
+                            },
+                            short: short.as_deref(),
+                            about: about.as_deref(),
+                        },
                     },
                 )
             }
@@ -1897,14 +2011,18 @@ fn run(cli: Cli) -> Result<()> {
                 &mut ctx,
                 &task,
                 "done",
-                reason.as_deref(),
-                keep_worktree,
-                worker_ended,
-                confirm_workspace.as_deref(),
+                app::FinishArgs {
+                    reason: reason.as_deref(),
+                    keep_worktree,
+                    worker_ended,
+                    confirm: confirm_workspace.as_deref(),
+                    replaced_by: None,
+                },
             ),
             TaskCmd::Cancel {
                 task,
                 reason,
+                replaced_by,
                 keep_worktree,
                 worker_ended,
                 confirm_workspace,
@@ -1912,9 +2030,36 @@ fn run(cli: Cli) -> Result<()> {
                 &mut ctx,
                 &task,
                 "canceled",
-                reason.as_deref(),
-                keep_worktree,
-                worker_ended,
+                app::FinishArgs {
+                    reason: reason.as_deref(),
+                    keep_worktree,
+                    worker_ended,
+                    confirm: confirm_workspace.as_deref(),
+                    replaced_by: replaced_by.as_deref(),
+                },
+            ),
+            TaskCmd::Name {
+                task,
+                short,
+                about,
+                confirm_workspace,
+            } => sr::goal::name_task(
+                &mut ctx,
+                &task,
+                short.as_deref(),
+                about.as_deref(),
+                confirm_workspace.as_deref(),
+            ),
+            TaskCmd::Link {
+                task,
+                after,
+                remove,
+                confirm_workspace,
+            } => sr::goal::link_after(
+                &mut ctx,
+                &task,
+                &after,
+                remove,
                 confirm_workspace.as_deref(),
             ),
             TaskCmd::Advance {
@@ -1962,6 +2107,18 @@ fn run(cli: Cli) -> Result<()> {
                 apply,
                 confirm_workspace,
             } => sr::sweep::run(&mut ctx, apply, confirm_workspace.as_deref()),
+        },
+        Cmd::Goal(g) => match g {
+            GoalCmd::Set { goal, tasks } => sr::goal::set(&mut ctx, &goal, &tasks),
+            GoalCmd::Rename {
+                goal,
+                name,
+                summary,
+            } => sr::goal::rename(&mut ctx, &goal, name.as_deref(), summary.as_deref()),
+            GoalCmd::List { workspace, json } => {
+                sr::goal::list(&mut ctx, workspace.as_deref(), json)
+            }
+            GoalCmd::Show { goal, json } => sr::goal::show(&mut ctx, &goal, json),
         },
         Cmd::Stack(s) => match s {
             StackCmd::Add {

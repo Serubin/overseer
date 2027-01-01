@@ -11,7 +11,8 @@ sr feature take-back T-1                                # you, when no worker ru
 
 - The feature chat has its own run and owns its design's tasks, stack, worker questions and
   items. You are refused every command that changes them; the message names the chat. New tasks
-  of the design go to it.
+  of the design go to it. [Goals, names and links](goals.md) are the exception: you may change
+  them on its tasks, since they only change what is shown.
 - If you are the feature chat: you may add, list, start and close only your design's tasks, with
   no `--confirm-workspace`, and nothing outside it. The repo's base and done-when do not change.
   A turn that starts "You have N orchestration message(s)" is mail: `--user-here no`.
